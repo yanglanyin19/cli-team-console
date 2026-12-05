@@ -424,3 +424,57 @@ test("chairGovernance off degrades to a plain sequential discussion and keeps hi
   assert.equal(adr.isError, undefined, JSON.stringify(adr))
   assert.match(adr.structuredContent.adr.markdown, /未设主席/)
 })
+
+// ---- B-T2: 总结降级不升级为裁决失败 ----
+
+function providerWithFlags(id, flags) {
+  const base = meetingProvider(id)
+  return { ...base, custom: { ...base.custom, args: [meetingCli, ...flags] } }
+}
+
+test("B-T2: chair succeeds while summarizer degrades and the decision still counts as decided (fail-closed)", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-gov-bt2-"))
+  const client = createClient(temp)
+  t.after(async () => {
+    await closeClient(client)
+    await cleanup(temp)
+  })
+  await initClient(client)
+
+  // Chair emits the real broken chair final text (--chair-broken).
+  // Summarizer emits an invalid JSON dump (--json-summary) -> degraded fallback summary.
+  const chair = providerWithFlags("m_chair", ["--chair-broken"])
+  const summary = providerWithFlags("m_summary", ["--json-summary"])
+  await configure(client, { providers: { ...disabledCore(), m_chair: chair, m_summary: summary } })
+  for (const id of ["m_chair", "m_summary"]) {
+    await client.request("tools/call", { name: "team_provider_probe", arguments: { providerId: id, checkUpdate: false } })
+  }
+
+  const created = await client.request("tools/call", {
+    name: "team_meeting_create",
+    arguments: {
+      topic: "总结降级议题",
+      participantIds: ["m_chair", "m_summary"],
+      rounds: 1,
+      summarizerProviderId: "m_summary",
+      chairProviderId: "m_chair",
+      cwd: temp,
+    },
+  })
+  assert.equal(created.isError, undefined, JSON.stringify(created))
+  const meetingId = created.structuredContent.meeting.id
+  const finished = await waitForMeeting(client, meetingId, (meeting) => meeting.status === "finished")
+
+  // The chair produced its final text, so the chair stage is ok.
+  assert.equal(finished.chairDecisionStatus, "ok", JSON.stringify(finished))
+  // The summarizer degraded (invalid JSON dump -> structured fallback), but that
+  // must never be promoted into a decision failure.
+  assert.equal(finished.summaryStatus, "degraded", JSON.stringify(finished))
+  assert.notEqual(finished.decisionStatus, "unavailable", JSON.stringify(finished))
+  assert.equal(finished.decisionStatus, "decided", JSON.stringify(finished))
+  // Fail-closed: a degraded summary still requires human sign-off.
+  assert.equal(finished.finalDecision.requiresHumanApproval, true, JSON.stringify(finished.finalDecision))
+  // The raw chair final text is preserved.
+  assert.equal(typeof finished.chairFinalText, "string", JSON.stringify(finished.chairFinalText))
+  assert.ok(finished.chairFinalText.trim().length > 0, "chairFinalText must not be empty")
+})

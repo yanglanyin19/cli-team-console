@@ -1034,6 +1034,22 @@ function buildGovernance(app: App, meeting: Meeting): HTMLElement | null {
     section.appendChild(readonly)
   }
 
+  // Stage statuses: three always-present, mutually distinct assertable nodes.
+  // The decision pill lives in the head above; summary/chair stages are added
+  // here so tests can distinguish each stage by its own data attribute + text.
+  const stages = document.createElement("div")
+  stages.className = "meeting-governance-stages"
+  const summaryStage = document.createElement("span")
+  summaryStage.className = `status-pill tone-${view.summaryStatus === "ok" ? "ok" : view.summaryStatus ? "warn" : "muted"}`
+  summaryStage.dataset.summaryStatus = view.summaryStatus ?? "unrecorded"
+  summaryStage.textContent = `总结阶段：${view.summaryStatusLabel}`
+  const chairStage = document.createElement("span")
+  chairStage.className = `status-pill tone-${view.chairDecisionStatus === "ok" ? "ok" : view.chairDecisionStatus === "failed" ? "failed" : view.chairDecisionStatus ? "warn" : "muted"}`
+  chairStage.dataset.chairStatus = view.chairDecisionStatus ?? "unrecorded"
+  chairStage.textContent = `主席阶段：${view.chairDecisionStatusLabel}`
+  stages.append(summaryStage, chairStage)
+  section.appendChild(stages)
+
   section.appendChild(
     governanceList("采纳要点", view.final?.adoptedPoints ?? [], "（无采纳要点）"),
   )
@@ -1054,6 +1070,24 @@ function buildGovernance(app: App, meeting: Meeting): HTMLElement | null {
     flag.dataset.requiresApproval = "true"
     flag.textContent = "需要人工确认"
     section.appendChild(flag)
+  }
+
+  if (meeting.parseWarnings?.length) {
+    const warnBlock = document.createElement("div")
+    warnBlock.className = "meeting-governance-block meeting-parse-warnings"
+    warnBlock.dataset.parseWarnings = "true"
+    const warnTitle = document.createElement("h4")
+    warnTitle.textContent = "解析告警"
+    warnBlock.appendChild(warnTitle)
+    const warnList = document.createElement("ul")
+    warnList.className = "meeting-governance-list"
+    for (const warning of meeting.parseWarnings) {
+      const li = document.createElement("li")
+      li.textContent = warning
+      warnList.appendChild(li)
+    }
+    warnBlock.appendChild(warnList)
+    section.appendChild(warnBlock)
   }
 
   const dissent = document.createElement("div")

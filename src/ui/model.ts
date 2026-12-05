@@ -4,6 +4,7 @@ import type {
   DataDirSource,
   DialogLayout,
   Meeting,
+  MeetingChairDecisionStatus,
   MeetingDecisionStatus,
   MeetingDissentRecord,
   MeetingFinalDecision,
@@ -13,6 +14,7 @@ import type {
   MeetingSlotState,
   MeetingStatus,
   MeetingSummary,
+  MeetingSummaryStatus,
   MeetingUtterance,
   MemberSnapshot,
   ProviderCommands,
@@ -478,6 +480,8 @@ const DECISION_STATUSES: MeetingDecisionStatus[] = [
   "unavailable",
   "human_override",
 ]
+const SUMMARY_STATUSES: MeetingSummaryStatus[] = ["ok", "degraded", "failed", "skipped"]
+const CHAIR_DECISION_STATUSES: MeetingChairDecisionStatus[] = ["ok", "failed", "skipped", "not_configured"]
 
 function normalizeFinalDecision(value: unknown): MeetingFinalDecision | undefined {
   if (!isRecord(value)) return undefined
@@ -599,6 +603,25 @@ function normalizeMeeting(value: unknown): Meeting | null {
     .map((item) => normalizeMeetingUtterance(item, id))
     .filter((item): item is MeetingUtterance => item !== null)
     .sort((a, b) => a.seq - b.seq)
+  const summary = normalizeMeetingSummary(value.summary)
+  // Mirror the server: a missing/invalid stage status is derived so legacy
+  // records never surface `undefined`.
+  const summaryStatus: MeetingSummaryStatus = SUMMARY_STATUSES.includes(value.summaryStatus as MeetingSummaryStatus)
+    ? (value.summaryStatus as MeetingSummaryStatus)
+    : !summary
+      ? "skipped"
+      : summary.byCli
+        ? "ok"
+        : "degraded"
+  const chairDecisionStatus: MeetingChairDecisionStatus = CHAIR_DECISION_STATUSES.includes(value.chairDecisionStatus as MeetingChairDecisionStatus)
+    ? (value.chairDecisionStatus as MeetingChairDecisionStatus)
+    : utterances.some((utterance) => utterance.phase === "final" && utterance.status === "done")
+      ? "ok"
+      : "skipped"
+  const chairFinalText = asString(value.chairFinalText) || undefined
+  const parseWarnings = Array.isArray(value.parseWarnings)
+    ? value.parseWarnings.filter((item): item is string => typeof item === "string")
+    : undefined
   return {
     id,
     topic,
@@ -612,7 +635,7 @@ function normalizeMeeting(value: unknown): Meeting | null {
     currentRound: typeof value.currentRound === "number" ? value.currentRound : undefined,
     currentProviderId: asString(value.currentProviderId) || undefined,
     utterances,
-    summary: normalizeMeetingSummary(value.summary),
+    summary,
     error: asString(value.error) || undefined,
     sessionId: asString(value.sessionId) || undefined,
     workspaceDir: asString(value.workspaceDir) || undefined,
@@ -633,6 +656,10 @@ function normalizeMeeting(value: unknown): Meeting | null {
     dissentRecords: normalizeDissentRecords(value.dissentRecords),
     humanReview: normalizeHumanReview(value.humanReview),
     origin: normalizeMeetingOrigin(value.origin),
+    summaryStatus,
+    chairDecisionStatus,
+    chairFinalText,
+    parseWarnings: parseWarnings && parseWarnings.length ? parseWarnings : undefined,
     minutesFile: isRecord(value.minutesFile)
       ? {
           path: asString(value.minutesFile.path) || undefined,

@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -275,4 +275,124 @@ test("avatarCustomUpload off refuses the upload without writing a file", async (
     assert.equal(selected.isError, undefined, JSON.stringify(selected))
     assert.equal(selected.structuredContent.avatar.builtinId, "codex")
   }
+})
+
+// ---- B-T4: 总结/主席三态落盘 + 旧会议推导 ----
+
+function legacyMeeting(id, overrides = {}) {
+  return {
+    id,
+    topic: "旧会议",
+    participants: [{ providerId: "claude", providerName: "Claude Code" }],
+    summarizerProviderId: "claude",
+    rounds: 1,
+    status: "finished",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    finishedAt: "2026-01-01T00:10:00.000Z",
+    utterances: [],
+    revision: 1,
+    ...overrides,
+  }
+}
+
+function finalUtterance(meetingId) {
+  return {
+    id: `${meetingId}-final`,
+    meetingId,
+    round: 2,
+    providerId: "claude",
+    providerName: "Claude Code",
+    status: "done",
+    phase: "final",
+    text: "主席裁决正文",
+    seq: 1,
+  }
+}
+
+test("B-T4: summary/chair stage status is persisted, echoed by detail and derived for legacy records", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-gov-bt4-"))
+  let client = createClient(temp)
+  t.after(async () => {
+    await closeClient(client)
+    await cleanup(temp)
+  })
+  await initClient(client)
+  await configure(client, {
+    q_ok: meetingProvider("q_ok"),
+    q_peer: meetingProvider("q_peer"),
+  })
+
+  // ---- real meeting: both "ok" states must reach disk and detail ----
+  const created = await call(client, "team_meeting_create", {
+    topic: "三态落盘",
+    participantIds: ["q_ok", "q_peer"],
+    rounds: 1,
+    summarizerProviderId: "q_ok",
+    chairProviderId: "q_ok",
+    cwd: temp,
+  })
+  assert.equal(created.isError, undefined, JSON.stringify(created))
+  const meetingId = created.structuredContent.meeting.id
+  const finished = await waitForMeeting(client, meetingId, (meeting) => meeting.status === "finished")
+  assert.equal(finished.summaryStatus, "ok", JSON.stringify(finished))
+  assert.equal(finished.chairDecisionStatus, "ok", JSON.stringify(finished))
+
+  const onDisk = await readMeetingFile(temp, meetingId)
+  assert.equal(onDisk.summaryStatus, "ok", "summary status must be persisted")
+  assert.equal(onDisk.chairDecisionStatus, "ok", "chair status must be persisted")
+
+  const detail = await call(client, "team_meeting_detail", { meetingId })
+  assert.equal(detail.isError, undefined, JSON.stringify(detail))
+  assert.equal(detail.structuredContent.meeting.summaryStatus, onDisk.summaryStatus)
+  assert.equal(detail.structuredContent.meeting.chairDecisionStatus, onDisk.chairDecisionStatus)
+
+  // ---- legacy records: absent fields must be derived, never undefined ----
+  await closeClient(client)
+  await writeFile(
+    path.join(temp, "meetings", "legacy_ok.json"),
+    JSON.stringify(
+      legacyMeeting("legacy_ok", {
+        summary: { text: "结论", byCli: true, createdAt: "2026-01-01T00:09:00.000Z" },
+        utterances: [finalUtterance("legacy_ok")],
+      }),
+    ),
+    "utf8",
+  )
+  await writeFile(
+    path.join(temp, "meetings", "legacy_degraded.json"),
+    JSON.stringify(
+      legacyMeeting("legacy_degraded", {
+        summary: { text: "本地摘要", byCli: false, createdAt: "2026-01-01T00:09:00.000Z" },
+        utterances: [],
+      }),
+    ),
+    "utf8",
+  )
+  await writeFile(
+    path.join(temp, "meetings", "legacy_skipped.json"),
+    JSON.stringify(
+      legacyMeeting("legacy_skipped", {
+        utterances: [finalUtterance("legacy_skipped")],
+      }),
+    ),
+    "utf8",
+  )
+
+  client = createClient(temp)
+  await initClient(client)
+
+  const ok = await call(client, "team_meeting_detail", { meetingId: "legacy_ok" })
+  assert.equal(ok.isError, undefined, JSON.stringify(ok))
+  assert.equal(ok.structuredContent.meeting.summaryStatus, "ok", "byCli===true must derive summaryStatus ok")
+  assert.equal(ok.structuredContent.meeting.chairDecisionStatus, "ok", "a done final utterance must derive chairDecisionStatus ok")
+
+  const degraded = await call(client, "team_meeting_detail", { meetingId: "legacy_degraded" })
+  assert.equal(degraded.isError, undefined, JSON.stringify(degraded))
+  assert.equal(degraded.structuredContent.meeting.summaryStatus, "degraded", "byCli===false must derive summaryStatus degraded")
+  assert.equal(degraded.structuredContent.meeting.chairDecisionStatus, "skipped", "no done final utterance must derive chairDecisionStatus skipped")
+
+  const skipped = await call(client, "team_meeting_detail", { meetingId: "legacy_skipped" })
+  assert.equal(skipped.isError, undefined, JSON.stringify(skipped))
+  assert.equal(skipped.structuredContent.meeting.summaryStatus, "skipped", "no summary must derive summaryStatus skipped")
+  assert.equal(skipped.structuredContent.meeting.chairDecisionStatus, "ok")
 })

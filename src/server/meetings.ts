@@ -5,6 +5,7 @@ import path from "node:path"
 import type {
   CliInvocationError,
   Meeting,
+  MeetingChairDecisionStatus,
   MeetingDecisionStatus,
   MeetingDissentRecord,
   MeetingFinalDecision,
@@ -18,9 +19,11 @@ import type {
   MeetingRejectedDissent,
   MeetingSlotState,
   MeetingStatus,
+  MeetingSummaryStatus,
   MeetingUtterance,
   ProviderConfig,
 } from "../shared/types.js"
+import { parseAdjudicationText } from "../shared/meeting-adjudication.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { dedupeOrder, deterministicCatalogOrder, findOwnershipWriteFields } from "../shared/meeting-order.js"
 import { buildMeetingAdr } from "../shared/meeting-governance.js"
@@ -61,6 +64,14 @@ const MAX_PARTICIPANTS = 6
 const MAX_UTTERANCE_BYTES = 32 * 1024
 /** Hard display/record cap for a single meeting utterance (characters). */
 const MAX_UTTERANCE_CHARS = 4000
+/**
+ * Independent character cap for the raw chair final text. It must NOT share the
+ * 4000-char utterance display cap: the chair adjudication body is preserved in
+ * full (sanitized) up to this bound.
+ */
+const MAX_CHAIR_FINAL_CHARS = 32 * 1024
+/** Upper bound for the untruncated per-utterance capture buffer (chair final). */
+const MAX_RAW_CAPTURE_CHARS = 64 * 1024
 /**
  * Prompt budget. Windows argv limits a single argument to roughly 32K chars
  * including all arguments, and process.ts refuses args above 20000 chars. Cap
@@ -160,31 +171,17 @@ function sectionLines(text: string, heading: string): string[] {
   return lines.filter(Boolean).slice(0, 8)
 }
 
-function parseAdjudication(text: string): {
-  adopted: string[]
-  rejected: MeetingRejectedDissent[]
-  risks: string[]
-} {
-  const rejected: MeetingRejectedDissent[] = sectionLines(text, "未采纳异议").map((line) => {
-    const index = line.search(/[：:]/)
-    if (index < 0) return { point: line, reason: "未说明理由" }
-    return {
-      point: line.slice(0, index).trim(),
-      reason: line.slice(index + 1).trim() || "未说明理由",
-    }
-  })
-  return {
-    adopted: sectionLines(text, "采纳"),
-    rejected,
-    risks: sectionLines(text, "残余风险"),
-  }
-}
-
 interface SpeakOutcome {
   state: MeetingSlotState
   error?: string
   cliError?: CliInvocationError
   text: string
+  /**
+   * Untruncated (still sanitized only at the end) capture of the streamed body.
+   * Only populated for the chair final phase, where the 4000-char display cap
+   * must not destroy the adjudication text.
+   */
+  rawText?: string
 }
 
 /**
@@ -237,18 +234,43 @@ function isDumpLine(line: string): boolean {
   return false
 }
 
-export function sanitizeMeetingText(text: string, label = "输出"): string {
+export interface SanitizedMeetingBody {
+  /** Cleaned text without any cap applied. */
+  text: string
+  /** Number of input lines dropped as suspected raw dumps. */
+  removedLines: number
+  /** True when every line was dropped (text is the fallback notice). */
+  allRemoved: boolean
+}
+
+/**
+ * Pure output hygiene (no truncation): strip ANSI and drop lines that are
+ * clearly a JSON/config/transcript dump. Callers that need a cap apply it
+ * themselves so the chair final text can use its own 32KB bound.
+ */
+export function sanitizeMeetingBody(text: string, label = "输出"): SanitizedMeetingBody {
   const stripped = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-  const trimmed = stripped.trim()
-  if (!trimmed) return ""
+  if (!stripped.trim()) return { text: "", removedLines: 0, allRemoved: false }
   const lines = stripped.split(/\r?\n/)
   const kept = lines.filter((line) => !isDumpLine(line))
   const removed = lines.length - kept.length
   const cleaned = kept.join("\n").trim()
   if (!cleaned) {
-    return `（已移除疑似原始 JSON/日志/目录${label}；会议只允许观点文本，请查看提示词约束）`
+    return {
+      text: `（已移除疑似原始 JSON/日志/目录${label}；会议只允许观点文本，请查看提示词约束）`,
+      removedLines: removed,
+      allRemoved: true,
+    }
   }
-  return capMeetingText(removed ? `${cleaned}\n（已过滤 ${removed} 行疑似原始转储）` : cleaned)
+  return { text: cleaned, removedLines: removed, allRemoved: false }
+}
+
+export function sanitizeMeetingText(text: string, label = "输出"): string {
+  const body = sanitizeMeetingBody(text, label)
+  if (body.allRemoved) return body.text
+  if (!body.text) return ""
+  const withNote = body.removedLines ? `${body.text}\n（已过滤 ${body.removedLines} 行疑似原始转储）` : body.text
+  return capMeetingText(withNote)
 }
 
 /** Insert meeting-only flags without breaking CLIs whose -p consumes a prompt. */
@@ -357,6 +379,8 @@ const DECISION_STATUSES: MeetingDecisionStatus[] = [
   "unavailable",
   "human_override",
 ]
+const SUMMARY_STATUSES: MeetingSummaryStatus[] = ["ok", "degraded", "failed", "skipped"]
+const CHAIR_DECISION_STATUSES: MeetingChairDecisionStatus[] = ["ok", "failed", "skipped", "not_configured"]
 
 function normalizeOrderSnapshot(raw: unknown): MeetingOrderSnapshot | undefined {
   if (!isRecord(raw)) return undefined
@@ -475,6 +499,26 @@ function normalizeMeeting(raw: unknown): Meeting | null {
         fileError: typeof raw.summary.fileError === "string" ? raw.summary.fileError : undefined,
       }
     : undefined
+  // Three-state stage fields. A missing or invalid value is derived from the
+  // recorded facts so legacy records never surface `undefined`:
+  // - summaryStatus <- summary.byCli (true -> ok, false -> degraded, none -> skipped)
+  // - chairDecisionStatus <- a done phase:"final" utterance (present -> ok, none -> skipped)
+  const summaryStatus: MeetingSummaryStatus = SUMMARY_STATUSES.includes(raw.summaryStatus as MeetingSummaryStatus)
+    ? (raw.summaryStatus as MeetingSummaryStatus)
+    : !summary
+      ? "skipped"
+      : summary.byCli
+        ? "ok"
+        : "degraded"
+  const chairDecisionStatus: MeetingChairDecisionStatus = CHAIR_DECISION_STATUSES.includes(raw.chairDecisionStatus as MeetingChairDecisionStatus)
+    ? (raw.chairDecisionStatus as MeetingChairDecisionStatus)
+    : utterances.some((utterance) => utterance.phase === "final" && utterance.status === "done")
+      ? "ok"
+      : "skipped"
+  const chairFinalText = typeof raw.chairFinalText === "string" ? raw.chairFinalText : undefined
+  const parseWarnings = Array.isArray(raw.parseWarnings)
+    ? raw.parseWarnings.filter((item): item is string => typeof item === "string")
+    : undefined
   return {
     id: raw.id,
     topic: raw.topic,
@@ -509,6 +553,10 @@ function normalizeMeeting(raw: unknown): Meeting | null {
     dissentRecords: normalizeDissentRecords(raw.dissentRecords),
     humanReview: normalizeHumanReview(raw.humanReview),
     origin: normalizeOrigin(raw.origin),
+    summaryStatus,
+    chairDecisionStatus,
+    chairFinalText,
+    parseWarnings: parseWarnings && parseWarnings.length ? parseWarnings : undefined,
     minutesFile: isRecord(raw.minutesFile)
       ? {
           path: typeof raw.minutesFile.path === "string" ? raw.minutesFile.path : undefined,
@@ -1322,6 +1370,10 @@ export class MeetingManager {
     // The meeting degrades to a plain sequential discussion with minutes only.
     if (!featureEnabled("chairGovernance")) {
       await this.summarize(meeting, runtime)
+      // Stage status is written regardless of the switch so old and new records
+      // never mix. No chair is configured when governance is off.
+      meeting.summaryStatus = this.summaryStatusOf(meeting)
+      meeting.chairDecisionStatus = "not_configured"
       meeting.currentProviderId = undefined
       meeting.revision += 1
       this.store.bumpRevision()
@@ -1331,11 +1383,15 @@ export class MeetingManager {
     const valid = this.validSpeakers(meeting)
     const quorum = meeting.quorumConfig ?? defaultQuorum(this.orderedIds(meeting).length)
     let chairError = chairFailure
-    let chairText = ""
+    let chairRawText = ""
+    let chairSpoke = false
 
     // Minutes first, so the chair adjudication is not fed back into the minutes.
     await this.summarize(meeting, runtime)
-    const summaryFailed = !!meeting.summary && meeting.summary.byCli !== true
+
+    // Summary stage status is independent of the decision: a degraded summary
+    // must NEVER be promoted into a decision failure.
+    meeting.summaryStatus = this.summaryStatusOf(meeting)
 
     if (meeting.chairProviderId && !chairError && !runtime.stopRequested) {
       const chair = this.participantOf(meeting, meeting.chairProviderId)
@@ -1352,27 +1408,78 @@ export class MeetingManager {
           runtime,
           "final",
         )
-        if (outcome.state === "done") chairText = outcome.text
-        else chairError = outcome.error ?? "主席裁决失败"
+        if (outcome.state === "done") {
+          chairSpoke = true
+          chairRawText = outcome.rawText ?? outcome.text
+        } else {
+          chairError = outcome.error ?? "主席裁决失败"
+        }
       }
     }
 
-    const unavailableReason =
-      chairError ?? (summaryFailed ? meeting.summary?.error ?? "总结者未产出有效纪要" : undefined)
+    // Chair stage status: not_configured / ok / failed / skipped.
+    meeting.chairDecisionStatus = this.chairDecisionStatusOf(meeting, chairSpoke, chairError, runtime.stopRequested)
 
+    // Chair final body: sanitize WITHOUT the 4000-char display cap, then apply
+    // its own independent 32KB bound. Filtered dump lines become parse warnings.
+    const sanitizeWarnings: string[] = []
+    let chairFinalText = ""
+    if (chairSpoke && chairRawText.trim()) {
+      const body = sanitizeMeetingBody(chairRawText, "主席终裁")
+      if (body.removedLines > 0) {
+        sanitizeWarnings.push(`主席终裁已过滤 ${body.removedLines} 行疑似原始转储`)
+      }
+      chairFinalText = body.text
+      if (chairFinalText.length > MAX_CHAIR_FINAL_CHARS) {
+        chairFinalText = `${chairFinalText.slice(0, MAX_CHAIR_FINAL_CHARS)}\n…[主席终裁已截断至 32KB]`
+        sanitizeWarnings.push("主席终裁超过 32KB，已按上限截断")
+      }
+      meeting.chairFinalText = chairFinalText
+    } else {
+      meeting.chairFinalText = undefined
+    }
+
+    // decisionStatus is decided ONLY by the chair outcome + quorum. A degraded
+    // or failed summary never makes the decision itself "unavailable".
     let status: MeetingDecisionStatus
     if (valid.length === 0) status = "insufficient_quorum"
-    else if (unavailableReason) status = "unavailable"
+    else if (chairError) status = "unavailable"
     else if (valid.length < quorum.minValidSpeakers) status = "partial_quorum"
     else status = "decided"
 
     meeting.decisionStatus = status
     meeting.dissentRecords = this.buildDissentRecords(meeting, valid)
-    meeting.finalDecision = this.buildFinalDecision(meeting, status, chairText, unavailableReason, valid.length, quorum)
+    meeting.finalDecision = this.buildFinalDecision(
+      meeting,
+      status,
+      chairFinalText,
+      sanitizeWarnings,
+      chairError,
+      valid.length,
+      quorum,
+    )
     meeting.currentProviderId = undefined
     meeting.revision += 1
     this.store.bumpRevision()
     await this.persist(meeting)
+  }
+
+  private summaryStatusOf(meeting: Meeting): MeetingSummaryStatus {
+    if (!meeting.summary) return "skipped"
+    return meeting.summary.byCli === true ? "ok" : "degraded"
+  }
+
+  private chairDecisionStatusOf(
+    meeting: Meeting,
+    chairSpoke: boolean,
+    chairError: string | undefined,
+    stopRequested: boolean,
+  ): MeetingChairDecisionStatus {
+    if (!meeting.chairProviderId) return "not_configured"
+    if (chairSpoke) return "ok"
+    if (stopRequested) return "skipped"
+    if (chairError) return "failed"
+    return "skipped"
   }
 
   private buildDissentRecords(meeting: Meeting, valid: string[]): MeetingDissentRecord[] {
@@ -1397,23 +1504,58 @@ export class MeetingManager {
     meeting: Meeting,
     status: MeetingDecisionStatus,
     chairText: string,
+    sanitizeWarnings: string[],
     unavailableReason: string | undefined,
     validCount: number,
     quorum: MeetingQuorumConfig,
   ): MeetingFinalDecision {
-    const parsed = parseAdjudication(chairText)
-    const adopted = parsed.adopted.length
-      ? parsed.adopted
-      : sectionLines(meeting.summary?.text ?? "", "最终方案")
-    const rejectedDissents: MeetingRejectedDissent[] = [
-      ...parsed.rejected,
-      ...(meeting.dissentRecords ?? []).map((record) => ({
-        providerId: record.providerId,
-        point: "",
-        reason: `未采纳：${record.reason}`,
-      })),
-    ]
-    const openRisks = [...parsed.risks]
+    const parsingEnabled = featureEnabled("meetingAdjudicationParsing")
+    const warnings: string[] = [...sanitizeWarnings]
+    let adopted: string[] = []
+    let rejectedDissents: MeetingRejectedDissent[] = []
+    let openRisks: string[] = []
+    let parseNeedsConfirmation = false
+    // Strict degradation (switch off / parser threw): no structured decision.
+    let strictDegrade = false
+
+    if (!parsingEnabled) {
+      strictDegrade = true
+      warnings.push("裁决解析开关已关闭（meetingAdjudicationParsing）：仅展示主席原始正文，不生成结构化裁决")
+    } else if (chairText.trim()) {
+      let parsed: ReturnType<typeof parseAdjudicationText> | undefined
+      try {
+        parsed = parseAdjudicationText(chairText)
+      } catch {
+        parsed = undefined
+      }
+      if (!parsed) {
+        strictDegrade = true
+        warnings.push("主席终裁解析异常：仅展示原始正文，不生成结构化裁决，需人工确认")
+      } else {
+        warnings.push(...parsed.parseWarnings)
+        parseNeedsConfirmation = parsed.parseStatus !== "ok"
+        // Adopted points may fall back to the minutes' final plan, but rejected
+        // dissents come ONLY from successfully parsed body entries — never from
+        // dissentRecords and never with a fabricated fallback reason.
+        adopted = parsed.adoptedPoints.length
+          ? parsed.adoptedPoints
+          : sectionLines(meeting.summary?.text ?? "", "最终方案")
+        rejectedDissents = parsed.rejectedDissents.map((item) => ({
+          providerId: item.providerId,
+          point: item.point,
+          reason: item.reason,
+        }))
+        openRisks = [...parsed.openRisks]
+      }
+    } else {
+      // No chair final body: fall back to the minutes' final plan (legacy).
+      adopted = sectionLines(meeting.summary?.text ?? "", "最终方案")
+      if (meeting.chairProviderId) {
+        parseNeedsConfirmation = true
+        warnings.push("主席已配置但终裁正文为空，未生成结构化裁决，需人工确认")
+      }
+    }
+
     if (status === "unavailable" && unavailableReason) {
       openRisks.push(`裁决不可用：${unavailableReason}（需人工收口）`)
     }
@@ -1423,12 +1565,23 @@ export class MeetingManager {
     if (status === "insufficient_quorum") {
       openRisks.push("没有任何有效发言，无法形成结论")
     }
+
+    meeting.parseWarnings = warnings.length ? warnings : undefined
+
+    if (strictDegrade) {
+      return { adoptedPoints: [], rejectedDissents: [], openRisks, requiresHumanApproval: true }
+    }
+
     const adjudicated = status === "decided" || status === "partial_quorum"
+    // Fail-closed: a degraded (or non-ok) summary and any parse warning still
+    // require a human sign-off, even when the decision itself is "decided".
+    const requiresHumanApproval =
+      status !== "decided" || meeting.summaryStatus !== "ok" || parseNeedsConfirmation
     return {
       adoptedPoints: adjudicated ? adopted : [],
-      rejectedDissents,
+      rejectedDissents: adjudicated ? rejectedDissents : [],
       openRisks,
-      requiresHumanApproval: status !== "decided",
+      requiresHumanApproval,
     }
   }
 
@@ -1553,6 +1706,10 @@ export class MeetingManager {
     let stderrTail = ""
     let timedOut = false
     let dirty = false
+    // The chair final adjudication must keep its full body; every other phase
+    // only ever needs the 4000-char display cap, so raw capture is gated here.
+    const captureRaw = phase === "final"
+    let rawText = ""
     const flushSoon = (): void => {
       if (dirty) return
       dirty = true
@@ -1565,7 +1722,13 @@ export class MeetingManager {
 
     const applyText = (chunk: string): void => {
       if (!chunk.trim()) return
-      utterance.text = capMeetingText(mergeStreamText(utterance.text, chunk))
+      if (captureRaw) {
+        rawText = mergeStreamText(rawText, chunk)
+        if (rawText.length > MAX_RAW_CAPTURE_CHARS) rawText = rawText.slice(0, MAX_RAW_CAPTURE_CHARS)
+        utterance.text = capMeetingText(rawText)
+      } else {
+        utterance.text = capMeetingText(mergeStreamText(utterance.text, chunk))
+      }
       flushSoon()
     }
 
@@ -1683,7 +1846,7 @@ export class MeetingManager {
         : timedOut
           ? "timeout"
           : "failed"
-    return { state: slotState, error: utterance.error, cliError: utterance.cliError, text: utterance.text }
+    return { state: slotState, error: utterance.error, cliError: utterance.cliError, text: utterance.text, rawText: captureRaw ? rawText : undefined }
   }
 
   private addMeetingNote(meeting: Meeting, note: string): void {
