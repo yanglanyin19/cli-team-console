@@ -70,6 +70,20 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     description: "关闭后 UI 回退 Provider 基础视图，任务派发不装配成员 brief 与协作上下文。",
     defaultEnabled: true,
   },
+  {
+    name: "meetingCrossProcess",
+    env: "CLI_TEAM_MEETING_CROSS_PROCESS",
+    label: "跨进程会议一致性",
+    description: "关闭后回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、来源、会议诊断）不受影响。",
+    defaultEnabled: true,
+  },
+  {
+    name: "meetingAdjudicationParsing",
+    env: "CLI_TEAM_MEETING_ADJUDICATION_PARSING",
+    label: "主席终裁解析",
+    description: "关闭后保留当前严格降级策略，仅展示主席原始正文，不写结构化裁决。",
+    defaultEnabled: true,
+  },
 ]
 
 const SWITCH_BY_NAME = new Map(FEATURE_SWITCHES.map((entry) => [entry.name, entry]))
