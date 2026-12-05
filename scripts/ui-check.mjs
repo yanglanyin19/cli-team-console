@@ -392,6 +392,40 @@ try {
     })()`),
     noOverflow: await noOverflow(),
   })
+  // ---- P0-B：三态（裁决 / 总结 / 主席）与解析告警必须分别可见 ----
+  report.cases.push({
+    name: "B-T5-meeting-three-stage-status",
+    ok: await evaluateApp(`(() => {
+      const panel=document.querySelector('.meeting-governance');
+      if(!panel) return false;
+      const decision=panel.querySelector('[data-decision-status]');
+      const summary=panel.querySelector('[data-summary-status]');
+      const chair=panel.querySelector('[data-chair-status]');
+      if(!decision||!summary||!chair) return false;
+      const texts=[decision.textContent.trim(),summary.textContent.trim(),chair.textContent.trim()];
+      if(new Set(texts).size!==3) return false;
+      if(summary.dataset.summaryStatus!=='ok') return false;
+      if(chair.dataset.chairStatus!=='ok') return false;
+      if(!summary.textContent.includes('总结阶段：正常')) return false;
+      if(!chair.textContent.includes('主席阶段：正常')) return false;
+      const warn=panel.querySelector('[data-parse-warnings="true"]');
+      if(!warn) return false;
+      const warnText=warn.textContent;
+      return warnText.includes('解析告警')
+        && warnText.includes('主席终裁已过滤 2 行疑似原始转储')
+        && warnText.includes('未采纳异议第 3 条缺少理由分隔符');
+    })()`),
+    noOverflow: await noOverflow(),
+  })
+  report.cases.push({
+    name: "B-T5b-meeting-history-stage-status",
+    ok: await evaluateApp(`(() => {
+      const item=[...document.querySelectorAll('.meeting-history-item')].find(el=>el.textContent.includes('为控制台设计会议功能'));
+      if(!item) return false;
+      const text=item.textContent;
+      return text.includes('总结：正常') && text.includes('主席：正常');
+    })()`),
+  })
   await evaluateApp(`document.querySelector('[data-adr-export]')?.click()`)
   await waitFor(`!!document.querySelector('[data-adr-preview]')`, 8000)
   report.cases.push({

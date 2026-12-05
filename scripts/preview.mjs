@@ -166,6 +166,12 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
     chairProviderId: "claude",
     quorumConfig: { minValidSpeakers: 3, minRatio: 1 },
     decisionStatus: "partial_quorum",
+    summaryStatus: "ok",
+    chairDecisionStatus: "ok",
+    parseWarnings: [
+      "主席终裁已过滤 2 行疑似原始转储",
+      "未采纳异议第 3 条缺少理由分隔符",
+    ],
     finalDecision: {
       adoptedPoints: ["轮流发言并携带完整记录", "总结失败时降级为结构化摘要并标注"],
       rejectedDissents: [
@@ -257,6 +263,9 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       workspaceSource: undefined,
       origin: undefined,
       minutesFile: undefined,
+      summaryStatus: undefined,
+      chairDecisionStatus: undefined,
+      parseWarnings: undefined,
       summary: { ...demoMeeting.summary, filePath: undefined, fileError: undefined },
     }],
     scheduler: { maxParallel: 3, runningCount: 1, queuedCount: 1, activeCwds: ["D:/workspace/demo"], cwdBlockedQueued: 0 },
