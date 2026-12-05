@@ -15,6 +15,8 @@ const prompt = args[args.length - 1] ?? ""
 const has = (flag) => args.includes(flag)
 
 import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
 
 const isSummaryEarly = prompt.includes("meeting-minutes")
 const isChairEarly = prompt.includes("<meeting-chair")
@@ -50,6 +52,26 @@ if (prompt.includes("[[FAIL]]") || has("--always-fail")) {
 const isSummary = prompt.includes("meeting-minutes")
 const isChair = prompt.includes("<meeting-chair")
 const isSlow = prompt.includes("[[SLOW]]")
+
+if (has("--chair-broken")) {
+  const fixturePath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "chair-final-meeting_f20199f713d448c7b0fe.txt",
+  )
+  const text = fs.readFileSync(fixturePath, "utf8")
+  // 按行分组流式输出，确保逐字无损且与 chair 分支输出协议一致
+  const lines = text.split(/(?<=\n)/)
+  const chunks = []
+  for (let i = 0; i < lines.length; i += 40) {
+    chunks.push(lines.slice(i, i + 40).join(""))
+  }
+  for (const chunk of chunks) {
+    message(chunk)
+    await sleep(isSlow ? 250 : 15)
+  }
+  out({ type: "result", subtype: "success", result: text, session_id: sessionId })
+  process.exit(0)
+}
 
 if (isChair) {
   const chunks = [
