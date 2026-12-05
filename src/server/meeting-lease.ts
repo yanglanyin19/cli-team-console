@@ -12,7 +12,7 @@
 import { spawnSync } from "node:child_process"
 import { open, readFile, rename, unlink } from "node:fs/promises"
 import path from "node:path"
-import { dataDirInfo, serverPaths } from "./paths.js"
+import { freezeDataDirInfo, serverPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import { atomicWriteJson, ensureDir, isRecord, nowIso, randomId } from "./util.js"
 
@@ -41,6 +41,8 @@ export type AcquireResult =
   | { ok: false; holder: LeaseRecord | null }
 
 export function leaseFile(): string {
+  // `serverPaths()` is built on the process-wide frozen data dir, so the lease
+  // always guards the meetings directory this process really writes to.
   return path.join(serverPaths().meetings, ".lease.json")
 }
 
@@ -155,7 +157,7 @@ function buildRecord(meetingId?: string): LeaseRecord {
     ttlMs: LEASE_TTL_MS,
     heartbeatAt: at,
     acquiredAt: at,
-    dataDir: dataDirInfo().dir,
+    dataDir: freezeDataDirInfo().dir,
     ...(meetingId ? { meetingId } : {}),
     token: randomId("lease"),
   }

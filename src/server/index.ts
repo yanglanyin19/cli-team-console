@@ -3,7 +3,7 @@ import path from "node:path"
 import { HealthService } from "./health.js"
 import { MeetingManager } from "./meetings.js"
 import { RootsRequester } from "./roots.js"
-import { distDir, pluginRoot, serverPaths } from "./paths.js"
+import { distDir, freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
 import { recordSessionId, serverIdentity } from "./process-identity.js"
 import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
@@ -26,6 +26,11 @@ function readServerVersion(): string {
   return "0.12.0"
 }
 
+// Resolve and freeze the data directory at the earliest possible moment: every
+// path below (Store, HealthService, TaskManager, MeetingManager) and every later
+// reader (serverIdentity, leaseFile) must see the same directory for the whole
+// lifetime of this process, even if `~/.qoder-cn` appears while it runs.
+freezeDataDirInfo()
 const paths = serverPaths()
 const store = new Store(paths)
 const health = new HealthService(store)

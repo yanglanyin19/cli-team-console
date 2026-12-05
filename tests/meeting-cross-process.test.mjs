@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const meetingCli = path.join(root, "tests/fixtures/meeting-cli.mjs")
@@ -624,5 +624,128 @@ test("A-T6: team_meeting_diagnostics returns identity/lease/meetings and writes 
     after,
     before,
     `A-T6: team_meeting_diagnostics 必须是只读的，调用前后 dataDir 文件集合或内容发生变化；before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// B-3 — the data dir must not drift inside a running process
+//
+// The other cases in this file compare two processes. This one stays inside a
+// single process: the first snapshot freezes whatever the process resolved at
+// start, then `~/.qoder-cn` appears and a second snapshot is taken. Nothing may
+// move — not the reported data dir, not its source, not the meetings dir and
+// not the lease file the Manager actually protects.
+//
+// The three server modules are bundled together on purpose: a single bundle
+// keeps ONE `paths.ts` instance for all three, exactly like `dist/server.mjs`.
+// Bundling them separately would give each its own module state and would not
+// exercise the shared, process-wide freeze at all.
+// ---------------------------------------------------------------------------
+
+/** Bundle the three server modules into `temp` (never into `dist/`) and import them. */
+async function loadFrozenBundle(temp) {
+  const { build } = await import("esbuild")
+  const outfile = path.join(temp, "b3-frozen-paths.mjs")
+  await build({
+    stdin: {
+      contents:
+        'export * as paths from "./src/server/paths.ts"\n' +
+        'export * as identity from "./src/server/process-identity.ts"\n' +
+        'export * as lease from "./src/server/meeting-lease.ts"\n',
+      resolveDir: root,
+      sourcefile: "b3-entry.ts",
+      loader: "ts",
+    },
+    outfile,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+  })
+  return import(pathToFileURL(outfile).href)
+}
+
+test("B3: same-process data dir and lease path stay frozen after ~/.qoder-cn appears", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-b3-"))
+  const home = path.join(temp, "home")
+  await mkdir(home, { recursive: true })
+
+  const savedEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    CLI_TEAM_DATA_DIR: process.env.CLI_TEAM_DATA_DIR,
+    QODER_PLUGIN_DATA: process.env.QODER_PLUGIN_DATA,
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+  }
+  t.after(async () => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await cleanup(temp)
+  })
+
+  // The home layers must decide, so every env layer above them is removed
+  // BEFORE the modules are imported.
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  delete process.env.CLI_TEAM_DATA_DIR
+  delete process.env.QODER_PLUGIN_DATA
+  delete process.env.XDG_DATA_HOME
+
+  const mod = await loadFrozenBundle(temp)
+  const { dataDirInfo, serverPaths } = mod.paths
+  const { serverIdentity } = mod.identity
+  const { leaseFile } = mod.lease
+
+  function snapshot() {
+    const identity = serverIdentity()
+    return {
+      dataDir: dataDirInfo().dir,
+      dataDirSource: dataDirInfo().source,
+      identityDataDir: identity.dataDir,
+      identityDataDirSource: identity.dataDirSource,
+      meetingsDir: identity.meetingsDir,
+      leaseFile: leaseFile(),
+    }
+  }
+
+  // ① Snapshot before ~/.qoder-cn exists.
+  const before = snapshot()
+  assert.equal(
+    before.dataDirSource,
+    "xdg",
+    `B3 前置条件: 临时 HOME 下不存在 ~/.qoder-cn 时应解析为 xdg，实际 ${before.dataDirSource}（dataDir=${before.dataDir}）`,
+  )
+  assert.ok(before.dataDir.startsWith(home), `B3 前置条件: dataDir 必须落在临时 HOME 内，实际 ${before.dataDir}`)
+  assert.equal(
+    before.identityDataDir,
+    before.dataDir,
+    `B3 前置条件: serverIdentity().dataDir 应等于 dataDirInfo().dir，期望 ${before.dataDir}，实际 ${before.identityDataDir}`,
+  )
+  assert.equal(
+    before.leaseFile,
+    path.join(serverPaths().meetings, ".lease.json"),
+    `B3 前置条件: leaseFile 应位于 meetings 目录内，实际 ${before.leaseFile}`,
+  )
+
+  // ② The qoder home appears while this very process keeps running.
+  await mkdir(path.join(home, ".qoder-cn"), { recursive: true })
+
+  // ③ Snapshot again, same process, same module instances.
+  const after = snapshot()
+
+  // ④ Nothing may have moved.
+  for (const key of ["dataDir", "dataDirSource", "identityDataDir", "identityDataDirSource", "meetingsDir", "leaseFile"]) {
+    assert.equal(
+      after[key],
+      before[key],
+      `B3: 进程运行中 ~/.qoder-cn 出现后 ${key} 不得漂移，期望 ${JSON.stringify(before[key])}，实际 ${JSON.stringify(after[key])}；before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+    )
+  }
+  assert.deepEqual(
+    after,
+    before,
+    `B3: 前后两次快照必须完全相等，期望 ${JSON.stringify(before)}，实际 ${JSON.stringify(after)}`,
   )
 })

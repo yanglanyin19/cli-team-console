@@ -6,7 +6,7 @@
  * it never touches disk, never mutates state and never reads credentials.
  */
 import type { ServerIdentity } from "../shared/types.js"
-import { dataDirInfo, pluginRoot, serverPaths } from "./paths.js"
+import { freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
 
 /**
  * Rounded once at module load, so every reader in this process sees the same
@@ -30,7 +30,9 @@ export function recordSessionId(sessionId: string | undefined): void {
 }
 
 export function serverIdentity(): ServerIdentity {
-  const info = dataDirInfo()
+  // Frozen once per process: a `~/.qoder-cn` appearing at runtime can never make
+  // this process report a directory other than the one it actually writes to.
+  const info = freezeDataDirInfo()
   const identity: ServerIdentity = {
     pid: process.pid,
     pidStartTime: PID_START_TIME,

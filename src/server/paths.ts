@@ -34,7 +34,7 @@ export function distDir(): string {
   return path.join(root, "dist")
 }
 
-export function dataDirInfo(): { dir: string; source: DataDirSource } {
+function resolveDataDirInfo(): { dir: string; source: DataDirSource } {
   const cliTeam = process.env.CLI_TEAM_DATA_DIR
   if (cliTeam && cliTeam.trim()) return { dir: path.resolve(cliTeam.trim()), source: "env_cli_team" }
   const qoder = process.env.QODER_PLUGIN_DATA
@@ -48,11 +48,41 @@ export function dataDirInfo(): { dir: string; source: DataDirSource } {
 }
 
 /**
+ * Process-wide frozen resolution of the data directory.
+ *
+ * The very first resolution wins for the whole lifetime of this process: if
+ * `~/.qoder-cn` appears (or disappears) while the Server is running, the
+ * directory reported by `serverIdentity()` and the lease file must stay the one
+ * the Store / MeetingManager were constructed with.
+ */
+let frozenDataDirInfo: { dir: string; source: DataDirSource } | null = null
+
+/**
+ * Resolve the data directory now and freeze it for this process.
+ *
+ * Callers must treat the returned object as immutable; it is frozen, so any
+ * attempt to mutate it throws in strict mode.
+ */
+export function freezeDataDirInfo(): { dir: string; source: DataDirSource } {
+  if (!frozenDataDirInfo) frozenDataDirInfo = Object.freeze(resolveDataDirInfo())
+  return frozenDataDirInfo
+}
+
+/**
+ * The data directory of this process. Frozen on first use: a later change on
+ * disk (`~/.qoder-cn` appearing, an env var being set) can never move it.
+ */
+export function dataDirInfo(): { dir: string; source: DataDirSource } {
+  return frozenDataDirInfo ?? freezeDataDirInfo()
+}
+
+/**
  * Compatibility wrapper. Every other module must resolve through
  * `dataDirInfo()` so the reported source can never drift from the directory.
+ * Built on the frozen value: no `existsSync` probe happens here.
  */
 export function dataDir(): string {
-  return dataDirInfo().dir
+  return freezeDataDirInfo().dir
 }
 
 export interface ServerPaths {
