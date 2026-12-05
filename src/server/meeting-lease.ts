@@ -1,0 +1,278 @@
+/**
+ * Cross-process meeting lease.
+ *
+ * One Server process at a time may host a meeting for a given data directory.
+ * The lease is a single file inside the meetings directory; acquiring it is an
+ * atomic exclusive create, never a read-then-write.
+ *
+ * This phase deliberately has no fencing token: the single-writer guarantee
+ * comes from the TTL window plus the holder identity, not from a token check on
+ * every write. No credential is ever read here.
+ */
+import { spawnSync } from "node:child_process"
+import { open, readFile, rename, unlink } from "node:fs/promises"
+import path from "node:path"
+import { dataDirInfo, serverPaths } from "./paths.js"
+import { isThisProcess, processStartTime } from "./process-identity.js"
+import { atomicWriteJson, ensureDir, isRecord, nowIso, randomId } from "./util.js"
+
+export const LEASE_TTL_MS = 15_000
+export const LEASE_HEARTBEAT_MS = 5_000
+/** `process.uptime()` and the OS start time may differ by a few hundred ms. */
+const START_TIME_TOLERANCE_MS = 10_000
+
+export interface LeaseRecord {
+  pid: number
+  /** Distinguishes PID reuse; a bare PID is never enough. */
+  pidStartTime: string
+  ttlMs: number
+  heartbeatAt: string
+  acquiredAt: string
+  /** Data directory of the holder, reported in refusal messages. */
+  dataDir: string
+  meetingId?: string
+  token: string
+}
+
+export type LeaseHolderState = "alive" | "dead" | "unknown"
+
+export type AcquireResult =
+  | { ok: true; lease: LeaseRecord; tookOver?: LeaseRecord }
+  | { ok: false; holder: LeaseRecord | null }
+
+export function leaseFile(): string {
+  return path.join(serverPaths().meetings, ".lease.json")
+}
+
+function normalizeLease(raw: unknown): LeaseRecord | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid <= 0) return null
+  if (typeof raw.pidStartTime !== "string") return null
+  return {
+    pid: raw.pid,
+    pidStartTime: raw.pidStartTime,
+    ttlMs: typeof raw.ttlMs === "number" && Number.isFinite(raw.ttlMs) && raw.ttlMs > 0 ? raw.ttlMs : LEASE_TTL_MS,
+    heartbeatAt: typeof raw.heartbeatAt === "string" ? raw.heartbeatAt : "",
+    acquiredAt: typeof raw.acquiredAt === "string" ? raw.acquiredAt : "",
+    dataDir: typeof raw.dataDir === "string" ? raw.dataDir : "",
+    meetingId: typeof raw.meetingId === "string" ? raw.meetingId : undefined,
+    token: typeof raw.token === "string" ? raw.token : "",
+  }
+}
+
+/** Read-only: returns null when there is no readable lease. */
+export async function readLease(): Promise<LeaseRecord | null> {
+  try {
+    return normalizeLease(JSON.parse(await readFile(leaseFile(), "utf8")))
+  } catch {
+    return null
+  }
+}
+
+export function isLeaseExpired(lease: LeaseRecord, now = Date.now()): boolean {
+  const beat = Date.parse(lease.heartbeatAt)
+  if (!Number.isFinite(beat)) return true
+  return now - beat > lease.ttlMs
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+/** Start time of another process; undefined when it cannot be read. */
+function readForeignStartTime(pid: number): number | undefined {
+  if (process.platform !== "win32") return undefined
+  const command =
+    `$ErrorActionPreference='SilentlyContinue'; $p = Get-Process -Id ${pid}; ` +
+    "if ($p) { $p.StartTime.ToString('yyyy-MM-ddTHH:mm:ss.fffK') }"
+  try {
+    const result = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", command], {
+      encoding: "utf8",
+      timeout: 5_000,
+      windowsHide: true,
+    })
+    if (result.error || result.status !== 0) return undefined
+    const text = (result.stdout ?? "").trim()
+    if (!text) return undefined
+    const parsed = Date.parse(text)
+    return Number.isFinite(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Holder identity check: alive, dead, or unknown. An unreadable start time is
+ * reported as `unknown` and treated as a match by every caller — fail-closed,
+ * because wrongly declaring a live holder dead would open a second writer.
+ */
+export function leaseHolderState(lease: LeaseRecord): LeaseHolderState {
+  if (isThisProcess(lease.pid, lease.pidStartTime)) return "alive"
+  if (!isProcessAlive(lease.pid)) return "dead"
+  const started = readForeignStartTime(lease.pid)
+  if (started === undefined) return "unknown"
+  const expected = Date.parse(lease.pidStartTime)
+  if (!Number.isFinite(expected)) return "unknown"
+  return Math.abs(started - expected) <= START_TIME_TOLERANCE_MS ? "alive" : "dead"
+}
+
+/**
+ * Liveness of a lease: not expired, holder process alive, start time matching.
+ * TTL expiry alone is sufficient to declare a lease dead, which is what makes a
+ * crashed holder recoverable.
+ */
+export function isLeaseLive(lease: LeaseRecord | null | undefined, now = Date.now()): boolean {
+  if (!lease) return false
+  if (isLeaseExpired(lease, now)) return false
+  return leaseHolderState(lease) !== "dead"
+}
+
+/**
+ * Whether another process must be refused.
+ *
+ * Inside the TTL window a lease always blocks, even when the holder process is
+ * already gone: that window is exactly the time a dying holder may still be
+ * flushing a write, so releasing early could produce two writers. Only an
+ * expired lease can be taken over.
+ */
+export function leaseBlocksOthers(lease: LeaseRecord | null | undefined, now = Date.now()): boolean {
+  if (!lease) return false
+  return !isLeaseExpired(lease, now)
+}
+
+function buildRecord(meetingId?: string): LeaseRecord {
+  const at = nowIso()
+  return {
+    pid: process.pid,
+    pidStartTime: processStartTime(),
+    ttlMs: LEASE_TTL_MS,
+    heartbeatAt: at,
+    acquiredAt: at,
+    dataDir: dataDirInfo().dir,
+    ...(meetingId ? { meetingId } : {}),
+    token: randomId("lease"),
+  }
+}
+
+async function tryCreateExclusive(file: string, record: LeaseRecord): Promise<boolean> {
+  let handle
+  try {
+    handle = await open(file, "wx")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false
+    throw error
+  }
+  try {
+    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, "utf8")
+  } finally {
+    await handle.close()
+  }
+  return true
+}
+
+let heartbeat: NodeJS.Timeout | null = null
+
+function stopHeartbeat(): void {
+  if (heartbeat) {
+    clearInterval(heartbeat)
+    heartbeat = null
+  }
+}
+
+function startHeartbeat(): void {
+  stopHeartbeat()
+  heartbeat = setInterval(() => {
+    void renewLease()
+      .then((renewed) => {
+        if (!renewed) stopHeartbeat()
+      })
+      .catch(() => undefined)
+  }, LEASE_HEARTBEAT_MS)
+  heartbeat.unref()
+}
+
+/**
+ * Atomically take the lease. On conflict the existing lease is read back and
+ * judged; an expired lease is taken over by renaming it aside first, so two
+ * takers can never both win.
+ */
+export async function acquireLease(meetingId?: string): Promise<AcquireResult> {
+  const file = leaseFile()
+  await ensureDir(path.dirname(file))
+  const record = buildRecord(meetingId)
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (await tryCreateExclusive(file, record)) {
+      startHeartbeat()
+      return { ok: true, lease: record }
+    }
+    const holder = await readLease()
+    if (leaseBlocksOthers(holder)) return { ok: false, holder }
+    // Stale lease: move it aside (rename is atomic) before creating our own.
+    const stale = `${file}.${process.pid}.${attempt}.stale`
+    try {
+      await rename(file, stale)
+    } catch {
+      // Another taker already moved it; retry the exclusive create.
+    }
+    await unlink(stale).catch(() => undefined)
+    if (await tryCreateExclusive(file, record)) {
+      startHeartbeat()
+      return { ok: true, lease: record, tookOver: holder ?? undefined }
+    }
+  }
+  return { ok: false, holder: await readLease() }
+}
+
+/** Refresh heartbeatAt while this process still owns an unexpired lease. */
+export async function renewLease(): Promise<boolean> {
+  const current = await readLease()
+  if (!current) return false
+  if (!isThisProcess(current.pid, current.pidStartTime)) return false
+  if (isLeaseExpired(current)) return false
+  try {
+    await atomicWriteJson(leaseFile(), { ...current, heartbeatAt: nowIso() })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Attach the meeting id to a lease this process still owns. */
+export async function attachMeetingToLease(meetingId: string): Promise<void> {
+  const current = await readLease()
+  if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
+  try {
+    await atomicWriteJson(leaseFile(), { ...current, meetingId })
+  } catch {
+    // The heartbeat keeps the lease alive; a missing meetingId is cosmetic.
+  }
+}
+
+/** Release a lease this process owns. Never removes another process's lease. */
+export async function releaseLease(): Promise<void> {
+  stopHeartbeat()
+  const current = await readLease()
+  if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
+  await unlink(leaseFile()).catch(() => undefined)
+}
+
+export function stopLeaseHeartbeat(): void {
+  stopHeartbeat()
+}
+
+/**
+ * Make sure the heartbeat is running for a lease this process already owns.
+ * Used when a second call finds its own lease still valid: the lease must keep
+ * being renewed even though no new acquisition happened.
+ */
+export function ensureLeaseHeartbeat(): void {
+  startHeartbeat()
+}

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import type { DataDirSource } from "../shared/types.js"
 import { ensureDir } from "./util.js"
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url))
@@ -33,13 +34,25 @@ export function distDir(): string {
   return path.join(root, "dist")
 }
 
+export function dataDirInfo(): { dir: string; source: DataDirSource } {
+  const cliTeam = process.env.CLI_TEAM_DATA_DIR
+  if (cliTeam && cliTeam.trim()) return { dir: path.resolve(cliTeam.trim()), source: "env_cli_team" }
+  const qoder = process.env.QODER_PLUGIN_DATA
+  if (qoder && qoder.trim()) return { dir: path.resolve(qoder.trim()), source: "env_qoder" }
+  const home = os.homedir()
+  if (existsSync(path.join(home, ".qoder-cn"))) {
+    return { dir: path.join(home, ".qoder-cn", "plugins", "data", "cli-team-console"), source: "qoder_home" }
+  }
+  const base = process.env.XDG_DATA_HOME || path.join(home, ".local", "share")
+  return { dir: path.join(base, "cli-team-console"), source: "xdg" }
+}
+
+/**
+ * Compatibility wrapper. Every other module must resolve through
+ * `dataDirInfo()` so the reported source can never drift from the directory.
+ */
 export function dataDir(): string {
-  const explicit = process.env.CLI_TEAM_DATA_DIR || process.env.QODER_PLUGIN_DATA
-  if (explicit && explicit.trim()) return path.resolve(explicit.trim())
-  const qoderData = path.join(os.homedir(), ".qoder-cn", "plugins", "data", "cli-team-console")
-  if (existsSync(path.join(os.homedir(), ".qoder-cn"))) return qoderData
-  const base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
-  return path.join(base, "cli-team-console")
+  return dataDirInfo().dir
 }
 
 export interface ServerPaths {

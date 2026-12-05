@@ -4,6 +4,7 @@ import { HealthService } from "./health.js"
 import { MeetingManager } from "./meetings.js"
 import { RootsRequester } from "./roots.js"
 import { distDir, pluginRoot, serverPaths } from "./paths.js"
+import { recordSessionId, serverIdentity } from "./process-identity.js"
 import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
 import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions } from "./tools.js"
@@ -92,6 +93,8 @@ function toolContext(params: Record<string, unknown>): RequestContext {
       : typeof rawContext.sessionId === "string"
         ? rawContext.sessionId.slice(0, 200)
         : undefined
+  // Process identity reports the most recent request-level sessionId.
+  recordSessionId(sessionId)
   return { cwd, additionalDirectories, sessionId }
 }
 
@@ -251,6 +254,9 @@ async function shutdown(reason: string): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // process-identity already rounds startedAt/pidStartTime once at module load;
+  // touch it here so the identity is materialised before the first request.
+  const identity = serverIdentity()
   try {
     await store.init()
   } catch (error) {
@@ -263,6 +269,9 @@ async function main(): Promise<void> {
   }
   process.stderr.write(
     `cli-team-console ${serverVersion} started; root=${pluginRoot()} data=${paths.data} protocol=${LATEST_PROTOCOL_VERSION}\n`,
+  )
+  process.stderr.write(
+    `cli-team-console identity: pid=${identity.pid} pidStartTime=${identity.pidStartTime} startedAt=${identity.startedAt} dataDirSource=${identity.dataDirSource}\n`,
   )
 
   const enabledIds = Object.values(store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)

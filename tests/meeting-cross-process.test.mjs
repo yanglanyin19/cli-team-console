@@ -1,0 +1,628 @@
+// P0-A Wave 2 — cross-process meeting consistency (server core) reproduction tests.
+//
+// Every case runs real `dist/server.mjs` processes against a mkdtemp data dir
+// passed through CLI_TEAM_DATA_DIR. The real plugin data directory is never
+// touched.
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
+const meetingCli = path.join(root, "tests/fixtures/meeting-cli.mjs")
+const SERVER = path.join(root, "dist/server.mjs")
+
+/** Must match src/server/meeting-lease.ts. */
+const LEASE_TTL_MS = 15_000
+const DATA_DIR_SOURCES = ["env_cli_team", "env_qoder", "qoder_home", "xdg"]
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function cleanup(dir) {
+  return rm(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })
+}
+
+/** Full child env: a fresh data dir plus the current environment. */
+function baseEnv(dataDir, extra = {}) {
+  return { ...process.env, CLI_TEAM_DATA_DIR: dataDir, ...extra }
+}
+
+function createClient(env) {
+  const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"] })
+  let buffer = ""
+  let stderr = ""
+  let sequence = 0
+  const pending = new Map()
+  child.stderr.on("data", (chunk) => { stderr += chunk.toString() })
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString()
+    let index
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      if (!line) continue
+      let message
+      try { message = JSON.parse(line) } catch { continue }
+      if (message.id === undefined || !pending.has(message.id)) continue
+      const entry = pending.get(message.id)
+      pending.delete(message.id)
+      clearTimeout(entry.timer)
+      if (message.error) entry.reject(new Error(message.error.message))
+      else entry.resolve(message.result)
+    }
+  })
+  function request(method, params = {}, timeout = 30000) {
+    const id = ++sequence
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`${method} timed out: ${stderr.slice(-1500)}`))
+      }, timeout)
+      pending.set(id, { resolve, reject, timer })
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+    })
+  }
+  return { child, request, getStderr: () => stderr }
+}
+
+async function initClient(client) {
+  await client.request("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "meeting-cross-process", version: "1.0.0" },
+  })
+  client.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`)
+}
+
+async function closeClient(client) {
+  await new Promise((resolve) => {
+    if (client.child.exitCode !== null || client.child.signalCode !== null) return resolve()
+    client.child.once("close", resolve)
+    client.child.stdin.end()
+    client.child.kill()
+  })
+}
+
+/** Hard kill: no graceful shutdown, so nothing gets a chance to release state. */
+async function killHard(client) {
+  if (client.child.exitCode !== null || client.child.signalCode !== null) return
+  const closed = new Promise((resolve) => client.child.once("close", resolve))
+  client.child.kill()
+  const timer = setTimeout(() => {
+    try { client.child.kill("SIGKILL") } catch { /* already gone */ }
+  }, 2000)
+  await closed
+  clearTimeout(timer)
+}
+
+async function call(client, name, args = {}) {
+  return client.request("tools/call", { name, arguments: args })
+}
+
+/** Raw error text of a tool result (JSON.stringify would escape the paths). */
+function errorText(result) {
+  return (result?.content ?? []).map((item) => item?.text ?? "").join("\n")
+}
+
+async function identity(client) {
+  const snapshot = await call(client, "team_snapshot")
+  assert.equal(snapshot.isError, undefined, `team_snapshot failed: ${JSON.stringify(snapshot)}`)
+  return snapshot.structuredContent.serverIdentity
+}
+
+const CORE_PROVIDER_IDS = [
+  "claude", "codex", "codebuddy", "qwen", "doubao", "kimi", "stepcode", "opencode", "antigravity", "qoder",
+]
+
+function disabledCore() {
+  return Object.fromEntries(CORE_PROVIDER_IDS.map((id) => [id, { enabled: false }]))
+}
+
+function meetingProvider(id, slow = false) {
+  return {
+    name: id,
+    executable: process.execPath,
+    enabled: true,
+    model: "",
+    color: "#123456",
+    custom: {
+      name: id,
+      executable: process.execPath,
+      args: slow ? [meetingCli, "--slow"] : [meetingCli],
+      promptMode: "arg",
+      outputFormat: "ndjson",
+      color: "#123456",
+    },
+  }
+}
+
+/** Two enabled, probed, headless-capable providers backed by the fixture CLI. */
+async function configureMeetingProviders(client, ids = ["m_alpha", "m_beta"], slow = false) {
+  const providers = { ...disabledCore() }
+  for (const id of ids) providers[id] = meetingProvider(id, slow)
+  const configured = await call(client, "team_config_set", { patch: { providers } })
+  assert.equal(configured.isError, undefined, `team_config_set failed: ${JSON.stringify(configured)}`)
+  for (const id of ids) {
+    const probed = await call(client, "team_provider_probe", { providerId: id, checkUpdate: false })
+    assert.equal(probed.isError, undefined, `team_provider_probe(${id}) failed: ${JSON.stringify(probed)}`)
+  }
+}
+
+function meetingRecord(overrides = {}) {
+  return {
+    id: "meeting_fixture_0001",
+    topic: "fixture 议题",
+    participants: [{ providerId: "m_alpha", providerName: "m_alpha" }],
+    summarizerProviderId: "m_alpha",
+    rounds: 1,
+    status: "finished",
+    createdAt: new Date().toISOString(),
+    utterances: [],
+    revision: 1,
+    ...overrides,
+  }
+}
+
+/** *.json files in the meetings dir that are real meeting records (not the lock file). */
+async function meetingFilesOnDisk(dataDir) {
+  const dir = path.join(dataDir, "meetings")
+  let entries = []
+  try {
+    entries = await readdir(dir)
+  } catch {
+    return []
+  }
+  return entries.filter((entry) => entry.endsWith(".json") && !entry.startsWith(".")).sort()
+}
+
+async function listedMeetingIds(client) {
+  const listed = await call(client, "team_meeting_list")
+  assert.equal(listed.isError, undefined, `team_meeting_list failed: ${JSON.stringify(listed)}`)
+  return (listed.structuredContent.meetings ?? []).map((entry) => entry.id).sort()
+}
+
+/** Atomic-write scratch files (`<name>.<pid>.<uuid8>.tmp`) are transient, not data. */
+const ATOMIC_TMP = /\.\d+\.[0-9a-f]{8}\.tmp$/
+
+/** Recursive { relativePath: sha256 } map of every file below dir. */
+async function snapshotTree(dir) {
+  const out = {}
+  async function walk(current, prefix) {
+    let entries = []
+    try {
+      entries = await readdir(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(current, entry.name)
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) {
+        await walk(full, rel)
+        continue
+      }
+      if (ATOMIC_TMP.test(entry.name)) continue
+      let bytes
+      try {
+        bytes = await readFile(full)
+      } catch {
+        // The file vanished between readdir and readFile.
+        continue
+      }
+      out[rel] = createHash("sha256").update(bytes).digest("hex")
+    }
+  }
+  await walk(dir, "")
+  return out
+}
+
+/** Wait until the data dir stops changing (background probes settling). */
+async function waitForStableTree(dir, attempts = 25, gap = 400) {
+  let previous = await snapshotTree(dir)
+  for (let index = 0; index < attempts; index += 1) {
+    await sleep(gap)
+    const current = await snapshotTree(dir)
+    if (JSON.stringify(current) === JSON.stringify(previous)) return current
+    previous = current
+  }
+  return previous
+}
+
+// ---------------------------------------------------------------------------
+// A-T1a — process identity is observable
+// ---------------------------------------------------------------------------
+
+test("A-T1a: team_snapshot exposes a complete serverIdentity and two processes differ only by pid", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t1a-"))
+  const a = createClient(baseEnv(temp))
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(a)
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(a)
+  await initClient(b)
+
+  const idA = await identity(a)
+  const idB = await identity(b)
+
+  assert.ok(idA, `A-T1a: structuredContent.serverIdentity 缺失（进程 A），实际 snapshot 键=${JSON.stringify(Object.keys(idA ?? {}))}`)
+  assert.ok(idB, "A-T1a: structuredContent.serverIdentity 缺失（进程 B）")
+  for (const key of ["pid", "pidStartTime", "dataDir", "dataDirSource", "meetingsDir", "pluginRoot"]) {
+    assert.notEqual(idA[key], undefined, `A-T1a: serverIdentity.${key} 缺失，期望非 undefined，实际 ${JSON.stringify(idA)}`)
+    assert.notEqual(idA[key], null, `A-T1a: serverIdentity.${key} 为 null，期望有值`)
+  }
+  assert.equal(typeof idA.pid, "number", `A-T1a: serverIdentity.pid 类型错误，期望 number，实际 ${typeof idA.pid}`)
+  assert.equal(typeof idA.pidStartTime, "string", `A-T1a: serverIdentity.pidStartTime 类型错误，期望 string，实际 ${typeof idA.pidStartTime}`)
+  assert.ok(DATA_DIR_SOURCES.includes(idA.dataDirSource), `A-T1a: dataDirSource 不可枚举，期望 ${DATA_DIR_SOURCES.join("|")} 之一，实际 ${idA.dataDirSource}`)
+  assert.equal(idA.dataDirSource, "env_cli_team", `A-T1a: 显式 CLI_TEAM_DATA_DIR 应解析为 env_cli_team，实际 ${idA.dataDirSource}`)
+  assert.equal(idA.meetingsDir, path.join(idA.dataDir, "meetings"), `A-T1a: meetingsDir 应为 dataDir/meetings，期望 ${path.join(idA.dataDir, "meetings")}，实际 ${idA.meetingsDir}`)
+
+  assert.notEqual(idA.pid, idB.pid, `A-T1a: 两个进程实例 pid 应不同，实际都是 ${idA.pid}`)
+  assert.equal(idA.dataDir, idB.dataDir, `A-T1a: 两个进程 dataDir 应相同，期望 ${idA.dataDir}，实际 A=${idA.dataDir} B=${idB.dataDir}`)
+  assert.notEqual(idA.pidStartTime, undefined, "A-T1a: pidStartTime 必须存在（不能只存 PID）")
+})
+
+// ---------------------------------------------------------------------------
+// A-T1b — data dir resolution is stable and its source is explainable
+// ---------------------------------------------------------------------------
+
+test("A-T1b: dataDirSource is enumerable and a resolution change is self-reported by serverIdentity", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t1b-home-"))
+  const env = { ...process.env, HOME: home, USERPROFILE: home }
+  // Force the resolution to fall through the env layers so the home layers decide.
+  delete env.CLI_TEAM_DATA_DIR
+  delete env.QODER_PLUGIN_DATA
+  delete env.XDG_DATA_HOME
+
+  const a = createClient(env)
+  t.after(async () => {
+    await closeClient(a)
+    await cleanup(home)
+  })
+  await initClient(a)
+  const idA = await identity(a)
+
+  assert.ok(idA, "A-T1b: 进程 A 的 serverIdentity 缺失")
+  assert.ok(DATA_DIR_SOURCES.includes(idA.dataDirSource), `A-T1b: dataDirSource 不可枚举，期望 ${DATA_DIR_SOURCES.join("|")} 之一，实际 ${idA.dataDirSource}`)
+  assert.equal(idA.dataDirSource, "xdg", `A-T1b: 不存在 ~/.qoder-cn 时应解析为 xdg，实际 ${idA.dataDirSource}`)
+  assert.ok(
+    idA.dataDir.startsWith(home),
+    `A-T1b: 临时 HOME 下进程 A 的 dataDir 必须落在临时目录内，期望以 ${home} 开头，实际 ${idA.dataDir}`,
+  )
+
+  // Now the qoder home appears; a second process must resolve differently and
+  // say so through its own serverIdentity (never silently).
+  await mkdir(path.join(home, ".qoder-cn"), { recursive: true })
+  const b = createClient(env)
+  t.after(async () => { await closeClient(b) })
+  await initClient(b)
+  const idB = await identity(b)
+
+  assert.ok(idB, "A-T1b: 进程 B 的 serverIdentity 缺失")
+  assert.ok(DATA_DIR_SOURCES.includes(idB.dataDirSource), `A-T1b: 进程 B dataDirSource 不可枚举，实际 ${idB.dataDirSource}`)
+  assert.equal(idB.dataDirSource, "qoder_home", `A-T1b: 存在 ~/.qoder-cn 时应解析为 qoder_home，实际 ${idB.dataDirSource}`)
+  assert.notEqual(idA.dataDir, idB.dataDir, `A-T1b: 两种解析应不同，期望 A≠B，实际都是 ${idA.dataDir}`)
+  // The difference must be fully self-reported: both identities carry the
+  // directory and the source, so a caller can compare them without guessing.
+  for (const id of [idA, idB]) {
+    assert.equal(typeof id.dataDir, "string", `A-T1b: serverIdentity.dataDir 必须可比较，实际 ${JSON.stringify(id.dataDir)}`)
+    assert.equal(typeof id.dataDirSource, "string", `A-T1b: serverIdentity.dataDirSource 必须可比较，实际 ${JSON.stringify(id.dataDirSource)}`)
+  }
+  assert.ok(idB.dataDir.startsWith(home), `A-T1b: 临时 HOME 下进程 B 的 dataDir 必须落在临时目录内，实际 ${idB.dataDir}`)
+})
+
+// ---------------------------------------------------------------------------
+// A-T1c — visibility and deletion
+// ---------------------------------------------------------------------------
+
+test("A-T1c: a foreign meeting file is visible, and deleting it removes it from team_meeting_list", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t1c-"))
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(b)
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+
+  // ① A meeting JSON written by another process while B is running is visible.
+  const file = path.join(meetingsDir, "meeting_fixture_0001.json")
+  await writeFile(file, `${JSON.stringify(meetingRecord({ id: "meeting_fixture_0001" }), null, 2)}\n`, "utf8")
+  const visible = await listedMeetingIds(b)
+  assert.ok(
+    visible.includes("meeting_fixture_0001"),
+    `A-T1c①: 其它进程写入的会议应可见，期望包含 meeting_fixture_0001，实际 ${JSON.stringify(visible)}`,
+  )
+
+  // ② Deleting the file must remove it from the list.
+  await rm(file, { force: true })
+  const afterDelete = await listedMeetingIds(b)
+  assert.equal(
+    afterDelete.includes("meeting_fixture_0001"),
+    false,
+    `A-T1c②: 文件删除后 team_meeting_list 不应再包含它，期望不含 meeting_fixture_0001，实际 ${JSON.stringify(afterDelete)}`,
+  )
+
+  // ③ The list is exactly the set of meeting JSON files on disk.
+  const disk = (await meetingFilesOnDisk(temp)).map((entry) => entry.replace(/\.json$/, "")).sort()
+  assert.deepEqual(
+    afterDelete,
+    disk,
+    `A-T1c③: team_meeting_list 结果集合应等于磁盘 *.json 集合，期望 ${JSON.stringify(disk)}，实际 ${JSON.stringify(afterDelete)}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// A-T2 — two processes creating the same meeting: exactly one wins
+// ---------------------------------------------------------------------------
+
+test("A-T2: concurrent team_meeting_create from two processes yields exactly one success", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t2-"))
+  const workspace = path.join(temp, "workspace")
+  await mkdir(workspace, { recursive: true })
+
+  const a = createClient(baseEnv(temp))
+  let b
+  t.after(async () => {
+    await closeClient(a)
+    if (b) await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(a)
+  await configureMeetingProviders(a, ["m_alpha", "m_beta"], true)
+  b = createClient(baseEnv(temp))
+  await initClient(b)
+  await configureMeetingProviders(b, ["m_alpha", "m_beta"], true)
+
+  // The PIDs come from the spawned child handles, so this case exercises the
+  // race itself instead of depending on the identity projection.
+  const pidA = a.child.pid
+  const pidB = b.child.pid
+  assert.ok(pidA && pidB && pidA !== pidB, `A-T2: 两个进程 pid 应不同，实际 A=${pidA} B=${pidB}`)
+
+  const args = {
+    topic: "[[SLOW]] 并发创建",
+    participantIds: ["m_alpha", "m_beta"],
+    rounds: 3,
+    summarizerProviderId: "m_alpha",
+    cwd: workspace,
+  }
+  const [ra, rb] = await Promise.all([
+    call(a, "team_meeting_create", args),
+    call(b, "team_meeting_create", args),
+  ])
+
+  const results = [ra, rb]
+  const successes = results.filter((result) => result.isError !== true)
+  const failures = results.filter((result) => result.isError === true)
+  assert.equal(
+    successes.length,
+    1,
+    `A-T2: 应恰好一个进程创建成功，期望 1，实际 ${successes.length}；A=${JSON.stringify(ra).slice(0, 400)} B=${JSON.stringify(rb).slice(0, 400)}`,
+  )
+  assert.equal(failures.length, 1, `A-T2: 应恰好一个进程被拒绝，期望 1，实际 ${failures.length}`)
+
+  const winnerPid = ra.isError !== true ? pidA : pidB
+  const loserText = errorText(failures[0])
+  assert.ok(
+    loserText.includes(String(winnerPid)),
+    `A-T2: 失败方错误文本应包含对方 PID ${winnerPid}，实际 ${loserText.slice(0, 600)}`,
+  )
+  assert.ok(
+    loserText.includes(path.resolve(temp)),
+    `A-T2: 失败方错误文本应包含对方数据目录 ${path.resolve(temp)}，实际 ${loserText.slice(0, 600)}`,
+  )
+
+  const onDisk = await meetingFilesOnDisk(temp)
+  assert.equal(
+    onDisk.length,
+    1,
+    `A-T2: 磁盘上应只有一个会议文件，期望 1，实际 ${onDisk.length}：${JSON.stringify(onDisk)}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// A-T3 — a hard-killed lease holder recovers after the TTL expires
+// ---------------------------------------------------------------------------
+
+test("A-T3: after a hard kill, create is refused inside the TTL and succeeds once the TTL expires", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t3-"))
+  const workspace = path.join(temp, "workspace")
+  await mkdir(workspace, { recursive: true })
+
+  const a = createClient(baseEnv(temp))
+  let b
+  t.after(async () => {
+    await closeClient(a)
+    if (b) await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(a)
+  await configureMeetingProviders(a, ["m_alpha", "m_beta"], true)
+  b = createClient(baseEnv(temp))
+  await initClient(b)
+  await configureMeetingProviders(b, ["m_alpha", "m_beta"], true)
+
+  const idAPid = a.child.pid
+  const args = {
+    topic: "[[SLOW]] 租约回收",
+    participantIds: ["m_alpha", "m_beta"],
+    rounds: 6,
+    summarizerProviderId: "m_alpha",
+    cwd: workspace,
+  }
+  const created = await call(a, "team_meeting_create", args)
+  assert.equal(created.isError, undefined, `A-T3: 进程 A 创建会议失败：${JSON.stringify(created).slice(0, 600)}`)
+  const aMeetingId = created.structuredContent.meeting.id
+  const aMeetingFile = path.join(temp, "meetings", `${aMeetingId}.json`)
+
+  // Wait until A really is running and holding the lease.
+  const leaseFile = path.join(temp, "meetings", ".lease.json")
+  const startedAt = Date.now()
+  let beforeKill
+  while (Date.now() - startedAt < 20000) {
+    if (existsSync(leaseFile)) {
+      try {
+        beforeKill = JSON.parse(await readFile(aMeetingFile, "utf8"))
+        if (beforeKill.status === "running") break
+      } catch { /* not written yet */ }
+    }
+    await sleep(100)
+  }
+  assert.ok(existsSync(leaseFile), `A-T3: 进程 A 创建会议后应持有租约文件 ${leaseFile}，实际不存在`)
+  assert.ok(beforeKill, `A-T3: 无法读取 A 的会议文件 ${aMeetingFile}`)
+  assert.equal(beforeKill.status, "running", `A-T3: 强杀前 A 的会议应为 running，实际 ${beforeKill.status}`)
+
+  await killHard(a)
+  assert.ok(existsSync(leaseFile), "A-T3: 强杀后租约文件应仍然存在（没有优雅释放）")
+
+  // ① Inside the TTL another process must be refused.
+  const early = await call(b, "team_meeting_create", args)
+  assert.equal(early.isError, true, `A-T3①: TTL 内应拒绝创建，期望 isError=true，实际 ${JSON.stringify(early).slice(0, 600)}`)
+  const earlyText = errorText(early)
+  assert.ok(earlyText.includes("租约"), `A-T3①: 拒绝原因应说明他进程租约存活，实际 ${earlyText.slice(0, 600)}`)
+  assert.ok(earlyText.includes(String(idAPid)), `A-T3①: 拒绝原因应包含持锁进程 PID ${idAPid}，实际 ${earlyText.slice(0, 600)}`)
+  assert.ok(earlyText.includes(path.resolve(temp)), `A-T3①: 拒绝原因应包含持锁进程数据目录 ${path.resolve(temp)}，实际 ${earlyText.slice(0, 600)}`)
+
+  // ② After the TTL expires the create must succeed.
+  await sleep(LEASE_TTL_MS + 2500)
+  const late = await call(b, "team_meeting_create", args)
+  assert.equal(late.isError, undefined, `A-T3②: TTL 到期后应创建成功，期望无错误，实际 ${JSON.stringify(late).slice(0, 600)}`)
+
+  // ③ A's leftover meeting must end in an explainable terminal state and must
+  // not have been silently rewritten by B's init().
+  const afterTakeover = JSON.parse(await readFile(aMeetingFile, "utf8"))
+  assert.equal(
+    afterTakeover.status,
+    "stopped",
+    `A-T3③: A 遗留会议最终状态应为 stopped，实际 ${afterTakeover.status}`,
+  )
+  assert.ok(
+    typeof afterTakeover.error === "string" && afterTakeover.error.includes("租约过期"),
+    `A-T3③: A 遗留会议 error 应明确说明「持有进程已退出（租约过期）」，实际 ${JSON.stringify(afterTakeover.error)}`,
+  )
+  assert.notEqual(
+    afterTakeover.error,
+    "MCP Server 重启，会议中断（不会自动恢复）",
+    "A-T3③: 不得被 B 的 init() 静默改写为「MCP Server 重启，会议中断」",
+  )
+  assert.ok(afterTakeover.finishedAt, `A-T3③: finishedAt 应补齐，实际 ${JSON.stringify(afterTakeover.finishedAt)}`)
+  assert.ok(
+    afterTakeover.revision >= beforeKill.revision + 1,
+    `A-T3③: revision 应 +1，期望 >= ${beforeKill.revision + 1}，实际 ${afterTakeover.revision}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// A-T4 — another process's meeting is never rewritten by init()
+// ---------------------------------------------------------------------------
+
+test("A-T4: init() does not rewrite a meeting it holds no lease for", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t4-"))
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+  const file = path.join(meetingsDir, "meeting_foreign_0001.json")
+  const preset = meetingRecord({
+    id: "meeting_foreign_0001",
+    topic: "他进程会议",
+    status: "running",
+    revision: 5,
+    startedAt: new Date().toISOString(),
+  })
+  await writeFile(file, `${JSON.stringify(preset, null, 2)}\n`, "utf8")
+
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(b)
+  // A snapshot forces init() + refreshFromDisk() to have run.
+  const snapshot = await call(b, "team_snapshot")
+  assert.equal(snapshot.isError, undefined, `A-T4: team_snapshot 失败：${JSON.stringify(snapshot).slice(0, 400)}`)
+  await sleep(500)
+
+  const onDisk = JSON.parse(await readFile(file, "utf8"))
+  assert.equal(
+    onDisk.status,
+    "running",
+    `A-T4: 本进程未持有租约的会议不得被 init() 改写，期望 status 仍为 running，实际 ${onDisk.status}`,
+  )
+  assert.equal(
+    onDisk.revision,
+    5,
+    `A-T4: 本进程未持有租约的会议不得被 init() 改写，期望 revision 仍为 5，实际 ${onDisk.revision}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// A-T6 — team_meeting_diagnostics is read-only
+// ---------------------------------------------------------------------------
+
+test("A-T6: team_meeting_diagnostics returns identity/lease/meetings and writes nothing", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t6-"))
+  let client
+  t.after(async () => {
+    if (client) await closeClient(client)
+    await cleanup(temp)
+  })
+
+  // First process: disable every provider so the startup background health
+  // probe has nothing to probe (and therefore nothing to write).
+  const primer = createClient(baseEnv(temp))
+  await initClient(primer)
+  const initial = await call(primer, "team_snapshot")
+  assert.equal(initial.isError, undefined, `A-T6: team_snapshot 失败：${JSON.stringify(initial).slice(0, 400)}`)
+  const providerIds = Object.keys(initial.structuredContent.config.providers ?? {})
+  const disabled = await call(primer, "team_config_set", {
+    patch: { providers: Object.fromEntries(providerIds.map((id) => [id, { enabled: false }])) },
+  })
+  assert.equal(disabled.isError, undefined, `A-T6: team_config_set 失败：${JSON.stringify(disabled).slice(0, 400)}`)
+  await closeClient(primer)
+
+  // Second process on the same data dir: nothing is enabled, so it is quiet.
+  client = createClient(baseEnv(temp))
+  await initClient(client)
+  await sleep(1200)
+
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+  await writeFile(
+    path.join(meetingsDir, "meeting_diag_0001.json"),
+    `${JSON.stringify(meetingRecord({ id: "meeting_diag_0001", status: "running", revision: 3 }), null, 2)}\n`,
+    "utf8",
+  )
+
+  // Let any background write settle before the baseline.
+  const before = await waitForStableTree(temp)
+  const diagnostics = await call(client, "team_meeting_diagnostics")
+  assert.equal(diagnostics.isError, undefined, `A-T6: team_meeting_diagnostics 失败：${JSON.stringify(diagnostics).slice(0, 600)}`)
+
+  const payload = diagnostics.structuredContent
+  assert.ok(payload, `A-T6: structuredContent 缺失，实际 ${JSON.stringify(diagnostics).slice(0, 600)}`)
+  assert.ok(payload.serverIdentity, `A-T6: 返回值缺少 serverIdentity，实际键=${JSON.stringify(Object.keys(payload))}`)
+  assert.ok("lease" in payload, `A-T6: 返回值缺少 lease 字段，实际键=${JSON.stringify(Object.keys(payload))}`)
+  assert.ok(Array.isArray(payload.meetings), `A-T6: meetings 应为数组，实际 ${JSON.stringify(payload.meetings)}`)
+  const diagMeeting = payload.meetings.find((entry) => entry.id === "meeting_diag_0001")
+  assert.ok(diagMeeting, `A-T6: meetings 应包含磁盘上的会议，实际 ${JSON.stringify(payload.meetings)}`)
+  for (const key of ["id", "origin", "onDisk", "revision", "status"]) {
+    assert.ok(key in diagMeeting, `A-T6: meetings[] 条目缺少 ${key}，实际 ${JSON.stringify(diagMeeting)}`)
+  }
+
+  const after = await snapshotTree(temp)
+  assert.deepEqual(
+    after,
+    before,
+    `A-T6: team_meeting_diagnostics 必须是只读的，调用前后 dataDir 文件集合或内容发生变化；before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+  )
+})
