@@ -1,0 +1,662 @@
+import { appendFile, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
+import path from "node:path"
+import type {
+  CliInvocationError,
+  ProviderHealth,
+  TaskApproval,
+  TaskEvent,
+  TeamConfig,
+  TeamRun,
+  TeamTask,
+} from "../shared/types.js"
+import { normalizeCliInvocationError } from "../shared/cli-error.js"
+import { normalizeMemberSnapshot } from "../shared/team-members.js"
+import {
+  normalizeAttempt,
+  normalizeDependsOn,
+  normalizeExecutionMode,
+} from "../shared/task-dag.js"
+import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
+import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
+import {
+  atomicWriteJson,
+  formatError,
+  isRecord,
+  nowIso,
+  readJsonFile,
+  truncateBytes,
+} from "./util.js"
+
+const MAX_EVENTS = 2000
+const MAX_EVENT_BYTES = 64 * 1024
+const MAX_TASK_RESULT_BYTES = 64 * 1024
+const LOG_ROTATE_BYTES = 16 * 1024 * 1024
+const MAX_LOG_ROTATIONS = 4
+
+type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
+
+function sanitizeEventData(data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!data) return undefined
+  try {
+    const text = JSON.stringify(data)
+    if (Buffer.byteLength(text, "utf8") <= MAX_EVENT_BYTES - 1024) return data
+    return {
+      truncated: true,
+      preview: truncateBytes(text, MAX_EVENT_BYTES - 2048),
+    }
+  } catch {
+    return { truncated: true, preview: "[unserializable event data]" }
+  }
+}
+
+export function boundEvent(event: TaskEvent): TaskEvent {
+  return {
+    ...event,
+    text: truncateBytes(typeof event.text === "string" ? event.text : String(event.text ?? ""), MAX_EVENT_BYTES),
+    data: sanitizeEventData(event.data),
+    cliError: normalizeCliInvocationError(event.cliError),
+  }
+}
+
+function normalizeTask(raw: unknown): TeamTask | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.id !== "string" || typeof raw.runId !== "string" || typeof raw.providerId !== "string") return null
+  if (typeof raw.title !== "string" || typeof raw.prompt !== "string" || typeof raw.cwd !== "string") return null
+  const status = raw.status
+  const allowed = new Set(["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"])
+  const events = Array.isArray(raw.events)
+    ? raw.events.filter(isRecord).map((item) => ({
+        seq: typeof item.seq === "number" ? item.seq : 0,
+        at: typeof item.at === "string" ? item.at : nowIso(),
+        type: (typeof item.type === "string" ? item.type : "raw") as TaskEvent["type"],
+        role: typeof item.role === "string" ? (item.role as TaskEvent["role"]) : undefined,
+        text: typeof item.text === "string" ? item.text : "",
+        data: isRecord(item.data) ? item.data : undefined,
+        cliError: normalizeCliInvocationError(item.cliError),
+      }))
+    : []
+  const progress = isRecord(raw.progress) ? raw.progress : {}
+  const phase = ["queued", "starting", "working", "reviewing", "finishing", "done"].includes(String(progress.phase))
+    ? (progress.phase as TeamTask["progress"]["phase"])
+    : "queued"
+  return {
+    id: raw.id,
+    runId: raw.runId,
+    sessionId: typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId.slice(0, 200) : undefined,
+    providerId: raw.providerId,
+    providerName: typeof raw.providerName === "string" ? raw.providerName : raw.providerId,
+    title: typeof raw.title === "string" ? raw.title : "",
+    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+    mode: raw.mode === "edit" ? "edit" : "read",
+    model: typeof raw.model === "string" ? raw.model : "",
+    reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : undefined,
+    contextWindow: typeof raw.contextWindow === "string" ? raw.contextWindow : undefined,
+    status: allowed.has(String(status)) ? (status as TeamTask["status"]) : "interrupted",
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
+    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
+    finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : undefined,
+    cwd: raw.cwd,
+    worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
+    branch: typeof raw.branch === "string" ? raw.branch : undefined,
+    providerSessionId: typeof raw.providerSessionId === "string" ? raw.providerSessionId : undefined,
+    resumeMode: raw.resumeMode === "native" || raw.resumeMode === "context" ? raw.resumeMode : "none",
+    skillIds: Array.isArray(raw.skillIds) ? raw.skillIds.filter((id): id is string => typeof id === "string") : [],
+    injectedSkills: Array.isArray(raw.injectedSkills)
+      ? raw.injectedSkills.filter((id): id is string => typeof id === "string")
+      : [],
+    events,
+    approval: normalizeApproval(raw.approval),
+    result: typeof raw.result === "string" ? raw.result : undefined,
+    error: typeof raw.error === "string" ? raw.error : undefined,
+    exitCode: typeof raw.exitCode === "number" ? raw.exitCode : undefined,
+    progress: {
+      phase,
+      label: typeof progress.label === "string" ? progress.label : "",
+    },
+    // Legacy records have no dependency data: empty deps, standalone, first attempt.
+    dependsOn: normalizeDependsOn(raw.dependsOn),
+    order: typeof raw.order === "number" && Number.isInteger(raw.order) ? raw.order : undefined,
+    executionMode: normalizeExecutionMode(raw.executionMode),
+    attempt: normalizeAttempt(raw.attempt),
+    blockedByUpstream: Array.isArray(raw.blockedByUpstream)
+      ? normalizeDependsOn(raw.blockedByUpstream)
+      : undefined,
+    // Frozen member facts of the dispatch; later member edits never rewrite them.
+    memberSnapshot: normalizeMemberSnapshot(raw.memberSnapshot),
+  }
+}
+
+function normalizeApproval(raw: unknown): TaskApproval | undefined {
+  if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.question !== "string") return undefined
+  const status = raw.status === "approved" || raw.status === "denied" ? raw.status : "pending"
+  const decision = raw.decision === "allow" || raw.decision === "deny" ? raw.decision : undefined
+  return {
+    id: raw.id,
+    question: raw.question,
+    command: typeof raw.command === "string" ? raw.command.slice(0, 4000) : undefined,
+    status,
+    requestedAt: typeof raw.requestedAt === "string" ? raw.requestedAt : nowIso(),
+    resolvedAt: typeof raw.resolvedAt === "string" ? raw.resolvedAt : undefined,
+    decision,
+  }
+}
+
+function normalizeRun(raw: unknown): TeamRun | null {
+  if (!isRecord(raw)) return null
+  if (typeof raw.id !== "string") return null
+  const status = ["running", "completed", "failed", "cancelled"].includes(String(raw.status))
+    ? (raw.status as TeamRun["status"])
+    : "running"
+  return {
+    id: raw.id,
+    title: typeof raw.title === "string" ? raw.title : raw.id,
+    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
+    taskIds: Array.isArray(raw.taskIds) ? raw.taskIds.filter((id): id is string => typeof id === "string") : [],
+    status,
+    executionMode: normalizeExecutionMode(raw.executionMode),
+  }
+}
+
+export function isTerminalStatus(status: TeamTask["status"]): boolean {
+  return (
+    status === "succeeded" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted" ||
+    status === "blocked_by_upstream"
+  )
+}
+
+export function publicTask(task: TeamTask, eventLimit = 80): TeamTask {
+  return {
+    ...task,
+    result: task.result ? truncateBytes(task.result, MAX_TASK_RESULT_BYTES) : task.result,
+    events: task.events.slice(-Math.max(0, eventLimit)),
+  }
+}
+
+async function mtimeOf(file: string): Promise<number> {
+  try {
+    return (await stat(file)).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+async function readLogTail(file: string, maxBytes: number): Promise<string> {
+  try {
+    const info = await stat(file)
+    if (info.size <= maxBytes) return await readFile(file, "utf8")
+    const handle = await open(file, "r")
+    try {
+      const buffer = Buffer.alloc(maxBytes)
+      await handle.read(buffer, 0, maxBytes, info.size - maxBytes)
+      return buffer.toString("utf8")
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return ""
+  }
+}
+
+function parseLogEvents(text: string): TaskEvent[] {
+  const events: TaskEvent[] = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (isRecord(parsed) && typeof parsed.seq === "number" && typeof parsed.text === "string") {
+        events.push(boundEvent(parsed as unknown as TaskEvent))
+      }
+    } catch {
+      // A torn line at the log tail is expected after a crash; skip it.
+    }
+  }
+  return events
+}
+
+export class Store {
+  readonly paths: ServerPaths
+  config: TeamConfig = normalizeConfig(null)
+  runs: TeamRun[] = []
+  health: Record<string, ProviderHealth> = {}
+  revision = 1
+  private tasks = new Map<string, TeamTask>()
+  private loaded = false
+  private persistTimers = new Map<string, NodeJS.Timeout>()
+  private persistQueues = new Map<string, Promise<void>>()
+  private logQueues = new Map<string, Promise<void>>()
+  private logSizes = new Map<string, number>()
+  private configWriteQueue: Promise<void> = Promise.resolve()
+  private configStamp = 0
+  private runsStamp = 0
+  private taskStamps = new Map<string, number>()
+  private refreshInFlight: Promise<void> | null = null
+
+  constructor(paths: ServerPaths = serverPaths()) {
+    this.paths = paths
+  }
+
+  async init(): Promise<void> {
+    if (this.loaded) return
+    await ensureServerDirs(this.paths)
+    // Member migration is idempotent: a config that already covers every
+    // provider is returned unchanged and never triggers a second backup.
+    const migration = migrateConfigMembers(await readJsonFile<unknown>(this.paths.config))
+    if (migration.migrated) {
+      const backup = await backupConfigFile(this.paths.config).catch(() => null)
+      process.stderr.write(
+        `cli-team-console: config migrated; generated ${migration.addedMemberIds.length} default team member(s)` +
+          `${backup ? `; backup=${backup}` : ""}\n`,
+      )
+    }
+    this.config = migration.config
+    const rawRuns = await readJsonFile<unknown>(this.paths.runs)
+    this.runs = Array.isArray(rawRuns) ? rawRuns.map(normalizeRun).filter((run): run is TeamRun => !!run) : []
+    const rawHealth = await readJsonFile<unknown>(this.paths.health)
+    this.health = isRecord(rawHealth) ? (rawHealth as Record<string, ProviderHealth>) : {}
+    // Migrate away health entries for providers that no longer exist in config
+    // (removed built-ins such as gemini/iflow in 0.11.0).
+    let healthPruned = false
+    for (const key of Object.keys(this.health)) {
+      if (!this.config.providers[key]) {
+        delete this.health[key]
+        healthPruned = true
+      }
+    }
+    if (healthPruned) {
+      await atomicWriteJson(this.paths.health, this.health)
+    }
+    await this.loadTasks()
+    await this.recoverInterruptedTasks()
+    await this.atomicPersistConfig()
+    this.configStamp = await mtimeOf(this.paths.config)
+    this.runsStamp = await mtimeOf(this.paths.runs)
+    this.loaded = true
+  }
+
+  private async loadTasks(): Promise<void> {
+    let entries: string[] = []
+    try {
+      entries = await readdir(this.paths.tasks)
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue
+      const file = path.join(this.paths.tasks, entry)
+      const raw = await readJsonFile<unknown>(file)
+      this.taskStamps.set(entry, await mtimeOf(file))
+      const task = normalizeTask(raw)
+      if (!task) continue
+      task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
+      const logText = await readLogTail(path.join(this.paths.logs, `${task.id}.jsonl`), 8 * 1024 * 1024)
+      const logged = parseLogEvents(logText).slice(-300)
+      if (logged.length) {
+        const bySeq = new Map<number, TaskEvent>()
+        for (const event of task.events) bySeq.set(event.seq, event)
+        for (const event of logged) bySeq.set(event.seq, event)
+        task.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS)
+      }
+      try {
+        this.logSizes.set(task.id, (await stat(path.join(this.paths.logs, `${task.id}.jsonl`))).size)
+      } catch {
+        this.logSizes.set(task.id, 0)
+      }
+      this.tasks.set(task.id, task)
+    }
+  }
+
+  private async recoverInterruptedTasks(): Promise<void> {
+    let changed = false
+    for (const task of this.tasks.values()) {
+      if (task.status !== "running" && task.status !== "queued" && task.status !== "waiting_approval") continue
+      const at = nowIso()
+      task.status = "interrupted"
+      task.finishedAt = at
+      task.error = "MCP Server 重启，任务已中断（不会自动恢复）"
+      task.progress = { phase: "done", label: "已中断" }
+      const seq = (task.events.at(-1)?.seq ?? 0) + 1
+      const event = boundEvent({
+        seq,
+        at,
+        type: "error",
+        role: "system",
+        text: task.error,
+        data: { recoveredOnStartup: true },
+      })
+      task.events.push(event)
+      task.events = task.events.slice(-MAX_EVENTS)
+      await this.appendLog(task.id, event)
+      await this.persistNow(task.id)
+      changed = true
+    }
+    if (changed) {
+      this.recomputeAllRuns()
+      await this.atomicPersistRuns()
+      this.revision += 1
+    }
+  }
+
+  async refreshFromDisk(): Promise<void> {
+    if (!this.loaded) return
+    if (this.refreshInFlight) return this.refreshInFlight
+    this.refreshInFlight = this.doRefreshFromDisk().finally(() => {
+      this.refreshInFlight = null
+    })
+    return this.refreshInFlight
+  }
+
+  private async doRefreshFromDisk(): Promise<void> {
+    let changed = false
+
+    const configStamp = await mtimeOf(this.paths.config)
+    if (configStamp > this.configStamp) {
+      const raw = await readJsonFile<unknown>(this.paths.config)
+      this.config = normalizeConfig(raw)
+      this.configStamp = configStamp
+      changed = true
+    }
+
+    const runsStamp = await mtimeOf(this.paths.runs)
+    if (runsStamp > this.runsStamp) {
+      const rawRuns = await readJsonFile<unknown>(this.paths.runs)
+      if (Array.isArray(rawRuns)) {
+        const merged = new Map(this.runs.map((run) => [run.id, run]))
+        for (const run of rawRuns.map(normalizeRun).filter((item): item is TeamRun => !!item)) merged.set(run.id, run)
+        this.runs = [...merged.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        this.runsStamp = runsStamp
+        changed = true
+      }
+    }
+
+    let entries: string[] = []
+    try {
+      entries = await readdir(this.paths.tasks)
+    } catch {
+      entries = []
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue
+      const file = path.join(this.paths.tasks, entry)
+      const stamp = await mtimeOf(file)
+      if (stamp <= (this.taskStamps.get(entry) ?? 0)) continue
+      this.taskStamps.set(entry, stamp)
+      const external = normalizeTask(await readJsonFile<unknown>(file))
+      if (!external) continue
+      const local = this.tasks.get(external.id)
+      if (!local) {
+        external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
+        this.tasks.set(external.id, external)
+        changed = true
+        continue
+      }
+      const localSeq = local.events.at(-1)?.seq ?? 0
+      const externalSeq = external.events.at(-1)?.seq ?? 0
+      if (externalSeq < localSeq) continue
+      if (externalSeq === localSeq && !isTerminalStatus(local.status)) continue
+      const chosen = externalSeq >= localSeq ? external : local
+      const bySeq = new Map<number, TaskEvent>()
+      for (const event of local.events) bySeq.set(event.seq, event)
+      for (const event of external.events) bySeq.set(event.seq, event)
+      this.tasks.set(external.id, {
+        ...chosen,
+        approval: external.approval ?? local.approval,
+        events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS),
+      })
+      changed = true
+    }
+
+    if (changed) this.revision += 1
+  }
+
+  getConfig(): TeamConfig {
+    return this.config
+  }
+
+  bumpRevision(): void {
+    this.revision += 1
+  }
+
+  async setConfig(next: TeamConfig): Promise<TeamConfig> {
+    this.config = normalizeConfig(next)
+    this.revision += 1
+    await this.atomicPersistConfig()
+    return this.config
+  }
+
+  async patchConfig(patch: unknown): Promise<TeamConfig> {
+    const next = applyConfigPatch(this.config, patch)
+    return await this.setConfig(next)
+  }
+
+  private async atomicPersistConfig(): Promise<void> {
+    const write = this.configWriteQueue
+      .catch(() => undefined)
+      .then(() => atomicWriteJson(this.paths.config, this.config))
+    this.configWriteQueue = write.catch((error) => {
+      process.stderr.write(`cli-team-console: cannot persist config: ${formatError(error)}\n`)
+    })
+    await write
+    this.configStamp = await mtimeOf(this.paths.config)
+  }
+
+  listTasks(): TeamTask[] {
+    return [...this.tasks.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  }
+
+  getTask(id: string): TeamTask | undefined {
+    return this.tasks.get(id)
+  }
+
+  addTask(task: TeamTask): void {
+    this.tasks.set(task.id, task)
+    this.revision += 1
+    this.schedulePersist(task.id)
+    if (task.events.length) {
+      for (const event of task.events) void this.appendLog(task.id, event)
+    }
+  }
+
+  async updateTask(id: string, mutator: (task: TeamTask) => void, immediate = false): Promise<TeamTask | undefined> {
+    const task = this.tasks.get(id)
+    if (!task) return undefined
+    mutator(task)
+    this.revision += 1
+    this.schedulePersist(id, immediate)
+    if (immediate) await this.flushTask(id)
+    return task
+  }
+
+  appendEvent(
+    taskId: string,
+    event: Omit<TaskEvent, "seq" | "at"> & { at?: string },
+  ): TaskEvent | undefined {
+    const task = this.tasks.get(taskId)
+    if (!task) return undefined
+    const seq = (task.events.at(-1)?.seq ?? 0) + 1
+    const full = boundEvent({
+      seq,
+      at: event.at ?? nowIso(),
+      type: event.type,
+      role: event.role,
+      text: event.text,
+      data: event.data,
+      cliError: event.cliError,
+    })
+    task.events.push(full)
+    if (task.events.length > MAX_EVENTS) {
+      task.events.splice(0, task.events.length - MAX_EVENTS)
+    }
+    this.revision += 1
+    this.schedulePersist(taskId)
+    void this.appendLog(taskId, full)
+    if (event.type === "result" && event.text) {
+      task.result = truncateBytes(event.text, MAX_TASK_RESULT_BYTES)
+    }
+    if (event.type === "error" && event.text && !task.error) {
+      task.error = truncateBytes(event.text, 8000)
+    }
+    return full
+  }
+
+  private schedulePersist(id: string, immediate = false): void {
+    if (immediate) {
+      const existing = this.persistTimers.get(id)
+      if (existing) clearTimeout(existing)
+      this.persistTimers.delete(id)
+      void this.persistNow(id)
+      return
+    }
+    if (this.persistTimers.has(id)) return
+    const timer = setTimeout(() => {
+      this.persistTimers.delete(id)
+      void this.persistNow(id)
+    }, 200)
+    timer.unref()
+    this.persistTimers.set(id, timer)
+  }
+
+  private async persistNow(id: string): Promise<void> {
+    const task = this.tasks.get(id)
+    if (!task) return
+    const snapshot: PersistedTask = { ...task, events: task.events.slice(-50) }
+    const file = path.join(this.paths.tasks, `${id}.json`)
+    const previous = this.persistQueues.get(id) ?? Promise.resolve()
+    const next = previous
+      .catch(() => undefined)
+      .then(() => atomicWriteJson(file, snapshot))
+      .catch((error) => {
+        process.stderr.write(`cli-team-console: cannot persist task ${id}: ${formatError(error)}\n`)
+      })
+    this.persistQueues.set(id, next)
+    await next
+    this.taskStamps.set(`${id}.json`, await mtimeOf(file))
+  }
+
+  private async appendLog(id: string, event: TaskEvent): Promise<void> {
+    const previous = this.logQueues.get(id) ?? Promise.resolve()
+    const next = previous
+      .catch(() => undefined)
+      .then(async () => {
+        const file = path.join(this.paths.logs, `${id}.jsonl`)
+        const line = `${JSON.stringify(event)}\n`
+        const lineBytes = Buffer.byteLength(line, "utf8")
+        let size = this.logSizes.get(id) ?? 0
+        if (size + lineBytes > LOG_ROTATE_BYTES) {
+          await this.rotateLog(id)
+          size = 0
+        }
+        await appendFile(file, line, { encoding: "utf8", mode: 0o600 })
+        this.logSizes.set(id, size + lineBytes)
+      })
+      .catch((error) => {
+        process.stderr.write(`cli-team-console: cannot append log for ${id}: ${formatError(error)}\n`)
+      })
+    this.logQueues.set(id, next)
+    await next
+  }
+
+  private async rotateLog(id: string): Promise<void> {
+    const base = path.join(this.paths.logs, `${id}.jsonl`)
+    await unlink(path.join(this.paths.logs, `${id}.jsonl.${MAX_LOG_ROTATIONS}`)).catch(() => undefined)
+    for (let index = MAX_LOG_ROTATIONS - 1; index >= 1; index -= 1) {
+      await rename(`${base}.${index}`, `${base}.${index + 1}`).catch(() => undefined)
+    }
+    await rename(base, `${base}.1`).catch(() => undefined)
+  }
+
+  async flushTask(id: string): Promise<void> {
+    await this.persistQueues.get(id)?.catch(() => undefined)
+    await this.logQueues.get(id)?.catch(() => undefined)
+  }
+
+  async flushAll(): Promise<void> {
+    for (const id of [...this.persistTimers.keys()]) {
+      const timer = this.persistTimers.get(id)
+      if (timer) clearTimeout(timer)
+      this.persistTimers.delete(id)
+      await this.persistNow(id)
+    }
+    await Promise.all([...this.persistQueues.values()].map((promise) => promise.catch(() => undefined)))
+    await Promise.all([...this.logQueues.values()].map((promise) => promise.catch(() => undefined)))
+  }
+
+  addRun(run: TeamRun): void {
+    this.runs.push(run)
+    this.revision += 1
+    void this.atomicPersistRuns()
+  }
+
+  getRun(id: string): TeamRun | undefined {
+    return this.runs.find((run) => run.id === id)
+  }
+
+  tasksForRun(runId: string): TeamTask[] {
+    return this.listTasks().filter((task) => task.runId === runId)
+  }
+
+  updateRun(id: string, mutator: (run: TeamRun) => void): void {
+    const run = this.getRun(id)
+    if (!run) return
+    mutator(run)
+    this.revision += 1
+    void this.atomicPersistRuns()
+  }
+
+  recomputeRunStatus(runId: string): void {
+    const tasks = this.tasksForRun(runId)
+    if (!tasks.length) return
+    let status: TeamRun["status"] = "completed"
+    if (tasks.some((task) => task.status === "running" || task.status === "queued" || task.status === "waiting_approval")) {
+      status = "running"
+    } else if (tasks.some((task) => task.status === "failed" || task.status === "interrupted" || task.status === "blocked_by_upstream")) {
+      status = "failed"
+    } else if (tasks.every((task) => task.status === "cancelled")) {
+      status = "cancelled"
+    }
+    this.updateRun(runId, (run) => {
+      run.status = status
+    })
+  }
+
+  private recomputeAllRuns(): void {
+    for (const run of this.runs) {
+      const tasks = this.tasksForRun(run.id)
+      if (!tasks.length) continue
+      if (tasks.some((task) => task.status === "running" || task.status === "queued")) run.status = "running"
+      else if (tasks.some((task) => task.status === "failed" || task.status === "interrupted" || task.status === "blocked_by_upstream")) run.status = "failed"
+      else if (tasks.every((task) => task.status === "cancelled")) run.status = "cancelled"
+      else run.status = "completed"
+    }
+  }
+
+  private async atomicPersistRuns(): Promise<void> {
+    try {
+      await atomicWriteJson(this.paths.runs, this.runs)
+      this.runsStamp = await mtimeOf(this.paths.runs)
+    } catch (error) {
+      process.stderr.write(`cli-team-console: cannot persist runs: ${formatError(error)}\n`)
+    }
+  }
+
+  setHealth(health: Record<string, ProviderHealth>): void {
+    this.health = health
+    this.revision += 1
+    void atomicWriteJson(this.paths.health, health).catch((error) => {
+      process.stderr.write(`cli-team-console: cannot persist health: ${formatError(error)}\n`)
+    })
+  }
+
+  updateHealth(providerId: string, health: ProviderHealth): ProviderHealth {
+    this.health[providerId] = health
+    this.revision += 1
+    void atomicWriteJson(this.paths.health, this.health).catch((error) => {
+      process.stderr.write(`cli-team-console: cannot persist health: ${formatError(error)}\n`)
+    })
+    return health
+  }
+}
+
+export type { PersistedTask }

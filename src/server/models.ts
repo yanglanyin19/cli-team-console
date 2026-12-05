@@ -1,0 +1,653 @@
+import { readFile, readdir, stat } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { gunzipSync } from "node:zlib"
+import type { BuiltinProviderId, ProviderConfig, ProviderModelOption, ProviderModels } from "../shared/types.js"
+import { refreshWindowsPath, runCommand, which } from "./process.js"
+import { VENDOR_MODEL_CATALOG } from "./vendor-catalog.js"
+import { isRecord, resolveHome } from "./util.js"
+
+type ModelOrigin = NonNullable<ProviderModelOption["origin"]>
+
+interface ModelSink {
+  add: (id: unknown, name: unknown, source: string, isDefault?: boolean, origin?: ModelOrigin) => void
+}
+
+interface ConfigFile {
+  file: string
+  source: string
+  format: "json" | "toml"
+  origin: ModelOrigin
+}
+
+function cleanModel(value: unknown): string {
+  if (typeof value !== "string") return ""
+  const cleaned = value.trim()
+  if (!cleaned || cleaned.length > 240 || /[\u0000-\u001f\u007f]/.test(cleaned)) return ""
+  if (/^\{env:[^}]+\}$/i.test(cleaned)) return ""
+  return cleaned
+}
+
+function modelName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const cleaned = value.trim()
+  return cleaned && cleaned.length <= 240 ? cleaned : undefined
+}
+
+function modelId(value: unknown): string {
+  if (typeof value === "string") return cleanModel(value)
+  if (!isRecord(value)) return ""
+  return cleanModel(value.id ?? value.model ?? value.modelId ?? value.slug ?? value.name)
+}
+
+function stripJsonComments(input: string): string {
+  let output = ""
+  let inString = false
+  let escaped = false
+  for (let index = 0; index < input.length; index += 1) {
+    const char = input[index]
+    const next = input[index + 1]
+    if (inString) {
+      output += char
+      if (escaped) escaped = false
+      else if (char === "\\") escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') {
+      inString = true
+      output += char
+      continue
+    }
+    if (char === "/" && next === "/") {
+      while (index < input.length && input[index] !== "\n") index += 1
+      output += "\n"
+      continue
+    }
+    if (char === "/" && next === "*") {
+      index += 2
+      while (index < input.length && !(input[index] === "*" && input[index + 1] === "/")) index += 1
+      index += 1
+      output += " "
+      continue
+    }
+    output += char
+  }
+  return output.replace(/,\s*([}\]])/g, "$1")
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(stripJsonComments(text)) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+async function readConfig(file: string): Promise<string> {
+  try {
+    const info = await stat(file)
+    if (!info.isFile() || info.size > 4 * 1024 * 1024) return ""
+    return await readFile(file, "utf8")
+  } catch {
+    return ""
+  }
+}
+
+function addModel(
+  sink: ModelSink,
+  id: unknown,
+  name: unknown,
+  source: string,
+  isDefault = false,
+  origin: ModelOrigin = "user",
+): void {
+  const cleaned = cleanModel(id)
+  if (!cleaned) return
+  sink.add(cleaned, modelName(name), source, isDefault, origin)
+}
+
+function collectModelArray(
+  value: unknown,
+  source: string,
+  sink: ModelSink,
+  isDefault = false,
+  origin: ModelOrigin = "user",
+  prefix = "",
+): void {
+  if (!Array.isArray(value)) return
+  for (const entry of value) {
+    if (typeof entry === "string") {
+      addModel(sink, prefix ? `${prefix}/${cleanModel(entry)}` : entry, undefined, source, isDefault, origin)
+    } else if (isRecord(entry)) {
+      const rawId = modelId(entry)
+      const id = prefix && rawId && !rawId.includes("/") ? `${prefix}/${rawId}` : rawId
+      addModel(sink, id, entry.name, source, isDefault, origin)
+    }
+  }
+}
+
+function collectModelMap(
+  value: unknown,
+  source: string,
+  sink: ModelSink,
+  prefix = "",
+  origin: ModelOrigin = "user",
+): void {
+  if (!isRecord(value)) return
+  for (const [key, entry] of Object.entries(value)) {
+    const id = prefix ? `${prefix}/${key}` : key
+    if (typeof entry === "string") addModel(sink, id, entry, source, false, origin)
+    else if (isRecord(entry)) addModel(sink, entry.id ?? id, entry.name ?? entry.model, source, false, origin)
+  }
+}
+
+function collectModelCatalog(
+  value: unknown,
+  source: string,
+  sink: ModelSink,
+  prefix = "",
+  depth = 0,
+): void {
+  if (depth > 5 || value === undefined) return
+  if (Array.isArray(value)) {
+    const recordEntries = value.filter(isRecord)
+    if (recordEntries.length === value.length && recordEntries.some((entry) => modelId(entry))) {
+      collectModelArray(value, source, sink, false, "vendor", prefix)
+      return
+    }
+    for (const entry of value) collectModelCatalog(entry, source, sink, prefix, depth + 1)
+    return
+  }
+  if (!isRecord(value)) return
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "models" || key === "availableModels") {
+      if (Array.isArray(entry)) {
+        if (entry.every((item) => typeof item === "string")) {
+          for (const id of entry) addModel(sink, id, undefined, source, false, "vendor")
+        } else {
+          collectModelArray(entry, source, sink, false, "vendor", prefix)
+        }
+      } else if (isRecord(entry)) {
+        collectModelMap(entry, source, sink, prefix, "vendor")
+      }
+      continue
+    }
+    if (key === "providers" || key === "provider" || key === "data" || key === "result" || key === "payload") {
+      collectModelCatalog(entry, source, sink, prefix, depth + 1)
+      continue
+    }
+    if (isRecord(entry)) {
+      const nextPrefix = prefix ? `${prefix}/${key}` : key
+      if (isRecord(entry.models) || Array.isArray(entry.models)) {
+        collectModelCatalog({ models: entry.models }, source, sink, nextPrefix, depth + 1)
+      } else if (depth < 2) {
+        collectModelCatalog(entry, source, sink, nextPrefix, depth + 1)
+      }
+    }
+  }
+}
+
+function parseTomlModels(text: string, source: string, sink: ModelSink): void {
+  let section = ""
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith("#")) continue
+    const sectionMatch = /^\[([^\]]+)\]$/.exec(trimmed)
+    if (sectionMatch) {
+      section = sectionMatch[1]
+      continue
+    }
+    const match = /^(model|review_model)\s*=\s*["']([^"']+)["']/.exec(trimmed)
+    if (!match) continue
+    if (!section || section.startsWith("profiles.")) addModel(sink, match[2], undefined, source, match[1] === "model" && !section)
+  }
+}
+
+function configFiles(providerId: string, home: string, env: NodeJS.ProcessEnv): ConfigFile[] {
+  const files: ConfigFile[] = []
+  const add = (
+    file: string,
+    source: string,
+    format: ConfigFile["format"] = "json",
+    origin: ModelOrigin = "user",
+  ): void => {
+    if (file) files.push({ file: resolveHome(file), source, format, origin })
+  }
+  if (providerId === "claude") {
+    const dir = env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")
+    add(path.join(dir, "settings.json"), ".claude/settings.json")
+    add(path.join(dir, "settings.local.json"), ".claude/settings.local.json")
+  } else if (providerId === "codex") {
+    const dir = env.CODEX_HOME || path.join(home, ".codex")
+    add(path.join(dir, "config.toml"), ".codex/config.toml", "toml")
+    add(path.join(dir, "models.json"), ".codex/models.json")
+  } else if (providerId === "opencode") {
+    const dir = env.OPENCODE_CONFIG_DIR || path.join(home, ".config", "opencode")
+    add(path.join(dir, "opencode.json"), ".config/opencode/opencode.json")
+    add(path.join(dir, "opencode.jsonc"), ".config/opencode/opencode.jsonc")
+    add(path.join(dir, "global.json"), ".config/opencode/global.json")
+    add(path.join(home, ".cache", "opencode", "models.json"), ".cache/opencode/models.json", "json", "vendor")
+    add(path.join(home, ".local", "share", "opencode", "models.json"), ".local/share/opencode/models.json", "json", "vendor")
+  } else if (providerId === "qwen") {
+    const dir = env.QWEN_CODE_HOME || path.join(home, ".qwen")
+    add(path.join(dir, "settings.json"), ".qwen/settings.json")
+    add(path.join(dir, "model-registry.json"), ".qwen/model-registry.json", "json", "vendor")
+  } else if (providerId === "codebuddy") {
+    const dir = path.join(home, ".codebuddy")
+    add(path.join(dir, "models.json"), ".codebuddy/models.json")
+    add(path.join(dir, "settings.json"), ".codebuddy/settings.json")
+    add(path.join(dir, "config.toml"), ".codebuddy/config.toml", "toml")
+  } else if (providerId === "doubao") {
+    add(path.join(home, ".doubao", "config.json"), ".doubao/config.json")
+    add(path.join(home, ".config", "doubao", "config.json"), ".config/doubao/config.json")
+  } else if (providerId === "kimi") {
+    add(path.join(home, ".kimi", "config.json"), ".kimi/config.json")
+    add(path.join(home, ".config", "kimi", "config.json"), ".config/kimi/config.json")
+  } else if (providerId === "stepcode") {
+    add(path.join(home, ".stepcode", "config.json"), ".stepcode/config.json")
+    add(path.join(home, ".config", "stepcode", "config.json"), ".config/stepcode/config.json")
+  } else if (providerId === "antigravity") {
+    add(path.join(home, ".gemini", "antigravity-cli", "settings.json"), ".gemini/antigravity-cli/settings.json")
+    add(path.join(home, ".antigravity", "settings.json"), ".antigravity/settings.json")
+    add(path.join(home, ".gemini", "config", "config.json"), ".gemini/config/config.json")
+  }
+  return files
+}
+
+function parseInfoPayload(text: string): unknown {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  if (/^H4sI[A-Za-z0-9+/=]+$/.test(trimmed.replace(/\s+/g, ""))) {
+    try {
+      return JSON.parse(gunzipSync(Buffer.from(trimmed.replace(/\s+/g, ""), "base64")).toString("utf8")) as unknown
+    } catch {
+      return undefined
+    }
+  }
+  return parseJson(trimmed)
+}
+
+function collectCodeBuddyPayload(value: unknown, sink: ModelSink, depth = 0): void {
+  if (depth > 7 || value === undefined) return
+  if (Array.isArray(value)) {
+    for (const entry of value) collectCodeBuddyPayload(entry, sink, depth + 1)
+    return
+  }
+  if (!isRecord(value)) return
+  for (const [key, entry] of Object.entries(value)) {
+    const source = ".codebuddy/local_storage"
+    if (key === "models" || key === "availableModels") {
+      if (Array.isArray(entry)) {
+        if (entry.every((item) => typeof item === "string")) {
+          for (const id of entry) addModel(sink, id, undefined, source, false, "vendor")
+        } else {
+          collectModelArray(entry, source, sink, false, "vendor")
+        }
+      } else if (isRecord(entry)) {
+        collectModelMap(entry, source, sink, "", "vendor")
+      }
+      continue
+    }
+    if (key === "agents" && Array.isArray(entry)) {
+      for (const agent of entry) {
+        if (isRecord(agent) && Array.isArray(agent.models)) {
+          for (const id of agent.models) addModel(sink, id, undefined, source, false, "vendor")
+        }
+      }
+      continue
+    }
+    if (key === "data" || key === "result" || key === "payload" || key === "value" || key === "config") {
+      collectCodeBuddyPayload(entry, sink, depth + 1)
+    }
+  }
+}
+
+async function discoverCodeBuddyLocalStorage(home: string, sink: ModelSink): Promise<void> {
+  const dir = path.join(home, ".codebuddy", "local_storage")
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries.slice(0, 128)) {
+    if (!entry.isFile() || !entry.name.endsWith(".info")) continue
+    const file = path.join(dir, entry.name)
+    let info
+    try {
+      info = await stat(file)
+    } catch {
+      continue
+    }
+    if (!info.isFile() || info.size > 4 * 1024 * 1024) continue
+    const text = await readConfig(file)
+    const parsed = parseInfoPayload(text)
+    if (parsed !== undefined) collectCodeBuddyPayload(parsed, sink)
+  }
+}
+
+async function discoverBuiltinModels(provider: ProviderConfig, home: string, env: NodeJS.ProcessEnv): Promise<ProviderModelOption[]> {
+  const providerId = provider.id
+  const models = new Map<string, ProviderModelOption>()
+  let qwenSettingsHasModels = false
+  const sink: ModelSink = {
+    add(rawId, rawName, source, isDefault, origin) {
+      const id = cleanModel(rawId)
+      if (!id) return
+      const name = modelName(rawName)
+      const existing = models.get(id)
+      if (existing) {
+        if (isDefault) existing.isDefault = true
+        if (!existing.name && name) existing.name = name
+        if (origin === "user" && existing.origin === "vendor") {
+          existing.origin = "user"
+          existing.source = source
+        }
+        return
+      }
+      models.set(id, { id, name, source, origin, isDefault })
+    },
+  }
+
+  for (const config of configFiles(providerId, home, env)) {
+    // Qwen: explicit modelProviders in settings.json win over the 286-entry
+    // vendor model-registry.json; only read the registry when settings is empty.
+    if (providerId === "qwen" && qwenSettingsHasModels && config.source === ".qwen/model-registry.json") continue
+    const text = await readConfig(config.file)
+    if (!text) continue
+    if (config.format === "toml") {
+      parseTomlModels(text, config.source, sink)
+      if (providerId === "codex") {
+        const catalog = /^\s*model_catalog_json\s*=\s*["']([^"']+)["']/m.exec(text)?.[1]
+        if (catalog) {
+          const catalogFile = path.isAbsolute(catalog) || catalog.startsWith("~")
+            ? resolveHome(catalog)
+            : path.resolve(path.dirname(config.file), catalog)
+          const catalogText = await readConfig(catalogFile)
+          const parsed = parseJson(catalogText)
+          if (Array.isArray(parsed)) collectModelArray(parsed, ".codex/models.json", sink)
+          else if (isRecord(parsed)) {
+            if (Array.isArray(parsed.models)) collectModelArray(parsed.models, ".codex/models.json", sink)
+            else collectModelMap(parsed.models, ".codex/models.json", sink)
+          }
+        }
+      }
+      continue
+    }
+
+    const parsed = parseJson(text)
+    if (!isRecord(parsed) && !Array.isArray(parsed)) continue
+    if (config.origin === "vendor") {
+      collectModelCatalog(parsed, config.source, sink)
+      continue
+    }
+    if (!isRecord(parsed)) {
+      collectModelArray(parsed, config.source, sink, false, config.origin)
+      continue
+    }
+    if (providerId === "claude") {
+      addModel(sink, parsed.model, undefined, config.source, true, config.origin)
+      if (isRecord(parsed.env)) {
+        for (const key of ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]) {
+          addModel(sink, parsed.env[key], undefined, config.source, key === "ANTHROPIC_MODEL", config.origin)
+        }
+      }
+    } else if (providerId === "opencode") {
+      addModel(sink, parsed.model, undefined, config.source, true, config.origin)
+      addModel(sink, parsed.small_model, undefined, config.source, false, config.origin)
+      const providers = isRecord(parsed.providers) ? parsed.providers : isRecord(parsed.provider) ? parsed.provider : undefined
+      if (isRecord(providers)) {
+        for (const [providerName, provider] of Object.entries(providers)) {
+          if (isRecord(provider) && isRecord(provider.models)) collectModelMap(provider.models, config.source, sink, providerName, config.origin)
+        }
+      }
+    } else if (providerId === "qwen") {
+      addModel(sink, modelId(parsed.model), isRecord(parsed.model) ? parsed.model.name : undefined, config.source, true, config.origin)
+      if (isRecord(parsed.modelProviders)) {
+        const before = models.size
+        for (const provider of Object.values(parsed.modelProviders)) {
+          if (Array.isArray(provider)) collectModelArray(provider, config.source, sink, false, config.origin)
+          else if (isRecord(provider)) {
+            collectModelArray(provider.models, config.source, sink, false, config.origin)
+            collectModelMap(provider.models, config.source, sink, "", config.origin)
+          }
+        }
+        if (models.size > before) qwenSettingsHasModels = true
+      }
+    } else if (providerId === "codebuddy") {
+      addModel(sink, modelId(parsed.model), isRecord(parsed.model) ? parsed.model.name : undefined, config.source, true, config.origin)
+      const available = Array.isArray(parsed.availableModels) ? new Set(parsed.availableModels.map(cleanModel).filter(Boolean)) : undefined
+      const userModelsFile = config.source.endsWith("models.json")
+      if (Array.isArray(parsed.models)) {
+        for (const entry of parsed.models) {
+          const id = modelId(entry)
+          if (available && !available.has(id)) continue
+          const userModel = userModelsFile || (isRecord(entry) && entry.vendor === "user")
+          const cliId = userModel && id && !id.startsWith("custom-local:") ? `custom-local:${id}` : id
+          addModel(sink, cliId, isRecord(entry) ? entry.name : undefined, config.source, false, config.origin)
+        }
+      }
+      if (available) {
+        for (const id of available) {
+          const cliId = userModelsFile && !id.startsWith("custom-local:") ? `custom-local:${id}` : id
+          addModel(sink, cliId, undefined, config.source, false, config.origin)
+        }
+      }
+    } else if (providerId === "codex") {
+      if (Array.isArray(parsed.models)) collectModelArray(parsed.models, config.source, sink, false, config.origin)
+      else collectModelMap(parsed.models, config.source, sink, "", config.origin)
+    } else if (providerId === "antigravity") {
+      addModel(sink, modelId(parsed.model), isRecord(parsed.model) ? parsed.model.name : undefined, config.source, true, config.origin)
+      if (isRecord(parsed.models)) {
+        addModel(sink, parsed.models.defaultModelId, parsed.models.defaultModelName, config.source, true, config.origin)
+        collectModelArray(parsed.models.list, config.source, sink, false, config.origin)
+        collectModelArray(parsed.models.availableModels, config.source, sink, false, config.origin)
+        if (isRecord(parsed.models.available)) collectModelMap(parsed.models.available, config.source, sink, "", config.origin)
+      } else {
+        collectModelArray(parsed.models, config.source, sink, false, config.origin)
+      }
+      if (isRecord(parsed.gateway)) {
+        collectModelArray(parsed.gateway.models, config.source, sink, false, config.origin)
+        if (isRecord(parsed.gateway.models)) {
+          for (const [id, model] of Object.entries(parsed.gateway.models)) {
+            if (isRecord(model)) addModel(sink, model.id ?? id, model.name, config.source, false, config.origin)
+          }
+        }
+      }
+    }
+  }
+
+  if (providerId === "codebuddy") await discoverCodeBuddyLocalStorage(home, sink)
+
+  const executable = provider.custom?.executable?.trim() || provider.executable
+  const installed = !!(await which(executable))
+  if (installed || models.size > 0) {
+    const catalog = VENDOR_MODEL_CATALOG[providerId as BuiltinProviderId] ?? []
+    for (const model of catalog) addModel(sink, model.id, model.name, "内置模型目录快照", false, "vendor")
+  }
+
+  const result = [...models.values()]
+  if (providerId === "qwen") {
+    const configured = result.filter((model) => model.origin !== "vendor")
+    if (configured.length) return configured
+  }
+  return result
+}
+
+interface RealtimeModels {
+  models: ProviderModelOption[]
+  source: string
+  error?: string
+}
+
+/** Parse doubao `model list --output-format json` (result.models[]). */
+export function parseDoubaoModels(text: string): ProviderModelOption[] {
+  const splitLines = (value: string): string[] =>
+    value.split(String.fromCharCode(10)).map((line) => (line.endsWith(String.fromCharCode(13)) ? line.slice(0, -1) : line))
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text.trim())
+  } catch {
+    const lines = splitLines(text).map((line) => line.trim()).filter(Boolean)
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      try {
+        parsed = JSON.parse(lines[index])
+        break
+      } catch {
+        // keep scanning
+      }
+    }
+  }
+  if (!isRecord(parsed)) return []
+  const root = isRecord(parsed.result) ? parsed.result : parsed
+  const list = Array.isArray(root.models) ? root.models : Array.isArray(parsed.models) ? parsed.models : []
+  const output: ProviderModelOption[] = []
+  for (const item of list) {
+    if (!isRecord(item)) continue
+    const id = cleanModel(item.id)
+    if (!id) continue
+    output.push({
+      id,
+      name: modelName(item.name),
+      source: "CLI 实时列表",
+      origin: "vendor",
+      isDefault: item.is_default === true || item.isDefault === true,
+    })
+  }
+  return output
+}
+
+/** Parse antigravity `agy models` (id<TAB>display name per line). */
+export function parseAntigravityModels(text: string): ProviderModelOption[] {
+  const output: ProviderModelOption[] = []
+  for (const rawLine of text.split(String.fromCharCode(10))) {
+    const line = rawLine.endsWith(String.fromCharCode(13)) ? rawLine.slice(0, -1) : rawLine
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const tab = trimmed.indexOf(String.fromCharCode(9))
+    const id = cleanModel(tab >= 0 ? trimmed.slice(0, tab) : trimmed.split(new RegExp(" {2,}"))[0])
+    if (!id) continue
+    const name = tab >= 0 ? modelName(trimmed.slice(tab + 1)) : undefined
+    output.push({ id, name, source: "CLI 实时列表", origin: "vendor" })
+  }
+  return output
+}
+
+/** Parse opencode models (one provider/model id per line). */
+export function parseOpenCodeModels(text: string): ProviderModelOption[] {
+  const output: ProviderModelOption[] = []
+  const seen = new Set<string>()
+  for (const rawLine of text.split(String.fromCharCode(10))) {
+    const line = rawLine.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").trim()
+    // Model ids are provider/model; skip headers, blank lines and decorations.
+    if (!line || /\s/.test(line) || !line.includes("/")) continue
+    const id = cleanModel(line)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    output.push({ id, source: "CLI 实时列表", origin: "vendor" })
+  }
+  return output
+}
+
+/** Parse codebuddy --help "Currently supported: (...)" model ids. */
+export function parseCodeBuddyModels(text: string): ProviderModelOption[] {
+  const match = /Currently supported:\s*\(([^)]+)\)/i.exec(text)
+  if (!match) return []
+  const output: ProviderModelOption[] = []
+  const seen = new Set<string>()
+  for (const raw of match[1].split(",")) {
+    const id = cleanModel(raw)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    output.push({ id, source: "CLI 实时列表", origin: "vendor" })
+  }
+  return output
+}
+
+let lastPathRefresh = 0
+
+async function refreshPathForModels(): Promise<void> {
+  if (Date.now() - lastPathRefresh < 60_000) return
+  lastPathRefresh = Date.now()
+  await refreshWindowsPath().catch(() => false)
+}
+
+async function discoverModelsFromCommand(provider: ProviderConfig): Promise<RealtimeModels | null> {
+  const argv = provider.commands.models ?? []
+  if (!argv.length) return null
+  const source = `${provider.executable} ${argv.join(" ")}`
+  const executable = provider.custom?.executable?.trim() || provider.executable
+  if (!(await which(executable))) {
+    // Match health probing: merge the persisted Windows PATH once in case the
+    // CLI was installed before this host process started.
+    await refreshPathForModels()
+    if (!(await which(executable))) {
+      return { models: [], source, error: `未找到可执行文件 ${executable}` }
+    }
+  }
+  const result = await runCommand(executable, argv, { timeoutMs: 20_000, maxOutputBytes: 512 * 1024 })
+  if (result.error) return { models: [], source, error: result.error }
+  if (result.code !== 0) {
+    return { models: [], source, error: `命令退出码 ${result.code ?? "null"}` }
+  }
+  // Some Windows CLI builds print --help to stderr; fall back only when stdout
+  // is empty so normal model-list commands keep their existing parsing.
+  const text = provider.id === "codebuddy" && !result.stdout.trim() ? result.stderr : result.stdout
+  const models = provider.id === "doubao"
+    ? parseDoubaoModels(text)
+    : provider.id === "antigravity"
+      ? parseAntigravityModels(text)
+      : provider.id === "opencode"
+        ? parseOpenCodeModels(text)
+        : provider.id === "codebuddy"
+          ? parseCodeBuddyModels(text)
+          : []
+  if (!models.length) return { models: [], source, error: "命令输出中没有可解析的模型" }
+  return { models, source }
+}
+
+export async function discoverProviderModels(
+  provider: ProviderConfig,
+  options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<ProviderModels> {
+  const home = options.homeDir ?? os.homedir()
+  const env = options.env ?? process.env
+  const realtime = provider.custom ? null : await discoverModelsFromCommand(provider)
+  let models: ProviderModelOption[]
+  let detail: string
+  if (realtime && realtime.models.length) {
+    models = [...realtime.models]
+    if (provider.id === "codebuddy") {
+      // The help list is the official supported set; keep only custom models
+      // discovered from the user's models.json on top of it.
+      const local = await discoverBuiltinModels(provider, home, env)
+      const merged = new Map(models.map((model) => [model.id, model]))
+      for (const model of local) {
+        if (model.id.startsWith("custom-local:") || model.source.endsWith("models.json")) merged.set(model.id, model)
+      }
+      models = [...merged.values()]
+    }
+    detail = `来自 CLI 实时列表（${realtime.source}）：${models.length} 个模型。`
+  } else {
+    models = provider.custom ? [] : await discoverBuiltinModels(provider, home, env)
+    if (realtime?.error) {
+      detail = `实时模型命令失败（${realtime.error}），已回退配置发现${models.length ? `（${models.length} 个）` : ""}。`
+    } else {
+      detail = provider.custom
+        ? "自定义 CLI 未配置已知模型文件路径，可继续手动输入。"
+        : models.length
+          ? `发现 ${models.length} 个模型。`
+          : "未在已知配置或缓存中发现模型，可继续手动输入。"
+    }
+  }
+  if (provider.model && !models.some((model) => model.id === provider.model)) {
+    models.unshift({ id: provider.model, source: "TeamConfig", origin: "configured", isDefault: true })
+  }
+  return {
+    providerId: provider.id,
+    configuredModel: provider.model || undefined,
+    models,
+    detail,
+  }
+}

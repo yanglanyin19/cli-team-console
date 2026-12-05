@@ -1,0 +1,1351 @@
+import { spawn, type ChildProcess } from "node:child_process"
+import { realpath, stat } from "node:fs/promises"
+import path from "node:path"
+import type {
+  ApprovalDecision,
+  DelegateTaskInput,
+  ProviderConfig,
+  TaskApproval,
+  TaskExecutionMode,
+  TeamMember,
+  TeamRun,
+  TeamTask,
+  TaskMode,
+  TaskStatus,
+} from "../shared/types.js"
+import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
+import {
+  assertAcyclic,
+  normalizeAttempt,
+  normalizeDependsOn,
+  normalizeExecutionMode,
+} from "../shared/task-dag.js"
+import { buildMemberBrief, freezeMemberSnapshot } from "../shared/team-members.js"
+import { buildTeamContext } from "../shared/team-context.js"
+import { featureEnabled } from "./features.js"
+import type { HealthService } from "./health.js"
+import {
+  buildSpawnSpec,
+  killProcessTree,
+  LineSplitter,
+  type SpawnSpec,
+} from "./process.js"
+import { discoverProviderModels } from "./models.js"
+import { createTaskWorktree, isGitRepository } from "./worktree.js"
+import {
+  prepareSkillPlan,
+  resolveSelectedSkills,
+  skillRootsForRequest,
+  type SelectedSkill,
+  type SkillInjectionRecord,
+} from "./skills.js"
+import { isTerminalStatus, publicTask, type Store } from "./store.js"
+import {
+  assertPlainText,
+  formatError,
+  isPathInside,
+  isValidId,
+  nowIso,
+  pathKey,
+  randomId,
+  truncateBytes,
+} from "./util.js"
+
+export interface RequestContext {
+  cwd?: string
+  additionalDirectories: string[]
+  sessionId?: string
+}
+
+export interface DelegateRequest {
+  title?: string
+  /** Batch-level default execution mode; `standalone` when omitted. */
+  executionMode?: TaskExecutionMode
+  tasks: DelegateTaskInput[]
+}
+
+export interface DelegateResult {
+  run: TeamRun
+  tasks: TeamTask[]
+}
+
+interface PendingApproval extends TaskApproval {
+  allowInput: string
+  denyInput: string
+}
+
+interface TaskRuntime {
+  followUpPrompt?: string
+  cancelRequested: boolean
+  cancelReason?: string
+  interruptReason?: string
+  child?: ChildProcess
+  skills?: SelectedSkill[]
+  allowedRoots: string[]
+  worktreeRequested: boolean
+  effectiveCwd?: string
+  pendingApproval?: PendingApproval
+}
+
+class TaskCancelledError extends Error {
+  constructor(message = "任务已取消") {
+    super(message)
+  }
+}
+
+const MAX_PROMPT_BYTES = 200 * 1024
+const MAX_TASKS_PER_DELEGATE = 12
+const MAX_CONTEXT_CHARS = 16_000
+
+function clamp(textValue: string, limit: number): string {
+  return textValue.length > limit ? `${textValue.slice(0, limit)}…` : textValue
+}
+
+function detectApprovalPrompt(line: string): { question: string; command?: string; allowInput: string; denyInput: string } | null {
+  const plain = line.replace(/\x1b\[[0-9;]*m/g, " ").replace(/\s+/g, " ").trim()
+  if (plain.length < 12 || plain.length > 1200) return null
+  if (!/(?:permission|approval|approve|authorize|authorization|allow|permit|confirm)/i.test(plain)) return null
+  const yesNo = /(?:\(y\/n\)|\[y\/n\]|\byes\/no\b|\by\/n\b)/i.test(plain)
+  const question = /\?/.test(plain) || /press enter|continue\?/i.test(plain)
+  if (!yesNo && !question) return null
+  if (!yesNo && !/(?:tool|command|file|write|edit|bash|execute|access|modify|proceed|continue)/i.test(plain)) return null
+  const command =
+  /\bBash\s*\(([^)]+)\)/i.exec(plain)?.[1]?.trim() ||
+  /\b(?:command|cmd)\s*[:=]\s*([^\n?]+)/i.exec(plain)?.[1]?.trim()
+  return {
+    question: clamp(plain, 800),
+    command: command ? clamp(command, 2000) : undefined,
+    allowInput: yesNo ? "y\n" : "\n",
+    denyInput: "n\n",
+  }
+}
+
+function taskSummary(task: TeamTask): Record<string, unknown> {
+  return {
+    id: task.id,
+    runId: task.runId,
+    sessionId: task.sessionId,
+    providerId: task.providerId,
+    providerName: task.providerName,
+    title: task.title,
+    mode: task.mode,
+    model: task.model,
+    reasoningEffort: task.reasoningEffort,
+    contextWindow: task.contextWindow,
+    status: task.status,
+    createdAt: task.createdAt,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+    cwd: task.cwd,
+    worktreePath: task.worktreePath,
+    branch: task.branch,
+    providerSessionId: task.providerSessionId,
+    resumeMode: task.resumeMode,
+    skillIds: task.skillIds,
+    injectedSkills: task.injectedSkills,
+    approval: task.approval,
+    progress: task.progress,
+    result: task.result ? truncateBytes(task.result, 6000) : undefined,
+    error: task.error ? truncateBytes(task.error, 4000) : undefined,
+    exitCode: task.exitCode,
+    dependsOn: task.dependsOn,
+    order: task.order,
+    executionMode: task.executionMode,
+    attempt: task.attempt,
+    blockedByUpstream: task.blockedByUpstream,
+    memberSnapshot: task.memberSnapshot,
+    eventCount: task.events.length,
+    lastSeq: task.events.at(-1)?.seq ?? 0,
+  }
+}
+
+export { taskSummary }
+
+function isTerminal(status: TaskStatus): boolean {
+  return isTerminalStatus(status)
+}
+
+async function realpathOrResolve(candidate: string): Promise<string> {
+  try {
+    return await realpath(candidate)
+  } catch {
+    return path.resolve(candidate)
+  }
+}
+
+async function validateCwd(cwd: string, context: RequestContext): Promise<string> {
+  if (!cwd.trim()) throw new Error("cwd 不能为空")
+  if (cwd.includes("\u0000")) throw new Error("cwd 含非法字符")
+  if (cwd.length > 1024) throw new Error("cwd 过长")
+  const absolute = path.resolve(cwd)
+  let info
+  try {
+    info = await stat(absolute)
+  } catch {
+    throw new Error(`cwd 不存在: ${cwd}`)
+  }
+  if (!info.isDirectory()) throw new Error(`cwd 不是目录: ${cwd}`)
+  const roots = [context.cwd, ...context.additionalDirectories].filter((item): item is string => !!item?.trim())
+  if (roots.length) {
+    const real = await realpathOrResolve(absolute)
+    let allowed = false
+    for (const root of roots) {
+      const realRoot = await realpathOrResolve(root)
+      if (isPathInside(realRoot, real)) {
+        allowed = true
+        break
+      }
+    }
+    if (!allowed) throw new Error("cwd 超出当前请求 cwd / additionalDirectories 范围")
+  }
+  return absolute
+}
+
+function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], mode: TaskMode): ProviderConfig | null {
+  const order = ["claude", "codex", "opencode", "qwen", "codebuddy"]
+  const enabled = Object.values(providers).filter((provider) => provider.enabled)
+  if (!enabled.length) return null
+  enabled.sort((a, b) => {
+    const indexA = order.indexOf(a.id)
+    const indexB = order.indexOf(b.id)
+    const rankA = indexA === -1 ? 99 : indexA
+    const rankB = indexB === -1 ? 99 : indexB
+    if (rankA !== rankB) return rankA - rankB
+    return a.id.localeCompare(b.id)
+  })
+  const load = new Map<string, number>()
+  for (const task of tasks) {
+    if (!isTerminal(task.status)) load.set(task.providerId, (load.get(task.providerId) ?? 0) + 1)
+  }
+  const least = [...enabled].sort((a, b) => (load.get(a.id) ?? 0) - (load.get(b.id) ?? 0))
+  void mode
+  return least[0] ?? enabled[0]
+}
+
+function environmentBlock(task: Pick<TeamTask, "mode" | "cwd">, effectiveCwd: string, worktreePath?: string, branch?: string): string {
+  const lines = [
+    "<task-environment>",
+    `工作目录: ${effectiveCwd}`,
+    worktreePath ? `独立 Git worktree: ${worktreePath}` : "Git worktree: 未使用",
+    branch ? `分支: ${branch}` : "",
+    task.mode === "read"
+      ? "任务模式: 只读。不要修改、创建或删除仓库文件。"
+      : "任务模式: 可写。仅修改验收范围所需文件；不要执行 git commit、git push、git merge、git reset --hard，也不要删除 worktree。保留改动供用户检查。",
+    "不要尝试读取或输出 API Key、OAuth Token、登录缓存等凭证。",
+    "</task-environment>",
+  ]
+  return lines.filter(Boolean).join("\n")
+}
+
+export class TaskManager {
+  private store: Store
+  private health: HealthService
+  private runtimes = new Map<string, TaskRuntime>()
+  private active = new Set<string>()
+  private starting = new Set<string>()
+  private cwdLocks = new Map<string, Promise<void>>()
+  private cwdWaiters = new Map<string, number>()
+  private shuttingDown = false
+
+  constructor(store: Store, health: HealthService) {
+    this.store = store
+    this.health = health
+  }
+
+  pump(): void {
+    if (this.shuttingDown) return
+    this.resolveBlockedTasks()
+    const max = Math.max(1, Math.min(8, this.store.config.maxParallel))
+    while (this.active.size < max) {
+      const next = this.store
+        .listTasks()
+        .find(
+          (task) =>
+            task.status === "queued" &&
+            !this.active.has(task.id) &&
+            !this.starting.has(task.id) &&
+            this.dependenciesSatisfied(task) &&
+            this.serialSlotFree(task),
+        )
+      if (!next) break
+      this.starting.add(next.id)
+      this.active.add(next.id)
+      void this.execute(next.id)
+        .catch((error) => {
+          process.stderr.write(`cli-team-console: task ${next.id} crashed: ${formatError(error)}\n`)
+        })
+        .finally(() => {
+          this.starting.delete(next.id)
+          this.active.delete(next.id)
+          this.pump()
+        })
+    }
+  }
+
+  /** Upstream ids that already ended without success (or vanished) and block this task. */
+  private blockingUpstream(task: TeamTask): string[] {
+    const blocked: string[] = []
+    for (const id of normalizeDependsOn(task.dependsOn)) {
+      const upstream = this.store.getTask(id)
+      if (!upstream) {
+        blocked.push(id)
+        continue
+      }
+      if (isTerminal(upstream.status) && upstream.status !== "succeeded") blocked.push(id)
+    }
+    return blocked
+  }
+
+  private dependenciesSatisfied(task: TeamTask): boolean {
+    for (const id of normalizeDependsOn(task.dependsOn)) {
+      if (this.store.getTask(id)?.status !== "succeeded") return false
+    }
+    return true
+  }
+
+  /** Serial tasks of one run never execute at the same time. */
+  private serialSlotFree(task: TeamTask): boolean {
+    if (normalizeExecutionMode(task.executionMode) !== "serial") return true
+    for (const id of this.active) {
+      const other = this.store.getTask(id)
+      if (!other || other.runId !== task.runId) continue
+      if (normalizeExecutionMode(other.executionMode) === "serial") return false
+    }
+    return true
+  }
+
+  /** Cascade upstream failures into blocked_by_upstream until the graph is stable. */
+  private resolveBlockedTasks(): void {
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const task of this.store.listTasks()) {
+        if (task.status !== "queued") continue
+        const blocked = this.blockingUpstream(task)
+        if (!blocked.length) continue
+        this.blockTask(task, blocked)
+        changed = true
+      }
+    }
+  }
+
+  private blockTask(task: TeamTask, upstreamIds: string[]): void {
+    const reason = `上游任务未成功，已跳过：${upstreamIds.join(", ")}`
+    void this.store
+      .updateTask(
+        task.id,
+        (current) => {
+          if (current.status !== "queued") return
+          current.status = "blocked_by_upstream"
+          current.blockedByUpstream = upstreamIds
+          current.finishedAt = nowIso()
+          current.error = truncateBytes(reason, 8000)
+          current.progress = { phase: "done", label: "上游阻塞" }
+        },
+        true,
+      )
+      .catch(() => undefined)
+    this.store.appendEvent(task.id, {
+      type: "status",
+      role: "system",
+      text: reason,
+      data: { blockedByUpstream: upstreamIds },
+    })
+    this.store.recomputeRunStatus(task.runId)
+  }
+
+  /** Real scheduler state for the flow view (concurrency + same-cwd mutex). */
+  schedulerInfo(): {
+    maxParallel: number
+    runningCount: number
+    queuedCount: number
+    activeCwds: string[]
+    cwdBlockedQueued: number
+  } {
+    const tasks = this.store.listTasks()
+    const running = tasks.filter((task) => task.status === "running" || task.status === "waiting_approval")
+    const queued = tasks.filter((task) => task.status === "queued")
+    // Only edit tasks running in place (no worktree) hold the per-cwd lock.
+    const lockedCwds = new Set(
+      running
+        .filter((task) => task.mode === "edit" && !task.worktreePath)
+        .map((task) => pathKey(task.cwd)),
+    )
+    const waiterCount = [...this.cwdWaiters.values()].reduce((sum, value) => sum + value, 0)
+    return {
+      maxParallel: Math.max(1, Math.min(8, this.store.config.maxParallel)),
+      runningCount: running.length,
+      queuedCount: queued.length,
+      activeCwds: [...new Set(running.map((task) => task.cwd))],
+      cwdBlockedQueued: Math.max(waiterCount, queued.filter((task) => lockedCwds.has(pathKey(task.cwd))).length),
+    }
+  }
+
+  private runtimeFor(taskId: string): TaskRuntime {
+    let runtime = this.runtimes.get(taskId)
+    if (!runtime) {
+      runtime = {
+        cancelRequested: false,
+        allowedRoots: [],
+        worktreeRequested: true,
+      }
+      this.runtimes.set(taskId, runtime)
+    }
+    return runtime
+  }
+
+  /**
+   * Resolves the real dependency list of every task of the batch and rejects a
+   * cyclic graph before anything is persisted.
+   * - explicit `dependsOnIndexes` / `dependsOnTaskIds` always win;
+   * - `serial` without explicit dependencies chains onto the previous task;
+   * - `parallel` and `standalone` start without dependencies.
+   */
+  private planDependencies(
+    inputs: DelegateTaskInput[],
+    taskIds: string[],
+    batchMode: TaskExecutionMode,
+    existing: TeamTask[],
+  ): { modes: TaskExecutionMode[]; dependencies: string[][] } {
+    const known = new Set(existing.map((task) => task.id))
+    const modes: TaskExecutionMode[] = []
+    const dependencies: string[][] = []
+    for (const [index, input] of inputs.entries()) {
+      if (!input || typeof input !== "object") throw new Error(`tasks[${index}] 必须是对象`)
+      const mode = input.executionMode === undefined ? batchMode : normalizeExecutionMode(input.executionMode)
+      const explicit = new Set<string>()
+      for (const dependencyIndex of input.dependsOnIndexes ?? []) {
+        if (!Number.isInteger(dependencyIndex) || dependencyIndex < 0 || dependencyIndex >= inputs.length) {
+          throw new Error(`tasks[${index}].dependsOnIndexes 含越界索引: ${dependencyIndex}`)
+        }
+        if (dependencyIndex === index) throw new Error(`tasks[${index}] 不能依赖自身`)
+        explicit.add(taskIds[dependencyIndex])
+      }
+      for (const raw of input.dependsOnTaskIds ?? []) {
+        const id = typeof raw === "string" ? raw.trim() : ""
+        if (!id) continue
+        if (id === taskIds[index]) throw new Error(`tasks[${index}] 不能依赖自身`)
+        if (!known.has(id) && !taskIds.includes(id)) {
+          throw new Error(`tasks[${index}].dependsOnTaskIds 引用了不存在的任务: ${id}`)
+        }
+        explicit.add(id)
+      }
+      const deps = explicit.size
+        ? [...explicit]
+        : mode === "serial" && index > 0
+          ? [taskIds[index - 1]]
+          : []
+      modes.push(mode)
+      dependencies.push(deps)
+    }
+
+    const graph = new Map<string, readonly string[]>()
+    for (const task of existing) graph.set(task.id, normalizeDependsOn(task.dependsOn))
+    taskIds.forEach((id, index) => graph.set(id, dependencies[index]))
+    assertAcyclic(graph)
+    return { modes, dependencies }
+  }
+
+  private async acquireCwdLock(key: string): Promise<() => void> {
+    const tail = this.cwdLocks.get(key) ?? Promise.resolve()
+    let releaseCurrent: () => void = () => undefined
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve
+    })
+    const chained = tail.then(() => current)
+    this.cwdLocks.set(key, chained)
+    this.cwdWaiters.set(key, (this.cwdWaiters.get(key) ?? 0) + 1)
+    try {
+      await tail
+    } finally {
+      const remaining = (this.cwdWaiters.get(key) ?? 1) - 1
+      if (remaining > 0) this.cwdWaiters.set(key, remaining)
+      else this.cwdWaiters.delete(key)
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      releaseCurrent()
+      if (this.cwdLocks.get(key) === chained) this.cwdLocks.delete(key)
+    }
+  }
+
+  async delegate(request: DelegateRequest, context: RequestContext): Promise<DelegateResult> {
+    if (!Array.isArray(request.tasks) || request.tasks.length === 0) throw new Error("tasks 不能为空")
+    if (request.tasks.length > MAX_TASKS_PER_DELEGATE) throw new Error(`单次最多 ${MAX_TASKS_PER_DELEGATE} 个任务`)
+    const config = this.store.config
+    const allTasks = this.store.listTasks()
+    const runId = randomId("run")
+    const taskIds = request.tasks.map(() => randomId("task"))
+    const batchMode = normalizeExecutionMode(request.executionMode)
+    // Dependencies are resolved and validated before anything is persisted, so a
+    // cyclic request never leaves half-created tasks behind.
+    const plan = this.planDependencies(request.tasks, taskIds, batchMode, allTasks)
+
+    interface Prepared {
+      task: TeamTask
+      skills: SelectedSkill[]
+      allowedRoots: string[]
+      worktreeRequested: boolean
+    }
+    const prepared: Prepared[] = []
+    const modelCache = new Map<string, Awaited<ReturnType<typeof discoverProviderModels>>>()
+
+    for (const [index, input] of request.tasks.entries()) {
+      if (!input || typeof input !== "object") throw new Error(`tasks[${index}] 必须是对象`)
+      const rawPrompt = assertPlainText(input.prompt, `tasks[${index}].prompt`, MAX_PROMPT_BYTES).trim()
+      if (!rawPrompt) throw new Error(`tasks[${index}].prompt 不能为空`)
+      const mode: TaskMode = input.mode === "edit" ? "edit" : "read"
+      let provider: ProviderConfig | undefined
+      const requestedId = typeof input.providerId === "string" ? input.providerId.trim() : ""
+      // An explicit memberId resolves to its provider and is frozen on the task.
+      // Role, capabilities and default skills stay recommendations only: they
+      // never change mode, skills, worktree, tool approval or sandbox scope.
+      const memberId = typeof input.memberId === "string" ? input.memberId.trim() : ""
+      let member: TeamMember | undefined
+      if (memberId) {
+        member = config.members?.[memberId]
+        if (!member) throw new Error(`未知成员: ${memberId}`)
+        if (requestedId && requestedId !== "auto" && requestedId !== member.providerId) {
+          throw new Error(`成员 ${memberId} 映射的 provider 与 providerId 不一致: ${requestedId}`)
+        }
+      }
+      const resolvedId = member ? member.providerId : requestedId
+      if (!resolvedId || resolvedId === "auto") {
+        if (config.selectionMode === "manual") throw new Error("selectionMode=manual 时必须显式指定 providerId")
+        provider = chooseAutoProvider(config.providers, allTasks, mode) ?? undefined
+        if (!provider) throw new Error("没有已启用的 provider")
+      } else {
+        provider = config.providers[resolvedId]
+        if (!provider) throw new Error(`未知 providerId: ${resolvedId}`)
+        if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
+      }
+
+      const cwd = await validateCwd(input.cwd || context.cwd || process.cwd(), context)
+      const requestedModel = typeof input.model === "string"
+        ? assertPlainText(input.model, `tasks[${index}].model`, 200).trim()
+        : ""
+      const model = requestedModel || provider.model
+      if (model && !provider.custom) {
+        let discovery = modelCache.get(provider.id)
+        if (!discovery) {
+          discovery = await discoverProviderModels(provider)
+          modelCache.set(provider.id, discovery)
+        }
+        const known = discovery.models.filter((entry) => entry.origin !== "configured")
+        if (known.length > 0 && !known.some((entry) => entry.id === model)) {
+          throw new Error(
+            `模型 "${model}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认 CLI 支持的模型 ID；插件不会静默改用其他模型。`,
+          )
+        }
+      }
+      const titleSource = (input.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
+      const title = assertPlainText(titleSource, `tasks[${index}].title`, 1000).trim().slice(0, 200)
+      const skillIds = Array.isArray(input.skillIds)
+        ? input.skillIds.filter((id): id is string => typeof id === "string").slice(0, 16)
+        : []
+      for (const id of skillIds) {
+        if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
+      }
+      const skillPaths = Array.isArray(input.skillPaths)
+        ? input.skillPaths.filter((item): item is string => typeof item === "string").slice(0, 16)
+        : []
+      const roots = [...skillRootsForRequest(config, context.cwd, context.additionalDirectories), cwd]
+      const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
+      const worktreeRequested = input.worktree !== false
+      const taskId = taskIds[index]
+      const task: TeamTask = {
+        id: taskId,
+        runId,
+        sessionId: context.sessionId,
+        providerId: provider.id,
+        providerName: provider.name,
+        title,
+        prompt: rawPrompt,
+        mode,
+        model: model ?? "",
+        reasoningEffort: provider.reasoningEffort,
+        contextWindow: provider.contextWindow,
+        status: "queued",
+        createdAt: nowIso(),
+        cwd,
+        resumeMode: "none",
+        skillIds: skills.map((skill) => skill.id),
+        injectedSkills: [],
+        events: [
+          {
+            seq: 1,
+            at: nowIso(),
+            type: "status",
+            role: "system",
+            text: `任务已排队，provider=${provider.name}`,
+            data: {
+              mode,
+              cwd,
+              selectionMode: config.selectionMode,
+              settingsModel: provider.model || undefined,
+              requestedModel: requestedModel || undefined,
+            },
+          },
+        ],
+        progress: { phase: "queued", label: "排队中" },
+        dependsOn: plan.dependencies[index],
+        order: index,
+        executionMode: plan.modes[index],
+        attempt: 1,
+      }
+      // Frozen at dispatch: later member edits or removal never rewrite history.
+      // With `team.memberView` off no member facts are frozen at all: the task
+      // keeps the plain provider contract and no brief/context is assembled.
+      if (member && featureEnabled("memberView")) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
+      prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
+    }
+
+    const runTitle = (request.title ?? "").trim() || (prepared.length === 1 ? prepared[0].task.title : `${prepared[0].task.title} 等 ${prepared.length} 个任务`)
+    const run: TeamRun = {
+      id: runId,
+      title: clamp(runTitle.slice(0, 200), 200),
+      createdAt: nowIso(),
+      taskIds: prepared.map((item) => item.task.id),
+      status: "running",
+      executionMode: batchMode,
+    }
+    this.store.addRun(run)
+    for (const item of prepared) {
+      this.store.addTask(item.task)
+      const runtime = this.runtimeFor(item.task.id)
+      runtime.skills = item.skills
+      runtime.allowedRoots = item.allowedRoots
+      runtime.worktreeRequested = item.worktreeRequested
+      runtime.cancelRequested = false
+    }
+    setImmediate(() => this.pump())
+    return { run, tasks: prepared.map((item) => item.task) }
+  }
+
+  async send(taskId: string, prompt: string, context: RequestContext): Promise<TeamTask> {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`任务不存在: ${taskId}`)
+    if (task.status === "running" || task.status === "queued" || task.status === "waiting_approval") {
+      throw new Error("任务仍在运行，请等待完成或先取消")
+    }
+    const body = assertPlainText(prompt, "prompt", MAX_PROMPT_BYTES).trim()
+    if (!body) throw new Error("prompt 不能为空")
+    const provider = this.store.config.providers[task.providerId]
+    if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
+    if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
+    const runtime = this.runtimeFor(taskId)
+    if (!runtime.skills) {
+      const roots = [...skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories), task.cwd]
+      runtime.allowedRoots = roots.length ? roots : [task.cwd]
+      try {
+        runtime.skills = task.skillIds.length
+          ? await resolveSelectedSkills({ skillIds: task.skillIds }, this.store.config, runtime.allowedRoots)
+          : []
+      } catch (error) {
+        runtime.skills = []
+        this.store.appendEvent(taskId, {
+          type: "raw",
+          role: "system",
+          text: `无法恢复任务技能，本次跟进不注入技能：${formatError(error)}`,
+        })
+      }
+    }
+    runtime.followUpPrompt = body
+    runtime.cancelRequested = false
+    runtime.cancelReason = undefined
+    runtime.interruptReason = undefined
+    runtime.pendingApproval = undefined
+    if (task.worktreePath) runtime.worktreeRequested = true
+    await this.store.updateTask(
+      taskId,
+      (current) => {
+        current.status = "queued"
+        current.error = undefined
+        current.exitCode = undefined
+        current.finishedAt = undefined
+        current.startedAt = undefined
+        current.blockedByUpstream = undefined
+        current.attempt = normalizeAttempt(current.attempt) + 1
+        current.progress = { phase: "queued", label: "追加指令排队中" }
+      },
+      true,
+    )
+    this.store.appendEvent(taskId, { type: "message", role: "user", text: truncateBytes(body, 8000) })
+    this.store.recomputeRunStatus(task.runId)
+    setImmediate(() => this.pump())
+    return this.store.getTask(taskId) as TeamTask
+  }
+
+  async cancel(taskId: string, reason = "用户取消"): Promise<TeamTask> {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`任务不存在: ${taskId}`)
+    if (isTerminal(task.status)) return task
+    const runtime = this.runtimeFor(taskId)
+    runtime.cancelRequested = true
+    runtime.cancelReason = reason
+    if (task.status === "queued") {
+      await this.store.updateTask(
+        taskId,
+        (current) => {
+          current.status = "cancelled"
+          current.finishedAt = nowIso()
+          current.error = reason
+          current.progress = { phase: "done", label: "已取消" }
+        },
+        true,
+      )
+      this.store.appendEvent(taskId, { type: "status", role: "system", text: `任务已取消：${reason}` })
+      this.store.recomputeRunStatus(task.runId)
+      if (runtime.child) await killProcessTree(runtime.child, 6000)
+      return this.store.getTask(taskId) as TeamTask
+    }
+    this.store.appendEvent(taskId, { type: "status", role: "system", text: `正在取消任务：${reason}` })
+    this.store.updateTask(taskId, (current) => {
+      current.progress = { phase: "finishing", label: "取消中" }
+    })
+    if (runtime.child) await killProcessTree(runtime.child, 6000)
+    return (this.store.getTask(taskId) ?? task) as TeamTask
+  }
+
+  async approve(taskId: string, decision: ApprovalDecision, note?: string, command?: string): Promise<TeamTask> {
+    if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`任务不存在: ${taskId}`)
+    if (task.status !== "waiting_approval" || task.approval?.status !== "pending") {
+      throw new Error("该任务当前没有等待中的授权请求")
+    }
+    const runtime = this.runtimeFor(taskId)
+    const pending = runtime.pendingApproval
+    const stdin = runtime.child?.stdin
+    if (!pending || !stdin || stdin.destroyed || !stdin.writable) {
+      throw new Error("CLI 没有保持可写的标准输入，无法从插件回传授权；请在 CLI 原终端完成确认。")
+    }
+    const edited = command?.trim()
+    stdin.write(
+      decision === "allow" && edited ? `${edited}\n` : decision === "allow" ? pending.allowInput : pending.denyInput,
+      "utf8",
+    )
+    runtime.pendingApproval = undefined
+    const at = nowIso()
+    const status = decision === "allow" ? "approved" : "denied"
+    await this.store.updateTask(
+      taskId,
+      (current) => {
+        // The CLI may finish while the approval request is being answered; do
+        // not downgrade a terminal task back to running.
+        if (current.status === "waiting_approval") {
+          current.status = "running"
+          current.progress = { phase: "working", label: decision === "allow" ? "授权通过，继续执行" : "已拒绝授权" }
+        }
+        if (current.approval) {
+          current.approval.status = status
+          current.approval.decision = decision
+          current.approval.resolvedAt = at
+        }
+      },
+      true,
+    )
+    this.store.appendEvent(taskId, {
+      type: "status",
+      role: "system",
+      text: decision === "allow" ? "用户在控制台允许了一次 CLI 授权请求" : "用户在控制台拒绝了 CLI 授权请求",
+      data: { decision, note: note ? clamp(note, 500) : undefined },
+    })
+    return this.store.getTask(taskId) as TeamTask
+  }
+
+  private requestApproval(taskId: string, runtime: TaskRuntime, detected: { question: string; command?: string; allowInput: string; denyInput: string }): void {
+    const task = this.store.getTask(taskId)
+    if (!task || isTerminal(task.status) || task.status === "waiting_approval") return
+    if (runtime.pendingApproval) return
+    const approval: PendingApproval = {
+      id: randomId("approval"),
+      question: detected.question,
+      command: detected.command,
+      status: "pending",
+      requestedAt: nowIso(),
+      allowInput: detected.allowInput,
+      denyInput: detected.denyInput,
+    }
+    runtime.pendingApproval = approval
+    const publicApproval: TaskApproval = {
+      id: approval.id,
+      question: approval.question,
+      command: approval.command,
+      status: approval.status,
+      requestedAt: approval.requestedAt,
+    }
+    void this.store.updateTask(
+      taskId,
+      (current) => {
+        current.status = "waiting_approval"
+        current.approval = publicApproval
+        current.progress = { phase: "reviewing", label: "等待授权" }
+      },
+      true,
+    )
+    this.store.appendEvent(taskId, {
+      type: "status",
+      role: "system",
+      text: `CLI 请求授权：${approval.question}`,
+      data: { approval: publicApproval },
+    })
+  }
+
+  private async execute(taskId: string): Promise<void> {
+    const task = this.store.getTask(taskId)
+    if (!task) return
+    if (task.status !== "queued") return
+    const runtime = this.runtimeFor(taskId)
+    let releaseLock: (() => void) | undefined
+    runtime.pendingApproval = undefined
+    try {
+      if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
+      this.throwIfStopping(runtime)
+      await this.store.updateTask(
+        taskId,
+        (current) => {
+          current.status = "running"
+          current.startedAt = nowIso()
+          current.progress = { phase: "starting", label: "准备中" }
+        },
+        true,
+      )
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
+      this.store.appendEvent(taskId, { type: "status", role: "system", text: "任务开始执行" })
+      this.store.recomputeRunStatus(task.runId)
+
+      const provider = this.store.config.providers[task.providerId]
+      if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
+      if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
+      const adapter = adapterFor(provider)
+
+      let effectiveCwd = task.cwd
+      let worktreePath = task.worktreePath
+      if (task.mode === "edit" && worktreePath) {
+        try {
+          const info = await stat(worktreePath)
+          if (!info.isDirectory()) throw new Error("not a directory")
+        } catch {
+          throw new Error(`任务 worktree 已不存在: ${worktreePath}`)
+        }
+        effectiveCwd = runtime.effectiveCwd ?? worktreePath
+      } else if (task.mode === "edit" && runtime.worktreeRequested) {
+        const git = await isGitRepository(task.cwd)
+        this.throwIfCancelled(runtime)
+        this.throwIfStopping(runtime)
+        if (git) {
+          const created = await createTaskWorktree(task.cwd, this.store.paths.data, task.id)
+          this.throwIfCancelled(runtime)
+          this.throwIfStopping(runtime)
+          worktreePath = created.worktreePath
+          effectiveCwd = created.cwd
+          runtime.effectiveCwd = created.cwd
+          await this.store.updateTask(
+            taskId,
+            (current) => {
+              current.worktreePath = created.worktreePath
+              current.branch = created.branch
+            },
+            true,
+          )
+          this.store.appendEvent(taskId, {
+            type: "status",
+            role: "system",
+            text: `已创建独立 worktree：${created.worktreePath}（分支 ${created.branch}，不会自动提交或合并）`,
+            data: { worktreePath: created.worktreePath, branch: created.branch, repoRoot: created.repoRoot },
+          })
+        }
+      }
+      runtime.effectiveCwd = effectiveCwd
+
+      if (task.mode === "edit" && !worktreePath) {
+        releaseLock = await this.acquireCwdLock(
+          process.platform === "win32" ? effectiveCwd.toLowerCase() : effectiveCwd,
+        )
+        this.throwIfCancelled(runtime)
+        this.throwIfStopping(runtime)
+      }
+
+      let skills = runtime.skills
+      if (!skills) {
+        skills = task.skillIds.length
+          ? await resolveSelectedSkills({ skillIds: task.skillIds }, this.store.config, runtime.allowedRoots.length ? runtime.allowedRoots : [task.cwd])
+          : []
+        runtime.skills = skills
+      }
+      const plan = await prepareSkillPlan({
+        taskId: task.id,
+        providerId: task.providerId,
+        skills,
+        projectRoot: task.mode === "edit" ? worktreePath : undefined,
+        dataDir: this.store.paths.data,
+      })
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
+      await this.store.updateTask(taskId, (current) => {
+        current.injectedSkills = plan.injectedIds
+      })
+      if (plan.records.length) {
+        this.store.appendEvent(taskId, {
+          type: "status",
+          role: "system",
+          text: `技能注入：${plan.records.map((record) => `${record.id}(${record.mode})`).join(", ")}`,
+          data: { records: plan.records },
+        })
+      }
+
+      const followUp = !!runtime.followUpPrompt
+      let resumeSessionId: string | undefined
+      let preferContinue = false
+      let resumeMode: TeamTask["resumeMode"] = task.resumeMode
+      let contextBlock = ""
+      if (followUp) {
+        if (adapter.supportsResume && task.providerSessionId) {
+          resumeSessionId = task.providerSessionId
+          resumeMode = "native"
+        } else if (adapter.supportsContinue && task.providerSessionId !== undefined) {
+          preferContinue = true
+          resumeMode = "native"
+        } else if (adapter.supportsContinue && task.events.length > 1) {
+          preferContinue = true
+          resumeMode = "native"
+        } else {
+          resumeMode = "context"
+          contextBlock = this.buildContextBlock(task)
+        }
+      }
+
+      const userPrompt = runtime.followUpPrompt ?? task.prompt
+      const env = environmentBlock(task, effectiveCwd, worktreePath, task.branch)
+      const memberBlocks = this.buildMemberBlocks(task)
+      const prompt = truncateBytes(
+        [contextBlock, ...memberBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
+        MAX_PROMPT_BYTES + 64 * 1024,
+      )
+
+      const effectiveModel = task.model || provider.model
+      if (!task.model && effectiveModel) {
+        await this.store.updateTask(taskId, (current) => {
+          current.model = effectiveModel
+        }, true)
+      }
+      const invocation = adapter.build({
+        provider,
+        prompt,
+        mode: task.mode,
+        model: effectiveModel,
+        reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+        contextWindow: task.contextWindow || provider.contextWindow,
+        resumeSessionId,
+        preferContinue,
+        addDirs: plan.addDirs,
+        pluginDirs: plan.pluginDirs,
+      })
+      if (resumeMode !== "native" && followUp && !contextBlock) {
+        resumeMode = invocation.resumeMode
+      }
+      await this.store.updateTask(taskId, (current) => {
+        current.resumeMode = resumeMode
+      })
+
+      const spec = await buildSpawnSpec(invocation.command, invocation.args)
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
+      await this.store.updateTask(taskId, (current) => {
+        current.progress = { phase: "working", label: "执行中" }
+      })
+      this.store.appendEvent(taskId, {
+        type: "status",
+        role: "system",
+        text: `已启动 ${provider.name}`,
+        data: {
+          resumeMode,
+          shim: !!spec.shim,
+          model: effectiveModel || "(CLI 默认)",
+          reasoningEffort: task.reasoningEffort || provider.reasoningEffort || undefined,
+          contextWindow: task.contextWindow || provider.contextWindow || undefined,
+        },
+      })
+      await this.runProcess(
+        task,
+        runtime,
+        adapter,
+        spec,
+        effectiveCwd,
+        invocation.stdin,
+        provider.custom ? provider.custom.keepStdinOpen === true : false,
+      )
+    } catch (error) {
+      if (runtime.interruptReason || this.shuttingDown) {
+        await this.finalizeInterrupted(task, runtime)
+      } else if (error instanceof TaskCancelledError || runtime.cancelRequested) {
+        await this.finalizeCancelled(task, runtime, error instanceof TaskCancelledError ? error.message : runtime.cancelReason)
+      } else {
+        await this.failTask(task, formatError(error))
+      }
+    } finally {
+      runtime.child = undefined
+      if (releaseLock) releaseLock()
+    }
+  }
+
+  private throwIfCancelled(runtime: TaskRuntime): void {
+    if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
+  }
+
+  private throwIfStopping(runtime: TaskRuntime): void {
+    if (this.shuttingDown || runtime.interruptReason) {
+      throw new TaskCancelledError(runtime.interruptReason ?? "MCP Server 正在停止")
+    }
+  }
+
+  /**
+   * Read-only member blocks: a recommendation brief plus the whitelisted,
+   * redacted, budgeted collaboration context. Neither block can change the
+   * task mode, the injected skills, tool approval or the sandbox scope.
+   */
+  private buildMemberBlocks(task: TeamTask): string[] {
+    // Switch off: the member view is gone, so no brief and no collaboration
+    // context is ever assembled into the prompt.
+    if (!featureEnabled("memberView")) return []
+    const snapshot = task.memberSnapshot
+    if (!snapshot) return []
+    const blocks = [buildMemberBrief(snapshot)]
+    const context = buildTeamContext({
+      scope: snapshot.contextScope,
+      tasks: this.store.listTasks(),
+      currentTaskId: task.id,
+      sessionId: task.sessionId,
+      upstreamTaskIds: task.dependsOn,
+    })
+    if (context.text) blocks.push(context.text)
+    return blocks
+  }
+
+  private buildContextBlock(task: TeamTask): string {
+    const pieces: string[] = [
+      "<cli-team-context>",
+      "原生会话恢复不可用，本回合使用上下文续接。以下内容来自同一逻辑会话的历史记录。",
+      `原始任务：${clamp(task.prompt, 4000)}`,
+    ]
+    if (task.result) pieces.push(`上次结果：${clamp(task.result, 6000)}`)
+    const sourceEvents = task.events.filter((event) => event.type === "message" || event.type === "result")
+    if (sourceEvents.at(-1)?.role === "user") sourceEvents.pop()
+    const recent = sourceEvents
+      .slice(-6)
+      .map((event) => `${event.role ?? "assistant"}: ${clamp(event.text, 2000)}`)
+    if (recent.length) pieces.push(`最近消息：\n${recent.join("\n")}`)
+    pieces.push("</cli-team-context>")
+    return truncateBytes(pieces.join("\n"), MAX_CONTEXT_CHARS)
+  }
+
+  private async runProcess(
+    task: TeamTask,
+    runtime: TaskRuntime,
+    adapter: ProviderAdapter,
+    spec: SpawnSpec,
+    cwd: string,
+    stdin: string | undefined,
+    keepStdinOpen: boolean,
+  ): Promise<void> {
+    const state = createParseState()
+    const stdoutSplitter = new LineSplitter()
+    const stderrSplitter = new LineSplitter(512 * 1024)
+    const runStartSeq = task.events.at(-1)?.seq ?? 0
+    let stderrTail = ""
+    let sessionRecorded = false
+    let firstOutput = true
+
+    let child: ChildProcess
+    try {
+      child = spawn(spec.file, spec.args, {
+        cwd,
+        env: {
+          ...process.env,
+          NO_COLOR: "1",
+          CLI_TEAM_TASK_ID: task.id,
+          CLI_TEAM_TASK_MODE: task.mode,
+          ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
+        },
+        shell: false,
+        windowsHide: true,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+    } catch (error) {
+      throw new Error(`无法启动 ${task.providerName}: ${formatError(error)}`)
+    }
+    runtime.child = child
+    child.stdin?.on("error", () => undefined)
+
+    const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
+      for (const event of events) {
+        this.store.appendEvent(task.id, event)
+      }
+      if (firstOutput && events.length) {
+        firstOutput = false
+        void this.store.updateTask(task.id, (current) => {
+          if (current.status === "running") current.progress = { phase: "working", label: "执行中" }
+        })
+      }
+    }
+
+    const handleStdout = (line: string): void => {
+      if (!line.trim()) return
+      const detectedApproval = detectApprovalPrompt(line)
+      let events
+      try {
+        events = adapter.parseLine(line, state)
+      } catch (error) {
+        events = [{ type: "raw" as const, role: "system" as const, text: truncateBytes(line, 32 * 1024), data: { parseError: formatError(error) } }]
+      }
+      if (state.sessionId && !sessionRecorded) {
+        sessionRecorded = true
+        void this.store.updateTask(task.id, (current) => {
+          current.providerSessionId = state.sessionId
+        })
+      }
+      handleEvent(events)
+      if (detectedApproval) this.requestApproval(task.id, runtime, detectedApproval)
+      if (state.sawResult) {
+        void this.store.updateTask(task.id, (current) => {
+          if (current.status === "running") current.progress = { phase: "finishing", label: "收尾中" }
+        })
+      }
+    }
+
+    child.stdout?.setEncoding("utf8")
+    child.stderr?.setEncoding("utf8")
+    child.stdout?.on("data", (chunk: string) => {
+      for (const line of stdoutSplitter.push(chunk)) handleStdout(line)
+    })
+    child.stderr?.on("data", (chunk: string) => {
+      stderrTail = truncateBytes(stderrTail + chunk, 64 * 1024)
+      for (const line of stderrSplitter.push(chunk)) {
+        if (!line.trim()) continue
+        this.store.appendEvent(task.id, {
+          type: "raw",
+          role: "system",
+          text: truncateBytes(line, 32 * 1024),
+          data: { stream: "stderr" },
+        })
+        const detectedApproval = detectApprovalPrompt(line)
+        if (detectedApproval) this.requestApproval(task.id, runtime, detectedApproval)
+      }
+    })
+
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; spawnError?: string }>((resolve) => {
+      let settled = false
+      child.on("error", (error) => {
+        if (settled) return
+        settled = true
+        resolve({ code: null, signal: null, spawnError: formatError(error) })
+      })
+      child.on("close", (code, signal) => {
+        if (settled) return
+        settled = true
+        resolve({ code, signal })
+      })
+    })
+
+    if (stdin !== undefined) {
+      child.stdin?.end(stdin, "utf8")
+    } else if (!keepStdinOpen) {
+      child.stdin?.end()
+    }
+
+    const outcome = await closed
+    runtime.pendingApproval = undefined
+    for (const line of stdoutSplitter.flush()) handleStdout(line)
+    for (const line of stderrSplitter.flush()) {
+      if (!line.trim()) continue
+      this.store.appendEvent(task.id, { type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
+    }
+
+    if (runtime.interruptReason) {
+      await this.finalizeInterrupted(task, runtime)
+      return
+    }
+    if (runtime.cancelRequested) {
+      await this.finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消", outcome.code)
+      return
+    }
+    if (task.status === "interrupted" || task.status === "cancelled") return
+
+    const resultText =
+      (state.resultText || state.lastAssistantText || state.outputText.join("\n")).trim() ||
+      [...task.events]
+        .reverse()
+        .find((event) => event.seq > runStartSeq && (event.type === "message" || event.type === "result"))?.text ||
+      ""
+    const failure =
+      outcome.spawnError ||
+      state.errorText ||
+      (outcome.code !== 0 ? `CLI 退出码 ${outcome.code ?? "null"}${outcome.signal ? `，信号 ${outcome.signal}` : ""}` : "")
+    const succeeded = !failure
+    const result = resultText || (succeeded ? "任务完成（CLI 未返回文本输出）。" : "")
+    const error = failure
+      ? `${failure}${stderrTail.trim() ? `\n${truncateBytes(stderrTail.trim(), 4000)}` : ""}`
+      : undefined
+
+    await this.store.updateTask(
+      task.id,
+      (current) => {
+        current.status = succeeded ? "succeeded" : "failed"
+        current.finishedAt = nowIso()
+        current.exitCode = outcome.code ?? undefined
+        current.result = result ? truncateBytes(result, 64 * 1024) : undefined
+        current.error = error ? truncateBytes(error, 8000) : undefined
+        current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
+        if (state.sessionId) current.providerSessionId = state.sessionId
+        if (state.usage) {
+          const last = current.events.at(-1)
+          if (last?.type === "status") last.data = { ...last.data, usage: state.usage }
+        }
+      },
+      true,
+    )
+    if (succeeded) {
+      const last = task.events.at(-1)
+      if (!last || last.type !== "result" || last.text !== result) {
+        this.store.appendEvent(task.id, {
+          type: "result",
+          role: "assistant",
+          text: truncateBytes(result, 64 * 1024),
+          data: { exitCode: outcome.code, resumeMode: task.resumeMode },
+        })
+      }
+    } else if (error) {
+      this.store.appendEvent(task.id, {
+        type: "error",
+        role: "system",
+        text: truncateBytes(error, 8000),
+        data: { exitCode: outcome.code, signal: outcome.signal },
+        cliError: state.cliError,
+      })
+    }
+    this.store.recomputeRunStatus(task.runId)
+    await this.store.flushTask(task.id)
+
+    if (succeeded) {
+      void this.health.probeProvider(task.providerId, { force: false }).catch(() => undefined)
+    }
+  }
+
+  private async finalizeCancelled(
+    task: TeamTask,
+    runtime: TaskRuntime,
+    reason: string | undefined,
+    exitCode?: number | null,
+  ): Promise<void> {
+    if (isTerminal(task.status) && task.status !== "running") return
+    await this.store.updateTask(
+      task.id,
+      (current) => {
+        current.status = "cancelled"
+        current.finishedAt = nowIso()
+        current.error = reason ?? runtime.cancelReason ?? "任务已取消"
+        current.exitCode = exitCode ?? current.exitCode
+        current.progress = { phase: "done", label: "已取消" }
+      },
+      true,
+    )
+    this.store.appendEvent(task.id, { type: "status", role: "system", text: `任务已取消：${reason ?? runtime.cancelReason ?? ""}` })
+    this.store.recomputeRunStatus(task.runId)
+    await this.store.flushTask(task.id)
+  }
+
+  private async finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> {
+    if (isTerminal(task.status)) return
+    const reason = runtime.interruptReason ?? "MCP Server 已停止，任务中断（不会自动恢复）"
+    await this.store.updateTask(
+      task.id,
+      (current) => {
+        current.status = "interrupted"
+        current.finishedAt = nowIso()
+        current.error = reason
+        current.progress = { phase: "done", label: "已中断" }
+      },
+      true,
+    )
+    this.store.appendEvent(task.id, { type: "error", role: "system", text: reason, data: { serverStopped: true } })
+    this.store.recomputeRunStatus(task.runId)
+    await this.store.flushTask(task.id)
+  }
+
+  private async failTask(task: TeamTask, message: string): Promise<void> {
+    if (isTerminal(task.status)) return
+    await this.store.updateTask(
+      task.id,
+      (current) => {
+        current.status = "failed"
+        current.finishedAt = nowIso()
+        current.error = truncateBytes(message, 8000)
+        current.progress = { phase: "done", label: "失败" }
+      },
+      true,
+    )
+    this.store.appendEvent(task.id, { type: "error", role: "system", text: truncateBytes(message, 8000) })
+    this.store.recomputeRunStatus(task.runId)
+    await this.store.flushTask(task.id)
+  }
+
+  async detail(taskId: string, eventLimit = 400): Promise<TeamTask | undefined> {
+    const task = this.store.getTask(taskId)
+    if (!task) return undefined
+    return publicTask(task, Math.max(1, Math.min(eventLimit, 2000)))
+  }
+
+  async wait(taskIds: string[] | undefined, runId: string | undefined, timeoutMs: number, waitFor: "all" | "any"): Promise<{
+    timedOut: boolean
+    waitedMs: number
+    tasks: TeamTask[]
+  }> {
+    const ids = taskIds?.length
+      ? taskIds
+      : runId
+        ? this.store.tasksForRun(runId).map((task) => task.id)
+        : this.store.listTasks().slice(-1).map((task) => task.id)
+    if (!ids.length) throw new Error("没有可等待的任务")
+    const started = Date.now()
+    const limit = Math.max(1000, Math.min(120_000, timeoutMs))
+    let iteration = 0
+    while (true) {
+      if (iteration % 3 === 0) await this.store.refreshFromDisk()
+      iteration += 1
+      const tasks = ids.map((id) => this.store.getTask(id)).filter((task): task is TeamTask => !!task)
+      const terminal = tasks.filter((task) => isTerminal(task.status))
+      if (waitFor === "any" ? terminal.length > 0 : tasks.length === ids.length && terminal.length === ids.length) {
+        return { timedOut: false, waitedMs: Date.now() - started, tasks }
+      }
+      if (Date.now() - started >= limit) {
+        return { timedOut: true, waitedMs: Date.now() - started, tasks }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350))
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.shuttingDown) return
+    this.shuttingDown = true
+    const reason = "MCP Server 已停止，任务中断（不会自动恢复）"
+    const pending: ChildProcess[] = []
+    for (const task of this.store.listTasks()) {
+      if (isTerminal(task.status)) continue
+      const runtime = this.runtimeFor(task.id)
+      runtime.interruptReason = reason
+      runtime.cancelRequested = true
+      if (runtime.child) pending.push(runtime.child)
+    }
+    await Promise.all(pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)))
+    for (const task of this.store.listTasks()) {
+      if (isTerminal(task.status)) continue
+      await this.finalizeInterrupted(task, this.runtimeFor(task.id))
+    }
+    await this.store.flushAll()
+  }
+}

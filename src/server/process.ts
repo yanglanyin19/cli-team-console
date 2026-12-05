@@ -1,0 +1,739 @@
+import { spawn, type ChildProcess } from "node:child_process"
+import { constants } from "node:fs"
+import { access, lstat, open, readFile, stat } from "node:fs/promises"
+import path from "node:path"
+import { formatError, truncateBytes } from "./util.js"
+
+export interface SpawnSpec {
+  file: string
+  args: string[]
+  /** Human-readable form for logs. Never executed through a shell. */
+  display: string
+  shim?: boolean
+}
+
+export interface CommandResult {
+  code: number | null
+  signal: NodeJS.Signals | null
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  error?: string
+  durationMs: number
+}
+
+const WINDOWS_DEFAULT_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"]
+
+function windowsExtensions(): string[] {
+  const fromEnv = (process.env.PATHEXT ?? "")
+    .split(";")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean)
+  return fromEnv.length ? fromEnv : WINDOWS_DEFAULT_PATHEXT.map((item) => item.toLowerCase())
+}
+
+async function isFile(candidate: string): Promise<boolean> {
+  try {
+    return (await stat(candidate)).isFile()
+  } catch {
+    // Windows App Execution Aliases (e.g. WindowsApps\winget.exe) are reparse
+    // points that reject stat/realpath with EACCES. lstat can still see them.
+    try {
+      const info = await lstat(candidate)
+      return info.isFile() || info.isSymbolicLink()
+    } catch {
+      return false
+    }
+  }
+}
+
+async function isDirectory(candidate: string): Promise<boolean> {
+  try {
+    const info = await stat(candidate)
+    return info.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function pathCandidates(command: string): string[] {
+  if (process.platform === "win32" && !path.extname(command)) {
+    return [...windowsExtensions().map((ext) => `${command}${ext}`), command]
+  }
+  return [command]
+}
+
+/** Locate an executable without invoking a shell. */
+export async function which(command: string): Promise<string | null> {
+  if (!command.trim()) return null
+  const hasSeparator = command.includes("/") || command.includes("\\") || path.isAbsolute(command)
+  if (hasSeparator) {
+    for (const candidate of pathCandidates(path.resolve(command))) {
+      if (await isFile(candidate)) return candidate
+    }
+    return null
+  }
+  const pathValue = process.env.PATH ?? process.env.Path ?? ""
+  const entries = pathValue.split(path.delimiter).map((entry) => entry.replace(/^"|"$/g, "")).filter(Boolean)
+  if (process.platform === "win32" && !path.extname(command)) {
+    // Prefer real Windows executables across the whole PATH before falling back
+    // to extensionless files. Otherwise a Git Bash shim in an early directory
+    // can shadow a real .exe in a later directory (e.g. agy vs agy.exe).
+    for (const entry of entries) {
+      for (const ext of windowsExtensions()) {
+        const candidate = path.join(entry, `${command}${ext}`)
+        if (await isFile(candidate)) return candidate
+      }
+    }
+    for (const entry of entries) {
+      const candidate = path.join(entry, command)
+      if (await isFile(candidate)) return candidate
+    }
+    return null
+  }
+  for (const entry of entries) {
+    const candidate = path.join(entry, command)
+    if (await isFile(candidate)) return candidate
+  }
+  return null
+}
+
+function resolveShimPath(raw: string, shimDir: string): string {
+  let value = raw.trim().replace(/^"|"$/g, "")
+  value = value.replace(/%~dp0/gi, `${shimDir}${path.sep}`)
+  value = value.replace(/%dp0%/gi, `${shimDir}${path.sep}`)
+  value = value.replace(/%~dp0%/gi, `${shimDir}${path.sep}`)
+  value = value.replace(/\//g, path.sep)
+  return path.isAbsolute(value) ? path.normalize(value) : path.resolve(shimDir, value)
+}
+
+interface ParsedShim {
+  file: string
+  prefixArgs: string[]
+}
+
+async function isNodeEntry(file: string): Promise<boolean> {
+  let handle
+  try {
+    handle = await open(file, "r")
+    const buffer = Buffer.alloc(512)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return /^\s*#![^\n]*\bnode\b/i.test(buffer.subarray(0, bytesRead).toString("utf8"))
+  } catch {
+    return false
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
+/**
+ * npm/yarn .cmd shims are batch wrappers. Instead of running cmd.exe with an
+ * untrusted command line, extract the Node script or native executable they
+ * point at and spawn it directly. Unknown shims are refused.
+ */
+export async function parseCmdShim(shimPath: string): Promise<ParsedShim> {
+  const shimDir = path.dirname(shimPath)
+  let text = ""
+  try {
+    const info = await stat(shimPath)
+    if (info.size > 512 * 1024) throw new Error("shim too large")
+    text = await readFile(shimPath, "utf8")
+  } catch (error) {
+    throw new Error(`无法读取 Windows .cmd 启动器 ${shimPath}: ${formatError(error)}`)
+  }
+
+  const candidates: Array<{ value: string; index: number }> = []
+  const collect = (pattern: RegExp): void => {
+    pattern.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(text)) !== null) {
+      const value = match[2] ?? match[1]
+      if (value) candidates.push({ value, index: match.index })
+    }
+  }
+  collect(/"([^"]*?((?:%~?dp0%?|%dp0%|[A-Za-z]:[\\/]|\/)[^"]*\.(?:js|mjs|cjs)))"/gi)
+  collect(/"([^"]*?((?:%~?dp0%?|%dp0%|[A-Za-z]:[\\/]|\/)[^"]*node_modules[\\/][^"]*[\\/]bin[\\/][^"]*))"/gi)
+
+  const seen = new Set<string>()
+  for (const candidate of candidates.sort((a, b) => b.index - a.index)) {
+    const script = resolveShimPath(candidate.value, shimDir)
+    if (seen.has(script)) continue
+    seen.add(script)
+    if (!(await isFile(script))) continue
+    if (!/\.(?:js|mjs|cjs)$/i.test(script) && !(await isNodeEntry(script))) continue
+    const localNode = path.join(shimDir, process.platform === "win32" ? "node.exe" : "node")
+    const nodeExecutable = (await isFile(localNode)) ? localNode : process.execPath
+    return { file: nodeExecutable, prefixArgs: [script] }
+  }
+
+  const nativePatterns = [
+    /"([^"]*(?:%~?dp0%?)[^"]*\.exe)"/i,
+    /"([^"]*node_modules[^"]*\.exe)"/i,
+  ]
+  for (const pattern of nativePatterns) {
+    const match = pattern.exec(text)
+    if (!match) continue
+    const native = resolveShimPath(match[1], shimDir)
+    if (path.basename(native).toLowerCase() === "node.exe") continue
+    if (await isFile(native)) return { file: native, prefixArgs: [] }
+  }
+
+  throw new Error(
+    `.cmd 启动器无法安全解析（${path.basename(shimPath)}）。请通过 Node/npm 安装该 CLI，或在配置中填写实际 .exe 路径；本插件不会把不可信参数交给 cmd.exe。`,
+  )
+}
+
+function assertArg(arg: string): void {
+  if (arg.includes("\u0000")) throw new Error("参数包含 NUL 字符")
+  if (process.platform === "win32" && arg.length > 20000) {
+    throw new Error("Windows 单个命令行参数过长；请缩短提示词或改用支持 stdin 的 CLI")
+  }
+}
+
+/** Build a shell-free spawn specification for the resolved command. */
+export async function buildSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
+  for (const arg of args) assertArg(arg)
+  const resolved = await which(command)
+  if (!resolved) throw new Error(`未找到可执行文件: ${command}`)
+  const lower = resolved.toLowerCase()
+  if (process.platform === "win32" && (lower.endsWith(".cmd") || lower.endsWith(".bat"))) {
+    const parsed = await parseCmdShim(resolved)
+    const finalArgs = [...parsed.prefixArgs, ...args]
+    return {
+      file: parsed.file,
+      args: finalArgs,
+      display: [path.basename(resolved), ...args].join(" "),
+      shim: true,
+    }
+  }
+  return {
+    file: resolved,
+    args,
+    display: [path.basename(resolved), ...args].join(" "),
+  }
+}
+
+export async function commandExists(command: string): Promise<boolean> {
+  return (await which(command)) !== null
+}
+
+export async function isDirectoryPath(candidate: string): Promise<boolean> {
+  return isDirectory(candidate)
+}
+
+export async function isFilePath(candidate: string): Promise<boolean> {
+  return isFile(candidate)
+}
+
+/**
+ * PowerShell 5.1 writes redirected output in the legacy console code page,
+ * which garbles Chinese/emoji when decoded as UTF-8. Prefix `-Command` payloads
+ * with an explicit UTF-8 console encoding so install logs stay readable.
+ */
+export function withUtf8Console(command: string, args: string[]): string[] {
+  const base = path.basename(command).toLowerCase()
+  if (base !== "powershell" && base !== "powershell.exe" && base !== "pwsh" && base !== "pwsh.exe") return args
+  const index = args.findIndex((arg) => {
+    const lower = arg.toLowerCase()
+    return lower === "-command" || lower === "-c"
+  })
+  if (index < 0 || index >= args.length - 1) return args
+  const copy = [...args]
+  copy[index + 1] =
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8; " +
+    copy[index + 1]
+  return copy
+}
+
+/** Dedupe PATH entries (case-insensitive on Windows) while preserving order. */
+export function mergePathEntries(current: string, additions: string[], delimiter = path.delimiter): string {
+  const seen = new Set<string>()
+  const output: string[] = []
+  for (const raw of [...current.split(delimiter), ...additions]) {
+    const entry = raw.trim().replace(/^"|"$/g, "")
+    if (!entry) continue
+    const key = process.platform === "win32" ? entry.toLowerCase() : entry
+    if (seen.has(key)) continue
+    seen.add(key)
+    output.push(entry)
+  }
+  return output.join(delimiter)
+}
+
+/**
+ * Installers (npm -g, PowerShell scripts) often append a new directory to the
+ * *user* PATH. The running server keeps its original environment, so a freshly
+ * installed launcher is invisible until restart. Re-read the persisted PATH and
+ * merge it into process.env before the post-install probe.
+ *
+ * `CLI_TEAM_EXTRA_PATH` can supply additional directories (custom npm prefixes
+ * and tests).
+ */
+export async function refreshWindowsPath(): Promise<boolean> {
+  if (process.platform !== "win32") return false
+  const additions: string[] = []
+  for (const scope of ["User", "Machine"]) {
+    const result = await runCommand(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", `[Environment]::GetEnvironmentVariable('Path','${scope}')`],
+      { timeoutMs: 20_000 },
+    ).catch(() => null)
+    if (result && result.code === 0 && result.stdout.trim()) additions.push(result.stdout.trim())
+  }
+  const extra = process.env.CLI_TEAM_EXTRA_PATH
+  if (extra) additions.push(extra)
+  if (!additions.length) return false
+  const current = process.env.PATH ?? process.env.Path ?? ""
+  const merged = mergePathEntries(current, additions.flatMap((value) => value.split(path.delimiter)))
+  if (merged === current) return false
+  process.env.PATH = merged
+  if (process.env.Path !== undefined) process.env.Path = merged
+  return true
+}
+
+/** Run a short read-only helper command, never through a shell. */
+export async function runCommand(
+  command: string,
+  args: string[],
+  options: { cwd?: string; timeoutMs?: number; maxOutputBytes?: number; env?: NodeJS.ProcessEnv } = {},
+): Promise<CommandResult> {  const started = Date.now()
+  const timeoutMs = Math.max(1000, Math.min(options.timeoutMs ?? 15_000, 120_000))
+  const maxOutput = Math.max(1024, Math.min(options.maxOutputBytes ?? 256 * 1024, 4 * 1024 * 1024))
+  let spec: SpawnSpec
+  try {
+    spec = await buildSpawnSpec(command, withUtf8Console(command, args))
+  } catch (error) {
+    return {
+      code: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      error: formatError(error),
+      durationMs: Date.now() - started,
+    }
+  }
+
+  return await new Promise<CommandResult>((resolve) => {
+    let stdout = ""
+    let stderr = ""
+    let timedOut = false
+    let settled = false
+    let child: ChildProcess
+    try {
+      child = spawn(spec.file, spec.args, {
+        cwd: options.cwd,
+        env: { ...process.env, ...options.env },
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    } catch (error) {
+      resolve({
+        code: null,
+        signal: null,
+        stdout,
+        stderr,
+        timedOut,
+        error: formatError(error),
+        durationMs: Date.now() - started,
+      })
+      return
+    }
+
+    const append = (current: string, chunk: Buffer): string => {
+      if (current.length >= maxOutput) return current
+      return current + chunk.toString("utf8").slice(0, maxOutput - current.length)
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = append(stdout, chunk)
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = append(stderr, chunk)
+    })
+    child.on("error", (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({
+        code: null,
+        signal: null,
+        stdout,
+        stderr,
+        timedOut,
+        error: formatError(error),
+        durationMs: Date.now() - started,
+      })
+    })
+    const timer = setTimeout(() => {
+      timedOut = true
+      void killProcessTree(child)
+    }, timeoutMs)
+    timer.unref()
+    child.on("close", (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({
+        code,
+        signal,
+        stdout,
+        stderr,
+        timedOut,
+        durationMs: Date.now() - started,
+      })
+    })
+  })
+}
+
+export interface StreamingCommandOptions {
+  cwd?: string
+  timeoutMs?: number
+  maxOutputBytes?: number
+  env?: NodeJS.ProcessEnv
+  onLine?: (stream: "stdout" | "stderr", line: string) => void
+}
+
+/** Run a command and stream complete output lines to a callback. */
+export async function runCommandStreaming(
+  command: string,
+  args: string[],
+  options: StreamingCommandOptions = {},
+): Promise<CommandResult> {
+  const started = Date.now()
+  const timeoutMs = Math.max(1000, Math.min(options.timeoutMs ?? 120_000, 10 * 60_000))
+  const maxOutput = Math.max(1024, Math.min(options.maxOutputBytes ?? 512 * 1024, 4 * 1024 * 1024))
+  let spec: SpawnSpec
+  try {
+    spec = await buildSpawnSpec(command, withUtf8Console(command, args))
+  } catch (error) {
+    return {
+      code: null,
+      signal: null,
+      stdout: "",
+      stderr: "",
+      timedOut: false,
+      error: formatError(error),
+      durationMs: Date.now() - started,
+    }
+  }
+
+  return await new Promise<CommandResult>((resolve) => {
+    let stdout = ""
+    let stderr = ""
+    let timedOut = false
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const outLines = new LineSplitter(1024 * 1024)
+    const errLines = new LineSplitter(1024 * 1024)
+    const emit = (stream: "stdout" | "stderr", lines: string[]): void => {
+      if (!options.onLine) return
+      for (const line of lines) {
+        try {
+          options.onLine(stream, line)
+        } catch {
+          // A consumer callback must not break the child process.
+        }
+      }
+    }
+    let child: ChildProcess
+    try {
+      child = spawn(spec.file, spec.args, {
+        cwd: options.cwd,
+        env: { ...process.env, ...options.env },
+        shell: false,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    } catch (error) {
+      resolve({
+        code: null,
+        signal: null,
+        stdout,
+        stderr,
+        timedOut,
+        error: formatError(error),
+        durationMs: Date.now() - started,
+      })
+      return
+    }
+
+    const append = (current: string, chunk: Buffer): string => {
+      if (current.length >= maxOutput) return current
+      return current + chunk.toString("utf8").slice(0, maxOutput - current.length)
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = append(stdout, chunk)
+      emit("stdout", outLines.push(chunk.toString("utf8")))
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = append(stderr, chunk)
+      emit("stderr", errLines.push(chunk.toString("utf8")))
+    })
+    const finish = (result: CommandResult): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      emit("stdout", outLines.flush())
+      emit("stderr", errLines.flush())
+      resolve(result)
+    }
+    child.on("error", (error) => {
+      finish({
+        code: null,
+        signal: null,
+        stdout,
+        stderr,
+        timedOut,
+        error: formatError(error),
+        durationMs: Date.now() - started,
+      })
+    })
+    timer = setTimeout(() => {
+      timedOut = true
+      void killProcessTree(child)
+    }, timeoutMs)
+    timer.unref()
+    child.on("close", (code, signal) => {
+      finish({
+        code,
+        signal,
+        stdout,
+        stderr,
+        timedOut,
+        error: timedOut ? "命令超时，已终止进程树" : undefined,
+        durationMs: Date.now() - started,
+      })
+    })
+  })
+}
+
+/** Kill a child and its descendants. Windows uses taskkill /T, POSIX kills the process group. */
+export async function killProcessTree(child: ChildProcess, graceMs = 6000): Promise<void> {
+  const pid = child.pid
+  if (!pid) {
+    child.kill()
+    return
+  }
+  if (process.platform === "win32") {
+    await new Promise<void>((resolve) => {
+      let finished = false
+      const done = (): void => {
+        if (finished) return
+        finished = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        shell: false,
+        windowsHide: true,
+        stdio: "ignore",
+      })
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL")
+        done()
+      }, graceMs)
+      timer.unref()
+      killer.on("error", () => {
+        child.kill("SIGKILL")
+        done()
+      })
+      killer.on("close", done)
+    })
+    return
+  }
+
+  try {
+    process.kill(-pid, "SIGTERM")
+  } catch {
+    try {
+      child.kill("SIGTERM")
+    } catch {
+      return
+    }
+  }
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        process.kill(-pid, "SIGKILL")
+      } catch {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // Process already gone.
+        }
+      }
+      resolve()
+    }, graceMs)
+    timer.unref()
+    child.once("close", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+/** Line-delimited stream splitter with a hard buffer bound. */
+export class LineSplitter {
+  private buffer = ""
+  private overflowed = false
+  private readonly maxBytes: number
+
+  constructor(maxBytes = 4 * 1024 * 1024) {
+    this.maxBytes = maxBytes
+  }
+
+  push(chunk: string): string[] {
+    this.buffer += chunk
+    const lines: string[] = []
+    let newlineIndex = this.buffer.indexOf("\n")
+    while (newlineIndex !== -1) {
+      const raw = this.buffer.slice(0, newlineIndex)
+      this.buffer = this.buffer.slice(newlineIndex + 1)
+      if (this.overflowed) {
+        this.overflowed = false
+      } else {
+        lines.push(raw.endsWith("\r") ? raw.slice(0, -1) : raw)
+      }
+      newlineIndex = this.buffer.indexOf("\n")
+    }
+    if (Buffer.byteLength(this.buffer, "utf8") > this.maxBytes) {
+      lines.push(truncateBytes(this.buffer, this.maxBytes))
+      this.buffer = ""
+      this.overflowed = true
+    }
+    return lines
+  }
+
+  flush(): string[] {
+    const remaining = this.buffer
+    this.buffer = ""
+    if (!remaining.trim() || this.overflowed) {
+      this.overflowed = false
+      return []
+    }
+    return [remaining.endsWith("\r") ? remaining.slice(0, -1) : remaining]
+  }
+}
+
+export async function canExecute(file: string): Promise<boolean> {
+  try {
+    await access(file, constants.F_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface OrphanSweepOptions {
+  /** PIDs of children we spawned; only their direct children are swept. */
+  parentPids: number[]
+  /** Optional image-name allow-list (extra safety). */
+  imageNames?: string[]
+  /** Only processes started at/after this timestamp are considered. */
+  since: number
+  /** How long to keep polling for late-spawned orphans. */
+  windowMs?: number
+  intervalMs?: number
+  onLog?: (message: string) => void
+}
+
+interface WindowsProcessRow {
+  pid: number
+  parentPid: number
+  startedAt: number
+  name: string
+}
+
+/** List processes via CIM (no shell), tolerating PowerShell unavailability. */
+async function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
+  if (process.platform !== "win32") return []
+  const script =
+    "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name | ConvertTo-Json -Compress"
+  const result = await runCommand("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    timeoutMs: 20_000,
+    maxOutputBytes: 2 * 1024 * 1024,
+  })
+  if (result.code !== 0 || !result.stdout.trim()) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    return []
+  }
+  const rows = Array.isArray(parsed) ? parsed : [parsed]
+  const output: WindowsProcessRow[] = []
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue
+    const record = row as Record<string, unknown>
+    const pid = Number(record.ProcessId)
+    const parentPid = Number(record.ParentProcessId)
+    const name = typeof record.Name === "string" ? record.Name.toLowerCase() : ""
+    if (!Number.isFinite(pid) || !name) continue
+    let startedAt = 0
+    const raw = record.CreationDate
+    if (typeof raw === "string") {
+      const match = /\/Date\((\d+)\)\//.exec(raw)
+      startedAt = match ? Number(match[1]) : Date.parse(raw)
+    } else if (typeof raw === "number") {
+      startedAt = raw
+    }
+    output.push({ pid, parentPid: Number.isFinite(parentPid) ? parentPid : 0, startedAt: Number.isFinite(startedAt) ? startedAt : 0, name })
+  }
+  return output
+}
+
+/**
+ * Kill late children of a CLI process we spawned (agy is known to leave
+ * background processes after its parent exits). Safety rules: only direct
+ * children of the PIDs we spawned, only processes started at/after our spawn
+ * time; an optional image-name allow-list narrows it further. Every kill is
+ * logged for audit.
+ */
+export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[]> {
+  const { since } = options
+  const parentPids = new Set(options.parentPids.filter((pid) => Number.isFinite(pid) && pid > 0))
+  if (!parentPids.size) return []
+  const windowMs = Math.max(1000, Math.min(options.windowMs ?? 4000, 15_000))
+  const intervalMs = Math.max(250, Math.min(options.intervalMs ?? 1000, 3000))
+  const wanted = options.imageNames?.length
+    ? new Set(options.imageNames.map((name) => name.toLowerCase()))
+    : null
+  const killed = new Set<number>()
+  const deadline = Date.now() + windowMs
+  while (Date.now() < deadline) {
+    const rows = await listWindowsProcesses()
+    for (const row of rows) {
+      // Safety: either a direct child of a process we spawned, or an image we
+      // explicitly declared leaky (e.g. agy.exe) that started after this spawn.
+      // Never touches unrelated user processes of other images.
+      const byParent = parentPids.has(row.parentPid)
+      const byName = !!wanted && wanted.has(row.name) && (!row.startedAt || row.startedAt >= since - 1000)
+      if (!byParent && !byName) continue
+      if (byParent && wanted && !wanted.has(row.name) && options.imageNames?.length) continue
+      if (row.startedAt && row.startedAt < since - 1000) continue
+      if (killed.has(row.pid)) continue
+      if (row.pid === process.pid) continue
+      try {
+        const killer = spawn("taskkill", ["/PID", String(row.pid), "/T", "/F"], {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        })
+        await new Promise<void>((resolve) => {
+          killer.on("close", () => resolve())
+          killer.on("error", () => resolve())
+        })
+        killed.add(row.pid)
+        options.onLog?.(`已清理延迟残留进程 ${row.name} pid=${row.pid} parent=${row.parentPid}`)
+      } catch (error) {
+        options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：${formatError(error)}`)
+      }
+    }
+    if (killed.size) break
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+  return [...killed]
+}

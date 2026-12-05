@@ -1,0 +1,427 @@
+import { asNumber, asString, isRecord } from "./dom.js"
+
+export type ConnectionState = "connecting" | "connected" | "degraded" | "disconnected"
+
+export interface HostContext {
+  theme?: "light" | "dark"
+  displayMode?: "inline" | "fullscreen" | "pip" | string
+  locale?: string
+  styles?: unknown
+  availableDisplayModes?: string[]
+  [key: string]: unknown
+}
+
+export interface HostInfo {
+  name?: string
+  version?: string
+}
+
+export interface HostCapabilities {
+  [key: string]: unknown
+}
+
+export interface InitializeResult {
+  protocolVersion?: string
+  hostInfo?: HostInfo
+  hostCapabilities?: HostCapabilities
+  hostContext?: HostContext
+}
+
+export interface BridgeCallbacks {
+  onConnection?: (state: ConnectionState, detail?: string) => void
+  onHostContext?: (context: HostContext) => void
+  onToolResult?: (result: unknown) => void
+  onToolCancelled?: (params: unknown) => void
+  onTeardown?: () => void
+}
+
+export interface RequestOptions {
+  timeoutMs?: number
+  label?: string
+}
+
+export class BridgeError extends Error {
+  readonly code: string
+  readonly timeout: boolean
+  readonly detail?: unknown
+
+  constructor(message: string, code: string, timeout = false, detail?: unknown) {
+    super(message)
+    this.name = "BridgeError"
+    this.code = code
+    this.timeout = timeout
+    this.detail = detail
+  }
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void
+  reject: (reason: BridgeError) => void
+  timer: number
+  method: string
+  label: string
+}
+
+const PROTOCOL_VERSION = "2026-01-26"
+const INIT_TIMEOUT_MS = 10_000
+const READ_TIMEOUT_MS = 15_000
+const WRITE_TIMEOUT_MS = 45_000
+
+export class HostBridge {
+  private readonly callbacks: BridgeCallbacks
+  private readonly pending = new Map<string | number, PendingRequest>()
+  private readonly listener: (event: MessageEvent) => void
+  private sequence = 0
+  private disposed = false
+  private initialized = false
+  private state: ConnectionState = "connecting"
+  private hostInfo: HostInfo = {}
+  private capabilities: HostCapabilities = {}
+  private context: HostContext = {}
+  private stateDetail = ""
+
+  constructor(callbacks: BridgeCallbacks) {
+    this.callbacks = callbacks
+    this.listener = (event: MessageEvent) => this.receive(event)
+    window.addEventListener("message", this.listener)
+  }
+
+  get connectionState(): ConnectionState {
+    return this.state
+  }
+
+  get connectionDetail(): string {
+    return this.stateDetail
+  }
+
+  get hostContext(): HostContext {
+    return this.context
+  }
+
+  get hostCapabilities(): HostCapabilities {
+    return this.capabilities
+  }
+
+  get host(): HostInfo {
+    return this.hostInfo
+  }
+
+  get sessionId(): string | undefined {
+    for (const key of ["sessionId", "threadId", "conversationId", "chatId"]) {
+      const value = this.context[key]
+      if (typeof value === "string" && value.trim()) return value.trim().slice(0, 200)
+    }
+    return undefined
+  }
+
+  get isConnected(): boolean {
+    return this.initialized && !this.disposed
+  }
+
+  hasCapability(name: string): boolean {
+    return Boolean(this.capabilities[name])
+  }
+
+  async initialize(): Promise<InitializeResult> {
+    if (this.disposed) {
+      throw new BridgeError("页面已拆除", "teardown")
+    }
+    if (window.parent === window) {
+      this.setConnection("disconnected", "当前页面不在宿主 iframe 中")
+      throw new BridgeError("当前页面不在宿主 iframe 中，无法连接 MCP Apps 桥接", "no_parent")
+    }
+    this.setConnection("connecting", "正在握手 ui/initialize")
+    const result = await this.request<InitializeResult>(
+      "ui/initialize",
+      {
+        protocolVersion: PROTOCOL_VERSION,
+        appInfo: { name: "cli-team-console", version: "0.12.0" },
+        appCapabilities: {
+          tools: { listChanged: false },
+        },
+      },
+      { timeoutMs: INIT_TIMEOUT_MS, label: "ui/initialize" },
+    )
+    if (!isRecord(result)) {
+      throw new BridgeError("宿主返回的 ui/initialize 结果无效", "bad_initialize", false, result)
+    }
+    this.initialized = true
+    if (isRecord(result.hostInfo)) {
+      this.hostInfo = {
+        name: asString(result.hostInfo.name) || undefined,
+        version: asString(result.hostInfo.version) || undefined,
+      }
+    }
+    if (isRecord(result.hostCapabilities)) this.capabilities = result.hostCapabilities
+    if (isRecord(result.hostContext)) this.context = { ...result.hostContext }
+    this.notify("ui/notifications/initialized", {})
+    this.setConnection("connected", "桥接已连接")
+    if (Object.keys(this.context).length > 0) this.callbacks.onHostContext?.(this.context)
+    return result
+  }
+
+  request<T = unknown>(method: string, params: unknown, options: RequestOptions = {}): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new BridgeError("页面已拆除，无法继续调用", "teardown"))
+    }
+    const id = `app-${++this.sequence}`
+    const label = options.label ?? method
+    const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS
+    const message = { jsonrpc: "2.0", id, method, params }
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        const timeout = new BridgeError(
+          `${label} 在 ${Math.round(timeoutMs / 1000)} 秒内未得到宿主确认`,
+          "timeout",
+          true,
+        )
+        reject(timeout)
+      }, timeoutMs)
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+        timer,
+        method,
+        label,
+      })
+      try {
+        this.post(message)
+      } catch (error) {
+        window.clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error instanceof BridgeError ? error : new BridgeError("无法向宿主发送消息", "post_failed", false, error))
+      }
+    })
+  }
+
+  async callTool<T = unknown>(
+    name: string,
+    args: Record<string, unknown> = {},
+    mode: "read" | "write" = "read",
+  ): Promise<T> {
+    const timeoutMs = mode === "write" ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS
+    return this.request<T>(
+      "tools/call",
+      { name, arguments: args },
+      { timeoutMs, label: `tools/call ${name}` },
+    )
+  }
+
+  async openLink(url: string): Promise<boolean> {
+    if (!this.hasCapability("openLinks")) return false
+    const result = await this.request<unknown>("ui/open-link", { url }, { timeoutMs: 10_000, label: "ui/open-link" })
+    return !(isRecord(result) && result.isError === true)
+  }
+
+  async downloadFile(filename: string, mimeType: string, text: string): Promise<boolean> {
+    if (!this.hasCapability("downloadFile")) return false
+    const result = await this.request<unknown>(
+      "ui/download-file",
+      {
+        contents: [
+          {
+            type: "resource",
+            resource: {
+              uri: `ui://cli-team-console/export/${encodeURIComponent(filename)}`,
+              mimeType,
+              text,
+            },
+          },
+        ],
+      },
+      { timeoutMs: 20_000, label: "ui/download-file" },
+    )
+    return !(isRecord(result) && result.isError === true)
+  }
+
+  notify(method: string, params: unknown): void {
+    if (this.disposed) return
+    try {
+      this.post({ jsonrpc: "2.0", method, params })
+    } catch {
+      /* notifications are best-effort */
+    }
+  }
+
+  markDegraded(detail: string): void {
+    if (!this.initialized || this.disposed) return
+    this.setConnection("degraded", detail)
+  }
+
+  markConnected(detail = "快照已同步"): void {
+    if (!this.initialized || this.disposed) return
+    if (this.state !== "connected" || this.stateDetail !== detail) this.setConnection("connected", detail)
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    window.removeEventListener("message", this.listener)
+    for (const [id, pending] of this.pending) {
+      window.clearTimeout(pending.timer)
+      pending.reject(new BridgeError("页面已拆除，调用已取消", "teardown"))
+      this.pending.delete(id)
+    }
+    this.setConnection("disconnected", "页面已拆除")
+  }
+
+  private setConnection(state: ConnectionState, detail = ""): void {
+    const changed = this.state !== state || this.stateDetail !== detail
+    this.state = state
+    this.stateDetail = detail
+    if (changed) this.callbacks.onConnection?.(state, detail)
+  }
+
+  private post(message: unknown): void {
+    if (this.disposed) throw new BridgeError("页面已拆除", "teardown")
+    window.parent.postMessage(message, "*")
+  }
+
+  private receive(event: MessageEvent): void {
+    if (this.disposed || event.source !== window.parent) return
+    const data: unknown = event.data
+    if (!isRecord(data) || data.jsonrpc !== "2.0") return
+
+    const hasId = "id" in data && (typeof data.id === "string" || typeof data.id === "number")
+    const isResponse = hasId && ("result" in data || "error" in data) && !("method" in data)
+    if (isResponse) {
+      this.handleResponse(data)
+      return
+    }
+    if (typeof data.method !== "string") return
+    this.handleIncoming(data, hasId ? (data.id as string | number) : null)
+  }
+
+  private handleResponse(data: Record<string, unknown>): void {
+    const id = data.id as string | number
+    const pending = this.pending.get(id)
+    if (!pending) return
+    this.pending.delete(id)
+    window.clearTimeout(pending.timer)
+    if ("error" in data) {
+      const rawError = data.error
+      const message =
+        isRecord(rawError) && typeof rawError.message === "string" && rawError.message.length > 0
+          ? rawError.message
+          : `${pending.label} 返回错误`
+      const code =
+        isRecord(rawError) && (typeof rawError.code === "number" || typeof rawError.code === "string")
+          ? String(rawError.code)
+          : "rpc_error"
+      pending.reject(new BridgeError(message, code, false, rawError))
+      return
+    }
+    pending.resolve(data.result)
+  }
+
+  private handleIncoming(data: Record<string, unknown>, id: string | number | null): void {
+    const method = data.method as string
+    const params = data.params
+
+    switch (method) {
+      case "ping":
+        if (id !== null) this.respond(id, {})
+        return
+      case "ui/notifications/tool-result":
+        this.callbacks.onToolResult?.(params)
+        return
+      case "ui/notifications/tool-cancelled":
+        this.callbacks.onToolCancelled?.(params)
+        return
+      case "ui/notifications/host-context-changed": {
+        const patch = isRecord(params) ? params : {}
+        this.context = { ...this.context, ...patch }
+        if (patch.theme === "light" || patch.theme === "dark") this.context.theme = patch.theme
+        this.callbacks.onHostContext?.(this.context)
+        return
+      }
+      case "ui/resource-teardown":
+        if (id !== null) this.respond(id, {})
+        this.callbacks.onTeardown?.()
+        return
+      case "ui/notifications/resource-teardown":
+        this.callbacks.onTeardown?.()
+        return
+      case "ui/notifications/tool-input":
+      case "ui/notifications/tool-input-partial":
+        return
+      default:
+        if (id !== null) {
+          this.respondError(id, -32601, `不支持的方法：${method}`)
+        }
+    }
+  }
+
+  private respond(id: string | number, result: unknown): void {
+    try {
+      this.post({ jsonrpc: "2.0", id, result })
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private respondError(id: string | number, code: number, message: string): void {
+    try {
+      this.post({ jsonrpc: "2.0", id, error: { code, message } })
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function extractCallToolError(result: unknown): string | null {
+  if (!isRecord(result)) return null
+  if (result.isError !== true) return null
+  const content = result.content
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (isRecord(block) && block.type === "text" && typeof block.text === "string") return block.text
+    }
+  }
+  if (isRecord(result.error) && typeof result.error.message === "string") return result.error.message
+  return "工具返回 isError=true"
+}
+
+export function unwrapStructured(result: unknown): unknown {
+  if (!isRecord(result)) return result
+  if (isRecord(result.structuredContent)) return result.structuredContent
+  if (Array.isArray(result.content)) {
+    for (const block of result.content) {
+      if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+        const text = block.text.trim()
+        if (text.startsWith("{") || text.startsWith("[")) {
+          try {
+            return JSON.parse(text) as unknown
+          } catch {
+            return text
+          }
+        }
+        return text
+      }
+    }
+  }
+  return result
+}
+
+export function errorText(error: unknown): string {
+  if (error instanceof BridgeError) {
+    if (error.timeout) return `未确认：${error.message}。已停止本次请求，未自动重试。`
+    return error.message
+  }
+  if (error instanceof Error) return error.message
+  if (isRecord(error) && typeof error.message === "string") return error.message
+  return typeof error === "string" ? error : "未知错误"
+}
+
+export function errorIsTimeout(error: unknown): boolean {
+  return error instanceof BridgeError && error.timeout
+}
+
+export function resultRevision(result: unknown): number {
+  if (isRecord(result) && isRecord(result.structuredContent)) {
+    return asNumber(result.structuredContent.revision)
+  }
+  return -1
+}

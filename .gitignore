@@ -1,0 +1,15 @@
+# 依赖
+node_modules/
+
+# 构建产物：每次 npm run build 都会重新生成，纳入版本控制会在 worktree 合并时产生噪音
+dist/
+
+# 验收 / 测试证据产物：约 1.1 GB，含大量历史截图与报告，不属于源码基线
+artifacts/
+
+# 打包产物（npm run package 生成）
+*.zip
+
+# 系统与编辑器杂项
+.DS_Store
+Thumbs.db

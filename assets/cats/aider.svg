@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="fur" x1="0" y1="0" x2=".25" y2="1">
+      <stop offset="0" stop-color="#e7c9a4"/>
+      <stop offset=".58" stop-color="#a16207"/>
+      <stop offset="1" stop-color="#713f12"/>
+    </linearGradient>
+    <radialGradient id="iris" cx=".4" cy=".32" r=".8">
+      <stop offset="0" stop-color="#fef3c7"/>
+      <stop offset=".4" stop-color="#a16207"/>
+      <stop offset="1" stop-color="#241c17"/>
+    </radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#241c17" flood-opacity=".2"/>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)">
+    
+      <circle cx="31" cy="33" r="15" fill="url(#fur)" stroke="#241c17" stroke-width="2.2"/>
+      <circle cx="89" cy="33" r="15" fill="url(#fur)" stroke="#241c17" stroke-width="2.2"/>
+      <circle cx="31" cy="33" r="8" fill="#fecdd3" opacity=".65"/>
+      <circle cx="89" cy="33" r="8" fill="#fecdd3" opacity=".65"/>
+    
+    <ellipse cx="60" cy="64" rx="38" ry="35" fill="url(#fur)" stroke="#241c17" stroke-width="2.4"/>
+    
+    
+    
+    <ellipse cx="45" cy="58" rx="5.4" ry="7" fill="#241c17"/>
+    <ellipse cx="75" cy="58" rx="5.4" ry="7" fill="#241c17"/>
+    <circle cx="43.2" cy="55.5" r="1.8" fill="#fff"/><circle cx="73.2" cy="55.5" r="1.8" fill="#fff"/>
+    <ellipse cx="60" cy="78" rx="19" ry="13" fill="#f5e6cf" opacity=".96"/>
+    <path d="M56 73 L64 73 L60 78 Z" fill="#7a4032"/>
+    <path d="M60 78 Q55 84 50 80 M60 78 Q65 84 70 80" fill="none" stroke="#241c17" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M55 84 L55 92 L60 92 L60 84 Z" fill="#fffdf5" stroke="#241c17" stroke-width="1.2"/><path d="M60 84 L60 92 L65 92 L65 84 Z" fill="#fffdf5" stroke="#241c17" stroke-width="1.2"/>
+    <g stroke="#241c17" stroke-width="1" opacity=".3" stroke-linecap="round">
+      <path d="M41 76 L26 74 M42 80 L27 84 M79 76 L94 74 M78 80 L93 84"/>
+    </g>
+    
+  </g>
+</svg>

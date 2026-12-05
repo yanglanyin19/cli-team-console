@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="fur" x1="0" y1="0" x2=".25" y2="1">
+      <stop offset="0" stop-color="#ffd9a8"/>
+      <stop offset=".58" stop-color="#ff6900"/>
+      <stop offset="1" stop-color="#b33c00"/>
+    </linearGradient>
+    <radialGradient id="iris" cx=".4" cy=".32" r=".8">
+      <stop offset="0" stop-color="#fef3c7"/>
+      <stop offset=".4" stop-color="#ff6900"/>
+      <stop offset="1" stop-color="#241c17"/>
+    </radialGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#241c17" flood-opacity=".2"/>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)">
+    
+    <path d="M30 40 L23 13 L51 27 Z" fill="url(#fur)" stroke="#241c17" stroke-width="2.2"/>
+    <path d="M90 40 L97 13 L69 27 Z" fill="url(#fur)" stroke="#241c17" stroke-width="2.2"/>
+    <path d="M33 34 L29 20 L43 27 Z" fill="#fecdd3" opacity=".6"/>
+    <path d="M87 34 L91 20 L77 27 Z" fill="#fecdd3" opacity=".6"/>
+    
+    <ellipse cx="60" cy="64" rx="38" ry="35" fill="url(#fur)" stroke="#241c17" stroke-width="2.4"/>
+    
+    
+    
+    <ellipse cx="45" cy="58" rx="5.4" ry="7" fill="#241c17"/>
+    <ellipse cx="75" cy="58" rx="5.4" ry="7" fill="#241c17"/>
+    <circle cx="43.2" cy="55.5" r="1.8" fill="#fff"/><circle cx="73.2" cy="55.5" r="1.8" fill="#fff"/>
+    <ellipse cx="60" cy="78" rx="19" ry="13" fill="#fff4e0" opacity=".96"/>
+    <path d="M56 73 L64 73 L60 78 Z" fill="#7a4032"/>
+    <path d="M60 78 Q55 84 50 80 M60 78 Q65 84 70 80" fill="none" stroke="#241c17" stroke-width="1.8" stroke-linecap="round"/>
+    
+    <g stroke="#241c17" stroke-width="1" opacity=".3" stroke-linecap="round">
+      <path d="M41 76 L26 74 M42 80 L27 84 M79 76 L94 74 M78 80 L93 84"/>
+    </g>
+    
+      <g fill="none" stroke="#1f2937" stroke-width="2.4">
+        <circle cx="44" cy="58" r="13"/><circle cx="76" cy="58" r="13"/>
+        <path d="M57 58 H63"/><path d="M31 56 L23 53"/><path d="M89 56 L97 53"/>
+      </g>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+CLI 团队控制台 — 第三方素材来源与许可
+
+素材：Cat sprites（像素猫精灵）
+作者：Shepardskin（https://opengameart.org/users/shepardskin）
+来源页面：https://opengameart.org/content/cat-sprites
+下载包：https://opengameart.org/sites/default/files/cat%20sprite.zip
+许可：Creative Commons Zero（CC0 1.0）
+https://creativecommons.org/publicdomain/zero/1.0/
+署名：非强制；作者表示可署名 Shepardskin 或链接 https://twitter.com/Shepardskin。
+
+保留文件：assets/cats/optional-shepardskin-cat-sprites.gif
+（catspritesx4.gif，原包内 4 倍像素猫精灵表，仅作可选参考素材；
+界面默认不启用。默认猫为项目原创 SVG，见 assets/cats/*.svg。）
+
+未将像素猫作为默认形象，以保持与 2.5D 动漫感办公室一致的视觉。

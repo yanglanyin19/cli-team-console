@@ -1,0 +1,2088 @@
+import type {
+  ProviderConfig,
+  ProviderHealth,
+  ProviderInstallJob,
+  ProviderModelOption,
+  TeamContextScope,
+  TeamMember,
+  TeamSnapshot,
+} from "../../shared/types.js"
+import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
+import type { App } from "../app.js"
+import {
+  assetPathLabel,
+  BUILTIN_AVATAR_CHOICES,
+  BUILTIN_AVATAR_LIBRARY,
+  isUploadMime,
+  providerColor,
+  resolveCatSource,
+  safeAssetSource,
+} from "../assets.js"
+import { errorIsTimeout, errorText, extractCallToolError } from "../bridge.js"
+import { copyButton, modeLabel, providerAvatar, statusPill } from "./shared.js"
+import { icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
+import { healthFromToolResult } from "../model.js"
+import { STATUS_META } from "../status.js"
+import { THEME_OPTIONS } from "../theme.js"
+
+function sectionHead(title: string, hint: string, iconName?: IconName): HTMLElement {
+  const head = document.createElement("div")
+  head.className = "settings-section-head"
+  if (iconName) {
+    const mark = document.createElement("span")
+    mark.className = "section-mark"
+    mark.appendChild(icon(iconName, 14))
+    head.appendChild(mark)
+  }
+  const text = document.createElement("div")
+  const h = document.createElement("h2")
+  h.textContent = title
+  const p = document.createElement("p")
+  p.textContent = hint
+  text.append(h, p)
+  head.appendChild(text)
+  return head
+}
+
+type ModelSourceKind = "realtime" | "user" | "custom" | "builtin"
+
+const MODEL_SOURCE_LABEL: Record<ModelSourceKind, string> = {
+  realtime: "CLI 实时",
+  user: "用户配置",
+  custom: "自定义",
+  builtin: "内置回退",
+}
+
+/** Collapse a model's raw source string into the four user-facing categories. */
+function modelSourceKind(model: ProviderModelOption): ModelSourceKind {
+  // custom-local: ids are user-defined CodeBuddy models, even when the CLI
+  // repeats them in its help output.
+  if (model.id.startsWith("custom-local:")) return "custom"
+  if (/CLI 实时|CLI help/i.test(model.source)) return "realtime"
+  if (model.origin === "configured" || /TeamConfig|当前 TeamConfig/.test(model.source)) return "custom"
+  if (model.origin === "vendor" || /内置|快照|厂商缓存/.test(model.source)) return "builtin"
+  return "user"
+}
+
+function statusLine(parent: HTMLElement, text: string, tone: "info" | "error" | "warn" | "success" = "info"): HTMLParagraphElement {
+  const node = document.createElement("p")
+  node.className = `settings-status tone-${tone}`
+  node.setAttribute("role", tone === "error" ? "alert" : "status")
+  node.textContent = text
+  parent.appendChild(node)
+  return node
+}
+
+function authLabel(health: ProviderHealth | undefined): string {
+  if (!health) return "未检测"
+  if (health.auth === "logged_in") return "已登录"
+  if (health.auth === "logged_out") return "未登录"
+  if (health.auth === "unsupported") return "无需登录"
+  return "未知"
+}
+
+function updateLabel(health: ProviderHealth | undefined): string {
+  if (!health?.update) return "未检查更新"
+  const update = health.update
+  const suffix = [update.current && `当前 ${update.current}`, update.latest && `最新 ${update.latest}`]
+    .filter(Boolean)
+    .join(" · ")
+  const base =
+    update.status === "checking"
+      ? "检查中"
+      : update.status === "available"
+        ? "有可用更新"
+        : update.status === "current"
+          ? "已是最新"
+          : update.status === "unsupported"
+            ? "不支持检查"
+            : update.status === "failed"
+              ? "检查失败"
+              : "未检查"
+  const source = update.source
+    ? ` · 检测源 ${update.source}${update.channelMismatch ? "（与安装渠道可能不同）" : ""}`
+    : ""
+  return `${base}${suffix ? `（${suffix}）` : ""}${source}${update.detail ? ` · ${update.detail}` : ""}`
+}
+
+function formatArgv(argv: string[]): string {
+  return argv
+    .map((arg) => (/^[A-Za-z0-9_./:@=+,-]+$/.test(arg) ? arg : JSON.stringify(arg)))
+    .join(" ")
+}
+
+function integrationLabel(entry: ReturnType<typeof providerCatalogEntry>): { text: string; tone: string; title: string } | null {
+  if (!entry) return null
+  if (entry.integration === "unverified") {
+    return { text: "未联调", tone: "unverified", title: "通用非交互约定，尚未在本机联调；请按本机 CLI 版本确认参数" }
+  }
+  if (entry.integration === "deprecated") {
+    return { text: "已停服", tone: "deprecated", title: "官方已停止服务，保留配置仅用于迁移或兼容" }
+  }
+  return null
+}
+
+function installState(job: ProviderInstallJob | undefined, health: ProviderHealth | undefined): {
+  text: string
+  tone: string
+  title: string
+} {
+  if (job?.status === "running") {
+    return {
+      text: job.kind === "install" ? "安装中" : "更新中",
+      tone: "busy",
+      title: `${job.command} · 实时输出见下方日志`,
+    }
+  }
+  if (job?.status === "failed") {
+    return { text: job.kind === "install" ? "安装失败" : "更新失败", tone: "error", title: job.error || "命令执行失败" }
+  }
+  if (health?.installState === "broken" || health?.repairable) {
+    return {
+      text: "安装损坏 · 可修复",
+      tone: "error",
+      title: health.detectionNote || "可执行启动器不可用，一键安装可修复",
+    }
+  }
+  if (health?.installed) {
+    return {
+      text: health.version ? `已安装 v${health.version}` : "已安装",
+      tone: "ok",
+      title: health.executablePath || "已检测到可执行文件",
+    }
+  }
+  if (health) return { text: "未安装", tone: "warn", title: health.detectionNote || "未检测到可执行文件" }
+  return { text: "未检测", tone: "muted", title: "尚未执行检测" }
+}
+
+function installPanel(app: App, job: ProviderInstallJob | undefined): HTMLElement | null {
+  if (!job) return null
+  const panel = document.createElement("section")
+  panel.className = `install-panel is-${job.status}`
+  panel.dataset.installJobId = job.id
+  const head = document.createElement("div")
+  head.className = "install-panel-head"
+  const title = document.createElement("strong")
+  title.textContent = job.kind === "install" ? "安装输出" : "更新输出"
+  const state = document.createElement("span")
+  state.className = `install-state is-${job.status}`
+  state.textContent = job.status === "running" ? "执行中" : job.status === "succeeded" ? "已完成" : "失败"
+  head.append(title, state)
+  panel.appendChild(head)
+
+  const command = document.createElement("div")
+  command.className = "install-command"
+  const code = document.createElement("code")
+  code.textContent = job.command
+  command.appendChild(code)
+  command.appendChild(copyButton("复制手动安装命令", job.command, app, "icon-btn tiny"))
+  panel.appendChild(command)
+
+  const log = document.createElement("pre")
+  log.className = "install-log"
+  log.setAttribute("aria-label", "安装或更新命令的流式输出")
+  const lines = job.lines.slice(-120)
+  log.textContent = lines.length
+    ? lines.map((line) => `${line.stream === "stderr" ? "!" : line.stream === "system" ? "·" : ">"} ${line.text}`).join("\n")
+    : "等待命令输出…"
+  panel.appendChild(log)
+  requestAnimationFrame(() => {
+    log.scrollTop = log.scrollHeight
+  })
+
+  if (job.error) {
+    const error = document.createElement("p")
+    error.className = "install-error"
+    error.setAttribute("role", "alert")
+    error.textContent = `失败原因：${job.error}。可复制上方命令在终端手动执行。`
+    panel.appendChild(error)
+  }
+  if (job.status === "running") {
+    const hint = document.createElement("p")
+    hint.className = "install-hint"
+    hint.textContent = "命令仍在运行，日志每秒刷新；关闭设置页不会终止命令。"
+    panel.appendChild(hint)
+  }
+  return panel
+}
+
+function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
+  const panel = document.createElement("section")
+  const quota = health?.quota
+  panel.className = `quota-panel quota-${quota?.kind ?? "unknown"}`
+  panel.setAttribute("aria-label", "额度可视化")
+
+  const head = document.createElement("div")
+  head.className = "quota-head"
+  const label = document.createElement("strong")
+  label.textContent = quota?.label ?? "额度未上报"
+  const badge = document.createElement("span")
+  badge.className = "quota-badge"
+  badge.textContent = quota?.kind === "official" ? "官方" : quota?.kind === "local_usage" ? "本地" : "未知"
+  head.append(label, badge)
+  panel.appendChild(head)
+
+  const value = document.createElement("p")
+  value.className = "quota-value"
+  value.textContent = quota?.value ?? "等待检测"
+  panel.appendChild(value)
+
+  if (quota?.remainingPercent !== undefined || quota?.usedPercent !== undefined) {
+    const remaining = quota.remainingPercent
+    const used = quota.usedPercent ?? (remaining !== undefined ? 100 - remaining : undefined)
+    const track = document.createElement("div")
+    track.className = "quota-track"
+    track.setAttribute("role", "progressbar")
+    track.setAttribute("aria-label", remaining !== undefined ? "剩余额度" : "已用额度")
+    track.setAttribute("aria-valuemin", "0")
+    track.setAttribute("aria-valuemax", "100")
+    track.setAttribute("aria-valuenow", String(remaining ?? used ?? 0))
+    const fill = document.createElement("span")
+    fill.className = `quota-fill ${(remaining ?? used ?? 0) <= 20 ? "is-low" : ""}`
+    fill.style.width = `${remaining ?? used ?? 0}%`
+    track.appendChild(fill)
+    panel.appendChild(track)
+    const scale = document.createElement("div")
+    scale.className = "quota-scale"
+    const usedText = document.createElement("span")
+    usedText.textContent = used !== undefined ? `已用 ${used}%` : "已用未知"
+    const remainingText = document.createElement("span")
+    remainingText.textContent = remaining !== undefined ? `剩余 ${remaining}%` : "剩余未知"
+    scale.append(usedText, remainingText)
+    panel.appendChild(scale)
+  } else if (quota?.local) {
+    const local = quota.local
+    const track = document.createElement("div")
+    track.className = "quota-track quota-local-track"
+    track.setAttribute("role", "img")
+    track.setAttribute("aria-label", `本地任务 ${local.total} 个：进行中 ${local.active}，成功 ${local.succeeded}，失败 ${local.failed}，取消 ${local.cancelled}`)
+    const segments = [
+      ["active", local.active],
+      ["succeeded", local.succeeded],
+      ["failed", local.failed],
+      ["cancelled", local.cancelled],
+    ] as const
+    for (const [key, count] of segments) {
+      if (count <= 0 || local.total <= 0) continue
+      const segment = document.createElement("span")
+      segment.className = `quota-segment segment-${key}`
+      segment.style.width = `${(count / local.total) * 100}%`
+      segment.title = `${key}: ${count}`
+      track.appendChild(segment)
+    }
+    panel.appendChild(track)
+    const legend = document.createElement("div")
+    legend.className = "quota-legend"
+    for (const [key, text] of [
+      ["active", `进行中 ${local.active}`],
+      ["succeeded", `成功 ${local.succeeded}`],
+      ["failed", `失败 ${local.failed}`],
+      ["cancelled", `取消 ${local.cancelled}`],
+    ] as const) {
+      const item = document.createElement("span")
+      item.className = `quota-legend-item legend-${key}`
+      item.textContent = text
+      legend.appendChild(item)
+    }
+    panel.appendChild(legend)
+  } else {
+    const empty = document.createElement("div")
+    empty.className = "quota-empty"
+    empty.textContent = "无可视化百分比"
+    panel.appendChild(empty)
+  }
+
+  if (quota?.detail) {
+    const detail = document.createElement("p")
+    detail.className = "quota-detail"
+    detail.textContent = quota.detail
+    panel.appendChild(detail)
+  }
+  return panel
+}
+
+function metaRow(label: string, value: string, toneClass = ""): HTMLElement {
+  const row = document.createElement("div")
+  row.className = "health-row"
+  const dt = document.createElement("dt")
+  dt.textContent = label
+  const dd = document.createElement("dd")
+  dd.className = toneClass
+  dd.textContent = value
+  row.append(dt, dd)
+  return row
+}
+
+const AVATAR_UPLOAD_MIMES = ["image/png", "image/jpeg", "image/webp", "image/svg+xml"]
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error("读取文件失败"))
+    reader.onload = () => {
+      const value = reader.result
+      if (typeof value === "string") resolve(value)
+      else reject(new Error("文件读取结果不是 data URL"))
+    }
+    reader.readAsDataURL(file)
+  })
+}
+
+/** Per-CLI avatar editor: built-in animal library, custom upload, reset. */
+function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "provider-avatar-editor"
+
+  const head = document.createElement("div")
+  head.className = "provider-avatar-head"
+  const title = document.createElement("strong")
+  title.textContent = "头像"
+  const current = document.createElement("span")
+  current.className = "settings-note"
+  const avatar = provider.avatar
+  current.textContent = avatar?.source === "custom"
+    ? "当前：自定义图片"
+    : `当前：内置动物 ${avatar?.builtinId ?? provider.id}`
+  head.append(title, current)
+  section.appendChild(head)
+
+  const status = document.createElement("p")
+  status.className = "settings-status"
+  status.setAttribute("role", "status")
+  status.hidden = true
+  const setStatus = (text: string, tone: "info" | "error" | "success" = "info"): void => {
+    status.hidden = false
+    status.className = `settings-status tone-${tone}`
+    status.textContent = text
+  }
+
+  const library = document.createElement("div")
+  library.className = "avatar-library"
+  const activeBuiltin = avatar?.source === "builtin" ? avatar.builtinId : undefined
+  for (const id of BUILTIN_AVATAR_CHOICES) {
+    const option = document.createElement("button")
+    option.type = "button"
+    option.className = `avatar-choice${activeBuiltin === id ? " is-active" : ""}`
+    option.title = `使用内置动物 ${id}`
+    option.setAttribute("aria-label", `使用内置动物 ${id}`)
+    option.disabled = app.configBusy
+    const img = document.createElement("img")
+    img.src = BUILTIN_AVATAR_LIBRARY[id]
+    img.alt = ""
+    img.width = 28
+    img.height = 28
+    option.appendChild(img)
+    option.addEventListener("click", () => {
+      if (option.disabled) return
+      setStatus("正在切换内置动物形象…")
+      void app
+        .tool<unknown>("team_avatar_select", { providerId: provider.id, builtinId: id }, "write")
+        .then(async () => {
+          setStatus(`已切换为内置动物 ${id}`, "success")
+          app.notify(`${provider.name} 头像已更新`, "success")
+          await app.refreshNow(true)
+        })
+        .catch((error) => {
+          setStatus(errorText(error), "error")
+        })
+    })
+    library.appendChild(option)
+  }
+  section.appendChild(library)
+
+  if (app.snapshot?.features?.avatarCustomUpload === false) {
+    const disabled = document.createElement("p")
+    disabled.className = "settings-note"
+    disabled.textContent = "自定义头像上传已关闭（avatar.customUpload），统一显示内置动物形象。"
+    section.append(disabled, status)
+    return section
+  }
+
+  const actions = document.createElement("div")
+  actions.className = "asset-actions"
+  const input = document.createElement("input")
+  input.type = "file"
+  input.id = `avatar-upload-${provider.id}`
+  input.accept = AVATAR_UPLOAD_MIMES.join(",")
+  input.className = "sr-only"
+  const label = document.createElement("label")
+  label.className = "btn btn-quiet btn-small"
+  label.htmlFor = input.id
+  label.appendChild(icon("upload", 12))
+  label.appendChild(document.createTextNode("上传自定义头像"))
+  const reset = document.createElement("button")
+  reset.type = "button"
+  reset.className = "btn btn-quiet btn-small"
+  reset.textContent = "恢复默认动物形象"
+  reset.disabled = app.configBusy
+  actions.append(label, input, reset)
+
+  const notice = document.createElement("p")
+  notice.className = "settings-note"
+  notice.textContent =
+    "插件不内置厂商 Logo，自定义图片由用户自行负责版权与合规，插件仅做基本安全校验（PNG/JPEG/WebP ≤2MB、≤1024×1024；SVG ≤256KB 且必须为无脚本无外链的静态图形）。"
+
+  input.addEventListener("change", () => {
+    const file = input.files?.[0]
+    if (!file) return
+    if (!AVATAR_UPLOAD_MIMES.includes(file.type)) {
+      setStatus("只接受 PNG、JPEG、WebP 或静态 SVG 图片。", "error")
+      input.value = ""
+      return
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setStatus("图片不能超过 2MB（Server 上限）。", "error")
+      input.value = ""
+      return
+    }
+    setStatus("正在读取并上传图片…")
+    void readFileAsDataUrl(file)
+      .then((dataUrl) =>
+        app.tool<unknown>(
+          "team_avatar_upload",
+          { providerId: provider.id, dataBase64: dataUrl, fileName: file.name, mime: file.type },
+          "write",
+        ),
+      )
+      .then(async () => {
+        setStatus("自定义头像已保存", "success")
+        app.notify(`${provider.name} 头像已更新`, "success")
+        await app.refreshNow(true)
+      })
+      .catch((error) => {
+        setStatus(errorText(error), "error")
+        app.notify(`${provider.name} 头像上传失败`, "error")
+      })
+      .finally(() => {
+        input.value = ""
+      })
+  })
+
+  reset.addEventListener("click", () => {
+    if (reset.disabled) return
+    setStatus("正在恢复默认动物形象…")
+    void app
+      .tool<unknown>("team_avatar_select", { providerId: provider.id }, "write")
+      .then(async () => {
+        setStatus("已恢复默认动物形象，旧自定义文件已清理", "success")
+        app.notify(`${provider.name} 已恢复默认头像`, "success")
+        await app.refreshNow(true)
+      })
+      .catch((error) => {
+        setStatus(errorText(error), "error")
+      })
+  })
+
+  section.append(actions, notice, status)
+  return section
+}
+
+function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderHealth | undefined, removable = false): HTMLElement {
+  const card = document.createElement("article")
+  const expanded = app.expandedProviders.has(provider.id)
+  const entry = providerCatalogEntry(provider.id)
+  const job = app.snapshot?.installJobs.find((item) => item.providerId === provider.id)
+  const state = installState(job, health)
+  card.className = `provider-card${expanded ? " is-expanded" : ""}`
+  card.dataset.providerId = provider.id
+  card.dataset.installStatus = job?.status === "running"
+    ? "installing"
+    : health?.installState === "broken"
+      ? "broken"
+      : health?.installed
+        ? "installed"
+        : health
+          ? "missing"
+          : "unknown"
+  card.tabIndex = -1
+  card.style.setProperty("--provider-color", providerColor(provider.id, provider.color))
+
+  const head = document.createElement("div")
+  head.className = "provider-head"
+  const expand = document.createElement("button")
+  expand.type = "button"
+  expand.className = "provider-head-toggle"
+  expand.setAttribute("aria-expanded", String(expanded))
+  expand.appendChild(providerAvatar(app, provider, 32))
+  const identity = document.createElement("div")
+  identity.className = "provider-identity"
+  const nameRow = document.createElement("div")
+  const name = document.createElement("strong")
+  name.textContent = provider.name
+  nameRow.appendChild(name)
+  if (provider.custom) {
+    const badge = document.createElement("span")
+    badge.className = "mini-badge"
+    badge.textContent = "自定义"
+    nameRow.appendChild(badge)
+  }
+  const integration = integrationLabel(entry)
+  if (integration) {
+    const badge = document.createElement("span")
+    badge.className = `mini-badge is-${integration.tone}`
+    badge.textContent = integration.text
+    badge.title = integration.title
+    nameRow.appendChild(badge)
+  }
+  if (entry?.individualUse && entry.individualUse !== "yes") {
+    const availability = document.createElement("span")
+    availability.className = "mini-badge is-availability"
+    availability.textContent = entry.individualUse === "no" ? "个人不可用" : "有条件可用"
+    availability.title = entry.individualUseNotice ?? "个人可用性受限"
+    nameRow.appendChild(availability)
+  }
+  const installBadge = document.createElement("span")
+  installBadge.className = `mini-badge install-badge is-${state.tone}`
+  installBadge.textContent = state.text
+  installBadge.title = state.title
+  nameRow.appendChild(installBadge)
+  if (health?.update?.status === "available") {
+    const updateBadge = document.createElement("span")
+    updateBadge.className = "mini-badge is-update"
+    updateBadge.textContent = health.update.latest ? `可更新 v${health.update.latest}` : "可更新"
+    updateBadge.title = "检测到新版本，可展开后一键更新"
+    nameRow.appendChild(updateBadge)
+  }
+  const id = document.createElement("span")
+  id.className = "provider-id mono"
+  id.textContent = provider.id
+  identity.append(nameRow, id)
+  const chevron = document.createElement("span")
+  chevron.className = "provider-chevron"
+  chevron.setAttribute("aria-hidden", "true")
+  chevron.appendChild(icon("chevronDown", 12))
+  expand.append(identity, chevron)
+  head.appendChild(expand)
+
+  const toggleLabel = document.createElement("label")
+  toggleLabel.className = "switch"
+  const enableToggle = document.createElement("input")
+  enableToggle.type = "checkbox"
+  enableToggle.checked = provider.enabled
+  enableToggle.disabled = app.configBusy
+  enableToggle.setAttribute("aria-label", `启用 ${provider.name}`)
+  const track = document.createElement("span")
+  track.className = "switch-track"
+  const thumb = document.createElement("span")
+  thumb.className = "switch-thumb"
+  track.appendChild(thumb)
+  toggleLabel.append(enableToggle, track)
+  head.appendChild(toggleLabel)
+  enableToggle.addEventListener("change", () => {
+    const next = enableToggle.checked
+    enableToggle.disabled = true
+    void app
+      .saveConfig({ providers: { [provider.id]: { enabled: next } } }, `已${next ? "启用" : "停用"} ${provider.name}`)
+      .then((ok) => {
+        if (!ok) {
+          enableToggle.checked = !next
+          enableToggle.disabled = false
+        }
+      })
+  })
+
+  const body = document.createElement("div")
+  body.className = "provider-body"
+  body.id = `provider-body-${provider.id}`
+  body.hidden = !expanded
+  expand.setAttribute("aria-controls", body.id)
+  expand.setAttribute("aria-label", `${expanded ? "收起" : "展开"} ${provider.name} 配置`)
+  const setExpanded = (next: boolean): void => {
+    if (next) app.expandedProviders.add(provider.id)
+    else app.expandedProviders.delete(provider.id)
+    card.classList.toggle("is-expanded", next)
+    body.hidden = !next
+    expand.setAttribute("aria-expanded", String(next))
+    expand.setAttribute("aria-label", `${next ? "收起" : "展开"} ${provider.name} 配置`)
+  }
+  expand.addEventListener("click", () => setExpanded(body.hidden))
+  card.append(head, body)
+
+  const modelForm = document.createElement("form")
+  modelForm.className = "provider-model"
+  const modelLabel = document.createElement("label")
+  modelLabel.className = "field-label"
+  modelLabel.htmlFor = `model-${provider.id}`
+  modelLabel.textContent = "模型"
+
+  const discovered = app.providerModels[provider.id]?.models ?? []
+  const models: ProviderModelOption[] = [...discovered]
+  if (provider.model && !models.some((model) => model.id === provider.model)) {
+    models.unshift({ id: provider.model, source: "当前 TeamConfig", origin: "configured", isDefault: true })
+  }
+  const modelListId = `models-${provider.id}`
+  const combobox = document.createElement("div")
+  combobox.className = "model-combobox"
+  const modelInput = document.createElement("input")
+  modelInput.type = "text"
+  modelInput.className = "input input-compact"
+  modelInput.id = `model-${provider.id}`
+  modelInput.value = provider.model
+  modelInput.placeholder = "选择或手动输入模型"
+  modelInput.maxLength = 200
+  modelInput.spellcheck = false
+  modelInput.autocomplete = "off"
+  modelInput.setAttribute("role", "combobox")
+  modelInput.setAttribute("aria-autocomplete", "list")
+  modelInput.setAttribute("aria-expanded", "false")
+  modelInput.setAttribute("aria-controls", modelListId)
+  const caret = document.createElement("span")
+  caret.className = "model-combobox-caret"
+  caret.setAttribute("aria-hidden", "true")
+  caret.appendChild(icon("chevronDown", 11))
+  const modelMenu = document.createElement("div")
+  modelMenu.className = "model-options"
+  modelMenu.id = modelListId
+  modelMenu.setAttribute("role", "listbox")
+  modelMenu.hidden = true
+
+  const sourceCounts: Record<ModelSourceKind, number> = { realtime: 0, user: 0, custom: 0, builtin: 0 }
+  for (const model of models) sourceCounts[modelSourceKind(model)] += 1
+  const sourceBreakdown = (["realtime", "user", "custom", "builtin"] as ModelSourceKind[])
+    .filter((kind) => sourceCounts[kind] > 0)
+    .map((kind) => `${MODEL_SOURCE_LABEL[kind]} ${sourceCounts[kind]}`)
+  const discovery = app.providerModels[provider.id]
+  const modelHint = document.createElement("span")
+  modelHint.className = "model-source-hint"
+  modelHint.textContent = models.length
+    ? `共 ${models.length} 个${sourceBreakdown.length ? ` · ${sourceBreakdown.join(" · ")}` : ""}`
+    : discovery
+      ? "未检测到本机 CLI 或配置"
+      : "自动读取配置文件"
+  if (discovery?.detail) {
+    modelHint.title = discovery.detail
+    if (/实时模型命令失败/.test(discovery.detail)) {
+      modelHint.textContent += " · 实时列表失败，已回退配置/缓存"
+    }
+  }
+  const effortField = document.createElement("div")
+  effortField.className = "field"
+  const effortLabel = document.createElement("label")
+  effortLabel.className = "field-label"
+  effortLabel.htmlFor = `effort-${provider.id}`
+  effortLabel.textContent = "思考强度"
+  const effortSelect = document.createElement("select")
+  effortSelect.className = "input input-compact"
+  effortSelect.id = `effort-${provider.id}`
+  for (const [value, text] of [
+    ["", "默认"],
+    ["minimal", "最小"],
+    ["low", "低"],
+    ["medium", "中"],
+    ["high", "高"],
+    ["xhigh", "极高"],
+    ["max", "最大"],
+  ]) {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = text
+    effortSelect.appendChild(option)
+  }
+  effortSelect.value = provider.reasoningEffort || ""
+  effortField.append(effortLabel, effortSelect)
+
+  const contextField = document.createElement("div")
+  contextField.className = "field"
+  const contextLabel = document.createElement("label")
+  contextLabel.className = "field-label"
+  contextLabel.htmlFor = `context-${provider.id}`
+  contextLabel.textContent = "上下文长度"
+  const contextSelect = document.createElement("select")
+  contextSelect.className = "input input-compact"
+  contextSelect.id = `context-${provider.id}`
+  for (const [value, text] of [
+    ["", "默认"],
+    ["400k", "400K"],
+    ["1m", "1M"],
+  ]) {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = text
+    contextSelect.appendChild(option)
+  }
+  contextSelect.value = provider.contextWindow || ""
+  contextField.append(contextLabel, contextSelect)
+
+  const advancedRow = document.createElement("div")
+  advancedRow.className = "provider-advanced"
+  advancedRow.append(effortField, contextField)
+
+  const modelWarning = document.createElement("p")
+  modelWarning.className = "settings-status tone-warn model-warning"
+  modelWarning.setAttribute("role", "status")
+  modelWarning.hidden = true
+
+  const save = document.createElement("button")
+  save.type = "submit"
+  save.className = "btn btn-quiet btn-small"
+  save.textContent = "保存"
+  save.disabled = true
+  const syncSave = (): void => {
+    const candidate = modelInput.value.trim()
+    const unknown = Boolean(candidate) && models.length > 0 && !models.some((model) => model.id === candidate)
+    modelWarning.hidden = !unknown
+    modelWarning.textContent = unknown
+      ? `警告：${candidate} 不在本机发现的模型列表中。保存后派发会明确失败并提示，不会静默改用其他模型。`
+      : ""
+    save.disabled =
+      (candidate === provider.model.trim() &&
+        effortSelect.value === (provider.reasoningEffort || "") &&
+        contextSelect.value === (provider.contextWindow || "")) ||
+      app.configBusy
+  }
+  effortSelect.addEventListener("change", syncSave)
+  contextSelect.addEventListener("change", syncSave)
+
+  let visibleModels: ProviderModelOption[] = []
+  let activeIndex = -1
+  let menuOpen = false
+  let filterActive = false
+  const updateActive = (): void => {
+    const options = Array.from(modelMenu.querySelectorAll<HTMLElement>(".model-option"))
+    options.forEach((option, index) => {
+      const active = index === activeIndex
+      option.classList.toggle("is-active", active)
+      option.setAttribute("aria-selected", String(active))
+    })
+    const active = options[activeIndex]
+    if (active) modelInput.setAttribute("aria-activedescendant", active.id)
+    else modelInput.removeAttribute("aria-activedescendant")
+  }
+  const renderMenu = (): void => {
+    const query = filterActive ? modelInput.value.trim().toLowerCase() : ""
+    visibleModels = models.filter((model) => {
+      if (!query) return true
+      return model.id.toLowerCase().includes(query) || model.name?.toLowerCase().includes(query) || model.source.toLowerCase().includes(query)
+    })
+    modelMenu.replaceChildren()
+    if (visibleModels.length === 0) {
+      const empty = document.createElement("div")
+      empty.className = "model-empty"
+      empty.textContent = query ? "没有匹配模型，可保留手动输入" : "未发现模型，可手动输入"
+      modelMenu.appendChild(empty)
+      activeIndex = -1
+      updateActive()
+      return
+    }
+    visibleModels.forEach((model, index) => {
+      const option = document.createElement("div")
+      option.className = "model-option"
+      option.id = `${modelListId}-option-${index}`
+      option.setAttribute("role", "option")
+      option.dataset.modelId = model.id
+      const main = document.createElement("span")
+      main.className = "model-option-main"
+      const id = document.createElement("span")
+      id.className = "model-option-id"
+      id.textContent = model.id
+      const meta = document.createElement("span")
+      meta.className = "model-option-meta"
+      const kind = modelSourceKind(model)
+      meta.textContent = [model.name, MODEL_SOURCE_LABEL[kind], model.isDefault ? "默认" : ""].filter(Boolean).join(" · ")
+      meta.title = model.source
+      main.append(id, meta)
+      option.appendChild(main)
+      const origin = document.createElement("span")
+      const originKind = kind === "custom" ? "configured" : kind === "realtime" || kind === "builtin" ? "vendor" : "user"
+      origin.className = `model-origin origin-${originKind}`
+      origin.textContent = MODEL_SOURCE_LABEL[kind]
+      option.appendChild(origin)
+      modelMenu.appendChild(option)
+    })
+    activeIndex = 0
+    updateActive()
+  }
+  const positionMenu = (): void => {
+    if (!menuOpen) return
+    modelMenu.classList.remove("open-up")
+    const rect = modelInput.getBoundingClientRect()
+    const below = window.innerHeight - rect.bottom
+    const above = rect.top
+    modelMenu.classList.toggle("open-up", below < 220 && above > below)
+  }
+  const setMenuOpen = (open: boolean): void => {
+    menuOpen = open
+    modelInput.setAttribute("aria-expanded", String(open))
+    modelMenu.hidden = !open
+    if (open) {
+      renderMenu()
+      window.addEventListener("resize", positionMenu)
+      requestAnimationFrame(positionMenu)
+    } else {
+      window.removeEventListener("resize", positionMenu)
+      modelInput.removeAttribute("aria-activedescendant")
+    }
+  }
+  const selectModel = (model: ProviderModelOption): void => {
+    modelInput.value = model.id
+    filterActive = false
+    syncSave()
+    setMenuOpen(false)
+    modelInput.focus()
+  }
+  const openAllModels = (): void => {
+    filterActive = false
+    setMenuOpen(true)
+  }
+
+  modelInput.addEventListener("focus", openAllModels)
+  modelInput.addEventListener("click", openAllModels)
+  modelInput.addEventListener("input", () => {
+    filterActive = true
+    syncSave()
+    setMenuOpen(true)
+  })
+  modelInput.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
+      if (!menuOpen) setMenuOpen(true)
+      if (visibleModels.length === 0) return
+      activeIndex = event.key === "ArrowDown"
+        ? (activeIndex + 1) % visibleModels.length
+        : (activeIndex - 1 + visibleModels.length) % visibleModels.length
+      updateActive()
+      modelMenu.querySelector<HTMLElement>(".model-option.is-active")?.scrollIntoView({ block: "nearest" })
+      return
+    }
+    if (event.key === "Enter" && menuOpen && visibleModels[activeIndex]) {
+      event.preventDefault()
+      selectModel(visibleModels[activeIndex])
+      return
+    }
+    if (event.key === "Escape") {
+      event.preventDefault()
+      setMenuOpen(false)
+      return
+    }
+    if (event.key === "Tab") setMenuOpen(false)
+  })
+  modelInput.addEventListener("blur", () => {
+    window.setTimeout(() => {
+      if (!combobox.contains(document.activeElement)) setMenuOpen(false)
+    }, 0)
+  })
+  modelMenu.addEventListener("pointerdown", (event) => {
+    if ((event.target as HTMLElement).closest(".model-option")) event.preventDefault()
+  })
+  modelMenu.addEventListener("click", (event) => {
+    const option = (event.target as HTMLElement).closest<HTMLElement>(".model-option")
+    const model = visibleModels.find((entry) => entry.id === option?.dataset.modelId)
+    if (model) selectModel(model)
+  })
+  combobox.append(modelInput, caret, modelMenu)
+
+  const reloadModels = document.createElement("button")
+  reloadModels.type = "button"
+  reloadModels.className = "icon-btn tiny"
+  reloadModels.title = "重新读取 CLI 模型配置"
+  reloadModels.setAttribute("aria-label", `重新读取 ${provider.name} 模型配置`)
+  reloadModels.appendChild(icon("refresh", 11))
+  reloadModels.addEventListener("click", () => {
+    if (reloadModels.disabled) return
+    reloadModels.disabled = true
+    void app.loadProviderModels(provider.id).finally(() => {
+      reloadModels.disabled = false
+    })
+  })
+  modelForm.addEventListener("submit", (event) => {
+    event.preventDefault()
+    save.disabled = true
+    save.textContent = "保存中…"
+    void app
+      .saveConfig(
+        {
+          providers: {
+            [provider.id]: {
+              model: modelInput.value.trim(),
+              reasoningEffort: effortSelect.value,
+              contextWindow: contextSelect.value,
+            },
+          },
+        },
+        `${provider.name} 模型设置已保存`,
+      )
+      .then((ok) => {
+        if (!ok) {
+          save.disabled = false
+          save.textContent = "保存"
+        }
+      })
+  })
+  const policy = document.createElement("p")
+  policy.className = "settings-note model-policy"
+  policy.textContent = "设置页模型优先：主控任务参数里的旧 model 不会覆盖这里保存的值。"
+  modelForm.append(modelLabel, combobox, modelHint, reloadModels, save, advancedRow, modelWarning, policy)
+  syncSave()
+  body.appendChild(modelForm)
+  body.appendChild(avatarEditor(app, provider))
+
+  const healthGrid = document.createElement("dl")
+  healthGrid.className = "health-grid"
+  const installedLabel = health?.installState === "broken"
+    ? "启动器损坏"
+    : health
+      ? (health.installed ? "已安装" : "未安装")
+      : "未检测"
+  const version = health?.version || (health ? "未获取" : "—")
+  healthGrid.append(
+    metaRow("安装", installedLabel, health?.installState === "broken" ? "is-warn" : health?.installed ? "is-ok" : health ? "is-warn" : ""),
+    metaRow("版本", version, version !== "未获取" && version !== "—" ? "mono" : ""),
+    metaRow("登录", `${authLabel(health)}${health?.authDetail ? ` · ${health.authDetail}` : ""}`, health?.auth === "logged_in" ? "is-ok" : ""),
+    metaRow("更新", updateLabel(health), health?.update?.status === "available" ? "is-warn" : ""),
+  )
+  body.appendChild(healthGrid)
+  if (entry?.individualUse && entry.individualUse !== "yes" && entry.individualUseNotice) {
+    const availabilityNote = document.createElement("p")
+    availabilityNote.className = "provider-availability-note"
+    availabilityNote.setAttribute("role", "status")
+    availabilityNote.textContent = `个人可用性提示：${entry.individualUseNotice}`
+    body.appendChild(availabilityNote)
+  }
+  if (health?.detectionNote) {
+    const note = document.createElement("p")
+    note.className = "settings-status tone-warn provider-detection-note"
+    note.setAttribute("role", "status")
+    note.textContent = health.detectionNote
+    body.appendChild(note)
+  }
+  body.appendChild(quotaPanel(health))
+
+  if (health?.executablePath) {
+    const path = document.createElement("div")
+    path.className = "provider-path"
+    path.title = health.executablePath
+    path.appendChild(icon("folder", 11))
+    const text = document.createElement("span")
+    text.textContent = truncateMiddle(health.executablePath, 30, 18)
+    path.appendChild(text)
+    path.appendChild(copyButton("复制可执行文件路径", health.executablePath, app, "icon-btn tiny"))
+    body.appendChild(path)
+  }
+  if (health?.checkedAt) {
+    const checked = document.createElement("p")
+    checked.className = "provider-checked"
+    checked.textContent = `上次检测：${new Date(health.checkedAt).toLocaleString("zh-CN", { hour12: false })}`
+    body.appendChild(checked)
+  }
+
+  const actions = document.createElement("div")
+  actions.className = "provider-actions"
+  const status = document.createElement("p")
+  status.className = "provider-action-status"
+  status.setAttribute("role", "status")
+  status.hidden = true
+
+  const setStatus = (text: string, tone: "info" | "error" | "success" | "warn" = "info"): void => {
+    status.hidden = false
+    status.className = `provider-action-status tone-${tone}`
+    status.textContent = text
+  }
+
+  const detect = document.createElement("button")
+  detect.type = "button"
+  detect.className = "btn btn-quiet btn-small"
+  detect.appendChild(icon("search", 12))
+  detect.appendChild(document.createTextNode("检测"))
+  detect.addEventListener("click", async () => {
+    if (detect.disabled) return
+    detect.disabled = true
+    detect.setAttribute("aria-busy", "true")
+    setStatus("正在检测版本、登录与额度…")
+    try {
+      const result = await app.tool<unknown>("team_provider_probe", { providerId: provider.id, checkUpdate: false }, "read")
+      const nextHealth = healthFromToolResult(result, provider.id)
+      if (nextHealth) app.setHealth(provider.id, nextHealth)
+      setStatus("检测完成", "success")
+      app.notify(`${provider.name} 检测完成`, "success")
+      app.render()
+    } catch (error) {
+      detect.disabled = false
+      detect.removeAttribute("aria-busy")
+      setStatus(errorText(error), errorIsTimeout(error) ? "warn" : "error")
+      app.notify(`${provider.name} 检测失败：${errorText(error)}`, errorIsTimeout(error) ? "warn" : "error")
+    }
+  })
+  actions.appendChild(detect)
+
+  const check = document.createElement("button")
+  check.type = "button"
+  check.className = "btn btn-quiet btn-small"
+  check.appendChild(icon("refresh", 12))
+  check.appendChild(document.createTextNode("检查更新"))
+  check.addEventListener("click", async () => {
+    if (check.disabled) return
+    check.disabled = true
+    check.setAttribute("aria-busy", "true")
+    setStatus("正在执行只读的更新检查…")
+    try {
+      const result = await app.tool<unknown>("team_provider_probe", { providerId: provider.id, checkUpdate: true }, "read")
+      const nextHealth = healthFromToolResult(result, provider.id)
+      if (nextHealth) app.setHealth(provider.id, nextHealth)
+      setStatus(updateLabel(nextHealth ?? health), "success")
+      app.render()
+    } catch (error) {
+      check.disabled = false
+      check.removeAttribute("aria-busy")
+      setStatus(errorText(error), errorIsTimeout(error) ? "warn" : "error")
+      app.notify(`${provider.name} 更新检查失败：${errorText(error)}`, errorIsTimeout(error) ? "warn" : "error")
+    }
+  })
+  actions.appendChild(check)
+
+  const installCommand = formatArgv(provider.commands.install ?? [])
+  const updateCommand = formatArgv(provider.commands.update)
+  const broken = health?.installState === "broken" || health?.repairable === true
+  const actionKind = broken ? "install" : health?.installed ? "update" : "install"
+  const actionCommand = actionKind === "install" ? installCommand : updateCommand
+  if (actionCommand) {
+    const running = job?.status === "running"
+    const action = document.createElement("button")
+    action.type = "button"
+    action.className = "btn btn-primary btn-small"
+    action.appendChild(icon("download", 12))
+    action.appendChild(
+      document.createTextNode(
+        running
+          ? actionKind === "install"
+            ? "安装中…"
+            : "更新中…"
+          : broken
+            ? "一键修复安装"
+            : job?.status === "failed"
+              ? actionKind === "install"
+                ? "重试安装"
+                : "重试更新"
+              : actionKind === "install"
+                ? "一键安装"
+                : "一键更新",
+      ),
+    )
+    action.title = `单击直接执行：${actionCommand}`
+    action.disabled = running || app.configBusy
+    action.addEventListener("click", async () => {
+      if (action.disabled) return
+      action.disabled = true
+      action.setAttribute("aria-busy", "true")
+      const actionLabel = actionKind === "install" ? "安装" : "更新"
+      setStatus(`已启动${actionLabel}命令，流式输出会显示在下方；不自动重试。`)
+      try {
+        const result = await app.tool<unknown>(
+          actionKind === "install" ? "team_provider_install" : "team_provider_update",
+          { providerId: provider.id },
+          "write",
+        )
+        const toolError = extractCallToolError(result)
+        if (toolError) throw new Error(toolError)
+        setStatus(`${actionLabel}命令已启动，正在等待 CLI 输出…`, "success")
+        app.notify(`${provider.name} ${actionLabel}命令已启动`, "success")
+        await app.refreshNow(true)
+      } catch (error) {
+        action.removeAttribute("aria-busy")
+        action.disabled = false
+        const message = errorText(error)
+        const hostBlocked = /permission|denied|blocked|rejected|forbidden|not allowed|授权|批准|拦截|MCP Apps/i.test(message)
+        setStatus(
+          hostBlocked
+            ? `${message}。这可能是宿主对 MCP App 写操作的授权拦截；插件不能绕过。请允许该操作，或复制下方命令在终端执行。`
+            : message,
+          "error",
+        )
+        app.notify(`${provider.name} ${actionLabel}启动失败：${message}`, "error")
+      }
+    })
+    actions.appendChild(action)
+    actions.appendChild(copyButton(`${actionKind === "install" ? "安装" : "更新"}命令`, actionCommand, app, "icon-btn tiny"))
+  }
+
+  const linkRow = document.createElement("div")
+  linkRow.className = "provider-links"
+  const installDocUrl = provider.installUrl || entry?.installUrl || ""
+  const homepageUrl = provider.homepageUrl || entry?.homepageUrl || ""
+  if (installDocUrl) {
+    const installDoc = document.createElement("button")
+    installDoc.type = "button"
+    installDoc.className = "btn btn-quiet btn-small provider-link-install"
+    installDoc.appendChild(icon("book", 12))
+    installDoc.appendChild(document.createTextNode("安装文档"))
+    installDoc.title = `官方安装/部署文档：${installDocUrl}`
+    installDoc.addEventListener("click", () => void app.openExternal(installDocUrl, `${provider.name} 安装文档`))
+    linkRow.appendChild(installDoc)
+  }
+  if (homepageUrl) {
+    const homepage = document.createElement("button")
+    homepage.type = "button"
+    homepage.className = "btn btn-quiet btn-small provider-link-home"
+    homepage.appendChild(icon("external", 12))
+    homepage.appendChild(document.createTextNode("官网"))
+    homepage.title = `官方主页：${homepageUrl}`
+    homepage.addEventListener("click", () => void app.openExternal(homepageUrl, `${provider.name} 官网`))
+    linkRow.appendChild(homepage)
+  }
+  if (linkRow.childElementCount > 0) actions.appendChild(linkRow)
+
+  if (provider.commands.auth.length > 0) {
+    const auth = document.createElement("button")
+    auth.type = "button"
+    auth.className = "btn btn-quiet btn-small"
+    auth.appendChild(icon("key", 12))
+    auth.appendChild(document.createTextNode("复制登录命令"))
+    auth.title = provider.commands.auth.join(" && ")
+    auth.addEventListener("click", () => void app.copyText(provider.commands.auth.join("\n"), "登录命令"))
+    actions.appendChild(auth)
+  }
+
+  if (removable) {
+    const remove = document.createElement("button")
+    remove.type = "button"
+    remove.className = "btn btn-danger-quiet btn-small"
+    remove.appendChild(icon("close", 11))
+    remove.appendChild(document.createTextNode("移除工具"))
+    remove.addEventListener("click", () => {
+      remove.disabled = true
+      void app.removeOptionalProvider(provider.id, provider.name).then((ok) => {
+        if (!ok) remove.disabled = false
+      })
+    })
+    actions.appendChild(remove)
+  }
+
+  body.append(actions, status)
+  const panel = installPanel(app, job)
+  if (panel) body.appendChild(panel)
+
+  const commands: string[] = []
+  if (installCommand) commands.push(`安装命令：${installCommand}`)
+  if (updateCommand) commands.push(`更新命令：${updateCommand}`)
+  if (provider.commands.auth.length) commands.push(`登录命令：${provider.commands.auth.join(" && ")}`)
+  if (commands.length) {
+    const hint = document.createElement("p")
+    hint.className = "provider-command-hint"
+    hint.textContent = commands.join(" · ")
+    body.appendChild(hint)
+  }
+  return card
+}
+
+function imageMime(file: File): string {
+  if (isUploadMime(file.type)) return file.type
+  const name = file.name.toLowerCase()
+  if (name.endsWith(".png")) return "image/png"
+  if (name.endsWith(".webp")) return "image/webp"
+  return ""
+}
+
+interface UploadSlot {
+  kind: "office" | "cat"
+  providerId?: string
+  providerName?: string
+  input: HTMLInputElement
+  label: HTMLLabelElement
+  status: HTMLElement
+}
+
+async function uploadImage(app: App, slot: UploadSlot, file: File): Promise<void> {
+  const mime = imageMime(file)
+  if (!mime) {
+    slot.status.textContent = "只接受 PNG 或 WebP 图片。"
+    slot.status.className = "settings-status tone-error"
+    slot.input.value = ""
+    return
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    slot.status.textContent = "图片不能超过 2MB（Server 上限）。"
+    slot.status.className = "settings-status tone-error"
+    slot.input.value = ""
+    return
+  }
+  slot.label.classList.add("is-busy")
+  slot.status.textContent = "正在读取图片…"
+  slot.status.className = "settings-status tone-info"
+  let dataUrl = ""
+  try {
+    dataUrl = await readFileAsDataUrl(file)
+    if (!/^data:image\/(?:png|webp);base64,/i.test(dataUrl)) {
+      throw new Error("读取结果不是 PNG/WebP data URL")
+    }
+  } catch (error) {
+    slot.label.classList.remove("is-busy")
+    slot.status.textContent = errorText(error)
+    slot.status.className = "settings-status tone-error"
+    slot.input.value = ""
+    return
+  }
+  slot.status.textContent = "正在上传并更新 appearance…"
+  try {
+    await app.tool<unknown>(
+      "team_asset_upload",
+      {
+        kind: slot.kind,
+        ...(slot.kind === "cat" ? { providerId: slot.providerId } : {}),
+        dataBase64: dataUrl,
+        fileName: file.name,
+      },
+      "write",
+    )
+    app.notify(slot.kind === "office" ? "办公室素材已更新" : "猫咪素材已更新", "success")
+    await app.refreshNow(true)
+  } catch (error) {
+    slot.label.classList.remove("is-busy")
+    slot.status.textContent = `${errorText(error)}${errorIsTimeout(error) ? " 未自动重试，请刷新核对。" : ""}`
+    slot.status.className = `settings-status ${errorIsTimeout(error) ? "tone-warn" : "tone-error"}`
+    slot.input.value = ""
+    app.notify("素材上传失败或未确认，未自动重试", errorIsTimeout(error) ? "warn" : "error")
+    return
+  }
+  slot.input.value = ""
+  slot.label.classList.remove("is-busy")
+  app.render()
+}
+
+function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "settings-section appearance-section"
+  section.appendChild(sectionHead("外观与视图", "这些偏好写入 TeamConfig，不改变 CLI 权限。", "branch"))
+
+  const themeField = document.createElement("div")
+  themeField.className = "field"
+  const themeLabel = document.createElement("label")
+  themeLabel.className = "field-label"
+  themeLabel.htmlFor = "setting-theme"
+  themeLabel.textContent = "主题预设"
+  const themeSelect = document.createElement("select")
+  themeSelect.className = "input"
+  themeSelect.id = "setting-theme"
+  for (const theme of THEME_OPTIONS) {
+    const option = document.createElement("option")
+    option.value = theme.id
+    option.textContent = `${theme.label} · ${theme.hint}`
+    option.selected = snapshot.config.appearance.theme === theme.id
+    themeSelect.appendChild(option)
+  }
+  themeSelect.disabled = app.configBusy
+  themeSelect.addEventListener("change", () => {
+    themeSelect.disabled = true
+    void app.saveConfig({ appearance: { theme: themeSelect.value } }, "主题已保存").then((ok) => {
+      if (!ok) {
+        themeSelect.disabled = false
+        themeSelect.value = snapshot.config.appearance.theme
+      }
+    })
+  })
+  themeField.append(themeLabel, themeSelect)
+  section.appendChild(themeField)
+
+  const colors = document.createElement("div")
+  colors.className = "theme-colors"
+  const makeColor = (key: "accentColor" | "backgroundColor" | "surfaceColor", label: string, fallback: string): string => {
+    const value = snapshot.config.appearance[key]
+    const field = document.createElement("div")
+    field.className = "field"
+    const name = document.createElement("label")
+    name.className = "field-label"
+    name.textContent = label
+    const row = document.createElement("div")
+    row.className = "color-input-wrap"
+    const picker = document.createElement("input")
+    picker.type = "color"
+    picker.value = value || fallback
+    const text = document.createElement("input")
+    text.className = "input input-compact"
+    text.value = value
+    text.placeholder = "留空使用预设"
+    text.spellcheck = false
+    text.maxLength = 7
+    text.dataset.themeColor = key
+    picker.addEventListener("input", () => {
+      text.value = picker.value
+    })
+    text.addEventListener("input", () => {
+      if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(text.value.trim())) picker.value = text.value.trim()
+    })
+    row.append(picker, text)
+    field.append(name, row)
+    colors.appendChild(field)
+    return text.value
+  }
+  makeColor("accentColor", "主色", "#5fd6ae")
+  makeColor("backgroundColor", "背景色", "#141517")
+  makeColor("surfaceColor", "面板色", "#1e2023")
+  const colorActions = document.createElement("div")
+  colorActions.className = "theme-color-actions"
+  const applyColors = document.createElement("button")
+  applyColors.type = "button"
+  applyColors.className = "btn btn-quiet btn-small"
+  applyColors.textContent = "应用配色"
+  applyColors.disabled = app.configBusy
+  applyColors.addEventListener("click", () => {
+    const inputs = Array.from(colors.querySelectorAll<HTMLInputElement>("[data-theme-color]"))
+    const values = Object.fromEntries(inputs.map((input) => [input.dataset.themeColor, input.value.trim()])) as Record<string, string>
+    applyColors.disabled = true
+    void app.saveConfig({ appearance: values }, "自定义配色已保存").then((ok) => {
+      if (!ok) applyColors.disabled = false
+    })
+  })
+  const resetColors = document.createElement("button")
+  resetColors.type = "button"
+  resetColors.className = "btn btn-quiet btn-small"
+  resetColors.textContent = "恢复预设配色"
+  resetColors.disabled = app.configBusy
+  resetColors.addEventListener("click", () => {
+    resetColors.disabled = true
+    void app
+      .saveConfig({ appearance: { accentColor: "", backgroundColor: "", surfaceColor: "" } }, "已恢复预设配色")
+      .then((ok) => {
+        if (!ok) resetColors.disabled = false
+      })
+  })
+  colorActions.append(applyColors, resetColors)
+  colors.appendChild(colorActions)
+  section.appendChild(colors)
+
+  const note = document.createElement("p")
+  note.className = "settings-note"
+  note.textContent = "主题与配色立即生效。自定义颜色留空时使用当前主题预设。"
+  section.appendChild(note)
+
+  const cats = document.createElement("div")
+  cats.className = "asset-block"
+  const catHead = document.createElement("div")
+  catHead.className = "asset-head"
+  const catTitle = document.createElement("div")
+  const catName = document.createElement("strong")
+  catName.textContent = "猫咪素材"
+  const catSub = document.createElement("span")
+  catSub.textContent = "可按 provider 替换，默认使用内置原创 SVG 猫"
+  catTitle.append(catName, catSub)
+  catHead.appendChild(catTitle)
+  cats.appendChild(catHead)
+
+  const catControls = document.createElement("div")
+  catControls.className = "cat-asset-controls"
+  const picker = document.createElement("select")
+  picker.className = "input input-compact"
+  picker.setAttribute("aria-label", "选择要替换素材的 provider")
+  for (const provider of app.providers) {
+    const option = document.createElement("option")
+    option.value = provider.id
+    option.textContent = `${provider.name}（${provider.id}）`
+    picker.appendChild(option)
+  }
+  catControls.appendChild(picker)
+
+  const catPreviewWrap = document.createElement("div")
+  catPreviewWrap.className = "cat-preview-wrap"
+  const catImg = document.createElement("img")
+  catImg.className = "asset-preview cat-preview"
+  catImg.alt = ""
+  catPreviewWrap.appendChild(catImg)
+  const catMeta = document.createElement("span")
+  catMeta.className = "cat-asset-meta"
+  catPreviewWrap.appendChild(catMeta)
+  cats.appendChild(catPreviewWrap)
+
+  const catActions = document.createElement("div")
+  catActions.className = "asset-actions"
+  const catInput = document.createElement("input")
+  catInput.type = "file"
+  catInput.id = "upload-cat"
+  catInput.accept = "image/png,image/webp"
+  catInput.className = "sr-only"
+  const catLabel = document.createElement("label")
+  catLabel.className = "btn btn-quiet btn-small"
+  catLabel.htmlFor = catInput.id
+  catLabel.appendChild(icon("upload", 12))
+  catLabel.appendChild(document.createTextNode("上传此猫"))
+  const catStatus = document.createElement("p")
+  catStatus.className = "settings-status"
+  catStatus.setAttribute("role", "status")
+  catStatus.hidden = true
+
+  const refreshCat = (): void => {
+    const provider = app.providers.find((entry) => entry.id === picker.value)
+    if (!provider) return
+    catImg.src = resolveCatSource(provider.id, provider, snapshot.config, snapshot)
+    catImg.alt = `${provider.name} 当前猫咪素材`
+    catMeta.textContent = `${assetPathLabel(snapshot.config.appearance.catAssets[provider.id])} · ${provider.id}`
+  }
+  picker.addEventListener("change", refreshCat)
+  refreshCat()
+  catInput.addEventListener("change", () => {
+    const file = catInput.files?.[0]
+    if (!file) return
+    catStatus.hidden = false
+    const provider = app.providers.find((entry) => entry.id === picker.value)
+    if (!provider) return
+    const slot: UploadSlot = {
+      kind: "cat",
+      providerId: provider.id,
+      providerName: provider.name,
+      input: catInput,
+      label: catLabel,
+      status: catStatus,
+    }
+    void uploadImage(app, slot, file)
+  })
+  catActions.append(catLabel, catInput)
+  const resetCat = document.createElement("button")
+  resetCat.type = "button"
+  resetCat.className = "btn btn-quiet btn-small"
+  resetCat.textContent = "恢复内置猫"
+  resetCat.disabled = app.configBusy
+  resetCat.addEventListener("click", () => {
+    const provider = app.providers.find((entry) => entry.id === picker.value)
+    if (!provider) return
+    resetCat.disabled = true
+    void app
+      .saveConfig({ appearance: { catAssets: { [provider.id]: "" } } }, `${provider.name} 猫咪已恢复内置`)
+      .then((ok) => {
+        if (!ok) resetCat.disabled = false
+      })
+  })
+  catActions.appendChild(resetCat)
+  const catSize = document.createElement("span")
+  catSize.className = "asset-limit"
+  catSize.textContent = "PNG/WebP，服务端校验 magic bytes"
+  catActions.appendChild(catSize)
+  cats.append(catControls, catActions, catStatus)
+  section.appendChild(cats)
+  return section
+}
+
+function buildCustomForm(app: App): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "settings-section custom-section"
+  section.appendChild(
+    sectionHead("添加自定义 CLI", "仅添加本机可执行文件；不读取凭证，不自动绕过 CLI 权限。", "terminal"),
+  )
+  const form = document.createElement("form")
+  form.className = "custom-form"
+  form.noValidate = true
+
+  const fields = document.createElement("div")
+  fields.className = "form-grid two"
+  const addField = (
+    key: string,
+    label: string,
+    placeholder: string,
+    required = true,
+    type = "text",
+  ): HTMLInputElement => {
+    const wrap = document.createElement("div")
+    wrap.className = "field"
+    const labelNode = document.createElement("label")
+    labelNode.className = "field-label"
+    labelNode.htmlFor = `custom-${key}`
+    labelNode.textContent = label
+    const input = document.createElement("input")
+    input.type = type
+    input.id = `custom-${key}`
+    input.className = "input"
+    input.placeholder = placeholder
+    input.required = required
+    input.autocomplete = "off"
+    input.spellcheck = false
+    if (key === "id") input.pattern = "[A-Za-z0-9][A-Za-z0-9._:-]{0,79}"
+    if (key === "args") input.placeholder = "--flag 或路径，每行一个参数"
+    wrap.append(labelNode, input)
+    fields.appendChild(wrap)
+    return input
+  }
+
+  const idInput = addField("id", "ID", "my-cli")
+  const nameInput = addField("name", "名称", "My CLI")
+  const executableInput = addField("executable", "可执行文件", "mycli 或绝对路径")
+  const modelFlagInput = addField("modelFlag", "模型参数", "--model")
+  const colorField = document.createElement("div")
+  colorField.className = "field"
+  const colorLabel = document.createElement("label")
+  colorLabel.className = "field-label"
+  colorLabel.htmlFor = "custom-color"
+  colorLabel.textContent = "代表色"
+  const colorWrap = document.createElement("div")
+  colorWrap.className = "color-input-wrap"
+  const colorInput = document.createElement("input")
+  colorInput.type = "color"
+  colorInput.id = "custom-color"
+  colorInput.value = "#8a8479"
+  const colorText = document.createElement("span")
+  colorText.className = "mono"
+  colorText.textContent = colorInput.value
+  colorInput.addEventListener("input", () => {
+    colorText.textContent = colorInput.value
+  })
+  colorWrap.append(colorInput, colorText)
+  colorField.append(colorLabel, colorWrap)
+  fields.appendChild(colorField)
+
+  const installField = document.createElement("div")
+  installField.className = "field"
+  const installLabel = document.createElement("label")
+  installLabel.className = "field-label"
+  installLabel.htmlFor = "custom-installUrl"
+  installLabel.textContent = "安装地址（可选）"
+  const installInput = document.createElement("input")
+  installInput.type = "url"
+  installInput.id = "custom-installUrl"
+  installInput.className = "input"
+  installInput.placeholder = "https://"
+  installInput.autocomplete = "off"
+  installInput.spellcheck = false
+  installField.append(installLabel, installInput)
+  fields.appendChild(installField)
+
+  const argsField = document.createElement("div")
+  argsField.className = "field field-wide"
+  const argsLabel = document.createElement("label")
+  argsLabel.className = "field-label"
+  argsLabel.htmlFor = "custom-args"
+  argsLabel.textContent = "启动参数（可选，每行一个）"
+  const argsInput = document.createElement("textarea")
+  argsInput.id = "custom-args"
+  argsInput.className = "input textarea"
+  argsInput.rows = 3
+  argsInput.placeholder = "--print\n--output-format\njson"
+  argsInput.spellcheck = false
+  argsField.append(argsLabel, argsInput)
+  fields.appendChild(argsField)
+
+  const promptField = document.createElement("div")
+  promptField.className = "field"
+  const promptLabel = document.createElement("label")
+  promptLabel.className = "field-label"
+  promptLabel.htmlFor = "custom-promptMode"
+  promptLabel.textContent = "提示词传递"
+  const promptSelect = document.createElement("select")
+  promptSelect.className = "input"
+  promptSelect.id = "custom-promptMode"
+  for (const [value, text] of [
+    ["arg", "命令行参数"],
+    ["stdin", "标准输入"],
+  ]) {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = text
+    promptSelect.appendChild(option)
+  }
+  promptField.append(promptLabel, promptSelect)
+  fields.appendChild(promptField)
+
+  const outputField = document.createElement("div")
+  outputField.className = "field"
+  const outputLabel = document.createElement("label")
+  outputLabel.className = "field-label"
+  outputLabel.htmlFor = "custom-outputFormat"
+  outputLabel.textContent = "输出格式"
+  const outputSelect = document.createElement("select")
+  outputSelect.className = "input"
+  outputSelect.id = "custom-outputFormat"
+  for (const [value, text] of [
+    ["text", "纯文本"],
+    ["ndjson", "NDJSON"],
+  ]) {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = text
+    outputSelect.appendChild(option)
+  }
+  outputField.append(outputLabel, outputSelect)
+  fields.appendChild(outputField)
+
+  const error = document.createElement("p")
+  error.className = "inline-error"
+  error.setAttribute("role", "alert")
+  error.hidden = true
+  const actions = document.createElement("div")
+  actions.className = "custom-actions"
+  const note = document.createElement("span")
+  note.className = "settings-note"
+  note.textContent = "新 CLI 默认启用；不会执行额外探测，可在上方卡片手动检测。"
+  const submit = document.createElement("button")
+  submit.type = "submit"
+  submit.className = "btn btn-primary"
+  submit.textContent = "添加 CLI"
+  actions.append(note, submit)
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault()
+    error.hidden = true
+    const id = idInput.value.trim()
+    const name = nameInput.value.trim()
+    const executable = executableInput.value.trim()
+    const installUrl = installInput.value.trim()
+    const color = colorInput.value.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(id)) {
+      error.textContent = "ID 需以字母或数字开头，只能包含字母、数字、点、下划线、冒号、短横线（≤80）。"
+      error.hidden = false
+      idInput.focus()
+      return
+    }
+    if (app.providers.some((provider) => provider.id === id)) {
+      error.textContent = `ID 已存在：${id}。请换一个 ID。`
+      error.hidden = false
+      idInput.focus()
+      return
+    }
+    if (!name || !executable) {
+      error.textContent = "名称和可执行文件不能为空。"
+      error.hidden = false
+      ;(!name ? nameInput : executableInput).focus()
+      return
+    }
+    if (installUrl) {
+      try {
+        const parsed = new URL(installUrl)
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("bad protocol")
+      } catch {
+        error.textContent = "安装地址必须是 http(s) URL。"
+        error.hidden = false
+        installInput.focus()
+        return
+      }
+    }
+    const args = argsInput.value
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 40)
+    const modelFlag = modelFlagInput.value.trim() || "--model"
+    const custom = {
+      id,
+      name,
+      executable,
+      args,
+      promptMode: promptSelect.value === "stdin" ? "stdin" : "arg",
+      outputFormat: outputSelect.value === "ndjson" ? "ndjson" : "text",
+      modelFlag,
+      color,
+      installUrl,
+    }
+    const patch = {
+      providers: {
+        [id]: {
+          name,
+          executable,
+          enabled: true,
+          model: "",
+          color,
+          installUrl,
+          custom,
+        },
+      },
+    }
+    submit.disabled = true
+    submit.textContent = "添加中…"
+    void app.saveConfig(patch, `已添加自定义 CLI ${name}`).then((ok) => {
+      if (!ok) {
+        submit.disabled = false
+        submit.textContent = "添加 CLI"
+      }
+    })
+  })
+
+  form.append(fields, error, actions)
+  section.appendChild(form)
+  return section
+}
+
+const CONTEXT_SCOPE_LABEL: Record<TeamContextScope, string> = {
+  none: "不共享上下文",
+  current_session: "仅当前会话摘要",
+  upstream_summary: "仅上游任务摘要",
+}
+
+/**
+ * Member avatar: the member's own built-in animal when it declares one,
+ * otherwise the CLI avatar. Always rendered through `<img>`.
+ */
+function memberAvatar(app: App, member: TeamMember, provider: ProviderConfig | undefined, size = 36): HTMLElement {
+  const builtinId = member.avatarConfig?.source === "builtin" ? member.avatarConfig.builtinId : undefined
+  const source = builtinId ? BUILTIN_AVATAR_LIBRARY[builtinId] : undefined
+  if (!source) return providerAvatar(app, provider, size)
+  const wrap = document.createElement("span")
+  wrap.className = "provider-avatar"
+  if (provider) wrap.style.setProperty("--provider-color", providerColor(provider.id, provider.color))
+  wrap.style.width = `${size}px`
+  wrap.style.height = `${size}px`
+  const img = document.createElement("img")
+  img.alt = ""
+  img.width = size
+  img.height = size
+  img.loading = "eager"
+  img.decoding = "async"
+  img.addEventListener("error", () => {
+    wrap.replaceWith(providerAvatar(app, provider, size))
+  })
+  img.src = source
+  wrap.appendChild(img)
+  return wrap
+}
+
+/** Read-only member card: identity, role, capabilities and collaboration visibility. */
+function buildMemberCard(app: App, member: TeamMember, provider: ProviderConfig | undefined): HTMLElement {
+  const card = document.createElement("article")
+  card.className = "member-card"
+  card.dataset.memberId = member.memberId
+  card.dataset.providerId = member.providerId
+
+  const head = document.createElement("div")
+  head.className = "member-card-head"
+  head.appendChild(memberAvatar(app, member, provider))
+  const identity = document.createElement("div")
+  identity.className = "member-card-identity"
+  const name = document.createElement("strong")
+  name.textContent = member.displayName
+  const role = document.createElement("span")
+  role.className = "member-role"
+  role.textContent = member.role
+  identity.append(name, role)
+  head.appendChild(identity)
+  card.appendChild(head)
+
+  const cli = document.createElement("p")
+  cli.className = "member-cli"
+  cli.textContent = `映射 CLI：${provider?.name ?? member.providerId}（${member.providerId}）`
+  card.appendChild(cli)
+
+  const caps = document.createElement("div")
+  caps.className = "skill-chips"
+  if (member.capabilities.length === 0) {
+    const none = document.createElement("span")
+    none.className = "skill-chip"
+    none.textContent = "未声明能力标签"
+    caps.appendChild(none)
+  } else {
+    for (const capability of member.capabilities) {
+      const chip = document.createElement("span")
+      chip.className = "skill-chip"
+      chip.textContent = capability
+      chip.title = capability
+      caps.appendChild(chip)
+    }
+  }
+  card.appendChild(caps)
+
+  const scope = document.createElement("p")
+  scope.className = "member-scope"
+  scope.textContent = `协作可见性：${CONTEXT_SCOPE_LABEL[member.contextScope]}（白名单字段 + 二次脱敏 + 只读数据块）`
+  scope.title = `contextScope: ${member.contextScope}`
+  card.appendChild(scope)
+
+  if (member.defaultSkillIds.length) {
+    const skills = document.createElement("p")
+    skills.className = "member-skills"
+    skills.textContent = `推荐技能（不会自动注入）：${member.defaultSkillIds.join("、")}`
+    card.appendChild(skills)
+  }
+  return card
+}
+
+function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "settings-section members-section"
+  const members = Object.values(snapshot.config.members ?? {})
+  section.appendChild(
+    sectionHead(
+      `团队成员（${members.length}）`,
+      "成员只是 CLI 的只读投影：角色、能力与推荐技能不会扩大工具审批或沙箱范围，宿主指派入口保持不变。",
+      "users",
+    ),
+  )
+  if (!app.features.memberView) {
+    // Switch off: fall back to the plain provider view. Member facts stay in
+    // the config but are neither shown nor assembled into dispatched prompts.
+    const off = document.createElement("p")
+    off.className = "settings-status tone-warn"
+    off.dataset.memberView = "off"
+    off.textContent = "团队成员视图已关闭（team.memberView）：这里回退为 Provider 基础视图，任务派发不再装配成员 brief 与协作上下文。"
+    section.appendChild(off)
+    return section
+  }
+  if (members.length === 0) {
+    const empty = document.createElement("p")
+    empty.className = "muted-note"
+    empty.textContent = "尚未生成团队成员。"
+    section.appendChild(empty)
+    return section
+  }
+  const grid = document.createElement("div")
+  grid.className = "member-grid"
+  for (const member of members) {
+    grid.appendChild(buildMemberCard(app, member, app.providers.find((provider) => provider.id === member.providerId)))
+  }
+  section.appendChild(grid)
+  return section
+}
+
+function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "settings-section trust-section"
+  section.appendChild(
+    sectionHead(
+      "技能与信任边界",
+      "只列出内置技能与受信任目录中的 SKILL.md。设置页展示实际注入记录，不扫描其他路径。",
+      "shield",
+    ),
+  )
+
+  const trustBox = document.createElement("div")
+  trustBox.className = "trust-box"
+  trustBox.appendChild(icon("shield", 15))
+  const trustText = document.createElement("div")
+  const trustTitle = document.createElement("strong")
+  trustTitle.textContent = "信任说明"
+  const trustBody = document.createElement("p")
+  trustBody.textContent =
+    "内置技能随插件提供；受信任目录由 TeamConfig 指定。技能文件只作为指令上下文注入，不会在设置页执行。CLI 仍受其自身权限系统约束，控制台不会自动批准或绕过。"
+  trustText.append(trustTitle, trustBody)
+  trustBox.appendChild(trustText)
+  section.appendChild(trustBox)
+
+  const dirsHead = document.createElement("h3")
+  dirsHead.className = "settings-subhead"
+  dirsHead.textContent = `受信任目录（${snapshot.config.trustedSkillDirectories.length}）`
+  section.appendChild(dirsHead)
+  if (snapshot.config.trustedSkillDirectories.length === 0) {
+    const none = document.createElement("p")
+    none.className = "muted-note"
+    none.textContent = "未配置受信任目录。仅内置技能可用。"
+    section.appendChild(none)
+  } else {
+    const dirs = document.createElement("ul")
+    dirs.className = "trust-dirs"
+    for (const dir of snapshot.config.trustedSkillDirectories) {
+      const li = document.createElement("li")
+      li.appendChild(icon("folder", 12))
+      const path = document.createElement("span")
+      path.textContent = dir
+      path.title = dir
+      li.appendChild(path)
+      li.appendChild(copyButton(`复制目录 ${dir}`, dir, app, "icon-btn tiny"))
+      dirs.appendChild(li)
+    }
+    section.appendChild(dirs)
+  }
+
+  const catalogHead = document.createElement("h3")
+  catalogHead.className = "settings-subhead"
+  catalogHead.textContent = `技能目录（${snapshot.skillCatalog.length}）`
+  section.appendChild(catalogHead)
+  if (snapshot.skillCatalog.length === 0) {
+    const none = document.createElement("p")
+    none.className = "muted-note"
+    none.textContent = "技能目录为空，或读取失败。"
+    section.appendChild(none)
+  } else {
+    const list = document.createElement("ul")
+    list.className = "catalog-list"
+    for (const skill of snapshot.skillCatalog) {
+      const li = document.createElement("li")
+      const top = document.createElement("div")
+      const name = document.createElement("strong")
+      name.textContent = skill.name
+      const badge = document.createElement("span")
+      badge.className = `mini-badge ${skill.source === "trusted" ? "is-trusted" : ""}`
+      badge.textContent = skill.source === "trusted" ? "受信任" : "内置"
+      top.append(name, badge)
+      const desc = document.createElement("p")
+      desc.textContent = skill.description || "无描述"
+      const id = document.createElement("span")
+      id.className = "catalog-id mono"
+      id.textContent = skill.id
+      li.append(top, desc, id)
+      list.appendChild(li)
+    }
+    section.appendChild(list)
+  }
+
+  const injectedHead = document.createElement("h3")
+  injectedHead.className = "settings-subhead"
+  injectedHead.textContent = "实际注入记录"
+  section.appendChild(injectedHead)
+  const injected = app.tasks
+    .filter((task) => task.injectedSkills.length > 0 || task.skillIds.length > 0)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 8)
+  if (injected.length === 0) {
+    const none = document.createElement("p")
+    none.className = "muted-note"
+    none.textContent = "还没有任务注入技能。派发任务后，这里会显示实际注入清单。"
+    section.appendChild(none)
+  } else {
+    const list = document.createElement("ul")
+    list.className = "injection-list"
+    for (const task of injected) {
+      const li = document.createElement("li")
+      const provider = app.providers.find((entry) => entry.id === task.providerId)
+      li.appendChild(providerAvatar(app, provider, 24))
+      const info = document.createElement("div")
+      info.className = "injection-info"
+      const top = document.createElement("div")
+      const button = document.createElement("button")
+      button.type = "button"
+      button.className = "link-button"
+      button.textContent = task.title
+      button.title = task.title
+      button.addEventListener("click", () => app.openTaskSession(task.id))
+      top.appendChild(button)
+      const status = statusPill(task)
+      top.appendChild(status)
+      const meta = document.createElement("span")
+      meta.className = "injection-meta"
+      meta.textContent = `${task.providerName || task.providerId} · ${STATUS_META[task.status].label} · ${modeLabel(task)}`
+      const skills = [...new Set([...task.injectedSkills, ...task.skillIds])]
+      const skillText = document.createElement("span")
+      skillText.className = "injection-skills"
+      skillText.textContent = skills.map((id) => skillLabel(id, app.skillNames)).join("、")
+      info.append(top, meta, skillText)
+      li.appendChild(info)
+      list.appendChild(li)
+    }
+    section.appendChild(list)
+  }
+  return section
+}
+
+export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
+  const view = document.createElement("div")
+  view.className = "settings-view"
+
+  const header = document.createElement("div")
+  header.className = "settings-header"
+  const back = document.createElement("button")
+  back.type = "button"
+  back.className = "btn btn-quiet btn-small settings-back"
+  back.appendChild(icon("chevronLeft", 12))
+  back.appendChild(document.createTextNode("返回团队"))
+  back.addEventListener("click", () => app.closeSettings())
+  const titleBlock = document.createElement("div")
+  const eyebrow = document.createElement("span")
+  eyebrow.className = "eyebrow"
+  eyebrow.textContent = "SETTINGS · LOCAL ONLY"
+  const h1 = document.createElement("h1")
+  h1.textContent = "团队设置"
+  const sub = document.createElement("p")
+  sub.textContent = "管理 CLI 健康、会话布局与素材信任边界。所有写入都由你手动触发。"
+  titleBlock.append(eyebrow, h1, sub)
+  header.append(back, titleBlock)
+  view.appendChild(header)
+
+  const layout = document.createElement("div")
+  layout.className = "settings-layout"
+  const providers = document.createElement("section")
+  providers.className = "settings-section providers-section"
+  const coreIds = new Set<string>(CORE_PROVIDER_IDS)
+  const coreProviders = app.providers.filter((provider) => coreIds.has(provider.id))
+  const optionalProviders = app.providers.filter((provider) => !coreIds.has(provider.id))
+  providers.appendChild(
+    sectionHead(
+      `主 CLI（${coreProviders.length}）`,
+      "常驻主列表。检测只运行配置的只读命令；安装和更新由按钮直接触发。",
+      "cpu",
+    ),
+  )
+  const grid = document.createElement("div")
+  grid.className = "provider-grid"
+  for (const provider of coreProviders) {
+    grid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id]))
+  }
+  providers.appendChild(grid)
+
+  const optionalHead = sectionHead(
+    `其他 CLI 工具（${optionalProviders.length}）`,
+    "按需添加 MiniMax Code、小米 MiMo Code、Aider、Copilot、Goose、Droid、Cline；添加后可启用、配置或移除。",
+    "plus",
+  )
+  providers.appendChild(optionalHead)
+  const optionalGrid = document.createElement("div")
+  optionalGrid.className = "provider-grid provider-grid-optional"
+  for (const provider of optionalProviders) {
+    optionalGrid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], true))
+  }
+  if (optionalProviders.length === 0) {
+    const empty = document.createElement("p")
+    empty.className = "muted-note"
+    empty.textContent = "尚未添加其他 CLI 工具。"
+    optionalGrid.appendChild(empty)
+  }
+  providers.appendChild(optionalGrid)
+
+  const updateRow = document.createElement("div")
+  updateRow.className = "provider-update-row"
+  const updateHint = document.createElement("span")
+  updateHint.className = "settings-note"
+  updateHint.textContent = "启动时自动做一次轻量版本检测；离线或查询失败只降级提示，不阻断使用。"
+  const checkAll = document.createElement("button")
+  checkAll.type = "button"
+  checkAll.className = "btn btn-quiet btn-small"
+  checkAll.appendChild(icon("refresh", 12))
+  checkAll.appendChild(document.createTextNode("检查全部更新"))
+  checkAll.addEventListener("click", () => void app.checkAllUpdates(false))
+  updateRow.append(updateHint, checkAll)
+  providers.appendChild(updateRow)
+
+  const available = PROVIDER_CATALOG.filter(
+    (entry) => entry.group === "optional" && !app.providers.some((provider) => provider.id === entry.id),
+  )
+  const addRow = document.createElement("div")
+  addRow.className = "provider-add-row"
+  if (available.length > 0) {
+    const select = document.createElement("select")
+    select.className = "input input-compact"
+    select.setAttribute("aria-label", "选择要添加的其他 CLI 工具")
+    for (const entry of available) {
+      const option = document.createElement("option")
+      option.value = entry.id
+      const status = entry.integration === "unverified" ? " · 未联调" : entry.integration === "deprecated" ? " · 已停服" : ""
+      option.textContent = `${entry.name} · ${entry.description}${status}`
+      select.appendChild(option)
+    }
+    const add = document.createElement("button")
+    add.type = "button"
+    add.className = "btn btn-quiet btn-small"
+    add.appendChild(icon("plus", 11))
+    add.appendChild(document.createTextNode("添加 CLI"))
+    add.addEventListener("click", () => {
+      add.disabled = true
+      const entry = available.find((item) => item.id === select.value)
+      void app.addOptionalProvider(select.value, entry?.name ?? select.value).then((ok) => {
+        if (!ok) add.disabled = false
+      })
+    })
+    addRow.append(select, add)
+  } else {
+    const done = document.createElement("span")
+    done.className = "muted-note"
+    done.textContent = "所有内置可选 CLI 都已添加。"
+    addRow.appendChild(done)
+  }
+  providers.appendChild(addRow)
+  layout.appendChild(providers)
+
+  const side = document.createElement("div")
+  side.className = "settings-side"
+  side.appendChild(buildAppearance(app, snapshot))
+  side.appendChild(buildCustomForm(app))
+  layout.appendChild(side)
+
+  view.appendChild(layout)
+  view.appendChild(buildMembers(app, snapshot))
+  view.appendChild(buildTrust(app, snapshot))
+
+  const foot = document.createElement("p")
+  foot.className = "settings-footnote"
+  foot.textContent =
+    "控制台只通过同一 Server 的 tools/call 读取与修改团队状态。不会展示 API key、OAuth token 或缓存内容，不会自动重试写操作。"
+  view.appendChild(foot)
+
+  container.appendChild(view)
+
+  const focusId = app.settingsFocusProviderId
+  if (focusId) {
+    app.settingsFocusProviderId = null
+    requestAnimationFrame(() => {
+      const target = view.querySelector<HTMLElement>(`.provider-card[data-provider-id="${CSS.escape(focusId)}"]`)
+      target?.scrollIntoView({ block: "center", behavior: "smooth" })
+      target?.focus({ preventScroll: true })
+    })
+  }
+}

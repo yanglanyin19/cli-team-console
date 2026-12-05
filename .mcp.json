@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cli-team-console": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": ["${QODER_PLUGIN_ROOT}/dist/server.mjs"]
+    }
+  }
+}

@@ -1,0 +1,1324 @@
+import type { FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
+import { DEFAULT_FEATURE_FLAGS } from "../shared/features.js"
+import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
+import { HostBridge, errorIsTimeout, errorText, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
+import { ENTRY_ICONS } from "./assets.js"
+import {
+  copyText as copyToClipboard,
+  el,
+  fmtTime,
+  icon,
+  iconButton,
+  isRecord,
+  asString,
+  type IconName,
+} from "./dom.js"
+import {
+  DataError,
+  normalizeSnapshot,
+  providerList,
+  providerModelsFromToolResult,
+  sessionScope,
+  snapshotFromToolResult,
+  summaryCounts,
+  taskDetailFromToolResult,
+} from "./model.js"
+import { renderFlow, type FlowCanvasController } from "./components/flow.js"
+import { renderSettings } from "./components/settings.js"
+import { renderMeetings } from "./components/meetings.js"
+import { renderTaskSession } from "./components/task-session.js"
+import { confirmAction } from "./components/confirm.js"
+import { applyTheme } from "./theme.js"
+
+type ToastTone = "success" | "warn" | "error" | "info"
+type AppView = "flow" | "meetings"
+
+interface StatRef {
+  node: HTMLElement
+  value: HTMLElement
+}
+
+const POLL_INTERVAL_MS = 1000
+
+export class App {
+  readonly root: HTMLElement
+  readonly bridge: HostBridge
+  snapshot: TeamSnapshot | null = null
+  settingsOpen = false
+  view: AppView = "flow"
+  selectedTaskId: string | null = null
+  fullTaskId: string | null = null
+  /**
+   * Persisted flow-canvas viewport. It lives outside the rendered tree so a
+   * poll that rebuilds the view can restore it, and an explicit user move
+   * (`userAdjusted`) is never overwritten by an auto-fit.
+   */
+  readonly flowViewport: FlowViewport = normalizeViewport(null)
+  /** Node that owns the keyboard focus inside the canvas, restored after a poll. */
+  flowFocusTaskId: string | null = null
+  /** True while the user is dragging/pinching the canvas; polls must not rebuild it. */
+  flowCanvasInteracting = false
+  /** Canvas DOM kept across renders so node layers are patched, never rebuilt. */
+  flowCanvas: FlowCanvasController | null = null
+  /** Signature of the currently rendered dialog; avoids rebuilding every poll. */
+  private dialogSignature = ""
+  private dialogOpener: HTMLElement | null = null
+  private dialogScrollTop = 0
+  selectedMeetingId: string | null = null
+  settingsFocusProviderId: string | null = null
+  providerModels: Record<string, ProviderModels> = {}
+  readonly expandedProviders = new Set<string>()
+  /** Loaded custom avatar data URLs, keyed by providerId. */
+  private readonly avatarSources = new Map<string, { hash: string; src: string }>()
+  private readonly avatarFailed = new Set<string>()
+  private readonly avatarLoading = new Set<string>()
+
+  /**
+   * Data URL of a CLI's validated custom avatar, or null when there is none,
+   * the switch is off, the file is missing/corrupt or it is still loading.
+   * A failed load is remembered so the built-in animal stays visible.
+   */
+  customAvatarSource(providerId: string): string | null {
+    const avatar = this.snapshot?.config.providers[providerId]?.avatar
+    if (!avatar || avatar.source !== "custom" || !avatar.customFile || !avatar.contentHash) {
+      this.avatarSources.delete(providerId)
+      return null
+    }
+    if (this.snapshot?.features?.avatarCustomUpload === false) return null
+    const cached = this.avatarSources.get(providerId)
+    if (cached && cached.hash === avatar.contentHash) return cached.src
+    if (this.avatarFailed.has(`${providerId}:${avatar.contentHash}`)) return null
+    void this.loadCustomAvatar(providerId, avatar.contentHash)
+    return null
+  }
+
+  private async loadCustomAvatar(providerId: string, contentHash: string): Promise<void> {
+    const key = `${providerId}:${contentHash}`
+    if (this.avatarLoading.has(key)) return
+    this.avatarLoading.add(key)
+    try {
+      const result = await this.tool<unknown>("team_avatar_read", { providerId }, "read")
+      const structured = unwrapStructured(result)
+      const data = isRecord(structured) ? structured : {}
+      const mime = asString(data.mime)
+      const base64 = asString(data.dataBase64)
+      if (!/^image\/(?:png|jpeg|webp|svg\+xml)$/.test(mime) || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
+        throw new Error("头像响应无效")
+      }
+      if (this.disposed) return
+      this.avatarSources.set(providerId, { hash: contentHash, src: `data:${mime};base64,${base64}` })
+      this.render()
+    } catch {
+      this.avatarFailed.add(key)
+    } finally {
+      this.avatarLoading.delete(key)
+    }
+  }
+  /** Expanded meeting utterances, keyed `${meetingId}:${utteranceId}`. */
+  readonly expandedUtterances = new Set<string>()
+  readonly expandedMeetingSummaries = new Set<string>()
+  /** Last exported ADR Markdown per meeting (read-only preview). */
+  private readonly meetingAdrs = new Map<string, string>()
+
+  /** Runtime switches; every flag falls back to its documented default. */
+  get features(): FeatureFlags {
+    return this.snapshot?.features ?? DEFAULT_FEATURE_FLAGS
+  }
+
+  meetingAdr(meetingId: string): string | undefined {
+    return this.meetingAdrs.get(meetingId)
+  }
+
+  private readonly mainEl: HTMLElement
+  private readonly connectionEl: HTMLElement
+  private readonly connectionText: HTMLElement
+  private readonly noticeEl: HTMLElement
+  private readonly statusbarEl: HTMLElement
+  private readonly viewTabsEl: HTMLElement
+  private readonly refreshBtn: HTMLButtonElement
+  private readonly settingsBtn: HTMLButtonElement
+  private readonly brandIcon: HTMLImageElement
+  private readonly stats: Record<"running" | "queued" | "done" | "failed", StatRef>
+  private readonly toastEl: HTMLElement
+  private readonly liveEl: HTMLElement
+  private readonly themeQuery: MediaQueryList | null
+  private readonly onVisibility: () => void
+  private readonly onKeydown: (event: KeyboardEvent) => void
+  private readonly onThemeChange: () => void
+
+  private pollTimer: number | null = null
+  private pollInFlight = false
+  private bootstrapping = false
+  private bridgeReady = false
+  private initialized = false
+  private disposed = false
+  private loading = true
+  private refreshing = false
+  private snapshotError = ""
+  private connection: ConnectionState = "connecting"
+  private connectionDetail = ""
+  private lastSyncAt: Date | null = null
+  private hostTheme: "light" | "dark" | null = null
+  private configBusyFlag = false
+  private modelsLoading = false
+  private updateCheckInFlight = false
+  private startupUpdateChecked = false
+  private readonly toastTimers = new Set<number>()
+  private readonly cancelPending = new Set<string>()
+  private readonly approvalPending = new Set<string>()
+  private readonly sessionScrollStates = new Map<string, { top: number; atBottom: boolean }>()
+  private readonly meetingScrollStates = new Map<string, { top: number; atBottom: boolean }>()
+  private lastTaskFingerprint = ""
+  private announceTimer: number | null = null
+
+  constructor(root: HTMLElement) {
+    this.root = root
+    this.root.replaceChildren()
+    const shell = el("div", "app-shell")
+    const topbar = el("header", "topbar")
+    const brand = el("div", "brand")
+    const brandMark = el("div", "brand-mark")
+    this.brandIcon = document.createElement("img")
+    this.brandIcon.alt = ""
+    this.brandIcon.width = 26
+    this.brandIcon.height = 26
+    this.brandIcon.src = ENTRY_ICONS.dark
+    brandMark.appendChild(this.brandIcon)
+    const brandText = el("div", "brand-text")
+    const eyebrow = el("span", "eyebrow brand-eyebrow")
+    eyebrow.textContent = "MCP APP · LOCAL AGENTS"
+    const title = el("h1", "brand-title")
+    title.textContent = "CLI 团队控制台"
+    brandText.append(eyebrow, title)
+    brand.append(brandMark, brandText)
+    topbar.appendChild(brand)
+
+    const actions = el("div", "top-actions")
+    this.connectionEl = el("div", "connection-pill")
+    const dot = el("span", "connection-dot")
+    this.connectionText = el("span", "connection-text")
+    this.connectionText.textContent = "连接中"
+    this.connectionEl.append(dot, this.connectionText)
+    this.connectionEl.setAttribute("role", "status")
+    actions.appendChild(this.connectionEl)
+    this.refreshBtn = iconButton("刷新快照", "refresh", "icon-btn refresh-btn")
+    this.refreshBtn.addEventListener("click", () => void this.manualRefresh())
+    this.settingsBtn = iconButton("团队设置", "settings", "icon-btn settings-btn")
+    this.settingsBtn.setAttribute("aria-pressed", "false")
+    this.settingsBtn.addEventListener("click", () => {
+      if (this.settingsOpen) this.closeSettings()
+      else this.openSettings()
+    })
+    actions.append(this.refreshBtn, this.settingsBtn)
+    topbar.appendChild(actions)
+    shell.appendChild(topbar)
+
+    const controlbar = el("div", "controlbar")
+    const summary = el("div", "summary")
+    summary.setAttribute("aria-label", "任务统计")
+    this.stats = {
+      running: this.buildStat(summary, "运行", "running"),
+      queued: this.buildStat(summary, "排队", "queued"),
+      done: this.buildStat(summary, "完成", "done"),
+      failed: this.buildStat(summary, "失败", "failed"),
+    }
+    controlbar.appendChild(summary)
+
+    const flowBadge = el("span", "controlbar-badge")
+    flowBadge.appendChild(icon("branch", 12))
+    flowBadge.appendChild(document.createTextNode("单页任务流"))
+    controlbar.appendChild(flowBadge)
+    this.viewTabsEl = el("div", "view-tabs")
+    this.viewTabsEl.setAttribute("role", "tablist")
+    this.viewTabsEl.setAttribute("aria-label", "主视图切换")
+    controlbar.appendChild(this.viewTabsEl)
+    shell.appendChild(controlbar)
+    this.noticeEl = el("div", "sync-notice")
+    this.noticeEl.hidden = true
+    this.noticeEl.setAttribute("role", "alert")
+    shell.appendChild(this.noticeEl)
+
+    this.mainEl = el("main", "main-view")
+    this.mainEl.id = "view-panel"
+    this.mainEl.setAttribute("role", "main")
+    this.mainEl.tabIndex = -1
+    shell.appendChild(this.mainEl)
+
+    const statusbar = el("footer", "statusbar")
+    this.statusbarEl = el("span", "statusbar-text")
+    statusbar.appendChild(this.statusbarEl)
+    const poll = el("span", "statusbar-poll")
+    poll.textContent = "1s 轮询 · 隐藏时暂停"
+    statusbar.appendChild(poll)
+    shell.appendChild(statusbar)
+
+    this.toastEl = el("div", "toast-stack")
+    this.toastEl.setAttribute("aria-label", "操作通知")
+    this.liveEl = el("div", "sr-only")
+    this.liveEl.setAttribute("role", "status")
+    this.liveEl.setAttribute("aria-live", "polite")
+    this.liveEl.setAttribute("aria-atomic", "true")
+    shell.append(this.toastEl, this.liveEl)
+    this.root.appendChild(shell)
+
+    this.themeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null
+    this.onThemeChange = () => {
+      if (!this.hostTheme) this.applyTheme()
+    }
+    this.themeQuery?.addEventListener?.("change", this.onThemeChange)
+    this.onVisibility = () => this.handleVisibility()
+    document.addEventListener("visibilitychange", this.onVisibility)
+    this.onKeydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && this.fullTaskId) this.closeFullTaskSession()
+    }
+    document.addEventListener("keydown", this.onKeydown)
+
+    this.bridge = new HostBridge({
+      onConnection: (state, detail) => {
+        if (this.disposed) return
+        this.connection = state
+        this.connectionDetail = detail ?? ""
+        this.renderHeader()
+        this.renderStatusbar()
+      },
+      onHostContext: (context) => this.handleHostContext(context),
+      onToolResult: (params) => this.handleToolResult(params),
+      onToolCancelled: () => this.handleToolCancelled(),
+      onTeardown: () => this.teardown(),
+    })
+    this.applyTheme()
+    this.renderHeader()
+    this.renderStatusbar()
+    this.renderNotice()
+  }
+
+  private buildStat(parent: HTMLElement, label: string, tone: string): StatRef {
+    const node = el("div", `stat stat-${tone}`)
+    const value = el("span", "stat-value")
+    value.textContent = "0"
+    const text = el("span", "stat-label")
+    text.textContent = label
+    node.append(value, text)
+    parent.appendChild(node)
+    return { node, value }
+  }
+
+  get config(): TeamConfig | null {
+    return this.snapshot?.config ?? null
+  }
+
+  get providers(): ProviderConfig[] {
+    return this.snapshot ? providerList(this.snapshot.config) : []
+  }
+
+  get tasks(): TeamTask[] {
+    return this.snapshot?.tasks ?? []
+  }
+
+  get scopedTasks(): TeamTask[] {
+    return sessionScope(this.snapshot).tasks
+  }
+
+  get configBusy(): boolean {
+    return this.configBusyFlag
+  }
+
+  get skillNames(): Map<string, string> {
+    const names = new Map<string, string>()
+    for (const entry of this.snapshot?.skillCatalog ?? []) names.set(entry.id, entry.name)
+    return names
+  }
+
+  async start(): Promise<void> {
+    if (this.disposed || this.bootstrapping) return
+    this.bootstrapping = true
+    this.loading = true
+    this.snapshotError = ""
+    this.render()
+    try {
+      if (!this.bridgeReady) {
+        this.connection = "connecting"
+        this.connectionDetail = "正在握手 ui/initialize"
+        this.renderHeader()
+        await this.bridge.initialize()
+        if (this.disposed) return
+        this.bridgeReady = true
+      }
+      const ok = await this.fetchSnapshot("initial", true)
+      if (this.disposed) return
+      this.loading = false
+      if (ok) {
+        this.initialized = true
+        this.startPolling()
+        if (!this.startupUpdateChecked) {
+          this.startupUpdateChecked = true
+          window.setTimeout(() => void this.checkAllUpdates(true), 800)
+        }
+      }
+      this.render()
+    } catch (error) {
+      if (this.disposed) return
+      this.loading = false
+      this.snapshotError = errorText(error)
+      this.render()
+    } finally {
+      this.bootstrapping = false
+      this.renderHeader()
+    }
+  }
+
+  private async fetchSnapshot(reason: "initial" | "poll" | "manual" | "action", forceRender = false): Promise<boolean> {
+    if (this.disposed || this.pollInFlight) return false
+    this.pollInFlight = true
+    try {
+      const result = await this.bridge.callTool<unknown>(
+        "team_snapshot",
+        this.bridge.sessionId ? { sessionId: this.bridge.sessionId } : {},
+        "read",
+      )
+      if (this.disposed) return false
+      const snapshot = snapshotFromToolResult(result)
+      if (!snapshot) throw new DataError("team_snapshot 返回中没有可识别的快照")
+      const previous = this.snapshot
+      const fingerprint = this.taskFingerprint(snapshot)
+      const changed = !previous || previous.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
+      this.snapshot = snapshot
+      this.lastTaskFingerprint = fingerprint
+      this.lastSyncAt = new Date()
+      this.snapshotError = ""
+      this.loading = false
+      const defer = this.shouldDeferRender(reason)
+      this.renderNotice()
+      if (changed || forceRender) {
+        if (!defer) {
+          this.render()
+        } else {
+          this.renderHeader()
+          this.renderStatusbar()
+        }
+      } else {
+        this.renderStatusbar()
+      }
+      this.bridge.markConnected("快照已同步")
+      return true
+    } catch (error) {
+      if (this.disposed) return false
+      this.snapshotError = errorText(error)
+      this.loading = false
+      this.bridge.markDegraded(errorText(error))
+      if (!this.snapshot) {
+        this.render()
+      } else {
+        this.renderNotice()
+        this.renderStatusbar()
+      }
+      return false
+    } finally {
+      this.pollInFlight = false
+    }
+  }
+
+  private taskFingerprint(snapshot: TeamSnapshot): string {
+    return snapshot.tasks
+      .map((task) => `${task.id}:${task.status}:${task.events.at(-1)?.seq ?? 0}:${task.approval?.status ?? ""}`)
+      .join("|")
+  }
+
+  private shouldDeferRender(reason: string): boolean {
+    if (reason !== "poll") return false
+    // A drag or pinch in progress owns the DOM: rebuilding it would drop the
+    // pointer capture and the viewport the user is steering.
+    if (this.flowCanvasInteracting) return true
+    if (!this.settingsOpen) return false
+    const active = document.activeElement
+    return (
+      this.mainEl.contains(active) &&
+      (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement)
+    )
+  }
+
+  private startPolling(): void {
+    this.stopPolling()
+    if (this.disposed || document.hidden) return
+    this.pollTimer = window.setInterval(() => {
+      if (this.disposed || document.hidden || this.pollInFlight) return
+      void this.fetchSnapshot("poll", false)
+    }, POLL_INTERVAL_MS)
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+  }
+
+  private handleVisibility(): void {
+    if (this.disposed) return
+    if (document.hidden) {
+      this.stopPolling()
+      return
+    }
+    if (this.bridgeReady && this.initialized) {
+      void this.fetchSnapshot("poll", false)
+      this.startPolling()
+    }
+  }
+
+  async manualRefresh(): Promise<void> {
+    if (this.disposed || this.refreshing) return
+    if (!this.bridgeReady) {
+      await this.start()
+      return
+    }
+    this.refreshing = true
+    this.renderHeader()
+    const ok = await this.fetchSnapshot("manual", false)
+    this.refreshing = false
+    this.renderHeader()
+    if (ok) {
+      this.notify(this.snapshot && this.initialized ? "快照已同步" : "已读取团队快照", "success")
+      if (this.snapshot) this.startPolling()
+      this.initialized = true
+    } else {
+      this.notify(`刷新失败：${this.snapshotError || "未知错误"}`, "warn")
+    }
+  }
+
+  async refreshNow(force = true): Promise<boolean> {
+    return this.fetchSnapshot("action", force)
+  }
+
+  async checkAllUpdates(silent = false): Promise<void> {
+    if (this.disposed || this.updateCheckInFlight) return
+    this.updateCheckInFlight = true
+    try {
+      await this.tool<unknown>("team_provider_check_updates", {}, "read")
+      await this.refreshNow(true)
+      if (!silent) this.notify("更新检查完成", "success")
+    } catch (error) {
+      if (!silent) this.notify(`更新检查失败，已降级显示：${errorText(error)}`, "warn")
+    } finally {
+      this.updateCheckInFlight = false
+    }
+  }
+
+  openTaskSession(taskId: string): void {
+    if (this.disposed) return
+    this.selectedTaskId = taskId
+    this.dialogOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    this.fullTaskId = taskId
+    this.settingsOpen = false
+    this.view = "flow"
+    this.render()
+    this.announce("已打开完整任务会话")
+  }
+
+  closeFullTaskSession(): void {
+    if (this.disposed || !this.fullTaskId) return
+    this.fullTaskId = null
+    this.dialogSignature = ""
+    this.render()
+    const opener = this.dialogOpener
+    this.dialogOpener = null
+    if (opener?.isConnected) opener.focus({ preventScroll: true })
+  }
+
+  switchView(view: AppView): void {
+    if (this.disposed) return
+    this.view = view
+    this.settingsOpen = false
+    this.render()
+    this.announce(view === "meetings" ? "已切换到会议" : "已切换到任务流程")
+  }
+
+  openMeeting(meetingId: string): void {
+    if (this.disposed) return
+    this.selectedMeetingId = meetingId
+    this.view = "meetings"
+    this.settingsOpen = false
+    this.render()
+  }
+
+  getSessionScroll(taskId: string): { top: number; atBottom: boolean } | undefined {
+    return this.sessionScrollStates.get(taskId)
+  }
+
+  setSessionScroll(taskId: string, state: { top: number; atBottom: boolean }): void {
+    this.sessionScrollStates.set(taskId, state)
+  }
+
+  getMeetingScroll(meetingId: string): { top: number; atBottom: boolean } | undefined {
+    return this.meetingScrollStates.get(meetingId)
+  }
+
+  setMeetingScroll(meetingId: string, state: { top: number; atBottom: boolean }): void {
+    this.meetingScrollStates.set(meetingId, state)
+  }
+
+  toggleUtterance(meetingId: string, utteranceId: string): void {
+    const key = `${meetingId}:${utteranceId}`
+    if (this.expandedUtterances.has(key)) this.expandedUtterances.delete(key)
+    else this.expandedUtterances.add(key)
+    this.render()
+  }
+
+  isUtteranceExpanded(meetingId: string, utteranceId: string): boolean {
+    return this.expandedUtterances.has(`${meetingId}:${utteranceId}`)
+  }
+  toggleMeetingSummary(meetingId: string): void {
+    if (this.expandedMeetingSummaries.has(meetingId)) this.expandedMeetingSummaries.delete(meetingId)
+    else this.expandedMeetingSummaries.add(meetingId)
+    this.render()
+  }
+  isMeetingSummaryExpanded(meetingId: string): boolean {
+    return this.expandedMeetingSummaries.has(meetingId)
+  }
+
+  openSettings(): void {
+    if (this.disposed) return
+    this.settingsOpen = true
+    this.render()
+    void this.loadProviderModels()
+    this.announce("已打开团队设置")
+  }
+
+  async createMeeting(input: { topic: string; participantIds: string[]; rounds: number; summarizerProviderId?: string; chairProviderId?: string; orderVersion?: number; cwd?: string }): Promise<boolean> {
+    if (this.disposed) return false
+    try {
+      const result = await this.tool<unknown>("team_meeting_create", input, "write")
+      this.notify("会议已创建，CLI 开始轮流发言", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`创建会议失败：${errorText(error)}`, "error")
+      return false
+    }
+  }
+
+  /**
+   * Human confirmation / override of a meeting adjudication.
+   * Meeting-only write: the tool refuses task/config/ownership fields.
+   */
+  async reviewMeeting(
+    meetingId: string,
+    input: {
+      action: "approved" | "override"
+      note?: string
+      adoptedPoints?: string[]
+      rejectedDissents?: Array<{ providerId?: string; point: string; reason: string }>
+      openRisks?: string[]
+    },
+  ): Promise<boolean> {
+    if (this.disposed) return false
+    try {
+      await this.tool<unknown>("team_meeting_human_decision", { meetingId, ...input }, "write")
+      this.notify(input.action === "approved" ? "已确认会议裁决" : "已人工覆写会议裁决", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`${input.action === "approved" ? "确认" : "覆写"}裁决失败：${errorText(error)}`, "error")
+      return false
+    }
+  }
+
+  /** Read-only ADR export: copies the Markdown and keeps a preview for the UI. */
+  async exportMeetingAdr(meetingId: string, opener?: HTMLButtonElement): Promise<boolean> {
+    if (this.disposed) return false
+    if (opener) opener.disabled = true
+    try {
+      const result = await this.tool<unknown>("team_meeting_adr", { meetingId }, "read")
+      const structured = unwrapStructured(result)
+      const adr = isRecord(structured) && isRecord(structured.adr) ? structured.adr : {}
+      const markdown = asString(adr.markdown)
+      if (!markdown) throw new Error("ADR 响应为空")
+      if (this.disposed) return false
+      this.meetingAdrs.set(meetingId, markdown)
+      await this.copyText(markdown, "ADR Markdown ")
+      this.render()
+      return true
+    } catch (error) {
+      this.notify(`导出 ADR 失败：${errorText(error)}`, "error")
+      return false
+    } finally {
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async stopMeeting(meetingId: string, opener?: HTMLButtonElement): Promise<boolean> {
+    if (this.disposed) return false
+    const confirmed = await confirmAction({
+      title: "停止这场会议？",
+      message: "将立即终止当前发言的 CLI 子进程，会议状态置为已停止；已产生的发言与纪要保持可回看。",
+      confirmLabel: "停止会议",
+      danger: true,
+    })
+    if (!confirmed || this.disposed) return false
+    if (opener) opener.disabled = true
+    try {
+      await this.tool<unknown>("team_meeting_stop", { meetingId, reason: "控制台用户停止会议" }, "write")
+      this.notify("已发送停止请求", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`停止会议失败：${errorText(error)}`, "error")
+      return false
+    } finally {
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  openProviderSettings(providerId: string): void {
+    if (this.disposed) return
+    this.settingsFocusProviderId = providerId
+    this.expandedProviders.add(providerId)
+    this.settingsOpen = true
+    this.render()
+    void this.loadProviderModels()
+    this.announce("已打开 provider 设置")
+  }
+
+  async loadProviderModels(providerId?: string): Promise<void> {
+    if (this.disposed || this.modelsLoading) return
+    this.modelsLoading = true
+    try {
+      const result = await this.tool<unknown>(
+        "team_provider_models",
+        providerId ? { providerId } : {},
+        "read",
+      )
+      if (this.disposed) return
+      this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(result) }
+      if (this.settingsOpen) this.render()
+    } catch (error) {
+      if (!this.disposed) this.notify(`读取 CLI 模型配置失败：${errorText(error)}`, "warn")
+    } finally {
+      this.modelsLoading = false
+    }
+  }
+
+  closeSettings(): void {
+    if (this.disposed) return
+    this.settingsOpen = false
+    this.render()
+    this.announce("已返回团队视图")
+  }
+
+  async confirmCancelTask(task: TeamTask, opener?: HTMLButtonElement): Promise<boolean> {
+    if (this.disposed || this.cancelPending.has(task.id)) return false
+    const confirmed = await confirmAction({
+      title: "停止这个任务？",
+      message: `将向 ${task.providerName || task.providerId} 发送一次取消请求，终止进程树。已有 worktree 会保留，不会自动删除。`,
+      detail: `${task.title}\n任务 ID：${task.id}\n状态：${task.status}`,
+      confirmLabel: "发送取消请求",
+      danger: true,
+    })
+    if (!confirmed || this.disposed) return false
+    this.cancelPending.add(task.id)
+    if (opener) opener.disabled = true
+    try {
+      const result = await this.tool<unknown>("team_cancel", { taskId: task.id, reason: "控制台用户取消" }, "write")
+      const updated = taskDetailFromToolResult(result, task)
+      if (updated) this.mergeTaskIntoSnapshot(updated)
+      this.notify("取消请求已发送", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      const timeout = errorIsTimeout(error)
+      this.notify(
+        timeout ? `取消请求未确认：${errorText(error)} 未自动重试，请刷新核对。` : `取消失败：${errorText(error)}`,
+        "warn",
+      )
+      if (timeout) void this.refreshNow(true)
+      return false
+    } finally {
+      this.cancelPending.delete(task.id)
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async respondApproval(
+    task: TeamTask,
+    decision: "allow" | "deny",
+    opener?: HTMLButtonElement,
+    command?: string,
+  ): Promise<boolean> {
+    if (this.disposed || this.approvalPending.has(task.id)) return false
+    this.approvalPending.add(task.id)
+    if (opener) opener.disabled = true
+    try {
+      const result = await this.tool<unknown>(
+        "team_approve",
+        { taskId: task.id, decision, ...(decision === "allow" && command?.trim() ? { command: command.trim() } : {}) },
+        "write",
+      )
+      const updated = taskDetailFromToolResult(result, task)
+      if (updated) this.mergeTaskIntoSnapshot(updated)
+      this.notify(decision === "allow" ? "已允许 CLI 继续执行" : "已拒绝 CLI 授权请求", decision === "allow" ? "success" : "warn")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`授权回传失败：${errorText(error)}`, "warn")
+      void this.refreshNow(false)
+      return false
+    } finally {
+      this.approvalPending.delete(task.id)
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async addOptionalProvider(providerId: string, label: string): Promise<boolean> {
+    if (this.disposed || this.configBusyFlag) return false
+    this.configBusyFlag = true
+    try {
+      await this.tool<unknown>("team_provider_add", { providerId }, "write")
+      this.notify(`已添加 ${label}`, "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`添加 ${label} 失败：${errorText(error)}`, "error")
+      return false
+    } finally {
+      this.configBusyFlag = false
+      this.render()
+    }
+  }
+
+  async removeOptionalProvider(providerId: string, label: string): Promise<boolean> {
+    if (this.disposed || this.configBusyFlag) return false
+    this.configBusyFlag = true
+    try {
+      await this.tool<unknown>("team_provider_remove", { providerId }, "write")
+      this.expandedProviders.delete(providerId)
+      this.notify(`已移除 ${label}`, "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`移除 ${label} 失败：${errorText(error)}`, "error")
+      return false
+    } finally {
+      this.configBusyFlag = false
+      this.render()
+    }
+  }
+
+  async saveConfig(patch: Record<string, unknown>, label: string): Promise<boolean> {
+    if (this.disposed || this.configBusyFlag) return false
+    this.configBusyFlag = true
+    try {
+      const result = await this.tool<unknown>("team_config_set", { patch }, "write")
+      this.configBusyFlag = false
+      this.applyConfigResult(result)
+      this.notify(label, "success")
+      this.render()
+      await this.refreshNow(false)
+      return true
+    } catch (error) {
+      this.configBusyFlag = false
+      const timeout = errorIsTimeout(error)
+      this.notify(`${label}失败：${errorText(error)}${timeout ? " 未自动重试。" : ""}`, timeout ? "warn" : "error")
+      if (timeout) await this.refreshNow(true)
+      return false
+    }
+  }
+
+  async tool<T>(name: string, args: Record<string, unknown>, mode: "read" | "write" = "read"): Promise<T> {
+    return this.bridge.callTool<T>(name, args, mode)
+  }
+
+  setHealth(providerId: string, health: ProviderHealth): void {
+    if (!this.snapshot) return
+    this.snapshot.health[providerId] = health
+  }
+
+  mergeTaskIntoSnapshot(task: TeamTask): void {
+    if (!this.snapshot) return
+    const index = this.snapshot.tasks.findIndex((entry) => entry.id === task.id)
+    if (index >= 0) {
+      this.snapshot.tasks[index] = { ...this.snapshot.tasks[index], ...task }
+    } else {
+      this.snapshot.tasks.push(task)
+    }
+  }
+
+  private applyConfigResult(result: unknown): void {
+    if (!this.snapshot) return
+    const structured = result && isRecord(result) && isRecord(result.structuredContent) ? result.structuredContent : null
+    if (!structured || !isRecord(structured.config)) return
+    try {
+      this.snapshot = normalizeSnapshot({ ...this.snapshot, config: structured.config })
+    } catch {
+      /* snapshot refresh will reconcile */
+    }
+  }
+
+  async copyText(text: string, label: string): Promise<void> {
+    const ok = await copyToClipboard(text)
+    this.notify(ok ? `${label}已复制` : `${label}复制失败，请手动选择文本`, ok ? "success" : "error")
+  }
+
+  async openExternal(url: string, label: string): Promise<void> {
+    if (!url) {
+      this.notify("没有可打开的地址", "info")
+      return
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      this.notify("链接格式无效", "error")
+      return
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      this.notify("只允许打开 http(s) 链接", "error")
+      return
+    }
+    if (!this.bridge.hasCapability("openLinks")) {
+      await this.copyText(url, `${label}链接（宿主不支持打开链接）`)
+      return
+    }
+    try {
+      const ok = await this.bridge.openLink(url)
+      if (ok) {
+        this.notify(`${label}已在宿主打开`, "success")
+        return
+      }
+      await this.copyText(url, `${label}链接`)
+    } catch (error) {
+      this.notify(`打开链接未确认：${errorText(error)}`, "warn")
+      await this.copyText(url, `${label}链接`)
+    }
+  }
+
+  notify(message: string, tone: ToastTone = "info"): void {
+    if (this.disposed) return
+    const toast = el("div", `toast toast-${tone}`)
+    const toastIcons: Record<ToastTone, IconName> = {
+      success: "check",
+      warn: "alert",
+      error: "alert",
+      info: "terminal",
+    }
+    toast.appendChild(icon(toastIcons[tone], 13))
+    const text = el("span", "toast-text")
+    text.textContent = message
+    toast.appendChild(text)
+    const close = document.createElement("button")
+    close.type = "button"
+    close.className = "toast-close"
+    close.setAttribute("aria-label", "关闭通知")
+    close.appendChild(icon("close", 11))
+    toast.appendChild(close)
+    this.toastEl.appendChild(toast)
+    while (this.toastEl.childElementCount > 3) this.toastEl.firstElementChild?.remove()
+    const timer = window.setTimeout(() => {
+      this.toastTimers.delete(timer)
+      toast.remove()
+    }, tone === "warn" || tone === "error" ? 8000 : 4000)
+    this.toastTimers.add(timer)
+    close.addEventListener("click", () => {
+      window.clearTimeout(timer)
+      this.toastTimers.delete(timer)
+      toast.remove()
+    })
+    this.announce(message)
+  }
+
+  announce(message: string): void {
+    if (this.disposed) return
+    if (this.announceTimer !== null) window.clearTimeout(this.announceTimer)
+    this.liveEl.textContent = ""
+    this.announceTimer = window.setTimeout(() => {
+      this.announceTimer = null
+      this.liveEl.textContent = message
+    }, 40)
+  }
+
+  render(): void {
+    if (this.disposed) return
+    this.applyTheme()
+    this.renderHeader()
+    this.renderStatusbar()
+    this.renderNotice()
+    this.renderViewTabs()
+    const focusKey =
+      document.activeElement instanceof HTMLElement && this.mainEl.contains(document.activeElement)
+        ? document.activeElement.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey
+        : undefined
+    const scrollTop = this.mainEl.scrollTop
+    this.mainEl.replaceChildren()
+    if (this.settingsOpen && this.snapshot) {
+      this.mainEl.setAttribute("aria-label", "团队设置")
+      renderSettings(this, this.snapshot, this.mainEl)
+    } else if (!this.snapshot && this.loading) {
+      this.mainEl.setAttribute("aria-label", "正在连接")
+      this.mainEl.appendChild(this.renderLoading())
+    } else if (!this.snapshot) {
+      this.mainEl.setAttribute("aria-label", "连接错误")
+      this.mainEl.appendChild(this.renderFatal())
+    } else if (this.view === "meetings") {
+      this.mainEl.setAttribute("aria-label", "会议")
+      renderMeetings(this, this.snapshot, this.mainEl)
+    } else {
+      this.mainEl.setAttribute("aria-label", "任务流程")
+      renderFlow(this, this.snapshot, this.mainEl)
+    }
+    this.mainEl.scrollTop = scrollTop
+    this.renderFullTaskDialog()
+    if (focusKey) {
+      const target = this.mainEl.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(focusKey)}"]`)
+      if (target) target.focus({ preventScroll: true })
+      else this.restoreFlowFocus()
+    } else {
+      this.restoreFlowFocus()
+    }
+  }
+
+  /**
+   * A poll rebuilds the view with `replaceChildren`, which drops the focus the
+   * user had put on a canvas node. Restore it from the persisted node id.
+   */
+  private restoreFlowFocus(): void {
+    if (this.disposed || !this.flowFocusTaskId) return
+    if (!this.features.flowCanvas || this.settingsOpen || this.fullTaskId) return
+    const active = document.activeElement
+    if (active instanceof HTMLElement && this.mainEl.contains(active)) return
+    const target = this.mainEl.querySelector<HTMLElement>(
+      `.flow-canvas [data-task-id="${CSS.escape(this.flowFocusTaskId)}"]`,
+    )
+    target?.focus({ preventScroll: true })
+  }
+
+  private renderFullTaskDialog(): void {
+    if (!this.fullTaskId || !this.snapshot) {
+      this.root.querySelectorAll(".task-dialog-backdrop").forEach((node) => node.remove())
+      this.dialogSignature = ""
+      return
+    }
+    const task = this.snapshot.tasks.find((item) => item.id === this.fullTaskId)
+    if (!task) {
+      this.fullTaskId = null
+      this.root.querySelectorAll(".task-dialog-backdrop").forEach((node) => node.remove())
+      this.dialogSignature = ""
+      return
+    }
+    // Reuse the existing dialog unless the task or its events actually changed.
+    // Rebuilding on every poll would drop focus and unsaved approval input
+    // (MINOR-10).
+    const signature = `${task.id}|${task.status}|${task.events.length}|${task.events.at(-1)?.seq ?? 0}|${task.approval?.status ?? ""}`
+    const existing = this.root.querySelector<HTMLElement>(".task-dialog-backdrop")
+    if (existing && this.dialogSignature === signature) return
+    const scroller = existing?.querySelector<HTMLElement>(".session-scroll")
+    const previousScroll = scroller?.scrollTop ?? this.dialogScrollTop
+    const previousFocusKey = document.activeElement instanceof HTMLElement
+      ? document.activeElement.closest<HTMLElement>("[data-dialog-focus]")?.dataset.dialogFocus
+      : undefined
+    existing?.remove()
+
+    const provider = this.providers.find((item) => item.id === task.providerId)
+    const backdrop = el("div", "task-dialog-backdrop")
+    backdrop.setAttribute("role", "presentation")
+    const panel = el("section", "task-dialog")
+    panel.setAttribute("role", "dialog")
+    panel.setAttribute("aria-modal", "true")
+    panel.setAttribute("aria-label", `完整会话：${task.title}`)
+    const head = el("div", "task-dialog-head")
+    const copy = el("div", "task-dialog-title")
+    const eyebrow = el("span", "eyebrow")
+    eyebrow.textContent = `完整会话 · ${task.providerName || task.providerId}`
+    const title = el("h2")
+    title.textContent = task.title
+    title.title = task.title
+    copy.append(eyebrow, title)
+    const close = iconButton("关闭完整会话", "close", "icon-btn")
+    close.dataset.dialogFocus = "close"
+    close.addEventListener("click", () => this.closeFullTaskSession())
+    head.append(copy, close)
+    panel.appendChild(head)
+    panel.appendChild(renderTaskSession(this, task, provider))
+    // Simple focus trap: Tab cycles within the dialog.
+    panel.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return
+      const focusable = Array.from(panel.querySelectorAll<HTMLElement>(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+      )).filter((node) => !node.hasAttribute("disabled") && node.offsetParent !== null)
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    })
+    backdrop.appendChild(panel)
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) this.closeFullTaskSession()
+    })
+    this.root.appendChild(backdrop)
+    this.dialogSignature = signature
+    requestAnimationFrame(() => {
+      const nextScroller = panel.querySelector<HTMLElement>(".session-scroll")
+      if (nextScroller) nextScroller.scrollTop = previousScroll
+      if (previousFocusKey) {
+        panel.querySelector<HTMLElement>(`[data-dialog-focus="${CSS.escape(previousFocusKey)}"]`)?.focus({ preventScroll: true })
+      } else if (!existing) {
+        close.focus({ preventScroll: true })
+      }
+    })
+  }
+
+  private renderViewTabs(): void {
+    this.viewTabsEl.replaceChildren()
+    if (this.settingsOpen) {
+      this.viewTabsEl.hidden = true
+      return
+    }
+    this.viewTabsEl.hidden = false
+    const activeMeeting = this.snapshot?.activeMeetingId
+    const tabs: Array<{ view: AppView; label: string; icon: IconName; dot?: boolean }> = [
+      { view: "flow", label: "任务流程", icon: "branch" },
+      { view: "meetings", label: "会议", icon: "users", dot: !!activeMeeting },
+    ]
+    for (const tab of tabs) {
+      const button = el("button", `view-tab${this.view === tab.view ? " is-active" : ""}`)
+      button.type = "button"
+      button.setAttribute("role", "tab")
+      button.setAttribute("aria-selected", String(this.view === tab.view))
+      button.appendChild(icon(tab.icon, 13))
+      button.appendChild(document.createTextNode(tab.label))
+      if (tab.dot) {
+        const dot = el("i", "view-tab-dot")
+        dot.setAttribute("aria-label", "有会议进行中")
+        button.appendChild(dot)
+      }
+      button.addEventListener("click", () => this.switchView(tab.view))
+      this.viewTabsEl.appendChild(button)
+    }
+  }
+
+  private renderLoading(): HTMLElement {
+    const panel = el("div", "state-panel loading-panel")
+    panel.appendChild(icon("terminal", 24))
+    const h2 = el("h2")
+    h2.textContent = "正在连接 MCP Apps 宿主"
+    const p = el("p")
+    p.textContent = this.connectionDetail || "message 监听已注册，等待 ui/initialize 握手。"
+    p.setAttribute("role", "status")
+    const track = el("div", "loading-track")
+    track.setAttribute("aria-hidden", "true")
+    track.appendChild(document.createElement("span"))
+    const steps = el("ol", "boot-steps")
+    const items = [
+      { text: "注册 host message 监听", done: true },
+      { text: "ui/initialize 握手", done: this.bridgeReady, active: !this.bridgeReady },
+      { text: "调用 team_snapshot 并渲染", done: this.snapshot !== null, active: this.bridgeReady && !this.snapshot },
+    ]
+    for (const item of items) {
+      const li = el("li")
+      if (item.done) li.classList.add("is-done")
+      if (item.active) li.classList.add("is-active")
+      const mark = el("span", "boot-mark")
+      mark.appendChild(icon(item.done ? "check" : item.active ? "clock" : "terminal", 10))
+      const text = el("span")
+      text.textContent = item.text
+      li.append(mark, text)
+      steps.appendChild(li)
+    }
+    const hint = el("p", "state-hint")
+    hint.textContent = "页面只能在兼容 MCP Apps 的宿主中读取团队状态；失败时不会自动重试写操作。"
+    panel.append(h2, p, track, steps, hint)
+    return panel
+  }
+
+  private renderFatal(): HTMLElement {
+    const panel = el("div", "state-panel fatal-panel")
+    panel.setAttribute("role", "alert")
+    const mark = el("div", "fatal-mark")
+    mark.appendChild(icon("alert", 22))
+    const h2 = el("h2")
+    h2.textContent = this.bridgeReady ? "暂时无法读取团队快照" : "无法连接 MCP Apps 宿主"
+    const p = el("p")
+    p.textContent = this.snapshotError || this.connectionDetail || "宿主桥接未就绪。"
+    const guidance = el("p", "state-hint")
+    guidance.textContent = /不在宿主 iframe|no_parent/i.test(p.textContent)
+      ? "请从宿主中的 CLI 团队控制台入口打开；独立浏览器标签页无法使用 postMessage 桥接。"
+      : "页面只通过标准 MCP Apps 桥接调用同一 Server，不读取本地文件、不自动重试写操作。"
+    const actions = el("div", "state-actions")
+    const retry = el("button", "btn btn-primary")
+    retry.type = "button"
+    retry.textContent = this.bridgeReady ? "重试读取快照" : "重试连接"
+    retry.addEventListener("click", () => {
+      retry.disabled = true
+      if (this.bridgeReady) {
+        void this.refreshNow(true).then((ok) => {
+          retry.disabled = false
+          if (!ok) this.notify(`重试失败：${this.snapshotError}`, "warn")
+        })
+      } else {
+        void this.start()
+      }
+    })
+    const settings = el("button", "btn btn-quiet")
+    settings.type = "button"
+    settings.textContent = "团队设置"
+    settings.disabled = !this.snapshot
+    settings.addEventListener("click", () => this.openSettings())
+    actions.append(retry, settings)
+    panel.append(mark, h2, p, guidance, actions)
+    return panel
+  }
+
+  private renderHeader(): void {
+    if (this.disposed) return
+    const labels: Record<ConnectionState, string> = {
+      connecting: "连接中",
+      connected: "已连接",
+      degraded: "同步异常",
+      disconnected: "未连接",
+    }
+    this.connectionEl.dataset.state = this.connection
+    this.connectionText.textContent = labels[this.connection]
+    this.connectionEl.title = this.connectionDetail || labels[this.connection]
+    this.connectionEl.setAttribute("aria-label", `连接状态：${labels[this.connection]}。${this.connectionDetail}`)
+    this.refreshBtn.disabled = !this.bridgeReady || this.refreshing || this.bootstrapping
+    this.refreshBtn.classList.toggle("is-spinning", this.refreshing)
+    this.settingsBtn.disabled = !this.snapshot
+    this.settingsBtn.setAttribute("aria-pressed", String(this.settingsOpen))
+    this.settingsBtn.classList.toggle("is-active", this.settingsOpen)
+    const counts = summaryCounts(this.scopedTasks)
+    const values = { running: counts.running, queued: counts.queued, done: counts.done, failed: counts.failed }
+    for (const key of Object.keys(values) as Array<keyof typeof values>) {
+      const stat = this.stats[key]
+      const value = values[key]
+      stat.value.textContent = String(value)
+      stat.node.classList.toggle("is-quiet", value === 0)
+      stat.node.title = `${stat.node.querySelector(".stat-label")?.textContent ?? key}：${value}`
+      stat.node.setAttribute("aria-label", `${stat.node.querySelector(".stat-label")?.textContent ?? key} ${value}`)
+    }
+    const light = document.documentElement.dataset.theme === "light"
+    const nextIcon = light ? ENTRY_ICONS.light : ENTRY_ICONS.dark
+    if (this.brandIcon.getAttribute("src") !== nextIcon) this.brandIcon.src = nextIcon
+  }
+
+  private renderStatusbar(): void {
+    if (this.disposed) return
+    const parts: string[] = []
+    if (this.snapshot) parts.push(`revision ${this.snapshot.revision}`)
+    if (this.lastSyncAt) parts.push(`上次同步 ${fmtTime(this.lastSyncAt.toISOString())}`)
+    parts.push("页面隐藏时暂停轮询")
+    this.statusbarEl.textContent = parts.join(" · ")
+  }
+
+  private renderNotice(): void {
+    if (this.disposed) return
+    if (!this.snapshotError || !this.snapshot) {
+      this.noticeEl.hidden = true
+      this.noticeEl.replaceChildren()
+      return
+    }
+    this.noticeEl.hidden = false
+    this.noticeEl.replaceChildren()
+    this.noticeEl.appendChild(icon("alert", 14))
+    const text = el("div", "sync-notice-text")
+    const strong = el("strong")
+    strong.textContent = "快照同步失败，正在显示最近一次成功数据"
+    const p = el("p")
+    const last = this.lastSyncAt ? `最近成功：${fmtTime(this.lastSyncAt.toISOString())}。` : ""
+    p.textContent = `${last}${this.snapshotError}`
+    text.append(strong, p)
+    const retry = el("button", "btn btn-quiet btn-small")
+    retry.type = "button"
+    retry.textContent = "立即重试"
+    retry.addEventListener("click", () => void this.manualRefresh())
+    this.noticeEl.append(text, retry)
+  }
+
+  private handleHostContext(context: HostContext): void {
+    if (this.disposed) return
+    if (context.theme === "light" || context.theme === "dark") {
+      this.hostTheme = context.theme
+      this.applyTheme()
+    }
+  }
+
+  private applyTheme(): void {
+    applyTheme(this.snapshot?.config, this.hostTheme, this.themeQuery?.matches ?? false)
+    const theme = document.documentElement.dataset.theme
+    this.brandIcon.src = theme === "light" || theme === "sand" || theme === "sakura" ? ENTRY_ICONS.light : ENTRY_ICONS.dark
+  }
+
+  private handleToolResult(params: unknown): void {
+    if (this.disposed) return
+    const candidates: unknown[] = [params]
+    if (isRecord(params)) {
+      if (isRecord(params.result)) candidates.push(params.result)
+      if (isRecord(params.toolResult)) candidates.push(params.toolResult)
+    }
+    for (const candidate of candidates) {
+      try {
+        const snapshot = snapshotFromToolResult(candidate)
+        if (!snapshot) continue
+        if (this.snapshot && snapshot.revision < this.snapshot.revision) return
+        const fingerprint = this.taskFingerprint(snapshot)
+        const changed = !this.snapshot || this.snapshot.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
+        this.snapshot = snapshot
+        this.lastTaskFingerprint = fingerprint
+        this.lastSyncAt = new Date()
+        this.snapshotError = ""
+        this.loading = false
+        this.initialized = true
+        if (changed && !this.flowCanvasInteracting) this.render()
+        this.startPolling()
+        return
+      } catch {
+        /* not a snapshot notification */
+      }
+    }
+    this.bridge.markConnected("宿主推送了工具结果")
+  }
+
+  private handleToolCancelled(): void {
+    if (this.disposed) return
+    this.notify("宿主取消了一次工具调用；不会自动重试写操作", "warn")
+    void this.refreshNow(false)
+  }
+
+  teardown(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.stopPolling()
+    document.removeEventListener("visibilitychange", this.onVisibility)
+    document.removeEventListener("keydown", this.onKeydown)
+    this.themeQuery?.removeEventListener?.("change", this.onThemeChange)
+    for (const timer of this.toastTimers) window.clearTimeout(timer)
+    this.toastTimers.clear()
+    if (this.announceTimer !== null) {
+      window.clearTimeout(this.announceTimer)
+      this.announceTimer = null
+    }
+    document.querySelectorAll<HTMLDialogElement>("dialog.confirm-dialog").forEach((dialog) => dialog.close("teardown"))
+    this.root.querySelectorAll(".task-dialog-backdrop").forEach((node) => node.remove())
+    this.dialogSignature = ""
+    this.bridge.dispose()
+    this.root.replaceChildren()
+    const panel = el("div", "teardown-panel")
+    panel.appendChild(icon("terminal", 20))
+    const title = el("h2")
+    title.textContent = "控制台已关闭"
+    const body = el("p")
+    body.textContent = "宿主已拆除页面资源，轮询与桥接监听已停止。"
+    panel.append(title, body)
+    this.root.appendChild(panel)
+  }
+}
+
+function taskDetailFromResult(result: unknown, fallback: TeamTask): TeamTask | null {
+  try {
+    return taskDetailFromToolResult(result, fallback)
+  } catch {
+    return null
+  }
+}

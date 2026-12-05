@@ -1,0 +1,36 @@
+---
+name: cli-team
+description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude Code/Codex/CodeBuddy/QwenCode/Kimi Code/Step Code/OpenCode/Qoder CLI，或豆包 CLI/Antigravity/MiniMax Code/小米 MiMo Code/Aider/Copilot/Goose/Droid/Cline 等其他已添加的 CLI，或要求把任务分派给本机多个编程 CLI 时使用。由主控 Agent 保持当前主对话，插件负责启动、监督和汇总外部 CLI 会话。
+---
+
+# CLI 团队编排
+
+## 触发边界
+
+仅在用户明确要求调用外部 CLI 时使用。启用插件本身不构成调用授权。远程 SSH、Peer 或非本机会话不得启动本机 CLI；应说明限制并等待本地任务。
+
+## 工作流
+
+1. 调用 `team_snapshot`，读取已启用 CLI、安装/登录状态、模型配置、并行上限和技能目录。
+2. 默认不要在 `team_delegate` 里传 `model`；模型由插件设置页的 provider.model 决定。
+3. 只有用户在当前请求中明确要求临时覆盖模型时才传 `model`；显式 `model` 优先于设置页（0.11.1），但必须来自 `team_provider_models` 的本机列表，否则派发会明确失败，不会静默回退。
+4. 需要查看模型列表时调用 `team_provider_models`，只使用返回的模型 ID；不得凭记忆或旧上下文填写模型。
+5. 常驻主列表为 Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Kimi Code、Step Code、OpenCode、Antigravity、Qoder CLI（Qoder CLI 非交互入口为 `-p`，可用 `-o stream-json`）；MiniMax Code、小米 MiMo Code、Aider、GitHub Copilot CLI、Goose、Factory Droid、Cline 属于可选 CLI，只有已启用时才可派发。
+6. **个人可用性（如实告知）**：豆包 CLI 个人用户可直接注册使用；Antigravity 在中国大陆不支持，香港/澳门及台湾可使用，官方条款允许通过 CLI headless 作为工具/子代理调用，但禁止转售或共享个人权益。TRAE CLI 已从本插件移除，不可派发。
+7. 将需求拆成可独立验收的任务。默认选择 1–3 个最合适的 CLI；用户指定 CLI、数量时严格服从。
+8. 为每个任务选择 `snapshot.skillCatalog` 中的技能。只注入当前任务需要的技能，不把所有技能塞给每个 CLI。
+9. 修改类任务优先使用独立 Git worktree；只读任务可共享目录。非 Git 目录的写任务必须串行。
+10. 调用 `team_delegate`，每个任务包含：providerId、标题、提示词、验收标准、mode、skillIds、cwd、worktree。提示词必须说明产出文件、验证方式和禁止事项。
+11. 调用 `team_wait` 等待阶段性结果，或用 `team_snapshot` 查看进度。不要虚构百分比；以真实阶段和事件为准。
+12. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
+13. 若 CLI 未安装或未登录，给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
+14. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
+15. 0.10.0 已移除且不再提供的工具：iFlow、Crush、Amp、Cursor CLI、Continue；旧配置中的这些 id 会被归一化丢弃，不要尝试派发或重新添加。
+
+## 安全约束
+
+- 默认只读或保留 CLI 自身审批。不得默认添加跳过权限、YOLO、无人值守写或自动合并参数。
+- 不读取、复制或展示 API Key、OAuth Token、登录缓存。
+- 不执行来源不明技能中的 Hooks 或脚本；仅使用插件内置或用户明确信任的技能。
+- 不自动提交、推送、合并或删除 worktree。
+- 工具结果不确定时先读取状态确认，不重复派发同一任务。

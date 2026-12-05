@@ -1,0 +1,734 @@
+import type { CliInvocationError, ProviderConfig, TaskEvent, TaskMode } from "../shared/types.js"
+import { describeCliError, parseCliInvocationError } from "../shared/cli-error.js"
+import { providerCatalogEntry } from "../shared/providers.js"
+import { featureEnabled } from "./features.js"
+import { isRecord, oneLine, truncateBytes } from "./util.js"
+
+export interface InvocationInput {
+  provider: ProviderConfig
+  prompt: string
+  mode: TaskMode
+  model: string
+  reasoningEffort?: string
+  contextWindow?: string
+  resumeSessionId?: string
+  preferContinue?: boolean
+  addDirs: string[]
+  pluginDirs: string[]
+}
+
+export interface Invocation {
+  command: string
+  args: string[]
+  stdin?: string
+  resumeMode: "native" | "context" | "none"
+}
+
+export interface ParsedEvent {
+  type: TaskEvent["type"]
+  role?: TaskEvent["role"]
+  text: string
+  data?: Record<string, unknown>
+  /** Structured CLI failure; present only for error events that carried one. */
+  cliError?: CliInvocationError
+}
+
+export interface ParseState {
+  sessionId?: string
+  lastAssistantText?: string
+  resultText?: string
+  errorText?: string
+  /** Structured failure of the current run (never retried automatically). */
+  cliError?: CliInvocationError
+  usage?: Record<string, unknown>
+  sawResult: boolean
+  outputText: string[]
+}
+
+export function createParseState(): ParseState {
+  return { sawResult: false, outputText: [] }
+}
+
+export interface ProviderAdapter {
+  id: string
+  supportsResume: boolean
+  supportsContinue: boolean
+  outputFormat: "text" | "ndjson"
+  build(input: InvocationInput): Invocation
+  parseLine(line: string, state: ParseState): ParsedEvent[]
+}
+
+const MAX_PARSED_TEXT = 64 * 1024 - 1024
+const MAX_OUTPUT_LINES = 200
+const MAX_OUTPUT_LINE_BYTES = 8 * 1024
+
+function pushOutputText(state: ParseState, line: string): void {
+  state.outputText.push(truncateBytes(line, MAX_OUTPUT_LINE_BYTES))
+  if (state.outputText.length > MAX_OUTPUT_LINES) {
+    state.outputText.splice(0, state.outputText.length - MAX_OUTPUT_LINES)
+  }
+}
+
+function text(value: unknown): string {
+  if (typeof value === "string") return value
+  if (typeof value === "number" || typeof value === "boolean") return String(value)
+  return ""
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  const parts: string[] = []
+  for (const block of content) {
+    if (!isRecord(block)) continue
+    if (typeof block.text === "string") parts.push(block.text)
+    else if (typeof block.content === "string") parts.push(block.content)
+    else if (block.type === "tool_result") {
+      const inner = contentText(block.content)
+      if (inner) parts.push(inner)
+    }
+  }
+  return parts.join("\n")
+}
+
+function extractText(value: Record<string, unknown>): string {
+  const direct = text(value.text) || text(value.delta && isRecord(value.delta) ? value.delta.text : "")
+  if (direct) return direct
+  if (typeof value.content === "string") return value.content
+  if (Array.isArray(value.content)) {
+    const joined = contentText(value.content)
+    if (joined) return joined
+  }
+  if (isRecord(value.message)) {
+    if (typeof value.message.content === "string") return value.message.content
+    const joined = contentText(value.message.content)
+    if (joined) return joined
+  }
+  if (isRecord(value.part)) {
+    const inner = extractText(value.part)
+    if (inner) return inner
+  }
+  if (isRecord(value.item)) {
+    const inner = extractText(value.item)
+    if (inner) return inner
+  }
+  if (Array.isArray(value.choices)) {
+    const first = value.choices[0]
+    if (isRecord(first) && isRecord(first.message)) {
+      return contentText(first.message.content) || text(first.message.content)
+    }
+  }
+  return ""
+}
+
+function sessionIdOf(value: Record<string, unknown>): string | undefined {
+  const candidates = [
+    value.session_id,
+    value.sessionId,
+    value.sessionID,
+    value.thread_id,
+    value.threadId,
+    value.threadID,
+    value.conversation_id,
+    value.conversationId,
+    value.conversationID,
+    value.chat_id,
+    value.chatId,
+    value.chatID,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim().slice(0, 200)
+  }
+  for (const key of ["session", "thread", "conversation"]) {
+    const nested = value[key]
+    if (isRecord(nested) && typeof nested.id === "string" && nested.id.trim()) return nested.id.trim().slice(0, 200)
+  }
+  return undefined
+}
+
+function toolEvent(name: string, input: unknown): ParsedEvent {
+  const safeName = oneLine(name || "tool", 120)
+  let inputText = ""
+  try {
+    inputText = truncateBytes(JSON.stringify(input ?? {}), 4000)
+  } catch {
+    inputText = "[unserializable input]"
+  }
+  return {
+    type: "tool",
+    role: "assistant",
+    text: `工具调用: ${safeName}${inputText && inputText !== "{}" ? ` ${inputText}` : ""}`,
+    data: { name: safeName, input: input ?? null },
+  }
+}
+
+function errorEvent(message: string, data?: Record<string, unknown>, cliError?: CliInvocationError): ParsedEvent {
+  return { type: "error", role: "system", text: truncateBytes(message, MAX_PARSED_TEXT), data, cliError }
+}
+
+function rawEvent(value: Record<string, unknown>, providerId: string): ParsedEvent {
+  let serialized = ""
+  try {
+    serialized = JSON.stringify(value)
+  } catch {
+    serialized = "[unserializable]"
+  }
+  return {
+    type: "raw",
+    role: "system",
+    text: truncateBytes(serialized, MAX_PARSED_TEXT),
+    data: { provider: providerId, rawType: typeof value.type === "string" ? value.type : "unknown", raw: value },
+  }
+}
+
+function messageEvent(value: Record<string, unknown>, role: TaskEvent["role"] = "assistant"): ParsedEvent | null {
+  const body = extractText(value)
+  if (!body.trim()) return null
+  return { type: "message", role, text: truncateBytes(body, MAX_PARSED_TEXT) }
+}
+
+function recordSession(value: Record<string, unknown>, state: ParseState): void {
+  const sessionId = sessionIdOf(value)
+  if (sessionId) state.sessionId = sessionId
+}
+
+function handleCommonResult(value: Record<string, unknown>, state: ParseState, providerId: string): ParsedEvent[] | null {
+  const type = typeof value.type === "string" ? value.type.toLowerCase() : ""
+  if (
+    type === "error" ||
+    type === "failed" ||
+    type === "failure" ||
+    type.endsWith(".error") ||
+    type.endsWith(".failed") ||
+    value.is_error === true ||
+    value.isError === true
+  ) {
+    // Structured payloads (OpenCode 429, provider quota errors…) must keep their
+    // real reason: message / type / status / retryAfterMs, never headers or
+    // credentials. Unstructured payloads keep the legacy text extraction.
+    // With `adapter.structuredErrors` off only the basic text extraction runs;
+    // the failure is still terminal (no retry, no silent model switch).
+    const cliError = featureEnabled("adapterStructuredErrors") ? parseCliInvocationError(value) : undefined
+    const message =
+      (cliError ? describeCliError(cliError) : "") ||
+      extractText(value) ||
+      text(value.result) ||
+      text(value.error) ||
+      (isRecord(value.error) ? extractText(value.error) : "") ||
+      text(value.message) ||
+      "CLI 报告错误"
+    state.errorText = truncateBytes(message, 8000)
+    // A quota/rate-limit failure is terminal for this run: never retried here
+    // and never worked around by silently switching the configured model.
+    state.cliError = cliError
+    return [errorEvent(message, { provider: providerId, rawType: type }, cliError)]
+  }
+  return null
+}
+
+function claudeParse(line: string, state: ParseState): ParsedEvent[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    pushOutputText(state, line)
+    return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  }
+  if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  recordSession(parsed, state)
+  const common = handleCommonResult(parsed, state, "claude")
+  if (common) return common
+  const type = typeof parsed.type === "string" ? parsed.type : ""
+  if (type === "system") {
+    const label = typeof parsed.subtype === "string" && parsed.subtype === "init" ? "Claude 会话已初始化" : "Claude 系统事件"
+    return [{ type: "status", role: "system", text: label, data: { rawType: type, subtype: parsed.subtype } }]
+  }
+  if (type === "assistant" && isRecord(parsed.message)) {
+    const blocks = Array.isArray(parsed.message.content) ? parsed.message.content : []
+    const events: ParsedEvent[] = []
+    const texts: string[] = []
+    for (const block of blocks) {
+      if (!isRecord(block)) continue
+      if (block.type === "text" && typeof block.text === "string") texts.push(block.text)
+      else if (block.type === "tool_use") {
+        events.push(toolEvent(typeof block.name === "string" ? block.name : "tool", block.input))
+      } else if (block.type === "thinking" || block.type === "redacted_thinking") {
+        events.push({ type: "raw", role: "assistant", text: "[thinking]", data: { rawType: "thinking" } })
+      }
+    }
+    if (texts.length) {
+      const joined = truncateBytes(texts.join("\n"), MAX_PARSED_TEXT)
+      state.lastAssistantText = joined
+      events.unshift({ type: "message", role: "assistant", text: joined })
+    }
+    return events
+  }
+  if (type === "user" && isRecord(parsed.message)) {
+    const blocks = Array.isArray(parsed.message.content) ? parsed.message.content : []
+    const events: ParsedEvent[] = []
+    for (const block of blocks) {
+      if (!isRecord(block)) continue
+      if (block.type === "tool_result") {
+        const body = contentText(block.content) || (typeof block.content === "string" ? block.content : "")
+        events.push({
+          type: "tool",
+          role: "tool",
+          text: truncateBytes(body || "[tool result]", MAX_PARSED_TEXT),
+          data: { isError: block.is_error === true },
+        })
+      }
+    }
+    return events
+  }
+  if (type === "result") {
+    state.sawResult = true
+    const body = text(parsed.result) || extractText(parsed)
+    if (body) state.resultText = truncateBytes(body, MAX_PARSED_TEXT)
+    if (isRecord(parsed.usage)) state.usage = parsed.usage
+    return body
+      ? [{ type: "result", role: "assistant", text: state.resultText ?? body, data: { subtype: parsed.subtype, usage: parsed.usage } }]
+      : [{ type: "status", role: "system", text: "Claude 回合结束", data: { subtype: parsed.subtype } }]
+  }
+  if (type === "stream_event" && isRecord(parsed.event)) {
+    const inner = parsed.event
+    if (isRecord(inner.delta) && typeof inner.delta.text === "string" && inner.delta.text) {
+      state.lastAssistantText = truncateBytes((state.lastAssistantText ?? "") + inner.delta.text, MAX_PARSED_TEXT)
+      return [{ type: "message", role: "assistant", text: truncateBytes(inner.delta.text, MAX_PARSED_TEXT) }]
+    }
+    return []
+  }
+  const message = messageEvent(parsed)
+  return message ? [message] : [rawEvent(parsed, "claude")]
+}
+
+function codexParse(line: string, state: ParseState): ParsedEvent[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    pushOutputText(state, line)
+    return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  }
+  if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  recordSession(parsed, state)
+  const common = handleCommonResult(parsed, state, "codex")
+  if (common) return common
+  const type = typeof parsed.type === "string" ? parsed.type : ""
+  if (type === "thread.started" || type === "turn.started") {
+    const label = type === "thread.started" ? "Codex 会话已初始化" : "Codex 开始处理"
+    return [{ type: "status", role: "system", text: label, data: { rawType: type } }]
+  }
+  if (type === "turn.completed") {
+    if (isRecord(parsed.usage)) state.usage = parsed.usage
+    return [{ type: "status", role: "system", text: "Codex 回合完成", data: { usage: parsed.usage } }]
+  }
+  if (type === "item.started" || type === "item.updated" || type === "item.completed") {
+    const item = isRecord(parsed.item) ? parsed.item : {}
+    const itemType = typeof item.type === "string" ? item.type : ""
+    if (itemType === "agent_message" || itemType === "assistant_message") {
+      if (type !== "item.completed") return []
+      const body = extractText(item)
+      if (!body) return []
+      state.lastAssistantText = truncateBytes(body, MAX_PARSED_TEXT)
+      return [{ type: "message", role: "assistant", text: state.lastAssistantText }]
+    }
+    if (itemType === "reasoning") {
+      return type === "item.completed" ? [{ type: "raw", role: "assistant", text: "[reasoning]", data: { rawType: itemType } }] : []
+    }
+    if (itemType === "command_execution" || itemType === "mcp_tool_call" || itemType === "file_change" || itemType === "web_search") {
+      if (type !== "item.started" && type !== "item.completed") return []
+      const command = text(item.command) || (Array.isArray(item.command) ? item.command.map(String).join(" ") : "")
+      return [toolEvent(itemType, command || extractText(item) || item)]
+    }
+    return [rawEvent(parsed, "codex")]
+  }
+  const message = messageEvent(parsed)
+  if (message) {
+    state.lastAssistantText = message.text
+    return [message]
+  }
+  return [rawEvent(parsed, "codex")]
+}
+
+function openCodeParse(line: string, state: ParseState): ParsedEvent[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    pushOutputText(state, line)
+    return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  }
+  if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  recordSession(parsed, state)
+  const common = handleCommonResult(parsed, state, "opencode")
+  if (common) return common
+  const type = typeof parsed.type === "string" ? parsed.type : ""
+  const part = isRecord(parsed.part) ? parsed.part : isRecord(parsed.properties) ? parsed.properties : {}
+  if (type === "text") {
+    const body = extractText(part) || extractText(parsed)
+    if (!body) return []
+    state.lastAssistantText = truncateBytes(body, MAX_PARSED_TEXT)
+    return [{ type: "message", role: "assistant", text: state.lastAssistantText }]
+  }
+  if (type === "tool" || type === "tool_call") {
+    const name = text(part.tool) || text(part.name) || text(parsed.name) || "tool"
+    return [toolEvent(name, part.input ?? part.args ?? part.state ?? {})]
+  }
+  if (type === "step_start") {
+    return [{ type: "status", role: "system", text: "OpenCode 开始处理", data: { rawType: type } }]
+  }
+  if (type === "step_finish") {
+    if (isRecord(part.tokens)) state.usage = part.tokens
+    return [{ type: "status", role: "system", text: "OpenCode 回合完成", data: { rawType: type, tokens: part.tokens } }]
+  }
+  if (type === "reasoning") {
+    return [{ type: "raw", role: "assistant", text: "[reasoning]", data: { rawType: type } }]
+  }
+  if (type === "result" || type === "final") {
+    const body = text(parsed.result) || extractText(parsed)
+    if (body) {
+      state.resultText = truncateBytes(body, MAX_PARSED_TEXT)
+      state.sawResult = true
+      return [{ type: "result", role: "assistant", text: state.resultText }]
+    }
+  }
+  const message = messageEvent(parsed)
+  if (message) {
+    state.lastAssistantText = message.text
+    return [message]
+  }
+  return [rawEvent(parsed, "opencode")]
+}
+
+function genericParse(line: string, state: ParseState, providerId: string): ParsedEvent[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    pushOutputText(state, line)
+    return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  }
+  if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  recordSession(parsed, state)
+  const common = handleCommonResult(parsed, state, providerId)
+  if (common) return common
+  const type = typeof parsed.type === "string" ? parsed.type : ""
+  if (type === "assistant" && isRecord(parsed.message)) {
+    return claudeParse(line, state)
+  }
+  if (type === "result" || type === "final" || type === "task_result") {
+    state.sawResult = true
+    const body = text(parsed.result) || text(parsed.response) || extractText(parsed)
+    if (body) {
+      state.resultText = truncateBytes(body, MAX_PARSED_TEXT)
+      return [{ type: "result", role: "assistant", text: state.resultText, data: { rawType: type } }]
+    }
+    return [{ type: "status", role: "system", text: "回合结束", data: { rawType: type } }]
+  }
+  if (type === "message" || type === "assistant_message") {
+    const role: TaskEvent["role"] = parsed.role === "user" ? "user" : "assistant"
+    const message = messageEvent(parsed, role)
+    if (message) {
+      if (role === "assistant") state.lastAssistantText = message.text
+      return [message]
+    }
+  }
+  if (type === "tool_call" || type === "tool_use" || type === "tool_result") {
+    if (type === "tool_result") {
+      const body = extractText(parsed)
+      return [{ type: "tool", role: "tool", text: truncateBytes(body || "[tool result]", MAX_PARSED_TEXT) }]
+    }
+    const name = text(parsed.name) || (isRecord(parsed.tool) ? text(parsed.tool.name) : "") || "tool"
+    const input = parsed.input ?? parsed.arguments ?? parsed.args ?? (isRecord(parsed.tool) ? parsed.tool.input : {})
+    return [toolEvent(name, input)]
+  }
+  if (type === "init" || type === "system") {
+    return [{ type: "status", role: "system", text: "CLI 会话已初始化", data: { rawType: type } }]
+  }
+  const message = messageEvent(parsed)
+  if (message) {
+    state.lastAssistantText = message.text
+    return [message]
+  }
+  return [rawEvent(parsed, providerId)]
+}
+
+function antigravityParse(line: string, state: ParseState): ParsedEvent[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(line)
+  } catch {
+    pushOutputText(state, line)
+    return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  }
+  if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+  recordSession(parsed, state)
+  const event = text(parsed.event)
+  if (event === "step_update" && isRecord(parsed.step_update)) {
+    const delta = text(parsed.step_update.text_delta) || text(parsed.step_update.text)
+    if (!delta) return []
+    state.lastAssistantText = truncateBytes((state.lastAssistantText ?? "") + delta, MAX_PARSED_TEXT)
+    return [{ type: "message", role: "assistant", text: truncateBytes(delta, MAX_PARSED_TEXT) }]
+  }
+  if (event === "result" && isRecord(parsed.result)) {
+    state.sawResult = true
+    const body = text(parsed.result.response) || text(parsed.result.text) || text(parsed.result.error)
+    if (body) {
+      state.resultText = truncateBytes(body, MAX_PARSED_TEXT)
+      return [{ type: "result", role: "assistant", text: state.resultText }]
+    }
+    return [{ type: "status", role: "system", text: "回合结束" }]
+  }
+  if (event === "error") {
+    const message = text(parsed.message) || text(parsed.error) || "Antigravity 报告错误"
+    state.errorText = truncateBytes(message, 8000)
+    return [errorEvent(message, { provider: "antigravity", rawType: "error" })]
+  }
+  if (event === "init") return [{ type: "status", role: "system", text: "Antigravity 会话已初始化" }]
+  return genericParse(line, state, "antigravity")
+}
+
+function textParse(line: string, state: ParseState): ParsedEvent[] {
+  if (!line.trim()) return []
+  pushOutputText(state, line)
+  state.lastAssistantText = truncateBytes(state.outputText.join("\n"), MAX_PARSED_TEXT)
+  return [{ type: "message", role: "assistant", text: truncateBytes(line, MAX_PARSED_TEXT) }]
+}
+
+function buildClaude(input: InvocationInput): Invocation {
+  const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", input.mode === "read" ? "plan" : "acceptEdits"]
+  if (input.model) args.push("--model", input.model)
+  if (input.resumeSessionId) args.push("-r", input.resumeSessionId)
+  for (const dir of input.addDirs) args.push("--add-dir", dir)
+  return {
+    command: input.provider.executable,
+    args,
+    stdin: input.prompt,
+    resumeMode: input.resumeSessionId ? "native" : "none",
+  }
+}
+
+function buildCodex(input: InvocationInput): Invocation {
+  const args = ["exec"]
+  if (input.resumeSessionId) {
+    args.push("resume", input.resumeSessionId)
+  }
+  args.push("--json", "--sandbox", input.mode === "read" ? "read-only" : "workspace-write")
+  if (input.model) args.push("--model", input.model)
+  if (input.reasoningEffort) args.push("-c", `model_reasoning_effort="${input.reasoningEffort}"`)
+  args.push(input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId ? "native" : "none",
+  }
+}
+
+function buildOpenCode(input: InvocationInput): Invocation {
+  const args = ["run", "--format", "json"]
+  if (input.model) args.push("--model", input.model)
+  if (input.resumeSessionId) args.push("--session", input.resumeSessionId)
+  else if (input.preferContinue) args.push("--continue")
+  args.push(input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
+}
+
+function buildAntigravity(input: InvocationInput): Invocation {
+  // agy's -p flag consumes the next argument as the prompt, so every native
+  // option must be placed before it.
+  const args = ["--output-format", "stream-json"]
+  if (input.model) args.push("--model", input.model)
+  if (input.resumeSessionId) args.push("--conversation", input.resumeSessionId)
+  else if (input.preferContinue) args.push("-c")
+  args.push("-p", input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
+}
+
+function buildQwen(input: InvocationInput): Invocation {
+  const args = ["-p", "--output-format", "stream-json", "--approval-mode", input.mode === "read" ? "plan" : "auto"]
+  if (input.model) args.push("--model", input.model)
+  if (input.resumeSessionId) args.push("--resume", input.resumeSessionId)
+  else if (input.preferContinue) args.push("--continue")
+  args.push(input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
+}
+
+function buildCodeBuddy(input: InvocationInput): Invocation {
+  // -y / --dangerously-skip-permissions is required for non-interactive runs;
+  // without it write operations are blocked by the CLI (audit 0.10.0).
+  const args = ["-p", "--output-format", "stream-json", "-y", "--permission-mode", input.mode === "read" ? "plan" : "acceptEdits"]
+  if (input.model) args.push("--model", input.model)
+  if (input.reasoningEffort) args.push("--effort", input.reasoningEffort)
+  if (input.contextWindow) args.push("--autocompact", input.contextWindow)
+  for (const dir of input.pluginDirs) args.push("--plugin-dir", dir)
+  if (input.resumeSessionId) args.push("-r", input.resumeSessionId)
+  else if (input.preferContinue) args.push("-c")
+  args.push(input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
+}
+
+function buildPromptCli(input: InvocationInput, promptArgs: string[] = ["-p"]): Invocation {
+  const args = [...promptArgs]
+  if (input.model) args.push("--model", input.model)
+  args.push(input.prompt)
+  return { command: input.provider.executable, args, resumeMode: "none" }
+}
+
+function buildDoubao(input: InvocationInput): Invocation {
+  // Doubao requires native options to be front-loaded; -p consumes its prompt.
+  // ask_always keeps read-only calls from auto-running tools, while edit mode
+  // must be non-interactive to make forward progress.
+  const args: string[] = []
+  if (input.model) args.push("--model", input.model)
+  args.push("--permission-mode", input.mode === "read" ? "ask_always" : "always_allow")
+  args.push("-p", input.prompt)
+  return { command: input.provider.executable, args, resumeMode: "none" }
+}
+
+function buildCustom(input: InvocationInput): Invocation {
+  const custom = input.provider.custom
+  if (!custom) throw new Error(`provider ${input.provider.id} 缺少自定义配置`)
+  const args = [...custom.args]
+  if (input.model && custom.modelFlag) args.push(custom.modelFlag, input.model)
+  if (input.resumeSessionId && custom.resumeFlag) args.push(custom.resumeFlag, input.resumeSessionId)
+  let stdin: string | undefined
+  if (custom.promptMode === "stdin") stdin = input.prompt
+  else args.push(input.prompt)
+  return {
+    command: custom.executable,
+    args,
+    stdin,
+    resumeMode: input.resumeSessionId ? "native" : "none",
+  }
+}
+
+const claudeAdapter: ProviderAdapter = {
+  id: "claude",
+  supportsResume: true,
+  supportsContinue: false,
+  outputFormat: "ndjson",
+  build: buildClaude,
+  parseLine: (line, state) => claudeParse(line, state),
+}
+
+const codexAdapter: ProviderAdapter = {
+  id: "codex",
+  supportsResume: true,
+  supportsContinue: false,
+  outputFormat: "ndjson",
+  build: buildCodex,
+  parseLine: (line, state) => codexParse(line, state),
+}
+
+const openCodeAdapter: ProviderAdapter = {
+  id: "opencode",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildOpenCode,
+  parseLine: (line, state) => openCodeParse(line, state),
+}
+
+const antigravityAdapter: ProviderAdapter = {
+  id: "antigravity",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildAntigravity,
+  parseLine: antigravityParse,
+}
+
+const qwenAdapter: ProviderAdapter = {
+  id: "qwen",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildQwen,
+  parseLine: (line, state) => genericParse(line, state, "qwen"),
+}
+
+const codeBuddyAdapter: ProviderAdapter = {
+  id: "codebuddy",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildCodeBuddy,
+  parseLine: (line, state) => genericParse(line, state, "codebuddy"),
+}
+
+function textCliAdapter(id: string, promptArgs: string[] = ["-p"]): ProviderAdapter {
+  return {
+    id,
+    supportsResume: false,
+    supportsContinue: false,
+    outputFormat: "text",
+    build: (input) => buildPromptCli(input, promptArgs),
+    parseLine: (line, state) => textParse(line, state),
+  }
+}
+
+function catalogTextAdapter(id: string): ProviderAdapter {
+  return textCliAdapter(id, providerCatalogEntry(id)?.promptArgs ?? ["-p"])
+}
+
+const adapters: Record<string, ProviderAdapter> = {
+  claude: claudeAdapter,
+  codex: codexAdapter,
+  codebuddy: codeBuddyAdapter,
+  qwen: qwenAdapter,
+  opencode: openCodeAdapter,
+  antigravity: antigravityAdapter,
+  doubao: {
+    id: "doubao",
+    supportsResume: false,
+    supportsContinue: false,
+    outputFormat: "text",
+    build: buildDoubao,
+    parseLine: (line, state) => textParse(line, state),
+  },
+  kimi: catalogTextAdapter("kimi"),
+  stepcode: catalogTextAdapter("stepcode"),
+  minimax: catalogTextAdapter("minimax"),
+  mimo: catalogTextAdapter("mimo"),
+  aider: catalogTextAdapter("aider"),
+  copilot: catalogTextAdapter("copilot"),
+  goose: catalogTextAdapter("goose"),
+  droid: catalogTextAdapter("droid"),
+  cline: catalogTextAdapter("cline"),
+  qoder: catalogTextAdapter("qoder"),
+}
+
+export function adapterFor(provider: ProviderConfig): ProviderAdapter {
+  if (provider.custom) {
+    return {
+      id: provider.id,
+      supportsResume: !!provider.custom.resumeFlag,
+      supportsContinue: false,
+      outputFormat: provider.custom.outputFormat,
+      build: buildCustom,
+      parseLine: (line, state) =>
+        provider.custom?.outputFormat === "ndjson"
+          ? genericParse(line, state, provider.id)
+          : textParse(line, state),
+    }
+  }
+  const adapter = adapters[provider.id]
+  if (!adapter) throw new Error(`不支持的 provider: ${provider.id}（可在配置中添加 custom 定义）`)
+  return adapter
+}
