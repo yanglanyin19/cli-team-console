@@ -401,6 +401,12 @@ export type MeetingDecisionStatus =
   | "unavailable"
   | "human_override"
 
+/** 总结阶段结果状态。 */
+export type MeetingSummaryStatus = "ok" | "degraded" | "failed" | "skipped"
+
+/** 主席终裁阶段结果状态。 */
+export type MeetingChairDecisionStatus = "ok" | "failed" | "skipped" | "not_configured"
+
 export interface MeetingQuorumConfig {
   /** Minimum number of participants with at least one valid ordinary utterance. */
   minValidSpeakers: number
@@ -555,6 +561,14 @@ export interface Meeting {
   humanReview?: MeetingHumanReview
   /** Which Server process created this meeting (absent on older records). */
   origin?: MeetingOrigin
+  /** Summary stage outcome; absent on legacy records. */
+  summaryStatus?: MeetingSummaryStatus
+  /** Chair final-decision stage outcome; absent on legacy records. */
+  chairDecisionStatus?: MeetingChairDecisionStatus
+  /** Raw chair final text (independent 32KB cap, never truncated by capMeetingText). */
+  chairFinalText?: string
+  /** Human-readable parse warnings for the adjudication parser. */
+  parseWarnings?: string[]
   /** Revision bumped on every change; UI merges by this value. */
   revision: number
 }

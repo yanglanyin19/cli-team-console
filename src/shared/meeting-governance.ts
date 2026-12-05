@@ -6,9 +6,11 @@
 import type {
   FeatureFlags,
   Meeting,
+  MeetingChairDecisionStatus,
   MeetingDecisionStatus,
   MeetingDissentRecord,
   MeetingFinalDecision,
+  MeetingSummaryStatus,
   MeetingUtterance,
 } from "./types.js"
 
@@ -31,6 +33,22 @@ export const DECISION_STATUS_TONE: Record<MeetingDecisionStatus, "ok" | "warn" |
 export const HUMAN_REVIEW_LABEL: Record<"approved" | "override", string> = {
   approved: "人工已确认",
   override: "人工已覆写",
+}
+
+/** 总结阶段状态中文文案。 */
+export const SUMMARY_STATUS_LABEL: Record<MeetingSummaryStatus, string> = {
+  ok: "正常",
+  degraded: "降级",
+  failed: "失败",
+  skipped: "已跳过",
+}
+
+/** 主席终裁阶段状态中文文案。 */
+export const CHAIR_DECISION_STATUS_LABEL: Record<MeetingChairDecisionStatus, string> = {
+  ok: "正常",
+  failed: "失败",
+  skipped: "已跳过",
+  not_configured: "未配置主席",
 }
 
 export interface GovernanceQuorumView {
@@ -71,6 +89,14 @@ export interface GovernanceView {
   /** Whether the human confirm / override entry may be offered. */
   reviewable: boolean
   reviewBlockedReason?: string
+  /** 总结阶段结果状态（旧记录可能缺省）。 */
+  summaryStatus?: MeetingSummaryStatus
+  /** 总结阶段可读状态文案。 */
+  summaryStatusLabel: string
+  /** 主席终裁阶段结果状态（旧记录可能缺省）。 */
+  chairDecisionStatus?: MeetingChairDecisionStatus
+  /** 主席终裁阶段可读状态文案。 */
+  chairDecisionStatusLabel: string
 }
 
 function orderedIds(meeting: Meeting): string[] {
@@ -156,6 +182,15 @@ export function governanceView(meeting: Meeting, flags?: FeatureFlags): Governan
     reviewable = true
   }
 
+  const summaryStatus = meeting.summaryStatus
+  const summaryStatusLabel = summaryStatus
+    ? (SUMMARY_STATUS_LABEL[summaryStatus] ?? "未记录")
+    : "未记录"
+  const chairDecisionStatus = meeting.chairDecisionStatus
+  const chairDecisionStatusLabel = chairDecisionStatus
+    ? (CHAIR_DECISION_STATUS_LABEL[chairDecisionStatus] ?? "未记录")
+    : "未记录"
+
   return {
     hasGovernance,
     chairProviderId: chairId,
@@ -176,6 +211,10 @@ export function governanceView(meeting: Meeting, flags?: FeatureFlags): Governan
       : undefined,
     reviewable,
     reviewBlockedReason,
+    summaryStatus,
+    summaryStatusLabel,
+    chairDecisionStatus,
+    chairDecisionStatusLabel,
   }
 }
 
@@ -208,6 +247,8 @@ export function buildMeetingAdr(meeting: Meeting, generatedAt = new Date().toISO
     "",
     `- ${view.decisionLabel}${view.decisionStatus ? `（${view.decisionStatus}）` : ""}`,
     view.quorum ? `- ${view.quorum.text}` : "- 未记录法定人数",
+    `- 总结状态：${view.summaryStatusLabel}`,
+    `- 主席状态：${view.chairDecisionStatusLabel}`,
     "",
     "## 采纳要点",
     "",
@@ -256,6 +297,8 @@ export function governanceSummaryLine(meeting: Meeting): string {
   const parts = [view.decisionLabel]
   if (view.quorum) parts.push(`有效发言 ${view.quorum.valid}/${view.quorum.required}`)
   if (view.humanReview) parts.push(view.humanReview.label)
+  parts.push(`总结：${view.summaryStatusLabel}`)
+  parts.push(`主席：${view.chairDecisionStatusLabel}`)
   return parts.join(" · ")
 }
 
