@@ -492,6 +492,33 @@ export interface MeetingSummary {
   fileError?: string
 }
 
+/** Which resolution layer produced the data directory. */
+export type DataDirSource = "env_cli_team" | "env_qoder" | "qoder_home" | "xdg"
+
+/** Identity of the Server process that owns a meeting or produced a snapshot. */
+export interface ServerIdentity {
+  pid: number
+  /** Process start time; distinguishes PID reuse. Must not be PID alone. */
+  pidStartTime: string
+  /** ISO timestamp when this Server process started. */
+  startedAt: string
+  pluginRoot: string
+  dataDir: string
+  dataDirSource: DataDirSource
+  meetingsDir: string
+  /** Most recent request-level sessionId seen by this process, when any. */
+  sessionId?: string
+}
+
+/** Which Server process created a meeting (persisted with the meeting JSON). */
+export interface MeetingOrigin {
+  pid: number
+  pidStartTime: string
+  dataDir: string
+  pluginRoot: string
+  createdBy: "server"
+}
+
 export interface Meeting {
   id: string
   topic: string
@@ -526,6 +553,8 @@ export interface Meeting {
   dissentRecords?: MeetingDissentRecord[]
   /** Human confirmation / override of the governance outcome (read-only history). */
   humanReview?: MeetingHumanReview
+  /** Which Server process created this meeting (absent on older records). */
+  origin?: MeetingOrigin
   /** Revision bumped on every change; UI merges by this value. */
   revision: number
 }
@@ -561,6 +590,10 @@ export interface FeatureFlags {
   flowCanvas: boolean
   /** Team member view + member brief/context assembly. */
   memberView: boolean
+  /** Cross-process meeting lease + disk refresh (write path only). */
+  meetingCrossProcess: boolean
+  /** Chair final-decision parser (write path only). */
+  meetingAdjudicationParsing: boolean
 }
 
 export interface TeamSnapshot {
@@ -594,6 +627,8 @@ export interface TeamSnapshot {
   }
   /** Runtime switches; every flag defaults to enabled when absent. */
   features?: FeatureFlags
+  /** Identity of the Server process that produced this snapshot. */
+  serverIdentity?: ServerIdentity
 }
 
 export interface DelegateTaskInput {

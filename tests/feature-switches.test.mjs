@@ -140,6 +140,8 @@ test("every switch is declared with an env var, a default and a label", async (t
     "flowDataSource",
     "flowCanvas",
     "memberView",
+    "meetingCrossProcess",
+    "meetingAdjudicationParsing",
   ])
   for (const entry of features.FEATURE_SWITCHES) {
     assert.match(entry.env, /^CLI_TEAM_[A-Z_]+$/)
@@ -164,6 +166,8 @@ test("every switch is declared with an env var, a default and a label", async (t
   assert.equal(defaults.memberView, true)
   assert.equal(defaults.flowCanvas, true)
   assert.equal(defaults.flowDataSource, true)
+  assert.equal(defaults.meetingCrossProcess, true)
+  assert.equal(defaults.meetingAdjudicationParsing, true)
   const partial = features.normalizeFeatureFlags({ memberView: false, nonsense: true })
   assert.equal(partial.memberView, false)
   assert.equal(partial.meetingOrder, true)
@@ -172,6 +176,11 @@ test("every switch is declared with an env var, a default and a label", async (t
   assert.equal(features.normalizeFeatureFlags({ flowCanvas: "0" }).flowCanvas, false)
   assert.equal(features.normalizeFeatureFlags({ flowCanvas: "0" }).flowDataSource, true)
   assert.equal(features.normalizeFeatureFlags({ flowDataSource: "0" }).flowCanvas, true)
+  // The two new meeting switches stay orthogonal: either one can be off alone.
+  assert.equal(features.normalizeFeatureFlags({ meetingCrossProcess: "0" }).meetingCrossProcess, false)
+  assert.equal(features.normalizeFeatureFlags({ meetingCrossProcess: "0" }).meetingAdjudicationParsing, true)
+  assert.equal(features.normalizeFeatureFlags({ meetingAdjudicationParsing: "0" }).meetingAdjudicationParsing, false)
+  assert.equal(features.normalizeFeatureFlags({ meetingAdjudicationParsing: "0" }).meetingCrossProcess, true)
 })
 
 test("meeting.order off falls back to the deterministic catalog order", async (t) => {

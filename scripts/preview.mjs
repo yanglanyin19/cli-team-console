@@ -37,6 +37,8 @@ const DEFAULT_FEATURES = {
   flowDataSource: true,
   flowCanvas: true,
   memberView: true,
+  meetingCrossProcess: true,
+  meetingAdjudicationParsing: true,
 }
 
 /** `?switches=chairGovernance:0,memberView:0` renders the degraded views. */
