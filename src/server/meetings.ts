@@ -11,6 +11,7 @@ import type {
   MeetingHistoryEntry,
   MeetingHumanReview,
   MeetingOrderSnapshot,
+  MeetingOrigin,
   MeetingParticipant,
   MeetingPhase,
   MeetingQuorumConfig,
@@ -27,7 +28,19 @@ import { adapterFor, createParseState, type ParseState } from "./adapters.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
+import {
+  acquireLease,
+  attachMeetingToLease,
+  ensureLeaseHeartbeat,
+  isLeaseExpired,
+  leaseBlocksOthers,
+  readLease,
+  releaseLease,
+  type LeaseRecord,
+} from "./meeting-lease.js"
+import { dataDirInfo } from "./paths.js"
 import { buildSpawnSpec, killProcessTree, LineSplitter, sweepOrphans } from "./process.js"
+import { isThisProcess, serverIdentity } from "./process-identity.js"
 import type { WorkspaceRoot } from "./roots.js"
 import type { Store } from "./store.js"
 import {
@@ -122,6 +135,12 @@ function defaultQuorum(total: number): MeetingQuorumConfig {
     minValidSpeakers: Math.max(1, Math.ceil(total * DEFAULT_QUORUM_RATIO)),
     minRatio: DEFAULT_QUORUM_RATIO,
   }
+}
+
+/** Refusal text always names the other process: PID and data directory. */
+function foreignLeaseMessage(lease: LeaseRecord): string {
+  const dir = lease.dataDir || dataDirInfo().dir
+  return `另一个 Server 进程（PID ${lease.pid}，数据目录 ${dir}）正在主持会议，他进程租约存活，请稍后重试`
 }
 
 /** Extract the non-empty lines of a `【heading】` section (adjudication output). */
@@ -406,6 +425,27 @@ function normalizeHumanReview(raw: unknown): MeetingHumanReview | undefined {
   }
 }
 
+/**
+ * Origin of a meeting record. Older records have no `origin` at all and are
+ * never rejected because of it — a missing or malformed origin is simply
+ * `undefined`.
+ */
+function normalizeOrigin(raw: unknown): MeetingOrigin | undefined {
+  if (!isRecord(raw)) return undefined
+  if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) return undefined
+  if (typeof raw.pidStartTime !== "string" || !raw.pidStartTime) return undefined
+  if (typeof raw.dataDir !== "string" || !raw.dataDir) return undefined
+  if (typeof raw.pluginRoot !== "string" || !raw.pluginRoot) return undefined
+  if (raw.createdBy !== "server") return undefined
+  return {
+    pid: raw.pid,
+    pidStartTime: raw.pidStartTime,
+    dataDir: raw.dataDir,
+    pluginRoot: raw.pluginRoot,
+    createdBy: "server",
+  }
+}
+
 function normalizeMeeting(raw: unknown): Meeting | null {
   if (!isRecord(raw)) return null
   if (typeof raw.id !== "string" || typeof raw.topic !== "string") return null
@@ -468,6 +508,7 @@ function normalizeMeeting(raw: unknown): Meeting | null {
     finalDecision: normalizeFinalDecision(raw.finalDecision),
     dissentRecords: normalizeDissentRecords(raw.dissentRecords),
     humanReview: normalizeHumanReview(raw.humanReview),
+    origin: normalizeOrigin(raw.origin),
     minutesFile: isRecord(raw.minutesFile)
       ? {
           path: typeof raw.minutesFile.path === "string" ? raw.minutesFile.path : undefined,
@@ -501,6 +542,8 @@ export class MeetingManager {
   private activeId: string | null = null
   private loaded = false
   private stamps = new Map<string, number>()
+  /** Revision last written to (or read back from) disk for each meeting. */
+  private persistedRevisions = new Map<string, number>()
   private shuttingDown = false
   private createLock: Promise<unknown> = Promise.resolve()
   private rootsProvider?: () => Promise<WorkspaceRoot[]>
@@ -551,27 +594,42 @@ export class MeetingManager {
     if (this.loaded) return
     await this.loadFromDisk()
     this.loaded = true
+    if (featureEnabled("meetingCrossProcess")) {
+      // Cross-process: a meeting this process holds no valid lease for belongs
+      // to another Server (or to a holder that has not been taken over yet) and
+      // must never be rewritten here. Only a meeting this process still owns
+      // may be converged into the "restart interrupted" terminal state.
+      const lease = await readLease()
+      const owned = !!lease && isThisProcess(lease.pid, lease.pidStartTime) && !isLeaseExpired(lease)
+      if (!owned || !lease?.meetingId) return
+      const meeting = this.meetings.get(lease.meetingId)
+      if (!meeting) return
+      await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
+      return
+    }
     // Any meeting left "running" from a previous process is interrupted.
-    let changed = false
     for (const meeting of this.meetings.values()) {
       if (meeting.status === "running" || meeting.status === "stopping" || meeting.status === "created") {
-        meeting.status = "stopped"
-        meeting.error = meeting.error ?? "MCP Server 重启，会议中断（不会自动恢复）"
-        meeting.finishedAt = meeting.finishedAt ?? nowIso()
-        meeting.currentProviderId = undefined
-        meeting.revision += 1
-        for (const utterance of meeting.utterances) {
-          if (utterance.status === "speaking") {
-            utterance.status = "failed"
-            utterance.error = "会议被服务重启中断"
-            utterance.finishedAt = nowIso()
-          }
-        }
-        await this.persist(meeting)
-        changed = true
+        await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
       }
     }
-    void changed
+  }
+
+  /** Converge an in-flight meeting into an explicit terminal state. */
+  private async interruptMeeting(meeting: Meeting, reason: string): Promise<void> {
+    meeting.status = "stopped"
+    meeting.error = meeting.error ?? reason
+    meeting.finishedAt = meeting.finishedAt ?? nowIso()
+    meeting.currentProviderId = undefined
+    meeting.revision += 1
+    for (const utterance of meeting.utterances) {
+      if (utterance.status === "speaking") {
+        utterance.status = "failed"
+        utterance.error = "会议被服务重启中断"
+        utterance.finishedAt = nowIso()
+      }
+    }
+    await this.persist(meeting)
   }
 
   private async loadFromDisk(): Promise<void> {
@@ -582,7 +640,8 @@ export class MeetingManager {
       return
     }
     for (const entry of entries) {
-      if (!entry.endsWith(".json")) continue
+      // Dot files are internal state (e.g. the cross-process lease), never meetings.
+      if (!entry.endsWith(".json") || entry.startsWith(".")) continue
       const file = path.join(this.meetingsDir, entry)
       try {
         const raw = JSON.parse(await readFile(file, "utf8"))
@@ -590,6 +649,7 @@ export class MeetingManager {
         if (!meeting) continue
         this.meetings.set(meeting.id, meeting)
         this.stamps.set(entry, (await stat(file)).mtimeMs)
+        this.persistedRevisions.set(meeting.id, meeting.revision)
       } catch {
         // Ignore torn or unreadable meeting files.
       }
@@ -605,8 +665,24 @@ export class MeetingManager {
     } catch {
       return
     }
-    for (const entry of entries) {
-      if (!entry.endsWith(".json")) continue
+    const crossProcess = featureEnabled("meetingCrossProcess")
+    const jsonEntries = entries.filter((entry) => entry.endsWith(".json") && !entry.startsWith("."))
+    const onDisk = new Set(jsonEntries)
+
+    if (crossProcess) {
+      // ① Set difference: a meeting whose file is gone must leave memory too.
+      for (const id of [...this.meetings.keys()]) {
+        if (onDisk.has(`${id}.json`)) continue
+        this.meetings.delete(id)
+        this.persistedRevisions.delete(id)
+        this.store.bumpRevision()
+      }
+      for (const entry of [...this.stamps.keys()]) {
+        if (!onDisk.has(entry)) this.stamps.delete(entry)
+      }
+    }
+
+    for (const entry of jsonEntries) {
       const file = path.join(this.meetingsDir, entry)
       let stamp = 0
       try {
@@ -614,18 +690,35 @@ export class MeetingManager {
       } catch {
         continue
       }
-      if (stamp <= (this.stamps.get(entry) ?? 0)) continue
+      // Same-millisecond rewrites must not be missed: with the cross-process
+      // switch on we always re-read and compare revision/status instead of
+      // trusting the mtime alone.
+      if (!crossProcess && stamp <= (this.stamps.get(entry) ?? 0)) continue
       this.stamps.set(entry, stamp)
+      let meeting: Meeting | null = null
       try {
-        const meeting = normalizeMeeting(JSON.parse(await readFile(file, "utf8")))
-        if (!meeting) continue
-        const local = this.meetings.get(meeting.id)
-        // Do not clobber an in-flight local meeting with a stale file.
-        if (local && local.revision >= meeting.revision && (local.status === "running" || local.status === "stopping")) continue
-        this.meetings.set(meeting.id, meeting)
+        meeting = normalizeMeeting(JSON.parse(await readFile(file, "utf8")))
       } catch {
         // Skip corrupt file.
+        continue
       }
+      if (!meeting) continue
+      const local = this.meetings.get(meeting.id)
+      // Do not clobber an in-flight local meeting with a stale file.
+      if (local && local.revision >= meeting.revision && (local.status === "running" || local.status === "stopping")) continue
+      // ② Revision rollback and terminal-state changes coming from another
+      // process must be visible to this process's revision counter.
+      //
+      // A local record that is ahead of what this process last wrote carries
+      // un-persisted in-memory state (e.g. an audit note), so disk is behind by
+      // construction and must never overwrite it. Only a record whose memory
+      // copy equals the last persisted revision can be compared with disk.
+      if (local && local.revision !== (this.persistedRevisions.get(meeting.id) ?? local.revision)) continue
+      const changed = !local || local.revision !== meeting.revision || local.status !== meeting.status
+      if (!changed) continue
+      this.meetings.set(meeting.id, meeting)
+      this.persistedRevisions.set(meeting.id, meeting.revision)
+      if (crossProcess) this.store.bumpRevision()
     }
   }
 
@@ -634,6 +727,7 @@ export class MeetingManager {
     try {
       await atomicWriteJson(file, meeting)
       this.stamps.set(`${meeting.id}.json`, (await stat(file)).mtimeMs)
+      this.persistedRevisions.set(meeting.id, meeting.revision)
     } catch (error) {
       process.stderr.write(`cli-team-console: cannot persist meeting ${meeting.id}: ${formatError(error)}\n`)
     }
@@ -645,6 +739,24 @@ export class MeetingManager {
 
   activeMeetingId(): string | undefined {
     return this.activeId ?? undefined
+  }
+
+  /**
+   * Read-only view that separates "the meeting this process is hosting" from
+   * "the meeting another process is hosting". `activeMeetingId()` keeps its
+   * original meaning because the UI still depends on it.
+   */
+  async activeMeetingInfo(): Promise<{
+    local?: string
+    foreign?: { meetingId: string; pid: number; dataDir: string }
+  }> {
+    const info: { local?: string; foreign?: { meetingId: string; pid: number; dataDir: string } } = {}
+    if (this.activeId) info.local = this.activeId
+    const lease = await readLease()
+    if (lease && !isThisProcess(lease.pid, lease.pidStartTime) && leaseBlocksOthers(lease) && lease.meetingId) {
+      info.foreign = { meetingId: lease.meetingId, pid: lease.pid, dataDir: lease.dataDir }
+    }
+    return info
   }
 
   get(id: string): Meeting | undefined {
@@ -700,6 +812,16 @@ export class MeetingManager {
   async create(input: CreateMeetingInput, sessionId?: string): Promise<Meeting> {
     if (this.shuttingDown) throw new Error("服务正在停止，无法创建会议")
     assertNoOwnershipWrite(input, "meeting.create")
+    const crossProcess = featureEnabled("meetingCrossProcess")
+    const identity = serverIdentity()
+    // The cross-process lease is taken before the in-process active check, so
+    // two Server processes can never both host a meeting for one data dir.
+    // `leaseHeld` is only true when this very call acquired the lease: a call
+    // that fails must never release a lease an earlier meeting still owns.
+    let leaseHeld = false
+    if (crossProcess) {
+      leaseHeld = await this.acquireMeetingLease()
+    }
     // Serialize creation so two concurrent calls cannot both pass the active check.
     const previous = this.createLock
     let release: () => void = () => undefined
@@ -807,19 +929,92 @@ export class MeetingManager {
         chairProviderId: chairId,
         quorumConfig: governanceEnabled ? defaultQuorum(ids.length) : undefined,
         notes: notes.length ? notes : undefined,
+        // Read-only diagnostic: written even when the cross-process switch is off.
+        origin: {
+          pid: identity.pid,
+          pidStartTime: identity.pidStartTime,
+          dataDir: identity.dataDir,
+          pluginRoot: identity.pluginRoot,
+          createdBy: "server",
+        },
         revision: 1,
       }
       this.meetings.set(meeting.id, meeting)
       this.activeId = meeting.id
       this.runtimes.set(meeting.id, { stopRequested: false })
       await this.persist(meeting)
+      if (crossProcess) await attachMeetingToLease(meeting.id)
       this.store.bumpRevision()
       void this.run(meeting).catch((error) => {
         process.stderr.write(`cli-team-console: meeting ${meeting.id} crashed: ${formatError(error)}\n`)
       })
+      // run() owns the lease from here on and releases it in its finally block.
+      leaseHeld = false
       return meeting
     } finally {
+      if (leaseHeld) await releaseLease()
       release()
+    }
+  }
+
+  /**
+   * Take the cross-process lease, refusing when another process still holds it
+   * and reclaiming the meetings of a holder whose lease has expired.
+   * Returns true only when this call actually acquired the lease.
+   */
+  private async acquireMeetingLease(): Promise<boolean> {
+    const existing = await readLease()
+    if (existing && leaseBlocksOthers(existing)) {
+      // Already ours: the in-process active-meeting check decides, but the
+      // heartbeat must keep running for as long as we hold the lease.
+      if (isThisProcess(existing.pid, existing.pidStartTime)) {
+        ensureLeaseHeartbeat()
+        return false
+      }
+      throw new Error(foreignLeaseMessage(existing))
+    }
+    const acquired = await acquireLease()
+    if (!acquired.ok) {
+      const holder = acquired.holder
+      if (holder && leaseBlocksOthers(holder)) {
+        if (isThisProcess(holder.pid, holder.pidStartTime)) {
+          ensureLeaseHeartbeat()
+          return false
+        }
+        throw new Error(foreignLeaseMessage(holder))
+      }
+      throw new Error("无法获取会议租约（租约文件被其他进程占用），请稍后重试")
+    }
+    if (acquired.tookOver) await this.reclaimDeadHolderMeetings(acquired.tookOver)
+    return true
+  }
+
+  /**
+   * Lease takeover recovery. This runs as part of the takeover itself — never
+   * from init() — so a meeting left behind by a dead holder is only rewritten
+   * by the process that actually owns the lease now.
+   */
+  private async reclaimDeadHolderMeetings(previous: LeaseRecord): Promise<void> {
+    await this.refreshFromDisk()
+    const reason = `持有进程已退出（租约过期），会议被标记为中断（原持有进程 PID ${previous.pid}）`
+    for (const meeting of this.meetings.values()) {
+      if (meeting.status !== "running" && meeting.status !== "stopping" && meeting.status !== "created") continue
+      if (meeting.origin && isThisProcess(meeting.origin.pid, meeting.origin.pidStartTime)) continue
+      if (meeting.origin && meeting.origin.pid !== previous.pid) continue
+      meeting.status = "stopped"
+      meeting.error = reason
+      meeting.finishedAt = meeting.finishedAt ?? nowIso()
+      meeting.currentProviderId = undefined
+      meeting.revision += 1
+      for (const utterance of meeting.utterances) {
+        if (utterance.status === "speaking") {
+          utterance.status = "failed"
+          utterance.error = "持有进程已退出，发言被中断"
+          utterance.finishedAt = nowIso()
+        }
+      }
+      await this.persist(meeting)
+      this.store.bumpRevision()
     }
   }
 
@@ -1112,6 +1307,8 @@ export class MeetingManager {
     } finally {
       this.activeId = null
       this.runtimes.delete(meeting.id)
+      // The meeting is over: this process no longer hosts one for this data dir.
+      if (featureEnabled("meetingCrossProcess")) await releaseLease()
     }
   }
 
@@ -1747,6 +1944,8 @@ export class MeetingManager {
       if (runtime.child) children.push(runtime.child)
     }
     await Promise.all(children.map((child) => killProcessTree(child, 6000).catch(() => undefined)))
+    // A graceful shutdown must not leave a lease that blocks the next process.
+    await releaseLease().catch(() => undefined)
   }
 }
 

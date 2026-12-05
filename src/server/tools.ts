@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs"
+import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type {
   DelegateInput,
@@ -24,8 +25,10 @@ import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureFlags } from "./features.js"
 import type { HealthService } from "./health.js"
 import { assertNoOwnershipWrite, type MeetingManager } from "./meetings.js"
+import { isLeaseLive, leaseBlocksOthers, leaseHolderState, readLease } from "./meeting-lease.js"
 import { discoverProviderModels } from "./models.js"
-import { distDir, type ServerPaths } from "./paths.js"
+import { distDir, serverPaths, type ServerPaths } from "./paths.js"
+import { serverIdentity } from "./process-identity.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { skillCatalogEntries } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
@@ -501,6 +504,15 @@ export function toolDefinitions(): ToolDefinition[] {
       _meta: appOnlyMeta,
     },
     {
+      name: "team_meeting_diagnostics",
+      title: "会议跨进程诊断",
+      description:
+        "只读诊断：返回本 Server 进程身份、当前会议租约（含持有者状态）以及每个会议的来源、是否在磁盘上、revision 与状态。绝不写盘、绝不改内存状态。App 页面使用。",
+      inputSchema: emptySchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
       name: "team_meeting_stop",
       title: "停止会议",
       description: "立即终止进行中的会议：终止当前发言子进程，状态置 stopped，已产生的发言完整保留。App 页面使用。",
@@ -718,6 +730,9 @@ async function buildSnapshot(deps: ToolDependencies, eventLimit = 60, currentSes
       avatars: buildSnapshotAvatars(deps.store.config),
     },
     features: { ...featureFlags(), avatarCustomUpload: avatarCustomUploadEnabled() },
+    // Always present: process identity is a read-only diagnostic and is not
+    // gated by the cross-process switch.
+    serverIdentity: serverIdentity(),
   }
 }
 
@@ -1157,6 +1172,70 @@ export async function callTool(
         const workspace = await deps.meetings.previewWorkspace()
         return ok(`纪要目录：${workspace.dir}（来源：${workspace.source}）`, { workspace })
       }
+      case "team_meeting_diagnostics": {
+        // Strictly read-only: no meeting refresh, no persist, no lease write.
+        assertKeys(args, [], name)
+        const identity = serverIdentity()
+        const rawLease = await readLease()
+        const lease = rawLease
+          ? {
+              pid: rawLease.pid,
+              pidStartTime: rawLease.pidStartTime,
+              dataDir: rawLease.dataDir,
+              meetingId: rawLease.meetingId,
+              ttlMs: rawLease.ttlMs,
+              heartbeatAt: rawLease.heartbeatAt,
+              acquiredAt: rawLease.acquiredAt,
+              live: isLeaseLive(rawLease),
+              blocksOthers: leaseBlocksOthers(rawLease),
+              holderState: leaseHolderState(rawLease),
+            }
+          : null
+        const meetingsDir = serverPaths().meetings
+        const byId = new Map<string, Record<string, unknown>>()
+        for (const meeting of deps.meetings.list()) {
+          byId.set(meeting.id, {
+            id: meeting.id,
+            origin: meeting.origin ?? null,
+            onDisk: false,
+            revision: meeting.revision,
+            status: meeting.status,
+          })
+        }
+        let entries: string[] = []
+        try {
+          entries = await readdir(meetingsDir)
+        } catch {
+          entries = []
+        }
+        for (const entry of entries) {
+          if (!entry.endsWith(".json") || entry.startsWith(".")) continue
+          let raw: unknown
+          try {
+            raw = JSON.parse(await readFile(path.join(meetingsDir, entry), "utf8"))
+          } catch {
+            continue
+          }
+          if (!isRecord(raw) || typeof raw.id !== "string") continue
+          const local = byId.get(raw.id)
+          byId.set(raw.id, {
+            id: raw.id,
+            origin: isRecord(raw.origin) ? raw.origin : null,
+            onDisk: true,
+            revision: typeof raw.revision === "number" ? raw.revision : local?.revision ?? 1,
+            status: typeof raw.status === "string" ? raw.status : local?.status ?? "stopped",
+          })
+        }
+        const meetings = [...byId.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)))
+        const text = [
+          `本进程 PID ${identity.pid}（启动于 ${identity.startedAt}），数据目录 ${identity.dataDir}（来源 ${identity.dataDirSource}）。`,
+          rawLease
+            ? `租约持有者 PID ${rawLease.pid}，heartbeat ${rawLease.heartbeatAt}，${lease?.blocksOthers ? "仍然有效" : "已过期"}。`
+            : "当前没有会议租约。",
+          `会议记录 ${meetings.length} 条。`,
+        ].join("\n")
+        return ok(text, { serverIdentity: identity, lease, meetings })
+      }
       case "team_meeting_stop": {
         assertKeys(args, ["meetingId", "reason"], name)
         const meetingId = assertId(args.meetingId, "meetingId")
@@ -1170,7 +1249,11 @@ export async function callTool(
         await deps.meetings.refreshFromDisk()
         const meeting = deps.meetings.get(meetingId)
         if (!meeting) return fail(`会议不存在: ${meetingId}`)
-        return ok(`会议「${meeting.topic}」：${meeting.status}，${meeting.utterances.length} 条发言，${meeting.summary ? "已生成纪要" : "无纪要"}。`, { meeting })
+        return ok(`会议「${meeting.topic}」：${meeting.status}，${meeting.utterances.length} 条发言，${meeting.summary ? "已生成纪要" : "无纪要"}。`, {
+          meeting,
+          origin: meeting.origin,
+          serverIdentity: serverIdentity(),
+        })
       }
       case "team_meeting_list": {
         assertKeys(args, [], name)
