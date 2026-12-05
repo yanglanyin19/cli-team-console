@@ -1,6 +1,7 @@
 import type {
   AvatarConfig,
   CustomProviderConfig,
+  DataDirSource,
   DialogLayout,
   Meeting,
   MeetingDecisionStatus,
@@ -8,6 +9,7 @@ import type {
   MeetingFinalDecision,
   MeetingHumanReview,
   MeetingOrderSnapshot,
+  MeetingOrigin,
   MeetingSlotState,
   MeetingStatus,
   MeetingSummary,
@@ -19,6 +21,7 @@ import type {
   ProviderInstallJob,
   ProviderModels,
   ProviderModelOption,
+  ServerIdentity,
   TaskApproval,
   TaskEvent,
   TaskMode,
@@ -541,6 +544,42 @@ function normalizeOrderSnapshot(value: unknown): MeetingOrderSnapshot | undefine
   }
 }
 
+const DATA_DIR_SOURCES: readonly DataDirSource[] = ["env_cli_team", "env_qoder", "qoder_home", "xdg"]
+
+function normalizeMeetingOrigin(value: unknown): MeetingOrigin | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.pid !== "number" || !Number.isFinite(value.pid)) return undefined
+  if (typeof value.dataDir !== "string" || !value.dataDir) return undefined
+  if (typeof value.pluginRoot !== "string" || !value.pluginRoot) return undefined
+  if (value.createdBy !== "server") return undefined
+  return {
+    pid: value.pid,
+    pidStartTime: asString(value.pidStartTime),
+    dataDir: value.dataDir,
+    pluginRoot: value.pluginRoot,
+    createdBy: "server",
+  }
+}
+
+function normalizeServerIdentity(value: unknown): ServerIdentity | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.pid !== "number" || !Number.isFinite(value.pid)) return undefined
+  if (typeof value.dataDir !== "string" || !value.dataDir) return undefined
+  if (typeof value.pluginRoot !== "string" || !value.pluginRoot) return undefined
+  if (typeof value.meetingsDir !== "string" || !value.meetingsDir) return undefined
+  if (!DATA_DIR_SOURCES.includes(value.dataDirSource as DataDirSource)) return undefined
+  return {
+    pid: value.pid,
+    pidStartTime: asString(value.pidStartTime),
+    startedAt: asString(value.startedAt),
+    pluginRoot: value.pluginRoot,
+    dataDir: value.dataDir,
+    dataDirSource: value.dataDirSource as DataDirSource,
+    meetingsDir: value.meetingsDir,
+    sessionId: asString(value.sessionId) || undefined,
+  }
+}
+
 function normalizeMeeting(value: unknown): Meeting | null {
   if (!isRecord(value)) return null
   const id = asString(value.id)
@@ -593,6 +632,7 @@ function normalizeMeeting(value: unknown): Meeting | null {
     finalDecision: normalizeFinalDecision(value.finalDecision),
     dissentRecords: normalizeDissentRecords(value.dissentRecords),
     humanReview: normalizeHumanReview(value.humanReview),
+    origin: normalizeMeetingOrigin(value.origin),
     minutesFile: isRecord(value.minutesFile)
       ? {
           path: asString(value.minutesFile.path) || undefined,
@@ -676,6 +716,7 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
       avatars,
     },
     features: normalizeFeatureFlags(value.features),
+    serverIdentity: normalizeServerIdentity(value.serverIdentity),
   }
 }
 

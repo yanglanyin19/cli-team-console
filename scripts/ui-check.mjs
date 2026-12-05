@@ -314,6 +314,23 @@ try {
     ok: await evaluateApp(`(() => { const item=document.querySelector('.meeting-history-item'); return !!item && document.querySelectorAll('.meeting-sync .meeting-utterance').length >= 3 && !!document.querySelector('.meeting-conclusion') })()`),
   })
   report.cases.push({
+    name: "meeting-origin-line",
+    ok: await evaluateApp(`(() => {
+      const el = document.querySelector('.meeting-origin');
+      if (!el) return false;
+      const text = el.textContent || '';
+      return /PID\\s*\\d+/.test(text) && /[A-Za-z]:[\\\\/]/.test(text);
+    })()`),
+  })
+  report.cases.push({
+    name: "meeting-history-origin-badges-and-no-filtering",
+    ok: await evaluateApp(`(() => {
+      const items = [...document.querySelectorAll('.meeting-history-item')];
+      if (items.length !== 3) return false;
+      return items.every(item => !!item.querySelector('.meeting-origin-badge'));
+    })()`),
+  })
+  report.cases.push({
     name: "meeting-conclusion-file-and-expand",
     ok: await evaluateApp(`(() => {
       const file=document.querySelector('.meeting-conclusion-file');

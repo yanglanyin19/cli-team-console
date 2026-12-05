@@ -1,4 +1,4 @@
-import type { Meeting, MeetingParticipant, MeetingUtterance, ProviderConfig, TeamSnapshot } from "../../shared/types.js"
+import type { Meeting, MeetingParticipant, MeetingUtterance, ProviderConfig, ServerIdentity, TeamSnapshot } from "../../shared/types.js"
 import { providerCatalogEntry } from "../../shared/providers.js"
 import { appendSelection, moveBy, moveToIndex, removeSelection } from "../../shared/meeting-order.js"
 import { governanceSummaryLine, governanceView, type GovernanceView } from "../../shared/meeting-governance.js"
@@ -51,6 +51,18 @@ const UTTERANCE_STATUS_LABEL: Record<MeetingUtterance["status"], string> = {
 
 function isActive(meeting: Meeting): boolean {
   return meeting.status === "running" || meeting.status === "stopping" || meeting.status === "created"
+}
+
+/** 仅当会议来源与当前 Server 进程身份均存在且 PID 不同时判定为他进程。 */
+function isForeignMeeting(meeting: Meeting, serverIdentity?: ServerIdentity): boolean {
+  if (!meeting.origin || !serverIdentity) return false
+  return meeting.origin.pid !== serverIdentity.pid
+}
+
+/** 他进程正在运行或停止中的会议（当前进程无法直接控制，需在界面明确标注）。 */
+function isForeignRunning(meeting: Meeting, serverIdentity?: ServerIdentity): boolean {
+  return isForeignMeeting(meeting, serverIdentity)
+    && (meeting.status === "running" || meeting.status === "stopping")
 }
 
 /** Providers that can take part in a meeting: installed, not broken, headless-capable. */
@@ -1087,7 +1099,7 @@ function buildGovernance(app: App, meeting: Meeting): HTMLElement | null {
   return section
 }
 
-function buildActiveMeeting(app: App, meeting: Meeting): HTMLElement {
+function buildActiveMeeting(app: App, meeting: Meeting, serverIdentity?: ServerIdentity): HTMLElement {
   const section = document.createElement("section")
   section.className = "meeting-active"
   section.dataset.meetingId = meeting.id
@@ -1101,7 +1113,21 @@ function buildActiveMeeting(app: App, meeting: Meeting): HTMLElement {
   const title = document.createElement("h2")
   title.textContent = meeting.topic
   title.title = meeting.topic
-  titleWrap.append(eyebrow, title)
+  const originLine = document.createElement("p")
+  originLine.className = "meeting-origin muted-note"
+  originLine.style.margin = "4px 0 0"
+  originLine.style.fontSize = "11px"
+  originLine.style.overflowWrap = "anywhere"
+  const foreign = isForeignMeeting(meeting, serverIdentity)
+  originLine.dataset.foreign = String(foreign)
+  if (meeting.origin) {
+    originLine.dataset.serverPid = String(meeting.origin.pid)
+    const scopeLabel = !serverIdentity ? "来源进程" : foreign ? "他进程" : "本进程"
+    originLine.textContent = `来源：${scopeLabel} · PID ${meeting.origin.pid} · 数据目录 ${meeting.origin.dataDir}`
+  } else {
+    originLine.textContent = "来源未知（旧记录）"
+  }
+  titleWrap.append(eyebrow, title, originLine)
   head.append(titleWrap, statusPill(meeting))
 
   const actions = document.createElement("div")
@@ -1123,6 +1149,14 @@ function buildActiveMeeting(app: App, meeting: Meeting): HTMLElement {
   }
   head.appendChild(actions)
   section.appendChild(head)
+  if (isForeignRunning(meeting, serverIdentity)) {
+    const notice = document.createElement("p")
+    notice.className = "meeting-foreign-running settings-status tone-warn"
+    notice.setAttribute("role", "status")
+    notice.style.margin = "8px 0 0"
+    notice.textContent = `他进程进行中（PID ${meeting.origin?.pid ?? "未知"}）：该会议正由其他 Server 进程执行，界面仅同步其磁盘状态。`
+    section.appendChild(notice)
+  }
   section.appendChild(buildParticipantStrip(app, meeting))
   section.appendChild(buildSyncConversation(app, meeting))
   section.appendChild(buildConclusion(app, meeting))
@@ -1139,7 +1173,7 @@ function buildActiveMeeting(app: App, meeting: Meeting): HTMLElement {
   return section
 }
 
-function buildHistory(app: App, meetings: Meeting[], selectedId: string | null): HTMLElement {
+function buildHistory(app: App, meetings: Meeting[], selectedId: string | null, serverIdentity?: ServerIdentity): HTMLElement {
   const aside = document.createElement("aside")
   aside.className = "meeting-history"
   const head = document.createElement("div")
@@ -1188,6 +1222,28 @@ function buildHistory(app: App, meetings: Meeting[], selectedId: string | null):
       sum.textContent = meeting.summary.byCli ? "有纪要" : "自动摘要"
       meta.appendChild(sum)
     }
+    const originBadge = document.createElement("span")
+    originBadge.className = "meeting-origin-badge"
+    originBadge.style.fontSize = "10.5px"
+    originBadge.style.opacity = "0.85"
+    const foreign = isForeignMeeting(meeting, serverIdentity)
+    originBadge.dataset.foreign = String(foreign)
+    if (meeting.origin) {
+      originBadge.dataset.serverPid = String(meeting.origin.pid)
+      if (!serverIdentity) originBadge.textContent = `PID ${meeting.origin.pid}`
+      else if (foreign) originBadge.textContent = `他进程 PID ${meeting.origin.pid}`
+      else originBadge.textContent = "本进程"
+      originBadge.title = `数据目录：${meeting.origin.dataDir}`
+    } else {
+      originBadge.textContent = "旧记录"
+    }
+    meta.appendChild(originBadge)
+    if (isForeignRunning(meeting, serverIdentity)) {
+      const foreignRunning = document.createElement("span")
+      foreignRunning.className = "meeting-foreign-running status-pill tone-waiting"
+      foreignRunning.textContent = "他进程进行中"
+      meta.appendChild(foreignRunning)
+    }
     item.appendChild(meta)
     const governance = governanceSummaryLine(meeting)
     if (governance) {
@@ -1233,7 +1289,7 @@ export function renderMeetings(app: App, snapshot: TeamSnapshot, container: HTML
     ?? meetings[0]
 
   if (selected) {
-    main.appendChild(buildActiveMeeting(app, selected))
+    main.appendChild(buildActiveMeeting(app, selected, snapshot.serverIdentity))
   } else {
     const empty = document.createElement("div")
     empty.className = "meeting-empty-panel"
@@ -1273,7 +1329,7 @@ export function renderMeetings(app: App, snapshot: TeamSnapshot, container: HTML
   layout.appendChild(side)
   container.appendChild(layout)
 
-  container.appendChild(buildHistory(app, meetings, selected?.id ?? null))
+  container.appendChild(buildHistory(app, meetings, selected?.id ?? null, snapshot.serverIdentity))
 
   const foot = document.createElement("p")
   foot.className = "flow-footnote"

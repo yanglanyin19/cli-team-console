@@ -201,6 +201,13 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
     finishedAt: new Date(now - 200000).toISOString(),
     workspaceDir: "D:/workspace/demo",
     workspaceSource: "roots",
+    origin: {
+      pid: 4242,
+      pidStartTime: new Date(now - 600000).toISOString(),
+      dataDir: "D:/workspace/demo/data",
+      pluginRoot: "D:/workspace/demo/plugin",
+      createdBy: "server",
+    },
     utterances: [
       { id: "u1", meetingId: "meeting_demo_1", round: 1, providerId: "claude", providerName: "Claude Code", status: "done", seq: 1, text: "建议会议采用轮流发言，每轮附带完整记录，先各自陈述方案再互相质疑。这样既能保证每位参与者掌握完整上下文，也能在后续轮次中针对具体观点展开反驳与补充，避免空泛表态。同时也建议为每次发言设置字数上限与结论先行的格式要求，并要求总结者在最终纪要中列出各方观点、主要分歧与可执行建议，供后续决策追溯。",
  finishedAt: new Date(now - 280000).toISOString() },
@@ -232,6 +239,13 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       createdAt: new Date(now - 400000).toISOString(),
       workspaceDir: "C:/Users/hapicomputer/.qoder-cn/plugins/data/cli-team-console-local",
       workspaceSource: "data",
+      origin: {
+        pid: 9999,
+        pidStartTime: new Date(now - 700000).toISOString(),
+        dataDir: "D:/other-host/data",
+        pluginRoot: "D:/other-host/plugin",
+        createdBy: "server",
+      },
       summary: { ...demoMeeting.summary, filePath: "C:/Users/hapicomputer/.qoder-cn/plugins/data/cli-team-console-local/meetings/meeting-demo-fallback.md" },
     }, {
       ...demoMeeting,
@@ -241,6 +255,7 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       finishedAt: new Date(now - 800000).toISOString(),
       workspaceDir: undefined,
       workspaceSource: undefined,
+      origin: undefined,
       minutesFile: undefined,
       summary: { ...demoMeeting.summary, filePath: undefined, fileError: undefined },
     }],
@@ -253,6 +268,7 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
     ],
     assets: { cats: {} },
     features,
+    serverIdentity: { pid: 4242, pidStartTime: new Date(now - 600000).toISOString(), startedAt: new Date(now - 600000).toISOString(), pluginRoot: "D:/workspace/demo/plugin", dataDir: "D:/workspace/demo/data", dataDirSource: "env_cli_team", meetingsDir: "D:/workspace/demo/data/meetings", sessionId: "session_demo" },
   }
 }
 
