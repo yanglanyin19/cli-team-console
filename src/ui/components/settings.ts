@@ -541,14 +541,35 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   profileField.append(profileLabel, profileSelect, highPermission)
   section.appendChild(profileField)
 
+  // Prefer the probed health capability. Fall back to the last Antigravity task
+  // event that recorded `sandboxAvailable` instead of guessing silently.
+  let sandbox = app.snapshot?.health?.antigravity?.capabilities?.sandbox
+  if (!sandbox) {
+    const recorded = app.tasks
+      .filter((task) => task.providerId === "antigravity")
+      .flatMap((task) => task.events)
+      .filter((event) => event.data && typeof event.data.sandboxAvailable === "boolean")
+    const latest = recorded.at(-1)
+    const available = latest?.data?.sandboxAvailable
+    if (latest && typeof available === "boolean") {
+      sandbox = {
+        available,
+        platform: typeof latest.data?.platform === "string" ? latest.data.platform : "unknown",
+        reason: typeof latest.data?.reason === "string" ? latest.data.reason : undefined,
+        checkedAt: latest.at,
+      }
+    }
+  }
+
   let confirmedAt = policy?.unrestrictedConfirmedAt
   const syncHighPermission = (): void => {
     highPermission.hidden = profileSelect.value !== "unrestricted"
   }
   profileSelect.addEventListener("change", () => {
     if (profileSelect.value === "unrestricted") {
+      const noSandboxNote = sandbox?.available === false ? "（本机无沙箱，风险更高）" : ""
       const confirmed = window.confirm(
-        "我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务",
+        `我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务${noSandboxNote}`,
       )
       if (confirmed) {
         confirmedAt = new Date().toISOString()
@@ -619,7 +640,8 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   denyDetails.className = "agy-builtin-deny"
   denyDetails.dataset.agyBuiltinDeny = ""
   const denySummary = document.createElement("summary")
-  const denyRules = builtinDenyRules("win32", { homeDir: "~", taskCwd: "." })
+  const denyPlatform = sandbox?.platform && sandbox.platform !== "unknown" ? sandbox.platform : "win32"
+  const denyRules = builtinDenyRules(denyPlatform, { homeDir: "~", taskCwd: "." })
   denySummary.textContent = `内置 Deny 规则（${denyRules.length}，只读）`
   const denyBody = document.createElement("pre")
   denyBody.className = "agy-builtin-deny-rules"
@@ -630,26 +652,6 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   denyDetails.append(denySummary, denyBody, denyNote)
   section.appendChild(denyDetails)
 
-  // Prefer the probed health capability. The UI model currently normalizes
-  // health without `capabilities`, so fall back to the last Antigravity task
-  // event that recorded `sandboxAvailable` instead of guessing silently.
-  let sandbox = app.snapshot?.health?.antigravity?.capabilities?.sandbox
-  if (!sandbox) {
-    const recorded = app.tasks
-      .filter((task) => task.providerId === "antigravity")
-      .flatMap((task) => task.events)
-      .filter((event) => event.data && typeof event.data.sandboxAvailable === "boolean")
-    const latest = recorded.at(-1)
-    const available = latest?.data?.sandboxAvailable
-    if (latest && typeof available === "boolean") {
-      sandbox = {
-        available,
-        platform: typeof latest.data?.platform === "string" ? latest.data.platform : "unknown",
-        reason: typeof latest.data?.reason === "string" ? latest.data.reason : undefined,
-        checkedAt: latest.at,
-      }
-    }
-  }
   const sandboxLine = document.createElement("p")
   sandboxLine.dataset.agySandbox = ""
   sandboxLine.setAttribute("role", "status")

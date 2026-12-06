@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -262,4 +262,65 @@ test("the task invocation receives --settings pointing at a *.json file", async 
   assert.ok(withSettings, `no invocation carried --settings: ${JSON.stringify(calls)}`)
   const index = withSettings.indexOf("--settings")
   assert.match(withSettings[index + 1] ?? "", /\.json$/, JSON.stringify(withSettings))
+})
+
+test("deny-result-only without stderr still fails and records displayName", async (t) => {
+  const { client, dataDir } = await setup(t, "deny-result-only")
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed")
+
+  const task = await taskDetail(client, taskId)
+  assert.match(task.error ?? "", /权限被拒且无产出/)
+  assert.ok(task.permissionDenials?.some((d) => d.action === "command" && d.displayName === "Bash"))
+})
+
+test("partial team_config_set patch preserves antigravity permissionPolicy", async (t) => {
+  const { client } = await setup(t, "ok")
+  const first = await client.request("tools/call", {
+    name: "team_config_set",
+    arguments: {
+      patch: {
+        providers: {
+          antigravity: {
+            permissionPolicy: { profile: "strict", extraAllowCommands: ["command(git status)"] },
+          },
+        },
+      },
+    },
+  })
+  assert.equal(first.isError, undefined, JSON.stringify(first))
+
+  const second = await client.request("tools/call", {
+    name: "team_config_set",
+    arguments: { patch: { providers: { antigravity: { model: "fixture-model" } } } },
+  })
+  assert.equal(second.isError, undefined, JSON.stringify(second))
+  const agy = second.structuredContent.config.providers.antigravity
+  assert.equal(agy.model, "fixture-model")
+  assert.equal(agy.permissionPolicy?.profile, "strict")
+  assert.deepEqual(agy.permissionPolicy?.extraAllowCommands, ["command(git status)"])
+})
+
+test("Store.init sweeps agy-settings-*.json older than 24h while keeping recent files", async (t) => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-sweep-"))
+  const tmpDir = path.join(dataDir, "tmp")
+  await mkdir(tmpDir, { recursive: true })
+  const staleFile = path.join(tmpDir, "agy-settings-old-1234.json")
+  const freshFile = path.join(tmpDir, "agy-settings-new-5678.json")
+  await writeFile(staleFile, "{}\n", "utf8")
+  await writeFile(freshFile, "{}\n", "utf8")
+  const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000)
+  await utimes(staleFile, twoDaysAgo, twoDaysAgo)
+
+  const client = createClient(dataDir)
+  t.after(async () => {
+    await closeClient(client)
+    await cleanup(dataDir)
+  })
+  await initClient(client)
+
+  const entries = await readdir(tmpDir)
+  assert.equal(entries.includes("agy-settings-old-1234.json"), false)
+  assert.equal(entries.includes("agy-settings-new-5678.json"), true)
 })

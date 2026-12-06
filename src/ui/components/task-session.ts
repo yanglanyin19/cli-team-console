@@ -145,8 +145,18 @@ export function renderTaskSession(
   section.appendChild(head)
 
   if (downgrade) {
-    const from = typeof downgrade.data?.from === "string" ? downgrade.data.from : "auto"
-    const to = typeof downgrade.data?.to === "string" ? downgrade.data.to : "default"
+    const from =
+      typeof downgrade.data?.requested === "string"
+        ? downgrade.data.requested
+        : typeof downgrade.data?.from === "string"
+          ? downgrade.data.from
+          : "auto"
+    const to =
+      typeof downgrade.data?.effective === "string"
+        ? downgrade.data.effective
+        : typeof downgrade.data?.to === "string"
+          ? downgrade.data.to
+          : "default"
     const reason = typeof downgrade.data?.reason === "string" ? downgrade.data.reason : "sandbox_unavailable"
     const bar = document.createElement("p")
     bar.className = "session-downgrade"

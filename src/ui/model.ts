@@ -1,4 +1,5 @@
 import type {
+  AntigravityPermissionProfile,
   AvatarConfig,
   CustomProviderConfig,
   DataDirSource,
@@ -17,12 +18,14 @@ import type {
   MeetingSummaryStatus,
   MeetingUtterance,
   MemberSnapshot,
+  PermissionDenial,
   ProviderCommands,
   ProviderConfig,
   ProviderHealth,
   ProviderInstallJob,
   ProviderModels,
   ProviderModelOption,
+  SandboxCapability,
   ServerIdentity,
   TaskApproval,
   TaskEvent,
@@ -105,6 +108,45 @@ function normalizeAvatar(value: unknown): AvatarConfig | undefined {
   return avatar
 }
 
+function normalizePermissionPolicy(value: unknown): ProviderConfig["permissionPolicy"] {
+  if (!isRecord(value)) return undefined
+  const profile: AntigravityPermissionProfile =
+    value.profile === "strict" || value.profile === "scoped" || value.profile === "unrestricted"
+      ? value.profile
+      : "scoped"
+  const extraAllowCommands = stringArray(value.extraAllowCommands)
+  const extraAllowReadUrls = stringArray(value.extraAllowReadUrls)
+  const extraAllowMcp = stringArray(value.extraAllowMcp)
+  return {
+    profile,
+    ...(extraAllowCommands.length ? { extraAllowCommands } : {}),
+    ...(extraAllowReadUrls.length ? { extraAllowReadUrls } : {}),
+    ...(extraAllowMcp.length ? { extraAllowMcp } : {}),
+    ...(typeof value.unrestrictedConfirmedAt === "string" && value.unrestrictedConfirmedAt
+      ? { unrestrictedConfirmedAt: value.unrestrictedConfirmedAt }
+      : {}),
+  }
+}
+
+function normalizePermissionDenials(value: unknown): PermissionDenial[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const list = value.filter(isRecord).flatMap((item): PermissionDenial[] => {
+    const action = asString(item.action)
+    if (!action) return []
+    return [{
+      kind: "permission_denied",
+      action,
+      displayName: asString(item.displayName) || undefined,
+      tool: asString(item.tool) || undefined,
+      target: asString(item.target) || undefined,
+      suggestedRule: asString(item.suggestedRule) || undefined,
+      source: item.source === "stderr" ? "stderr" : "result",
+      at: asString(item.at),
+    }]
+  })
+  return list.length ? list : undefined
+}
+
 function normalizeProvider(id: string, value: unknown): ProviderConfig {
   const record = isRecord(value) ? value : {}
   return {
@@ -127,6 +169,7 @@ function normalizeProvider(id: string, value: unknown): ProviderConfig {
       : undefined,
     individualUseNotice: asString(record.individualUseNotice) || undefined,
     updateCheckNote: asString(record.updateCheckNote) || undefined,
+    permissionPolicy: normalizePermissionPolicy(record.permissionPolicy),
     custom: normalizeCustom(record.custom),
   }
 }
@@ -316,6 +359,7 @@ function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
     executionMode: value.executionMode === "serial" || value.executionMode === "parallel" ? value.executionMode : "standalone",
     attempt: typeof value.attempt === "number" && Number.isInteger(value.attempt) && value.attempt >= 1 ? value.attempt : 1,
     blockedByUpstream: Array.isArray(value.blockedByUpstream) ? stringArray(value.blockedByUpstream) : undefined,
+    permissionDenials: normalizePermissionDenials(value.permissionDenials) ?? fallback?.permissionDenials,
     memberSnapshot: normalizeMemberSnapshot(value.memberSnapshot) ?? fallback?.memberSnapshot,
   }
 }
@@ -383,6 +427,20 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
       channelMismatch: record.update.channelMismatch === true,
     }
   }
+  let capabilities: ProviderHealth["capabilities"]
+  if (isRecord(record.capabilities) && isRecord(record.capabilities.sandbox)) {
+    const sb = record.capabilities.sandbox
+    const available: SandboxCapability["available"] =
+      sb.available === true ? true : sb.available === false ? false : "probe"
+    capabilities = {
+      sandbox: {
+        available,
+        platform: asString(sb.platform, "unknown"),
+        reason: asString(sb.reason) || undefined,
+        checkedAt: asString(sb.checkedAt),
+      },
+    }
+  }
   return {
     providerId,
     installed: record.installed === true,
@@ -399,6 +457,7 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
     authDetail: asString(record.authDetail) || undefined,
     quota,
     update,
+    capabilities,
     checkedAt: asString(record.checkedAt) || undefined,
   }
 }

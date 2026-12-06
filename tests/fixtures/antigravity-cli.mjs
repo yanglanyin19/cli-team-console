@@ -68,6 +68,18 @@ if (scenario === "deny-empty" || scenario === "deny-partial") {
   process.exit(0)
 }
 
+if (scenario === "deny-result-only") {
+  out({
+    event: "result",
+    result: {
+      status: "SUCCESS",
+      response: "",
+      denied_actions: [{ action: "command", display_name: "Bash" }],
+    },
+  })
+  process.exit(0)
+}
+
 if (scenario === "mode-down") {
   err(MODE_DOWN)
   out({ event: "result", result: { status: "SUCCESS", response: "正常完成" } })

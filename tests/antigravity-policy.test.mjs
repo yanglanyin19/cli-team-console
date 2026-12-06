@@ -90,7 +90,8 @@ test("read mode is plan-only and strict read allows nothing", async (t) => {
   assert.equal(read.sandbox, false)
   assert.equal(read.settings.agentMode, "plan")
   assert.ok(read.settings.permissions.deny.includes("write_file(*)"))
-  assert.ok(read.settings.permissions.deny.includes("command(*)"))
+  assert.ok(!read.settings.permissions.deny.includes("command(*)"))
+  assert.ok(read.settings.permissions.allow.length > 0)
 
   const strict = policy.buildSessionSettings({
     platform: "linux",
@@ -101,6 +102,7 @@ test("read mode is plan-only and strict read allows nothing", async (t) => {
     homeDir: "/home/me",
   })
   assert.deepEqual(strict.settings.permissions.allow, [])
+  assert.ok(strict.settings.permissions.deny.includes("command(*)"))
 })
 
 test("normalizeRulePath converts Windows paths and keeps POSIX untouched", async (t) => {

@@ -209,7 +209,6 @@ export interface SessionSettings {
 
 const READ_DENY_EXTRA: readonly string[] = [
   "write_file(*)",
-  "command(*)",
   "read_url(*)",
   "execute_url(*)",
   "mcp(*)",
@@ -253,13 +252,15 @@ export function buildSessionSettings(input: SessionSettingsInput): SessionSettin
 
   if (input.mode === "read") {
     const allow = safeAllowRules(input.platform, input.profile, "read")
+    const readDeny =
+      input.profile === "strict" ? [...deny, ...READ_DENY_EXTRA, "command(*)"] : [...deny, ...READ_DENY_EXTRA]
     return {
       mode: "plan",
       sandbox: false,
       settings: {
         agentMode: "plan",
         toolPermission: "request-review",
-        permissions: { allow, ask, deny: appendDeny([...deny, ...READ_DENY_EXTRA], undefined) },
+        permissions: { allow, ask, deny: appendDeny(readDeny, undefined) },
       },
     }
   }

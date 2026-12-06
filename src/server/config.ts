@@ -252,7 +252,8 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     updateCheckNote: catalogEntry?.updateCheckNote,
     orphanSweep: catalogEntry ? catalogEntry.orphanSweep : (custom?.orphanSweep ?? base.orphanSweep ?? false),
     orphanImages: catalogEntry ? catalogEntry.orphanImages : (custom?.orphanImages ?? base.orphanImages),
-    permissionPolicy: normalizePermissionPolicy(raw.permissionPolicy),
+    permissionPolicy:
+      raw.permissionPolicy !== undefined ? normalizePermissionPolicy(raw.permissionPolicy) : base.permissionPolicy,
   }
   if (custom) provider.custom = custom
   // Legacy configs stored an asset source string in `avatar`; keep it under

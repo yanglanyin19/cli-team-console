@@ -184,6 +184,7 @@ function taskSummary(task: TeamTask): Record<string, unknown> {
     executionMode: task.executionMode,
     attempt: task.attempt,
     blockedByUpstream: task.blockedByUpstream,
+    permissionDenials: task.permissionDenials,
     memberSnapshot: task.memberSnapshot,
     eventCount: task.events.length,
     lastSeq: task.events.at(-1)?.seq ?? 0,
@@ -1053,6 +1054,12 @@ export class TaskManager {
       if (task.providerId === "antigravity" && !agy) return
       agySettingsPath = agy?.sessionSettingsPath
       agyUnrestricted = agy?.unrestricted === true
+      const appendStartupEvent = (event: { type: "status" | "message" | "tool" | "result" | "error" | "raw"; role?: "assistant" | "user" | "system" | "tool"; text: string; data?: Record<string, unknown> }): void => {
+        this.store.appendEvent(
+          taskId,
+          agyUnrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
+        )
+      }
       const invocation = adapter.build({
         provider,
         prompt,
@@ -1079,7 +1086,7 @@ export class TaskManager {
       await this.store.updateTask(taskId, (current) => {
         current.progress = { phase: "working", label: "执行中" }
       })
-      this.store.appendEvent(taskId, {
+      appendStartupEvent({
         type: "status",
         role: "system",
         text: `已启动 ${provider.name}`,
@@ -1092,7 +1099,7 @@ export class TaskManager {
         },
       })
       if (agy?.unrestricted) {
-        this.store.appendEvent(taskId, {
+        appendStartupEvent({
           type: "status",
           role: "system",
           text: "Antigravity 高权限免审已启用",
@@ -1132,7 +1139,7 @@ export class TaskManager {
           type: "status",
           role: "system",
           text: "Antigravity 高权限免审会话结束",
-          data: { kind: "unrestricted_finished" },
+          data: { kind: "unrestricted_finished", unrestricted: true },
         })
       }
       if (agySettingsPath) await unlink(agySettingsPath).catch(() => undefined)
@@ -1207,11 +1214,25 @@ export class TaskManager {
     let sessionRecorded = false
     let firstOutput = true
     const permissionDenials: PermissionDenial[] = []
-    const denialSeen = new Set<string>()
+    const denialByKey = new Map<string, PermissionDenial>()
+    const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => {
+      this.store.appendEvent(
+        task.id,
+        unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
+      )
+    }
     const recordDenial = (denial: PermissionDenial): void => {
       const key = denial.tool ?? denial.action
-      if (denialSeen.has(key)) return
-      denialSeen.add(key)
+      const existing = denialByKey.get(key)
+      if (existing) {
+        if (!existing.displayName && denial.displayName) existing.displayName = denial.displayName
+        if (!existing.suggestedRule && denial.suggestedRule) existing.suggestedRule = denial.suggestedRule
+        if (!existing.target && denial.target) existing.target = denial.target
+        if (!existing.tool && denial.tool) existing.tool = denial.tool
+        task.permissionDenials = [...permissionDenials]
+        return
+      }
+      denialByKey.set(key, denial)
       permissionDenials.push(denial)
       task.permissionDenials = [...permissionDenials]
     }
@@ -1221,7 +1242,7 @@ export class TaskManager {
       if (AGY_SOFT_DENY.test(line)) {
         const tool = AGY_DENY_TOOL.exec(line)?.[1]
         const suggestedRule = AGY_DENY_HINT.exec(line)?.[1]
-        this.store.appendEvent(task.id, {
+        appendTaskEvent({
           type: "status",
           role: "system",
           text: tool ? `headless 权限被拒：${tool}` : "headless 权限被拒（stderr）",
@@ -1238,7 +1259,9 @@ export class TaskManager {
       }
       const modeMatch = AGY_MODE_DOWN.exec(line)
       if (modeMatch) {
-        this.store.appendEvent(task.id, {
+        const reason = truncateBytes(line.trim(), 300)
+        this.health.markAntigravitySandboxUnavailable(reason)
+        appendTaskEvent({
           type: "status",
           role: "system",
           text: `--mode ${modeMatch[1]} 不可用，已回退默认模式`,
@@ -1246,7 +1269,7 @@ export class TaskManager {
             kind: "mode_downgraded",
             requested: modeMatch[1],
             effective: "default",
-            reason: truncateBytes(line.trim(), 300),
+            reason,
           },
         })
       }
@@ -1276,7 +1299,26 @@ export class TaskManager {
 
     const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
       for (const event of events) {
-        this.store.appendEvent(task.id, event)
+        appendTaskEvent(event)
+        if (task.providerId === "antigravity" && event.data?.kind === "permission_denied") {
+          const action = typeof event.data.action === "string" && event.data.action
+            ? event.data.action
+            : typeof event.data.tool === "string" && event.data.tool
+              ? event.data.tool
+              : "command"
+          const displayName = typeof event.data.displayName === "string" && event.data.displayName
+            ? event.data.displayName
+            : undefined
+          const tool = typeof event.data.tool === "string" && event.data.tool ? event.data.tool : undefined
+          recordDenial({
+            kind: "permission_denied",
+            action,
+            displayName,
+            tool,
+            source: "result",
+            at: nowIso(),
+          })
+        }
       }
       if (firstOutput && events.length) {
         firstOutput = false
@@ -1319,7 +1361,7 @@ export class TaskManager {
       stderrTail = truncateBytes(stderrTail + chunk, 64 * 1024)
       for (const line of stderrSplitter.push(chunk)) {
         if (!line.trim()) continue
-        this.store.appendEvent(task.id, {
+        appendTaskEvent({
           type: "raw",
           role: "system",
           text: truncateBytes(line, 32 * 1024),
@@ -1356,7 +1398,7 @@ export class TaskManager {
     for (const line of stdoutSplitter.flush()) handleStdout(line)
     for (const line of stderrSplitter.flush()) {
       if (!line.trim()) continue
-      this.store.appendEvent(task.id, { type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
+      appendTaskEvent({ type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
       if (task.providerId === "antigravity") handleAntigravityStderr(line)
     }
 
@@ -1420,7 +1462,7 @@ export class TaskManager {
     if (succeeded) {
       const last = task.events.at(-1)
       if (!last || last.type !== "result" || last.text !== result) {
-        this.store.appendEvent(task.id, {
+        appendTaskEvent({
           type: "result",
           role: "assistant",
           text: truncateBytes(result, 64 * 1024),
@@ -1428,7 +1470,7 @@ export class TaskManager {
         })
       }
     } else if (error) {
-      this.store.appendEvent(task.id, {
+      appendTaskEvent({
         type: "error",
         role: "system",
         text: truncateBytes(error, 8000),

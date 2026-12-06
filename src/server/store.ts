@@ -2,6 +2,7 @@ import { appendFile, open, readdir, readFile, rename, stat, unlink } from "node:
 import path from "node:path"
 import type {
   CliInvocationError,
+  PermissionDenial,
   ProviderHealth,
   TaskApproval,
   TaskEvent,
@@ -121,9 +122,29 @@ function normalizeTask(raw: unknown): TeamTask | null {
     blockedByUpstream: Array.isArray(raw.blockedByUpstream)
       ? normalizeDependsOn(raw.blockedByUpstream)
       : undefined,
+    permissionDenials: normalizePermissionDenials(raw.permissionDenials),
     // Frozen member facts of the dispatch; later member edits never rewrite them.
     memberSnapshot: normalizeMemberSnapshot(raw.memberSnapshot),
   }
+}
+
+function normalizePermissionDenials(raw: unknown): PermissionDenial[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const denials: PermissionDenial[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.action !== "string" || !item.action.trim()) continue
+    denials.push({
+      kind: "permission_denied",
+      action: item.action,
+      displayName: typeof item.displayName === "string" ? item.displayName : undefined,
+      tool: typeof item.tool === "string" ? item.tool : undefined,
+      target: typeof item.target === "string" ? item.target : undefined,
+      suggestedRule: typeof item.suggestedRule === "string" ? item.suggestedRule : undefined,
+      source: item.source === "stderr" ? "stderr" : "result",
+      at: typeof item.at === "string" ? item.at : nowIso(),
+    })
+  }
+  return denials.length ? denials : undefined
 }
 
 function normalizeApproval(raw: unknown): TaskApproval | undefined {
@@ -270,10 +291,32 @@ export class Store {
     }
     await this.loadTasks()
     await this.recoverInterruptedTasks()
+    await this.cleanupStaleAgySettings()
     await this.atomicPersistConfig()
     this.configStamp = await mtimeOf(this.paths.config)
     this.runsStamp = await mtimeOf(this.paths.runs)
     this.loaded = true
+  }
+
+  /** Sweep orphaned Antigravity session settings older than 24h on startup. */
+  private async cleanupStaleAgySettings(): Promise<void> {
+    let entries: string[] = []
+    try {
+      entries = await readdir(this.paths.tmp)
+    } catch {
+      return
+    }
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000
+    for (const name of entries) {
+      if (!/^agy-settings-.*\.json$/.test(name)) continue
+      const file = path.join(this.paths.tmp, name)
+      try {
+        const info = await stat(file)
+        if (info.mtimeMs < cutoff) await unlink(file).catch(() => undefined)
+      } catch {
+        // Ignore single-file stat/unlink failures during startup sweep.
+      }
+    }
   }
 
   private async loadTasks(): Promise<void> {

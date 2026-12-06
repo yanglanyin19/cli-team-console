@@ -1,6 +1,6 @@
 import type { ProviderConfig, ProviderHealth, ProviderInstallJob, SandboxCapability } from "../shared/types.js"
 import { randomUUID } from "node:crypto"
-import { stat } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
@@ -337,15 +337,59 @@ export class HealthService {
   }
 
   /** Probe (cached for 5 minutes) whether Antigravity's native terminal sandbox is available. */
-  private detectAntigravitySandbox(): SandboxCapability {
+  private async detectAntigravitySandbox(): Promise<SandboxCapability> {
     const now = Date.now()
     if (this.agySandbox && now - this.agySandbox.at < 5 * 60_000) return this.agySandbox.value
+    let base = detectSandboxCapability(process.platform, os.release())
+    if (process.platform === "linux" && base.available === "probe") {
+      try {
+        const raw = (await readFile("/proc/sys/kernel/unprivileged_userns_clone", "utf8")).trim()
+        if (raw === "0") {
+          base = {
+            available: false,
+            platform: "linux",
+            reason: "Linux 已禁用 unprivileged user namespaces",
+          }
+        }
+      } catch {
+        // Missing or unreadable /proc entry keeps "probe" for runtime calibration.
+      }
+    }
     const value: SandboxCapability = {
-      ...detectSandboxCapability(process.platform, os.release()),
+      ...base,
       checkedAt: nowIso(),
     }
     this.agySandbox = { value, at: now }
     return value
+  }
+
+  /**
+   * Calibrate sandbox availability from runtime stderr when `agy` warns that
+   * `--mode auto` is unavailable (only narrows `"probe"` -> `false`).
+   */
+  markAntigravitySandboxUnavailable(reason: string): void {
+    const checkedAt = nowIso()
+    const current = this.store.health["antigravity"]
+    if (current?.capabilities?.sandbox && current.capabilities.sandbox.available !== "probe") {
+      return
+    }
+    const nextCapability: SandboxCapability = {
+      available: false,
+      platform: current?.capabilities?.sandbox?.platform ?? process.platform,
+      reason: reason.trim() || "CLI 运行时报告原生终端沙箱不可用",
+      checkedAt,
+    }
+    this.agySandbox = { value: nextCapability, at: Date.now() }
+    if (current) {
+      try {
+        this.store.updateHealth("antigravity", {
+          ...current,
+          capabilities: { ...current.capabilities, sandbox: nextCapability },
+        })
+      } catch {
+        // Ignore store persistence failure on calibration.
+      }
+    }
   }
 
   private async runProbe(providerId: string, options: ProbeOptions): Promise<ProviderHealth> {
@@ -354,7 +398,7 @@ export class HealthService {
     if (!provider) {
       throw new Error(`未知 provider: ${providerId}`)
     }
-    const capabilities = providerId === "antigravity" ? { sandbox: this.detectAntigravitySandbox() } : undefined
+    const capabilities = providerId === "antigravity" ? { sandbox: await this.detectAntigravitySandbox() } : undefined
     const executable = effectiveExecutable(provider)
     let executablePath = await which(executable)
     if (!executablePath && (await this.refreshPathOnce())) {
