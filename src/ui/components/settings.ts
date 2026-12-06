@@ -1,4 +1,5 @@
 import type {
+  AntigravityPermissionProfile,
   ProviderConfig,
   ProviderHealth,
   ProviderInstallJob,
@@ -8,6 +9,7 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
+import { builtinDenyRules, validateExtraAllowCommands } from "../../server/antigravity-policy.js"
 import type { App } from "../app.js"
 import {
   assetPathLabel,
@@ -477,6 +479,238 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
   return section
 }
 
+const AGY_PROFILE_LABEL: Record<AntigravityPermissionProfile, string> = {
+  strict: "strict（严格：不自动放行）",
+  scoped: "scoped（受控：仅编辑白名单）",
+  unrestricted: "unrestricted（高权限：跳过全部权限检查）",
+}
+
+/** 服务端校验原因 → 设置页定稿文案（行号按用户原文行计算）。 */
+function agyRejectText(reason: string, line: number, rule: string): string {
+  if (reason === "应为 action(target)") {
+    return `第 ${line} 行格式无效：应为 action(target)，例如 command(git status)`
+  }
+  if (reason === "不允许全局通配") {
+    return `第 ${line} 行 ${rule} 被拒绝：不允许全局通配（如 command(*)）`
+  }
+  if (reason === "包含高危模式") {
+    return `第 ${line} 行 ${rule} 被拒绝：包含高危模式（git push / rm -rf / sudo 等）`
+  }
+  return `第 ${line} 行 ${rule} 被拒绝：${reason}`
+}
+
+/**
+ * Antigravity-only permission editor: profile gate, extra allow rules with the
+ * same validator the server uses, read-only builtin Deny and sandbox status.
+ * It only edits TeamConfig data; the server turns it into session `--settings`.
+ */
+function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLElement {
+  const policy = provider.permissionPolicy
+  const section = document.createElement("section")
+  section.className = "provider-permission-editor"
+
+  const head = document.createElement("h3")
+  head.className = "settings-subhead"
+  head.textContent = "权限策略（Antigravity）"
+  section.appendChild(head)
+
+  const profileField = document.createElement("div")
+  profileField.className = "field"
+  const profileLabel = document.createElement("label")
+  profileLabel.className = "field-label"
+  profileLabel.htmlFor = "agy-profile"
+  profileLabel.textContent = "权限配置（profile）"
+  const profileSelect = document.createElement("select")
+  profileSelect.className = "input input-compact"
+  profileSelect.id = "agy-profile"
+  profileSelect.dataset.agyProfile = ""
+  for (const value of ["strict", "scoped", "unrestricted"] as AntigravityPermissionProfile[]) {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = AGY_PROFILE_LABEL[value]
+    profileSelect.appendChild(option)
+  }
+  profileSelect.value = policy?.profile ?? "scoped"
+
+  const highPermission = document.createElement("span")
+  highPermission.dataset.agyHighPermission = ""
+  highPermission.textContent = "高权限"
+  highPermission.style.color = "#e5484d"
+  highPermission.style.fontWeight = "600"
+  highPermission.hidden = true
+  profileField.append(profileLabel, profileSelect, highPermission)
+  section.appendChild(profileField)
+
+  let confirmedAt = policy?.unrestrictedConfirmedAt
+  const syncHighPermission = (): void => {
+    highPermission.hidden = profileSelect.value !== "unrestricted"
+  }
+  profileSelect.addEventListener("change", () => {
+    if (profileSelect.value === "unrestricted") {
+      const confirmed = window.confirm(
+        "我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务",
+      )
+      if (confirmed) {
+        confirmedAt = new Date().toISOString()
+      } else {
+        profileSelect.value = "scoped"
+        confirmedAt = undefined
+      }
+    } else {
+      confirmedAt = undefined
+    }
+    syncHighPermission()
+  })
+  syncHighPermission()
+
+  const extraField = document.createElement("div")
+  extraField.className = "field"
+  const extraLabel = document.createElement("label")
+  extraLabel.className = "field-label"
+  extraLabel.htmlFor = "agy-extra-commands"
+  extraLabel.textContent = "额外放行规则（一行一条，例如 command(git status)）"
+  const extraArea = document.createElement("textarea")
+  extraArea.className = "input textarea"
+  extraArea.id = "agy-extra-commands"
+  extraArea.rows = 4
+  extraArea.spellcheck = false
+  extraArea.dataset.agyExtraCommands = ""
+  extraArea.value = (policy?.extraAllowCommands ?? []).join("\n")
+  extraField.append(extraLabel, extraArea)
+  section.appendChild(extraField)
+
+  const rejectedList = document.createElement("ul")
+  rejectedList.className = "agy-rejected"
+  rejectedList.dataset.agyRejected = ""
+  section.appendChild(rejectedList)
+
+  const parseRules = (): Array<{ line: number; rule: string }> =>
+    extraArea.value
+      .split(/\r?\n/)
+      .map((raw, index) => ({ line: index + 1, rule: raw.trim() }))
+      .filter((entry) => entry.rule.length > 0)
+
+  let accepted: string[] = [...(policy?.extraAllowCommands ?? [])]
+  const validate = (): string[] => {
+    const entries = parseRules()
+    const result = validateExtraAllowCommands(entries.map((entry) => entry.rule))
+    accepted = result.accepted
+    rejectedList.replaceChildren()
+    for (const item of result.rejected) {
+      if (item.reason === "超出上限（最多 32 条）") continue
+      const line = entries[item.index - 1]?.line ?? item.index
+      const li = document.createElement("li")
+      li.textContent = agyRejectText(item.reason, line, item.rule)
+      rejectedList.appendChild(li)
+    }
+    if (result.overflowFrom !== undefined) {
+      const line = entries[result.overflowFrom - 1]?.line ?? result.overflowFrom
+      const li = document.createElement("li")
+      li.textContent = `最多允许 32 条额外规则，已忽略第 ${line} 条及之后`
+      rejectedList.appendChild(li)
+    }
+    return accepted
+  }
+  extraArea.addEventListener("blur", () => {
+    validate()
+  })
+
+  const denyDetails = document.createElement("details")
+  denyDetails.className = "agy-builtin-deny"
+  denyDetails.dataset.agyBuiltinDeny = ""
+  const denySummary = document.createElement("summary")
+  const denyRules = builtinDenyRules("win32", { homeDir: "~", taskCwd: "." })
+  denySummary.textContent = `内置 Deny 规则（${denyRules.length}，只读）`
+  const denyBody = document.createElement("pre")
+  denyBody.className = "agy-builtin-deny-rules"
+  denyBody.textContent = denyRules.join("\n")
+  const denyNote = document.createElement("p")
+  denyNote.className = "settings-note"
+  denyNote.textContent = "内置 Deny 不可移除；规则冲突时 Deny 优先"
+  denyDetails.append(denySummary, denyBody, denyNote)
+  section.appendChild(denyDetails)
+
+  // Prefer the probed health capability. The UI model currently normalizes
+  // health without `capabilities`, so fall back to the last Antigravity task
+  // event that recorded `sandboxAvailable` instead of guessing silently.
+  let sandbox = app.snapshot?.health?.antigravity?.capabilities?.sandbox
+  if (!sandbox) {
+    const recorded = app.tasks
+      .filter((task) => task.providerId === "antigravity")
+      .flatMap((task) => task.events)
+      .filter((event) => event.data && typeof event.data.sandboxAvailable === "boolean")
+    const latest = recorded.at(-1)
+    const available = latest?.data?.sandboxAvailable
+    if (latest && typeof available === "boolean") {
+      sandbox = {
+        available,
+        platform: typeof latest.data?.platform === "string" ? latest.data.platform : "unknown",
+        reason: typeof latest.data?.reason === "string" ? latest.data.reason : undefined,
+        checkedAt: latest.at,
+      }
+    }
+  }
+  const sandboxLine = document.createElement("p")
+  sandboxLine.dataset.agySandbox = ""
+  sandboxLine.setAttribute("role", "status")
+  if (sandbox?.available === true) {
+    sandboxLine.className = "settings-status tone-success"
+    sandboxLine.textContent = "沙箱可用"
+  } else if (sandbox?.available === false) {
+    sandboxLine.className = "settings-status tone-warn"
+    sandboxLine.textContent = `沙箱不可用（${sandbox.reason || "未提供原因"}）`
+  } else {
+    sandboxLine.className = "settings-status tone-info"
+    sandboxLine.textContent = "沙箱能力待探测"
+  }
+  section.appendChild(sandboxLine)
+
+  const status = document.createElement("p")
+  status.className = "settings-status"
+  status.setAttribute("role", "status")
+  status.hidden = true
+  const save = document.createElement("button")
+  save.type = "button"
+  save.className = "btn btn-primary btn-small"
+  save.dataset.agySave = ""
+  save.textContent = "保存权限策略"
+  save.disabled = app.configBusy
+  save.addEventListener("click", () => {
+    if (save.disabled) return
+    const acceptedRules = validate()
+    save.disabled = true
+    save.textContent = "保存中…"
+    status.hidden = false
+    status.className = "settings-status tone-info"
+    status.textContent = "正在保存权限策略…"
+    void app
+      .saveConfig(
+        {
+          providers: {
+            antigravity: {
+              permissionPolicy: {
+                profile: profileSelect.value as AntigravityPermissionProfile,
+                extraAllowCommands: acceptedRules,
+                unrestrictedConfirmedAt: confirmedAt,
+              },
+            },
+          },
+        },
+        "已保存，将在下一个任务生效",
+      )
+      .then((ok) => {
+        if (ok) return
+        save.disabled = false
+        save.textContent = "保存权限策略"
+        status.hidden = false
+        status.className = "settings-status tone-error"
+        status.textContent = "保存失败：服务端返回错误，原文见右上角提示"
+      })
+  })
+  section.append(save, status)
+  return section
+}
+
 function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderHealth | undefined, removable = false): HTMLElement {
   const card = document.createElement("article")
   const expanded = app.expandedProviders.has(provider.id)
@@ -914,6 +1148,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   modelForm.append(modelLabel, combobox, modelHint, reloadModels, save, advancedRow, modelWarning, policy)
   syncSave()
   body.appendChild(modelForm)
+  if (provider.id === "antigravity") body.appendChild(antigravityPermissionEditor(app, provider))
   body.appendChild(avatarEditor(app, provider))
 
   const healthGrid = document.createElement("dl")

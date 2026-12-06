@@ -11,7 +11,7 @@
 ### shared
 
 - `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、会议、主题契约；含 `CliInvocationError`、`FeatureFlags`、`MeetingOrderSnapshot`、治理与终裁字段（`chairProviderId`/`quorumConfig`/`decisionStatus`/`summaryStatus`/`chairDecisionStatus`/`finalDecision`/`dissentRecords`/`humanReview`/`chairFinalText`/`parseWarnings`/`origin`）与成员/头像模型。
-- `src/shared/features.ts`（纯函数）：9 个正交回退开关注册表 `FEATURE_SWITCHES`（名称、环境变量、默认值、说明、`reserved`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`（纯函数）：11 个正交回退开关注册表 `FEATURE_SWITCHES`（名称、环境变量、默认值、说明、`reserved`；含 `antigravityScopedHeadless`、`antigravityAcpTransport`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/cli-error.ts`（纯函数）：`parseCliInvocationError()` 白名单提取 + 截断、`normalizeCliInvocationError()`（`retryable` 由 category 重新推导，不信任落盘值）、`cliErrorHeadline()` / `describeCliError()` / `formatRetryAfter()`。
 - `src/shared/meeting-order.ts`（纯函数）：`dedupeOrder()`、`moveBy()`/`moveToIndex()`、`deterministicCatalogOrder()`（开关关闭时的确定性目录序）、`OWNERSHIP_WRITE_KEYS` 与 `findOwnershipWriteFields()` 权责隔离守卫。
 - `src/shared/meeting-governance.ts`（纯函数，只读）：治理读模型 `governanceView()`（主席、裁决状态、总结与主席阶段状态、Quorum 达标/缺席、异议、最终裁决、人工确认、可否复核及原因）、`validSpeakers()`、`governanceSummaryLine()`，以及只读 ADR 导出 `buildMeetingAdr()`（含「主席原始终裁」节及原文状态行）。
@@ -36,12 +36,13 @@
 - `src/server/process-identity.ts`：当前 Server 进程身份（PID、`pidStartTime`、启动时间、冻结数据目录及来源、插件根），用于会议来源标注与跨进程租约归属校验。
 - `src/server/meeting-lease.ts`：跨进程文件租约（会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）；过期接管由独立 `wx` 接管锁串行化并在锁内重读校验 `token` / `heartbeatAt`；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`。
 - `src/server/features.ts`：按环境变量读取正交开关（`featureEnabled(name)` / `featureFlags()`），每次调用实时读取，测试与宿主可随时观测当前值。
-- `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 9 个开关。
-- `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控。
+- `src/server/antigravity-policy.ts`（纯函数）：Antigravity 权限策略装配——`detectSandboxCapability()`、`buildSessionSettings()`（profile → 会话 `--settings`）、`builtinDenyRules()`、`safeAllowRules()`、`validateExtraAllowCommands()`、`resolveUnrestricted()` 与只读全局规则片段；不触碰文件系统/进程/网络。
+- `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 11 个开关。
+- `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控；Antigravity 任务把会话级 `--settings` 写入本次任务的临时文件（永不写全局），并记录 soft-deny 告警。
 - `src/server/meetings.ts`：会议编排（跨进程租约、顺序表冻结、阶段机、主席开场/最终裁决、Quorum、终裁解析、纪要、按会议串行化的不可变快照持久化）、人工确认/覆写 `applyHumanDecision()`、只读 ADR `exportAdr()`；分别受 `meeting.order` / `meeting.chairGovernance` / `meeting.crossProcess` / `meeting.adjudicationParsing` 门控（`summaryStatus` 与 `chairDecisionStatus` 不受开关门控）。
-- `src/server/adapters.ts`：每个 CLI 的参数构建与输出解析；通用文本 CLI 从目录读取 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
+- `src/server/adapters.ts`：每个 CLI 的参数构建与输出解析；通用文本 CLI 从目录读取 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控；Antigravity 显式构建 `--settings/--mode/--effort/--add-dir` 并解析 init / result / soft-deny 事件。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验（格式/大小/魔数、SVG 脚本与外链拦截、路径穿越防护、原子写入、旧文件清理）；受 `avatar.customUpload` 门控。
-- `src/server/health.ts`：版本、认证、额度、更新探测；安装/更新任务状态与流式行缓冲；检测二次校验；损坏启动器识别；Python 解释器解析。
+- `src/server/health.ts`：版本、认证、额度、更新探测；安装/更新任务状态与流式行缓冲；检测二次校验；损坏启动器识别；Python 解释器解析；Antigravity 原生终端沙箱能力探测写入 `capabilities.sandbox`。
 - `src/server/models.ts`：只读模型发现（用户配置、厂商缓存、内置目录）。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验、下线 provider 过滤。
 - `src/server/store.ts`：配置/任务/Run 持久化，跨 Server 进程磁盘同步，revision 递增；启动时清理已下线 provider 的 health 残留。
@@ -55,8 +56,8 @@
 - `src/ui/app.ts`：单页应用状态、轮询、后台更新检查、任务会话选择、审批动作、会议视图切换、主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条；读投影由 `flow.dataSource` 决定（DAG / 旧状态），成员徽标受 `team.memberView` 门控，可缩放平移画布受 `flow.canvas` 门控。
 - `src/ui/components/meetings.ts`：会议创建（含顺序表重排、主席选择）、进行中发言流（他进程会议禁用「停止会议」按钮；final 发言展开视图展示完整 `chairFinalText` 并标注清洗/截断状态）、纪要、治理面板（主席徽标、裁决状态、总结与主席阶段状态、Quorum、异议对照、主席原文与解析告警、人工确认/覆写、ADR 导出预览）与历史回看。
-- `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批、滚动保持。
-- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、安装文档/官网双入口。
+- `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批、滚动保持；会话头权限告警（`permissionDenials` 可展开详情、`mode_downgraded` 灰色提示、`unrestricted_enabled` 常驻红色徽标与首条事件高亮、`session_init.permissionMode` 展示）。
+- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、安装文档/官网双入口；Antigravity 权限编辑器（profile 选择与 unrestricted 二次确认、额外放行规则同源校验与被拒列表、只读内置 Deny、沙箱状态、保存）。
 - `src/ui/context.ts`：Token 估算、轮次、上下文摘要。
 - `src/ui/theme.ts`：主题预设、自定义颜色和对比色。
 - `src/ui/assets.ts`：内置动物头像与安全素材解析。
@@ -224,7 +225,7 @@ created → running → (finished | stopped | failed)
 
 ## 正交回退开关
 
-- 全部 9 个开关在 `src/shared/features.ts` 单点声明，服务端 `src/server/features.ts` 每次调用读取环境变量，`team_snapshot.features` 暴露给 UI；UI 缺失字段时按文档默认值处理（不会静默翻转）。
+- 全部 11 个开关在 `src/shared/features.ts` 单点声明（含 `antigravityScopedHeadless`、`antigravityAcpTransport`；后者默认关闭），服务端 `src/server/features.ts` 每次调用读取环境变量，`team_snapshot.features` 暴露给 UI；UI 缺失字段时按文档默认值处理（不会静默翻转）。
 - 关闭任一开关只降级其读/装配路径，**绝不打开第二条写路径**；任务与会议的单一写路径保持唯一。
 
 | 开关名 | 快照字段 | 环境变量 | 关闭行为 |
@@ -238,6 +239,8 @@ created → running → (finished | stopped | failed)
 | `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 隐藏并拒绝自定义头像上传，全部回退内置动物形象 |
 | `meeting.crossProcess` | `meetingCrossProcess` | `CLI_TEAM_MEETING_CROSS_PROCESS` | 回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、数据目录来源、`team_meeting_diagnostics`）不受影响 |
 | `meeting.adjudicationParsing` | `meetingAdjudicationParsing` | `CLI_TEAM_MEETING_ADJUDICATION_PARSING` | 恢复旧严格降级（总结降级/失败将 `decisionStatus` 置为 `unavailable`），仅保留主席原始正文、不写结构化裁决，且仍不产生伪造异议；`summaryStatus` / `chairDecisionStatus` 不受门控 |
+| `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | 不生成会话级 `--settings`（仍保留 `--mode/--effort/--add-dir`）；解析与 soft-deny 诊断不受门控 |
+| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；任务全部走 Phase 1 headless，开启为 Phase 2 灰度预留，当前不生效 |
 
 ## P3 退场说明
 

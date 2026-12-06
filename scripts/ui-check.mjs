@@ -774,6 +774,82 @@ try {
   await evaluateApp(`document.querySelector('.meeting-history-item[data-meeting-id="meeting_demo_1"]')?.click()`)
   await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_1"]')`)
 
+  // ---- Antigravity 权限编辑器（§3.6） ----
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`)
+  await evaluateApp(`document.querySelector('.settings-btn').click()`)
+  await waitFor(`document.body.textContent.includes('团队设置') && !!document.querySelector('.provider-card[data-provider-id="antigravity"]')`)
+  await evaluateApp(`document.querySelector('.provider-card[data-provider-id="antigravity"] .provider-head-toggle').click()`)
+  await waitFor(`!document.querySelector('.provider-card[data-provider-id="antigravity"] .provider-body').hidden`)
+  report.cases.push({
+    name: "AGY-settings-permission-editor",
+    ok: await evaluateApp(`(() => {
+      const card=document.querySelector('.provider-card[data-provider-id="antigravity"]');
+      const profile=card.querySelector('select[data-agy-profile]');
+      const extra=card.querySelector('textarea[data-agy-extra-commands]');
+      const deny=card.querySelector('details[data-agy-builtin-deny]');
+      const save=card.querySelector('button[data-agy-save]');
+      const sandbox=card.querySelector('[data-agy-sandbox]');
+      return !!profile && profile.value==='scoped' && !!extra && !!deny && !!save
+        && !!sandbox && sandbox.textContent.includes('沙箱不可用');
+    })()`),
+  })
+  await evaluateApp(`(() => {
+    const area=document.querySelector('.provider-card[data-provider-id="antigravity"] textarea[data-agy-extra-commands]');
+    if(!area) return;
+    area.value='command(*)\\ncommand(git status)';
+    area.dispatchEvent(new Event('input',{bubbles:true}));
+    area.dispatchEvent(new Event('blur',{bubbles:true}));
+  })()`)
+  await waitFor(`document.querySelectorAll('.provider-card[data-provider-id="antigravity"] ul[data-agy-rejected] li').length > 0`)
+  report.cases.push({
+    name: "AGY-settings-rejects-wildcard",
+    ok: await evaluateApp(`(() => {
+      const list=document.querySelector('.provider-card[data-provider-id="antigravity"] ul[data-agy-rejected]');
+      const text=list?.textContent ?? '';
+      return text.includes('不允许全局通配') && !text.includes('command(git status)');
+    })()`),
+  })
+
+  // ---- Antigravity 会话告警（§5.5）：切到独立的 unrestricted 审计任务 ----
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`)
+  const switchedAuditSession = await evaluate(`(() => {
+    if (typeof snapshot === 'undefined') return false;
+    snapshot.currentSessionId = 'session_unrestricted_audit';
+    snapshot.revision = (snapshot.revision || 0) + 1;
+    if (typeof send === 'function') {
+      send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
+    }
+    return true;
+  })()`)
+  if (!switchedAuditSession) throw new Error("无法切换到 unrestricted 审计会话")
+  await waitFor(`!!document.querySelector('.flow-node[data-task-id="task_demo_unrestricted_audit"]')`, 8000)
+  await evaluateApp(`document.querySelector('.flow-node[data-task-id="task_demo_unrestricted_audit"] .flow-node-title')?.click()`)
+  await waitFor(`!!document.querySelector('.task-dialog .task-session')`, 8000)
+  report.cases.push({
+    name: "AGY-session-permission-denials",
+    ok: await evaluateApp(`(() => {
+      const box=document.querySelector('.task-dialog [data-permission-denials]');
+      return !!box && box.textContent.includes('因权限限制被跳过');
+    })()`),
+  })
+  report.cases.push({
+    name: "AGY-session-mode-downgraded",
+    ok: await evaluateApp(`(() => {
+      const bar=document.querySelector('.task-dialog [data-mode-downgraded]');
+      return !!bar && bar.textContent.includes('降级') && bar.textContent.includes('sandbox_unavailable');
+    })()`),
+  })
+  report.cases.push({
+    name: "AGY-session-unrestricted-badge",
+    ok: await evaluateApp(`(() => {
+      const badge=document.querySelector('.task-dialog [data-unrestricted-badge]');
+      return !!badge && badge.textContent.includes('高权限免审')
+        && !!document.querySelector('.task-dialog .task-session');
+    })()`),
+  })
+
   report.ok = report.cases.every(item => item.noOverflow !== false && item.ok !== false) && exceptions.length === 0
   await writeFile(path.join(artifacts, "ui-check.json"), JSON.stringify(report, null, 2))
   if (!report.ok) throw new Error(`UI checks failed: ${JSON.stringify(report)}`)
