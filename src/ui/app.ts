@@ -38,7 +38,9 @@ interface StatRef {
   value: HTMLElement
 }
 
-const POLL_INTERVAL_MS = 1000
+const POLL_ACTIVE_INTERVAL_MS = 1000
+const POLL_IDLE_INTERVAL_MS = 4000
+const SNAPSHOT_POLL_EVENT_LIMIT = 20
 
 export class App {
   readonly root: HTMLElement
@@ -135,6 +137,7 @@ export class App {
   private readonly connectionText: HTMLElement
   private readonly noticeEl: HTMLElement
   private readonly statusbarEl: HTMLElement
+  private readonly pollEl: HTMLElement
   private readonly viewTabsEl: HTMLElement
   private readonly refreshBtn: HTMLButtonElement
   private readonly settingsBtn: HTMLButtonElement
@@ -161,9 +164,12 @@ export class App {
   private lastSyncAt: Date | null = null
   private hostTheme: "light" | "dark" | null = null
   private configBusyFlag = false
-  private modelsLoading = false
+  private modelsAllLoading = false
+  private readonly modelsLoadingProviders = new Set<string>()
+  private readonly taskDetailLoading = new Set<string>()
+  private readonly taskDetails = new Map<string, TeamTask>()
   private updateCheckInFlight = false
-  private startupUpdateChecked = false
+  private pollingActive = false
   private readonly toastTimers = new Set<number>()
   private readonly cancelPending = new Set<string>()
   private readonly approvalPending = new Set<string>()
@@ -248,9 +254,9 @@ export class App {
     const statusbar = el("footer", "statusbar")
     this.statusbarEl = el("span", "statusbar-text")
     statusbar.appendChild(this.statusbarEl)
-    const poll = el("span", "statusbar-poll")
-    poll.textContent = "1s 轮询 · 隐藏时暂停"
-    statusbar.appendChild(poll)
+    this.pollEl = el("span", "statusbar-poll")
+    this.pollEl.textContent = "空闲 4s 轮询 · 隐藏时暂停"
+    statusbar.appendChild(this.pollEl)
     shell.appendChild(statusbar)
 
     this.toastEl = el("div", "toast-stack")
@@ -351,10 +357,6 @@ export class App {
       if (ok) {
         this.initialized = true
         this.startPolling()
-        if (!this.startupUpdateChecked) {
-          this.startupUpdateChecked = true
-          window.setTimeout(() => void this.checkAllUpdates(true), 800)
-        }
       }
       this.render()
     } catch (error) {
@@ -372,14 +374,39 @@ export class App {
     if (this.disposed || this.pollInFlight) return false
     this.pollInFlight = true
     try {
-      const result = await this.bridge.callTool<unknown>(
-        "team_snapshot",
-        this.bridge.sessionId ? { sessionId: this.bridge.sessionId } : {},
-        "read",
-      )
+      const args: Record<string, unknown> = { eventLimit: SNAPSHOT_POLL_EVENT_LIMIT }
+      if (this.bridge.sessionId) args.sessionId = this.bridge.sessionId
+      if (reason === "poll" && this.snapshot) args.sinceRevision = this.snapshot.revision
+      const result = await this.bridge.callTool<unknown>("team_snapshot", args, "read")
       if (this.disposed) return false
+      const structured = unwrapStructured(result)
+      if (isRecord(structured) && structured.unchanged === true && this.snapshot) {
+        const rev = typeof structured.revision === "number" ? structured.revision : this.snapshot.revision
+        this.snapshot.revision = rev
+        this.lastSyncAt = new Date()
+        this.snapshotError = ""
+        this.loading = false
+        this.renderNotice()
+        this.renderStatusbar()
+        this.bridge.markConnected("快照无变化")
+        return true
+      }
       const snapshot = snapshotFromToolResult(result)
       if (!snapshot) throw new DataError("team_snapshot 返回中没有可识别的快照")
+      let activeDetailNeedsRefresh = false
+      for (let index = 0; index < snapshot.tasks.length; index += 1) {
+        const task = snapshot.tasks[index]
+        const detailed = this.taskDetails.get(task.id)
+        if (!detailed) continue
+        const detailedSeq = detailed.events.at(-1)?.seq ?? 0
+        const snapSeq = task.events.at(-1)?.seq ?? 0
+        if (snapSeq > detailedSeq) {
+          this.taskDetails.delete(task.id)
+          if (this.fullTaskId === task.id) activeDetailNeedsRefresh = true
+        } else if (detailed.events.length > task.events.length) {
+          snapshot.tasks[index] = { ...task, events: detailed.events }
+        }
+      }
       const previous = this.snapshot
       const fingerprint = this.taskFingerprint(snapshot)
       const changed = !previous || previous.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
@@ -400,6 +427,9 @@ export class App {
       } else {
         this.renderStatusbar()
       }
+      if (activeDetailNeedsRefresh && this.fullTaskId) {
+        void this.loadTaskDetail(this.fullTaskId)
+      }
       this.bridge.markConnected("快照已同步")
       return true
     } catch (error) {
@@ -416,6 +446,9 @@ export class App {
       return false
     } finally {
       this.pollInFlight = false
+      if (this.pollingActive && !this.disposed && !document.hidden) {
+        this.scheduleNextPoll()
+      }
     }
   }
 
@@ -438,18 +471,51 @@ export class App {
     )
   }
 
-  private startPolling(): void {
-    this.stopPolling()
-    if (this.disposed || document.hidden) return
-    this.pollTimer = window.setInterval(() => {
-      if (this.disposed || document.hidden || this.pollInFlight) return
+  private computePollIntervalMs(): number {
+    const snap = this.snapshot
+    if (!snap) return POLL_ACTIVE_INTERVAL_MS
+    const hasActiveTask = snap.tasks.some(
+      (task) => task.status === "queued" || task.status === "running" || task.status === "waiting_approval",
+    )
+    if (hasActiveTask) return POLL_ACTIVE_INTERVAL_MS
+    const hasActiveMeeting =
+      Boolean(snap.activeMeetingId) ||
+      snap.meetings.some((meeting) => meeting.status === "running" || meeting.status === "stopping")
+    if (hasActiveMeeting) return POLL_ACTIVE_INTERVAL_MS
+    const hasActiveInstall = snap.installJobs.some((job) => job.status === "running")
+    return hasActiveInstall ? POLL_ACTIVE_INTERVAL_MS : POLL_IDLE_INTERVAL_MS
+  }
+
+  private scheduleNextPoll(): void {
+    if (this.pollTimer !== null) {
+      window.clearTimeout(this.pollTimer)
+      this.pollTimer = null
+    }
+    if (!this.pollingActive || this.disposed || document.hidden) return
+    const intervalMs = this.computePollIntervalMs()
+    this.pollEl.textContent = intervalMs <= POLL_ACTIVE_INTERVAL_MS
+      ? "活跃 1s 轮询 · 隐藏时暂停"
+      : "空闲 4s 轮询 · 隐藏时暂停"
+    this.pollTimer = window.setTimeout(() => {
+      this.pollTimer = null
+      if (!this.pollingActive || this.disposed || document.hidden) return
+      if (this.pollInFlight) {
+        this.scheduleNextPoll()
+        return
+      }
       void this.fetchSnapshot("poll", false)
-    }, POLL_INTERVAL_MS)
+    }, intervalMs)
+  }
+
+  private startPolling(): void {
+    this.pollingActive = true
+    this.scheduleNextPoll()
   }
 
   private stopPolling(): void {
+    this.pollingActive = false
     if (this.pollTimer !== null) {
-      window.clearInterval(this.pollTimer)
+      window.clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
   }
@@ -512,7 +578,29 @@ export class App {
     this.settingsOpen = false
     this.view = "flow"
     this.render()
+    void this.loadTaskDetail(taskId)
     this.announce("已打开完整任务会话")
+  }
+
+  async loadTaskDetail(taskId: string): Promise<void> {
+    if (this.disposed || this.taskDetailLoading.has(taskId)) return
+    this.taskDetailLoading.add(taskId)
+    try {
+      const result = await this.tool<unknown>("team_task_detail", { taskId, eventLimit: 400 }, "read")
+      if (this.disposed) return
+      const fallback = this.snapshot?.tasks.find((item) => item.id === taskId)
+      const detailed = taskDetailFromToolResult(result, fallback)
+      if (!detailed) return
+      this.taskDetails.set(taskId, detailed)
+      this.mergeTaskIntoSnapshot(detailed)
+      if (this.fullTaskId === taskId) {
+        this.renderFullTaskDialog()
+      }
+    } catch {
+      /* snapshot tail events remain visible */
+    } finally {
+      this.taskDetailLoading.delete(taskId)
+    }
   }
 
   closeFullTaskSession(): void {
@@ -686,22 +774,83 @@ export class App {
     this.openProviderSettings("antigravity")
   }
 
-  async loadProviderModels(providerId?: string): Promise<void> {
-    if (this.disposed || this.modelsLoading) return
-    this.modelsLoading = true
+  private shouldDeferSettingsRender(): boolean {
+    if (!this.settingsOpen) return true
+    const active = document.activeElement
+    return (
+      active instanceof HTMLElement &&
+      this.mainEl.contains(active) &&
+      (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement)
+    )
+  }
+
+  async loadProviderModels(providerId?: string, options: { force?: boolean } = {}): Promise<void> {
+    if (this.disposed) return
+    const force = options.force === true
+    if (providerId) {
+      if (this.modelsLoadingProviders.has(providerId)) return
+      this.modelsLoadingProviders.add(providerId)
+      try {
+        const result = await this.tool<unknown>(
+          "team_provider_models",
+          force ? { providerId, force: true } : { providerId },
+          "read",
+        )
+        if (this.disposed) return
+        this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(result) }
+        if (this.settingsOpen && !this.shouldDeferSettingsRender()) this.render()
+      } catch (error) {
+        if (!this.disposed) this.notify(`读取 CLI 模型配置失败：${errorText(error)}`, "warn")
+      } finally {
+        this.modelsLoadingProviders.delete(providerId)
+      }
+      return
+    }
+    if (this.modelsAllLoading) return
+    this.modelsAllLoading = true
     try {
-      const result = await this.tool<unknown>(
-        "team_provider_models",
-        providerId ? { providerId } : {},
-        "read",
-      )
+      if (force) {
+        const result = await this.tool<unknown>("team_provider_models", { force: true }, "read")
+        if (this.disposed) return
+        this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(result) }
+        if (this.settingsOpen && !this.shouldDeferSettingsRender()) this.render()
+        return
+      }
+      const fastResult = await this.tool<unknown>("team_provider_models", { cachedOnly: true }, "read")
       if (this.disposed) return
-      this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(result) }
-      if (this.settingsOpen) this.render()
+      this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(fastResult) }
+      if (this.settingsOpen && !this.shouldDeferSettingsRender()) this.render()
+      const structured = unwrapStructured(fastResult)
+      const staleIds =
+        isRecord(structured) && Array.isArray(structured.staleProviderIds)
+          ? structured.staleProviderIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          : []
+      if (!staleIds.length) return
+      const CONCURRENCY = 2
+      for (let index = 0; index < staleIds.length; index += CONCURRENCY) {
+        if (this.disposed) break
+        const batch = staleIds.slice(index, index + CONCURRENCY)
+        await Promise.all(
+          batch.map(async (id) => {
+            if (this.disposed || this.modelsLoadingProviders.has(id)) return
+            this.modelsLoadingProviders.add(id)
+            try {
+              const refreshed = await this.tool<unknown>("team_provider_models", { providerId: id }, "read")
+              if (this.disposed) return
+              this.providerModels = { ...this.providerModels, ...providerModelsFromToolResult(refreshed) }
+              if (this.settingsOpen && !this.shouldDeferSettingsRender()) this.render()
+            } catch {
+              /* cached/local models already displayed */
+            } finally {
+              this.modelsLoadingProviders.delete(id)
+            }
+          }),
+        )
+      }
     } catch (error) {
       if (!this.disposed) this.notify(`读取 CLI 模型配置失败：${errorText(error)}`, "warn")
     } finally {
-      this.modelsLoading = false
+      this.modelsAllLoading = false
     }
   }
 

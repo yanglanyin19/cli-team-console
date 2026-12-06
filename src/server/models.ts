@@ -6,7 +6,7 @@ import type { BuiltinProviderId, ProviderConfig, ProviderModelOption, ProviderMo
 import { refreshWindowsPath, runCommand, which } from "./process.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { VENDOR_MODEL_CATALOG } from "./vendor-catalog.js"
-import { isRecord, resolveHome } from "./util.js"
+import { isRecord, readJsonFile, resolveHome, atomicWriteJson } from "./util.js"
 
 type ModelOrigin = NonNullable<ProviderModelOption["origin"]>
 
@@ -581,6 +581,102 @@ function parseQoderModels(stdout: string): ProviderModelOption[] {
   return output
 }
 
+const REALTIME_MODEL_TIMEOUT_MS = 5_000
+const MODEL_CACHE_TTL_MS = 10 * 60_000
+const MODEL_COOLDOWN_MS = 3 * 60_000
+
+interface CachedModelEntry {
+  updatedAt: number
+  models: ProviderModelOption[]
+  detail: string
+}
+
+interface CacheBucket {
+  loaded: boolean
+  loadPromise: Promise<void> | null
+  entries: Map<string, CachedModelEntry>
+  cooldownUntil: Map<string, number>
+  writeQueue: Promise<void>
+}
+
+const cacheBuckets = new Map<string, CacheBucket>()
+
+function getCacheBucket(cacheFile: string): CacheBucket {
+  let bucket = cacheBuckets.get(cacheFile)
+  if (!bucket) {
+    bucket = {
+      loaded: false,
+      loadPromise: null,
+      entries: new Map(),
+      cooldownUntil: new Map(),
+      writeQueue: Promise.resolve(),
+    }
+    cacheBuckets.set(cacheFile, bucket)
+  }
+  return bucket
+}
+
+async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
+  const bucket = getCacheBucket(cacheFile)
+  if (bucket.loaded) return bucket
+  if (!bucket.loadPromise) {
+    bucket.loadPromise = (async () => {
+      const raw = await readJsonFile<unknown>(cacheFile)
+      if (isRecord(raw) && isRecord(raw.entries)) {
+        for (const [providerId, item] of Object.entries(raw.entries)) {
+          if (!isRecord(item) || typeof item.updatedAt !== "number" || !Array.isArray(item.models)) continue
+          const models: ProviderModelOption[] = []
+          for (const entry of item.models) {
+            if (!isRecord(entry) || typeof entry.id !== "string") continue
+            const id = cleanModel(entry.id)
+            if (!id) continue
+            const origin = entry.origin === "vendor" || entry.origin === "user" || entry.origin === "configured"
+              ? entry.origin
+              : undefined
+            models.push({
+              id,
+              name: modelName(entry.name),
+              source: typeof entry.source === "string" && entry.source ? entry.source : "CLI 缓存",
+              origin,
+              isDefault: entry.isDefault === true,
+            })
+          }
+          bucket.entries.set(providerId, {
+            updatedAt: item.updatedAt,
+            models,
+            detail: typeof item.detail === "string" ? item.detail : "",
+          })
+        }
+      }
+      bucket.loaded = true
+    })().finally(() => {
+      bucket.loadPromise = null
+    })
+  }
+  await bucket.loadPromise
+  return bucket
+}
+
+function persistBucket(cacheFile: string, bucket: CacheBucket): void {
+  const entries: Record<string, CachedModelEntry> = {}
+  for (const [id, entry] of bucket.entries) {
+    entries[id] = entry
+  }
+  const payload = { version: 1, entries }
+  bucket.writeQueue = bucket.writeQueue
+    .catch(() => undefined)
+    .then(() => atomicWriteJson(cacheFile, payload))
+    .catch(() => undefined)
+}
+
+function withConfiguredModel(provider: ProviderConfig, baseModels: ProviderModelOption[]): ProviderModelOption[] {
+  const models = baseModels.map((item) => ({ ...item }))
+  if (provider.model && !models.some((model) => model.id === provider.model)) {
+    models.unshift({ id: provider.model, source: "TeamConfig", origin: "configured", isDefault: true })
+  }
+  return models
+}
+
 let lastPathRefresh = 0
 
 async function refreshPathForModels(): Promise<void> {
@@ -602,7 +698,11 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
       return { models: [], source, error: `未找到可执行文件 ${executable}` }
     }
   }
-  const result = await runCommand(executable, argv, { timeoutMs: 8_000, maxOutputBytes: 512 * 1024, env: providerSpawnEnv(provider.id) })
+  const result = await runCommand(executable, argv, {
+    timeoutMs: REALTIME_MODEL_TIMEOUT_MS,
+    maxOutputBytes: 512 * 1024,
+    env: providerSpawnEnv(provider.id),
+  })
   if (result.error) return { models: [], source, error: result.error }
   if (result.code !== 0) {
     return { models: [], source, error: `命令退出码 ${result.code ?? "null"}` }
@@ -625,16 +725,103 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
   return { models, source }
 }
 
+export interface DiscoverModelsOptions {
+  homeDir?: string
+  env?: NodeJS.ProcessEnv
+  cacheFile?: string
+  force?: boolean
+  cachedOnly?: boolean
+  skipRealtime?: boolean
+}
+
 export async function discoverProviderModels(
   provider: ProviderConfig,
-  options: { homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+  options: DiscoverModelsOptions = {},
 ): Promise<ProviderModels> {
   const home = options.homeDir ?? os.homedir()
   const env = options.env ?? process.env
-  const realtime = provider.custom ? null : await discoverModelsFromCommand(provider)
+  const now = Date.now()
+  const bucket = options.cacheFile ? await ensureBucketLoaded(options.cacheFile) : null
+
+  if (provider.custom) {
+    return {
+      providerId: provider.id,
+      configuredModel: provider.model || undefined,
+      models: withConfiguredModel(provider, []),
+      detail: "自定义 CLI 未配置已知模型文件路径，可继续手动输入。",
+      cached: false,
+      stale: false,
+    }
+  }
+
+  const cached = bucket?.entries.get(provider.id)
+  const cooldownUntil = bucket?.cooldownUntil.get(provider.id) ?? 0
+  const inCooldown = !options.force && cooldownUntil > now
+  const hasRealtimeCommand = (provider.commands.models?.length ?? 0) > 0
+
+  if (options.cachedOnly) {
+    if (cached) {
+      const stale = hasRealtimeCommand && !options.skipRealtime && !inCooldown && now - cached.updatedAt >= MODEL_CACHE_TTL_MS
+      return {
+        providerId: provider.id,
+        configuredModel: provider.model || undefined,
+        models: withConfiguredModel(provider, cached.models),
+        detail: cached.detail,
+        cached: true,
+        stale,
+        cachedAt: new Date(cached.updatedAt).toISOString(),
+      }
+    }
+    const local = await discoverBuiltinModels(provider, home, env)
+    const stale = hasRealtimeCommand && !options.skipRealtime && !inCooldown
+    return {
+      providerId: provider.id,
+      configuredModel: provider.model || undefined,
+      models: withConfiguredModel(provider, local),
+      detail: local.length
+        ? `配置/内置快照 ${local.length} 个模型${stale ? "（待后台刷新实时列表）" : ""}。`
+        : stale
+          ? "尚未缓存实时模型，等待后台刷新…"
+          : "未在已知配置或缓存中发现模型，可继续手动输入。",
+      cached: false,
+      stale,
+    }
+  }
+
+  if (!options.force && cached && now - cached.updatedAt < MODEL_CACHE_TTL_MS) {
+    return {
+      providerId: provider.id,
+      configuredModel: provider.model || undefined,
+      models: withConfiguredModel(provider, cached.models),
+      detail: cached.detail,
+      cached: true,
+      stale: false,
+      cachedAt: new Date(cached.updatedAt).toISOString(),
+    }
+  }
+
+  if (inCooldown || (!options.force && options.skipRealtime)) {
+    const fallback = await discoverBuiltinModels(provider, home, env)
+    const detail = inCooldown
+      ? `实时模型命令冷却中，已快速回退配置发现${fallback.length ? `（${fallback.length} 个）` : ""}。`
+      : fallback.length
+        ? `发现 ${fallback.length} 个模型（已跳过未启用/未安装 CLI 的实时检测）。`
+        : "未在已知配置或缓存中发现模型，可继续手动输入。"
+    return {
+      providerId: provider.id,
+      configuredModel: provider.model || undefined,
+      models: withConfiguredModel(provider, fallback),
+      detail,
+      cached: false,
+      stale: false,
+    }
+  }
+
+  const realtime = await discoverModelsFromCommand(provider)
   let models: ProviderModelOption[]
   let detail: string
   if (realtime && realtime.models.length) {
+    bucket?.cooldownUntil.delete(provider.id)
     models = [...realtime.models]
     if (provider.id === "codebuddy") {
       // The help list is the official supported set; keep only custom models
@@ -647,25 +834,33 @@ export async function discoverProviderModels(
       models = [...merged.values()]
     }
     detail = `来自 CLI 实时列表（${realtime.source}）：${models.length} 个模型。`
+    if (bucket && options.cacheFile) {
+      bucket.entries.set(provider.id, {
+        updatedAt: now,
+        models: models.filter((item) => item.origin !== "configured").map((item) => ({ ...item })),
+        detail,
+      })
+      persistBucket(options.cacheFile, bucket)
+    }
   } else {
-    models = provider.custom ? [] : await discoverBuiltinModels(provider, home, env)
+    if (bucket && realtime?.error && !realtime.error.startsWith("未找到可执行文件")) {
+      bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
+    }
+    models = await discoverBuiltinModels(provider, home, env)
     if (realtime?.error) {
       detail = `实时模型命令失败（${realtime.error}），已回退配置发现${models.length ? `（${models.length} 个）` : ""}。`
     } else {
-      detail = provider.custom
-        ? "自定义 CLI 未配置已知模型文件路径，可继续手动输入。"
-        : models.length
-          ? `发现 ${models.length} 个模型。`
-          : "未在已知配置或缓存中发现模型，可继续手动输入。"
+      detail = models.length
+        ? `发现 ${models.length} 个模型。`
+        : "未在已知配置或缓存中发现模型，可继续手动输入。"
     }
-  }
-  if (provider.model && !models.some((model) => model.id === provider.model)) {
-    models.unshift({ id: provider.model, source: "TeamConfig", origin: "configured", isDefault: true })
   }
   return {
     providerId: provider.id,
     configuredModel: provider.model || undefined,
-    models,
+    models: withConfiguredModel(provider, models),
     detail,
+    cached: false,
+    stale: false,
   }
 }

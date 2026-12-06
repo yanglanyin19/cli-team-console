@@ -1,7 +1,23 @@
-import { readFile } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { distDir } from "./paths.js"
 import { formatError } from "./util.js"
+
+interface CachedUiBuild {
+  key: string
+  html: string
+}
+
+let cachedUiBuild: CachedUiBuild | null = null
+
+async function fileStamp(file: string): Promise<string> {
+  try {
+    const info = await stat(file)
+    return `${info.mtimeMs}:${info.size}`
+  } catch {
+    return "missing"
+  }
+}
 
 export const UI_RESOURCE_URI = "ui://cli-team-console/dashboard.html"
 export const UI_MIME_TYPE = "text/html;profile=mcp-app"
@@ -47,6 +63,17 @@ body{margin:0}#app{padding:24px;line-height:1.6}.hint{color:#9aa0a6}
 export async function buildUiHtml(): Promise<string> {
   const dist = distDir()
   const htmlPath = path.join(dist, "app.html")
+  const cssPath = path.join(dist, "app.css")
+  const jsPath = path.join(dist, "app.js")
+  const [htmlStamp, cssStamp, jsStamp] = await Promise.all([
+    fileStamp(htmlPath),
+    fileStamp(cssPath),
+    fileStamp(jsPath),
+  ])
+  const cacheKey = `${dist}|${htmlStamp}|${cssStamp}|${jsStamp}`
+  if (cachedUiBuild && cachedUiBuild.key === cacheKey && htmlStamp !== "missing") {
+    return cachedUiBuild.html
+  }
   let html: string
   try {
     html = await readFile(htmlPath, "utf8")
@@ -55,8 +82,8 @@ export async function buildUiHtml(): Promise<string> {
     return fallbackHtml(`缺少 dist/app.html（${formatError(error)}）`)
   }
   const [css, js] = await Promise.all([
-    readOptional(path.join(dist, "app.css")),
-    readOptional(path.join(dist, "app.js")),
+    readOptional(cssPath),
+    readOptional(jsPath),
   ])
   const styleTag = css ? `<style>\n${escapeInlineStyle(css)}\n</style>` : ""
   const scriptTag = js ? `<script>\n${escapeInlineScript(js)}\n</script>` : ""
@@ -76,6 +103,7 @@ export async function buildUiHtml(): Promise<string> {
   if (Buffer.byteLength(output, "utf8") > MAX_UI_BYTES) {
     throw new Error("UI HTML 超过 20MB 上限")
   }
+  cachedUiBuild = { key: cacheKey, html: output }
   return output
 }
 

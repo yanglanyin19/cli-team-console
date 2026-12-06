@@ -470,11 +470,11 @@ export class AcpSessionRunner extends EventEmitter {
     stdin.write(`${JSON.stringify(frame)}\n`, "utf8")
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private sendRequest(method: string, params: Record<string, unknown>, timeoutOverrideMs?: number): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("ACP 会话已关闭"))
     const id = ++this.nextId
     const key = String(id)
-    const timeoutMs = this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+    const timeoutMs = timeoutOverrideMs ?? this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key)
@@ -624,7 +624,7 @@ export class AcpSessionRunner extends EventEmitter {
       },
       clientInfo: {
         name: "cli-team-console",
-        version: this.opts.clientVersion ?? "0.12.0",
+        version: this.opts.clientVersion ?? "0.12.1",
       },
     })
     if (!isRecord(raw) || raw.protocolVersion !== 1) {
@@ -763,7 +763,7 @@ export class AcpSessionRunner extends EventEmitter {
       (!session.availableModeIds || session.availableModeIds.includes(targetModeId))
     ) {
       try {
-        await this.sendRequest("session/set_mode", { sessionId, modeId: targetModeId })
+        await this.sendRequest("session/set_mode", { sessionId, modeId: targetModeId }, 5_000)
         applied.push(`mode=${targetModeId}`)
       } catch (error) {
         warnings.push(`ACP 模式切换（${targetModeId}）未生效：${formatError(error)}`)
@@ -777,7 +777,7 @@ export class AcpSessionRunner extends EventEmitter {
         warnings.push(`ACP 服务端可用模型列表不包含 ${targetModel}，保持默认模型`)
       } else {
         try {
-          await this.sendRequest("session/set_model", { sessionId, modelId: targetModel })
+          await this.sendRequest("session/set_model", { sessionId, modelId: targetModel }, 5_000)
           applied.push(`model=${targetModel}`)
         } catch (error) {
           const modelOpt = session.configOptions?.find(
@@ -785,11 +785,15 @@ export class AcpSessionRunner extends EventEmitter {
           )
           if (modelOpt) {
             try {
-              await this.sendRequest("session/set_config_option", {
-                sessionId,
-                configId: modelOpt.id,
-                value: targetModel,
-              })
+              await this.sendRequest(
+                "session/set_config_option",
+                {
+                  sessionId,
+                  configId: modelOpt.id,
+                  value: targetModel,
+                },
+                5_000,
+              )
               applied.push(`model=${targetModel}`)
             } catch (cfgErr) {
               warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(cfgErr)}`)
@@ -809,11 +813,15 @@ export class AcpSessionRunner extends EventEmitter {
       )
       if (effortOpt) {
         try {
-          await this.sendRequest("session/set_config_option", {
-            sessionId,
-            configId: effortOpt.id,
-            value: targetEffort,
-          })
+          await this.sendRequest(
+            "session/set_config_option",
+            {
+              sessionId,
+              configId: effortOpt.id,
+              value: targetEffort,
+            },
+            5_000,
+          )
           applied.push(`effort=${targetEffort}`)
         } catch (error) {
           warnings.push(`ACP 推理强度设置（${targetEffort}）未生效：${formatError(error)}`)

@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.12.0）
+# 架构说明（0.12.1）
 
 ## 目标
 
@@ -33,30 +33,29 @@
 
 ### server
 
-- `src/server/index.ts`：MCP stdio 传输、初始化、工具调用分发、宿主上下文解析；在进程启动最早期调用 `freezeDataDirInfo()` 冻结数据目录，并装配 Store/Health/Tasks/Meetings 与互斥 guard。
-- `src/server/paths.ts`：数据目录与插件根路径解析；`freezeDataDirInfo()` 在进程启动最早期解析并冻结一次，Store / Manager / 进程身份 / 会议租约共用同一不可变路径。
+- `src/server/index.ts`：MCP stdio 传输、初始化、工具调用分发、宿主上下文解析；在进程启动最早期调用 `freezeDataDirInfo()` 冻结数据目录并立即挂载 `stdin` 监听（`initialize`/`tools/list`/`resources/list` 零阻塞响应，与 `Store.init()`/`Meetings.init()` 并行启动）；后台探测仅针对缺少健康快照或过期（>5 分钟）的已启用 CLI，且跳过高开销的 `npm root -g`。
+- `src/server/paths.ts`：数据目录与插件根路径解析；`freezeDataDirInfo()` 在进程启动最早期解析并冻结一次，Store / Manager / 进程身份 / 会议租约 / 模型缓存（`models-cache.json`）共用同一不可变路径。
 - `src/server/process-identity.ts`：当前 Server 进程身份（PID、`pidStartTime`、启动时间、冻结数据目录及来源、插件根），用于会议来源标注与跨进程租约归属校验。
 - `src/server/meeting-lease.ts`：跨进程文件租约（会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）；过期接管由独立 `wx` 接管锁串行化并在锁内重读校验 `token` / `heartbeatAt`；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`。
 - `src/server/features.ts`：按环境变量读取正交开关（`featureEnabled(name)` / `featureFlags()`），每次调用实时读取，测试与宿主可随时观测当前值。
 - `src/server/antigravity-policy.ts`（纯函数）：Antigravity 权限策略装配——`detectSandboxCapability()`、`buildSessionSettings()`（profile → 会话 `--settings`）、`builtinDenyRules()`、`safeAllowRules()`、`validateExtraAllowCommands()`、`resolveUnrestricted()` 与只读全局规则片段 `buildGlobalRulesSnippet()`；不触碰文件系统/进程/网络。
 - `src/server/acp-runner.ts`（Phase 2 ACP 通道）：`AcpSessionRunner`（`agy acp --stdio` NDJSON 客户端：握手、建/续接会话、`session/update` 映射、`session/request_permission` 实时审批、取消与进程树清理）以及 `buildAcpArgs()`、`parseAcpPermissionRequest()`、`buildAcpPermissionResult()`、`mapAcpSessionUpdate()`、`diagnoseGlobalAcpRules()`、`suggestAllowRuleForCommand()`；零文件写接口，永不写全局配置。
-- `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 11 个开关。
+- `src/server/tools.ts`：工具定义与参数校验（`entryIcons()` 启动后内存缓存）；Provider 增删、模型发现（支持 `cachedOnly` / `force`）、安装/更新任务、更新检查、`team_snapshot`（支持 `sinceRevision` 条件空载返回与 `eventLimit` 事件截断）、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 11 个开关。
 - `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控；Antigravity 任务默认把会话级 `--settings` 写入本次任务的临时文件（永不写全局）并记录 soft-deny 告警；当 `antigravityAcpTransport` 开启时走 `AcpSessionRunner` 实时审批通道（握手/鉴权失败确定性回退 Phase 1 headless，并记录 `acp_fallback`/`acp_rule_denied`/`acp_broad_deny`）。
 - `src/server/meetings.ts`：会议编排（跨进程租约、顺序表冻结、阶段机、主席开场/最终裁决、Quorum、终裁解析、纪要、按会议串行化的不可变快照持久化）、人工确认/覆写 `applyHumanDecision()`、只读 ADR `exportAdr()`；分别受 `meeting.order` / `meeting.chairGovernance` / `meeting.crossProcess` / `meeting.adjudicationParsing` 门控（`summaryStatus` 与 `chairDecisionStatus` 不受开关门控）。
 - `src/server/adapters.ts`：每个 CLI 的参数构建与输出解析；通用文本 CLI 从目录读取 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控；Antigravity 显式构建 `--settings/--mode/--effort/--add-dir` 并解析 init / result / soft-deny 事件。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验（格式/大小/魔数、SVG 脚本与外链拦截、路径穿越防护、原子写入、旧文件清理）；受 `avatar.customUpload` 门控。
 - `src/server/health.ts`：版本、认证、额度、更新探测；安装/更新任务状态与流式行缓冲；检测二次校验；损坏启动器识别；Python 解释器解析；Antigravity 原生终端沙箱能力探测写入 `capabilities.sandbox`。
-- `src/server/models.ts`：只读模型发现（用户配置、厂商缓存、内置目录）。
+- `src/server/models.ts`：只读模型发现与双层 SWR 缓存（内存 + `models-cache.json`，10 分钟 TTL；单 CLI 实时命令超时 5 秒，失败/超时进入 3 分钟熔断冷却；支持 `cachedOnly` 零子进程秒返与 `force` 强制重扫；全量扫描跳过未启用或已知未安装 CLI）。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验、下线 provider 过滤。
-- `src/server/store.ts`：配置/任务/Run 持久化，跨 Server 进程磁盘同步，revision 递增；启动时清理已下线 provider 的 health 残留。
-- `src/server/assets.ts`：仅处理用户自定义动物素材；内置头像由 UI bundle 提供。
-- `src/server/process.ts`：Windows shim、Node 入口、进程树管理、流式命令执行。
-- `src/server/skills.ts`：任务级技能注入。
+- `src/server/store.ts`：配置/任务/Run 持久化，跨 Server 进程并发批次磁盘同步，revision 递增；启动仅并发加载任务 JSON 与持久化尾部事件，`.jsonl` 完整历史日志通过 `ensureTaskLogLoaded()` 在 `team_task_detail` / `team_send` 时按需懒加载。
+- `src/server/assets.ts` / `src/server/ui.ts` / `src/server/skills.ts`：按文件 `mtimeMs` 缓存用户图片 DataURL、自包含 UI HTML 与 15 秒 TTL 可信技能目录（`team_config_set` 时失效）。
+- `src/server/process.ts`：Windows shim、Node 入口、进程树管理、流式命令执行；`which()` 进程内 60 秒缓存，合并 User/Machine PATH 单次 PowerShell 刷新并带并发去重。
 
 ### ui
 
 - `src/ui/bridge.ts`：MCP Apps postMessage 桥接。
-- `src/ui/app.ts`：单页应用状态、轮询、后台更新检查、任务会话选择、审批动作、会议视图切换、主题应用。
+- `src/ui/app.ts`：单页应用状态、动态轮询（`sinceRevision` 条件返回 + `eventLimit=20`，活跃 1 秒 / 空闲 4 秒 / 隐藏暂停）、`team_task_detail` 弹窗懒加载完整日志、设置页 SWR 模型缓存秒开与异步分批补刷、取消启动自动联网查更新（保留手动触发）、审批动作、会议视图切换、主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条；读投影由 `flow.dataSource` 决定（DAG / 旧状态），成员徽标受 `team.memberView` 门控，可缩放平移画布受 `flow.canvas` 门控。
 - `src/ui/components/meetings.ts`：会议创建（含顺序表重排、主席选择）、进行中发言流（他进程会议禁用「停止会议」按钮；final 发言展开视图展示完整 `chairFinalText` 并标注清洗/截断状态）、纪要、治理面板（主席徽标、裁决状态、总结与主席阶段状态、Quorum、异议对照、主席原文与解析告警、人工确认/覆写、ADR 导出预览）与历史回看。
 - `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批（含 ACP `suggestedAllowRule` 提示）、滚动保持；会话头权限告警（`permissionDenials` 可展开详情、`mode_downgraded` 灰色提示、`unrestricted_enabled` 常驻红色徽标与首条事件高亮、`session_init.permissionMode` 展示、`acp_rule_denied` 橙色提示条与复制跳转按钮、`acp_broad_deny` 提示）。
@@ -71,12 +70,12 @@
 1. 主控 Agent 调用 `team_snapshot` 获取配置、Provider、任务、健康、安装任务、会议和技能目录。
 2. `team_delegate` 创建任务；任务记录 `sessionId`、设置页模型、思考强度和上下文窗口。
 3. `TaskManager` 启动 CLI，解析 stdout/stderr，持续写入事件。
-4. UI 每 1 秒调用 `team_snapshot`；`Store.refreshFromDisk()` 合并其他 Server 进程写入的配置和任务。
-5. UI 按当前会话过滤，只渲染最近一批任务；选中任务展开内嵌会话。
+4. UI 轮询调用 `team_snapshot`（携带 `sinceRevision` 与 `eventLimit=20`；活跃任务/会议/安装时 1 秒，空闲时 4 秒）；服务端 `Store.refreshFromDisk()` 与 `Meetings.refreshFromDisk()` 并发比对磁盘改动，无变化时直接返回 `{ unchanged: true, revision }`。
+5. UI 按当前会话过滤，只渲染最近一批任务；选中任务「打开会话」时立即渲染快照尾部并异步调用 `team_task_detail` 懒加载完整 `.jsonl` 历史日志。
 6. 审批提示写入任务 `approval`；用户操作调用 `team_approve`，Server 写回 CLI stdin。
 7. 用户点击「一键安装/更新」后，`team_provider_install` / `team_provider_update` 立即创建 `ProviderInstallJob` 并返回；`runCommandStreaming()` 持续写入 `job.lines`，UI 通过快照轮询刷新日志。
 8. 安装/更新结束后，服务端重新探测版本与安装状态，任务状态和日志保留在 `installJobs` 中。
-9. 启动后 UI 调用 `team_provider_check_updates`；它按小批量并发探测已启用 Provider，读取 npm registry、GitHub Releases、PyPI 或官方版本源。
+9. 打开设置页时 UI 先调用 `team_provider_models({ cachedOnly: true })` 秒级展示缓存与本地配置模型，再仅针对 `staleProviderIds` 在后台并发补刷；点击「检查全部更新」由用户手动触发 `team_provider_check_updates`。
 10. 会议由 UI 调用 `team_meeting_create/stop`；`MeetingManager` 顺序执行子进程，发言增量写入会议记录，`team_snapshot.meetings` 供实时展示与回看。
 11. `team_snapshot.scheduler` 暴露真实调度信息（maxParallel、运行/排队数、活跃 cwd、同 cwd 锁等待数），任务流程页据此显示串行/并行与节点徽标，不写死文案。
 12. `team_snapshot.features` 暴露全部正交开关；UI 的读路径与装配路径按开关降级，不产生第二条写路径。

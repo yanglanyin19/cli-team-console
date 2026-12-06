@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
-import { runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
+import { clearWhichCache, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
 
@@ -191,6 +191,8 @@ export interface ProbeOptions {
    * install/update so the reported state reflects the new binary immediately.
    */
   fresh?: boolean
+  /** Skip slow fallback checks (such as `npm root -g`) during background probes. */
+  lightweight?: boolean
 }
 
 interface PythonResolution {
@@ -317,6 +319,7 @@ export class HealthService {
   }
 
   async probeProvider(providerId: string, options: ProbeOptions = {}): Promise<ProviderHealth> {
+    if (options.fresh) clearWhichCache()
     const existing = this.inflight.get(providerId)
     if (existing) {
       if (!options.fresh && !options.checkUpdate) return await existing
@@ -421,7 +424,7 @@ export class HealthService {
     if (!executablePath || !versionOk) {
       // Either nothing matched, or the matched file cannot produce a version.
       // Distinguish a broken launcher (npm package present) from truly missing.
-      const broken = await this.detectBrokenLauncher(provider)
+      const broken = options.lightweight ? null : await this.detectBrokenLauncher(provider)
       if (broken) {
         const health: ProviderHealth = {
           providerId,
@@ -592,11 +595,15 @@ export class HealthService {
 
   async probeMany(providerIds: string[], options: ProbeOptions = {}): Promise<Record<string, ProviderHealth>> {
     const ids = providerIds.filter((id) => !!this.store.config.providers[id]).slice(0, 40)
-    const results = await Promise.allSettled(ids.map((id) => this.probeProvider(id, options)))
     const health: Record<string, ProviderHealth> = { ...this.store.health }
-    results.forEach((result, index) => {
-      if (result.status === "fulfilled") health[ids[index]] = result.value
-    })
+    const BATCH_SIZE = 4
+    for (let index = 0; index < ids.length; index += BATCH_SIZE) {
+      const batch = ids.slice(index, index + BATCH_SIZE)
+      const results = await Promise.allSettled(batch.map((id) => this.probeProvider(id, options)))
+      results.forEach((result, offset) => {
+        if (result.status === "fulfilled") health[batch[offset]] = result.value
+      })
+    }
     return health
   }
 

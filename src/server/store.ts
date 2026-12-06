@@ -245,6 +245,7 @@ export class Store {
   revision = 1
   private tasks = new Map<string, TeamTask>()
   private loaded = false
+  private loadedLogs = new Set<string>()
   private persistTimers = new Map<string, NodeJS.Timeout>()
   private persistQueues = new Map<string, Promise<void>>()
   private logQueues = new Map<string, Promise<void>>()
@@ -264,7 +265,9 @@ export class Store {
     await ensureServerDirs(this.paths)
     // Member migration is idempotent: a config that already covers every
     // provider is returned unchanged and never triggers a second backup.
-    const migration = migrateConfigMembers(await readJsonFile<unknown>(this.paths.config))
+    const rawConfig = await readJsonFile<unknown>(this.paths.config)
+    const configExists = rawConfig !== undefined
+    const migration = migrateConfigMembers(rawConfig)
     if (migration.migrated) {
       const backup = await backupConfigFile(this.paths.config).catch(() => null)
       process.stderr.write(
@@ -273,9 +276,11 @@ export class Store {
       )
     }
     this.config = migration.config
-    const rawRuns = await readJsonFile<unknown>(this.paths.runs)
+    const [rawRuns, rawHealth] = await Promise.all([
+      readJsonFile<unknown>(this.paths.runs),
+      readJsonFile<unknown>(this.paths.health),
+    ])
     this.runs = Array.isArray(rawRuns) ? rawRuns.map(normalizeRun).filter((run): run is TeamRun => !!run) : []
-    const rawHealth = await readJsonFile<unknown>(this.paths.health)
     this.health = isRecord(rawHealth) ? (rawHealth as Record<string, ProviderHealth>) : {}
     // Migrate away health entries for providers that no longer exist in config
     // (removed built-ins such as gemini/iflow in 0.11.0).
@@ -292,8 +297,11 @@ export class Store {
     await this.loadTasks()
     await this.recoverInterruptedTasks()
     await this.cleanupStaleAgySettings()
-    await this.atomicPersistConfig()
-    this.configStamp = await mtimeOf(this.paths.config)
+    if (migration.migrated || !configExists) {
+      await this.atomicPersistConfig()
+    } else {
+      this.configStamp = await mtimeOf(this.paths.config)
+    }
     this.runsStamp = await mtimeOf(this.paths.runs)
     this.loaded = true
   }
@@ -326,29 +334,53 @@ export class Store {
     } catch {
       return
     }
-    for (const entry of entries) {
-      if (!entry.endsWith(".json")) continue
-      const file = path.join(this.paths.tasks, entry)
-      const raw = await readJsonFile<unknown>(file)
-      this.taskStamps.set(entry, await mtimeOf(file))
-      const task = normalizeTask(raw)
-      if (!task) continue
-      task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
-      const logText = await readLogTail(path.join(this.paths.logs, `${task.id}.jsonl`), 8 * 1024 * 1024)
-      const logged = parseLogEvents(logText).slice(-300)
-      if (logged.length) {
-        const bySeq = new Map<number, TaskEvent>()
-        for (const event of task.events) bySeq.set(event.seq, event)
-        for (const event of logged) bySeq.set(event.seq, event)
-        task.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS)
+    const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
+    // Startup loads task metadata and the persisted tail events concurrently in
+    // small batches; full `.jsonl` logs are lazy-loaded in `ensureTaskLogLoaded()`.
+    const BATCH_SIZE = 16
+    for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
+      const batch = jsonEntries.slice(index, index + BATCH_SIZE)
+      const loaded = await Promise.all(
+        batch.map(async (entry) => {
+          const file = path.join(this.paths.tasks, entry)
+          const [raw, stamp] = await Promise.all([readJsonFile<unknown>(file), mtimeOf(file)])
+          return { entry, raw, stamp }
+        }),
+      )
+      for (const { entry, raw, stamp } of loaded) {
+        this.taskStamps.set(entry, stamp)
+        const task = normalizeTask(raw)
+        if (!task) continue
+        task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
+        this.tasks.set(task.id, task)
       }
-      try {
-        this.logSizes.set(task.id, (await stat(path.join(this.paths.logs, `${task.id}.jsonl`))).size)
-      } catch {
-        this.logSizes.set(task.id, 0)
-      }
-      this.tasks.set(task.id, task)
     }
+  }
+
+  /** Lazy-load full `.jsonl` tail events for a task when detailed history is needed. */
+  async ensureTaskLogLoaded(taskId: string): Promise<TeamTask | undefined> {
+    const task = this.tasks.get(taskId)
+    if (!task) return undefined
+    if (this.loadedLogs.has(taskId)) return task
+    this.loadedLogs.add(taskId)
+    const logFile = path.join(this.paths.logs, `${task.id}.jsonl`)
+    try {
+      const info = await stat(logFile)
+      this.logSizes.set(task.id, info.size)
+      if (info.size > 0) {
+        const logText = await readLogTail(logFile, 8 * 1024 * 1024)
+        const logged = parseLogEvents(logText).slice(-300)
+        if (logged.length) {
+          const bySeq = new Map<number, TaskEvent>()
+          for (const event of task.events) bySeq.set(event.seq, event)
+          for (const event of logged) bySeq.set(event.seq, event)
+          task.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS)
+        }
+      }
+    } catch {
+      this.logSizes.set(task.id, 0)
+    }
+    return task
   }
 
   private async recoverInterruptedTasks(): Promise<void> {
@@ -420,35 +452,55 @@ export class Store {
     } catch {
       entries = []
     }
-    for (const entry of entries) {
-      if (!entry.endsWith(".json")) continue
-      const file = path.join(this.paths.tasks, entry)
-      const stamp = await mtimeOf(file)
-      if (stamp <= (this.taskStamps.get(entry) ?? 0)) continue
-      this.taskStamps.set(entry, stamp)
-      const external = normalizeTask(await readJsonFile<unknown>(file))
-      if (!external) continue
-      const local = this.tasks.get(external.id)
-      if (!local) {
-        external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
-        this.tasks.set(external.id, external)
-        changed = true
-        continue
+    const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
+    const changedFiles: Array<{ entry: string; file: string; stamp: number }> = []
+    const STAT_BATCH = 24
+    for (let index = 0; index < jsonEntries.length; index += STAT_BATCH) {
+      const batch = jsonEntries.slice(index, index + STAT_BATCH)
+      const stamps = await Promise.all(
+        batch.map(async (entry) => {
+          const file = path.join(this.paths.tasks, entry)
+          return { entry, file, stamp: await mtimeOf(file) }
+        }),
+      )
+      for (const item of stamps) {
+        if (item.stamp > (this.taskStamps.get(item.entry) ?? 0)) {
+          changedFiles.push(item)
+        }
       }
-      const localSeq = local.events.at(-1)?.seq ?? 0
-      const externalSeq = external.events.at(-1)?.seq ?? 0
-      if (externalSeq < localSeq) continue
-      if (externalSeq === localSeq && !isTerminalStatus(local.status)) continue
-      const chosen = externalSeq >= localSeq ? external : local
-      const bySeq = new Map<number, TaskEvent>()
-      for (const event of local.events) bySeq.set(event.seq, event)
-      for (const event of external.events) bySeq.set(event.seq, event)
-      this.tasks.set(external.id, {
-        ...chosen,
-        approval: external.approval ?? local.approval,
-        events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS),
-      })
-      changed = true
+    }
+    for (let index = 0; index < changedFiles.length; index += 12) {
+      const batch = changedFiles.slice(index, index + 12)
+      const loaded = await Promise.all(
+        batch.map(async ({ entry, file, stamp }) => {
+          this.taskStamps.set(entry, stamp)
+          return normalizeTask(await readJsonFile<unknown>(file))
+        }),
+      )
+      for (const external of loaded) {
+        if (!external) continue
+        const local = this.tasks.get(external.id)
+        if (!local) {
+          external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
+          this.tasks.set(external.id, external)
+          changed = true
+          continue
+        }
+        const localSeq = local.events.at(-1)?.seq ?? 0
+        const externalSeq = external.events.at(-1)?.seq ?? 0
+        if (externalSeq < localSeq) continue
+        if (externalSeq === localSeq && !isTerminalStatus(local.status)) continue
+        const chosen = externalSeq >= localSeq ? external : local
+        const bySeq = new Map<number, TaskEvent>()
+        for (const event of local.events) bySeq.set(event.seq, event)
+        for (const event of external.events) bySeq.set(event.seq, event)
+        this.tasks.set(external.id, {
+          ...chosen,
+          approval: external.approval ?? local.approval,
+          events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS),
+        })
+        changed = true
+      }
     }
 
     if (changed) this.revision += 1
@@ -494,6 +546,7 @@ export class Store {
   }
 
   addTask(task: TeamTask): void {
+    this.loadedLogs.add(task.id)
     this.tasks.set(task.id, task)
     this.revision += 1
     this.schedulePersist(task.id)

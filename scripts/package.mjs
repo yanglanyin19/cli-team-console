@@ -5,7 +5,7 @@ import { zipSync } from "fflate"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const output = path.join(root, "cli-team-console.zip")
-const include = [".qoder-plugin", ".mcp.json", "dist", "skills", "README.md", "ARCHITECTURE.md", "THIRD_PARTY_NOTICES.md", "package.json"]
+const include = [".qoder-plugin", ".mcp.json", "dist", "skills", "LICENSE", "README.md", "ARCHITECTURE.md", "THIRD_PARTY_NOTICES.md", "package.json"]
 const excludedDirectories = new Set([".git", "node_modules", "__MACOSX"])
 const excludedFiles = name => name === ".DS_Store" || name === ".env" || name.startsWith(".env.")
 

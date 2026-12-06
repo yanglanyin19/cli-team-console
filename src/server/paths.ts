@@ -93,6 +93,7 @@ export interface ServerPaths {
   config: string
   runs: string
   health: string
+  modelsCache: string
   tasks: string
   logs: string
   worktrees: string
@@ -112,6 +113,7 @@ export function serverPaths(): ServerPaths {
     config: path.join(data, "config.json"),
     runs: path.join(data, "runs.json"),
     health: path.join(data, "health.json"),
+    modelsCache: path.join(data, "models-cache.json"),
     tasks: path.join(data, "tasks"),
     logs: path.join(data, "logs"),
     worktrees: path.join(data, "worktrees"),
