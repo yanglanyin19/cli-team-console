@@ -73,6 +73,61 @@ if (has("--chair-broken")) {
   process.exit(0)
 }
 
+if (has("--chair-ascii")) {
+  // ASCII section titles, one of them broken by a hard newline.
+  const chunks = [
+    "[采纳]\n",
+    "- 主席采纳点甲\n",
+    "[未采纳\n",
+    "异议]\n",
+    "- 异议子项：理由子项\n",
+    "[残余风险]\n",
+    "- 主席风险点丙\n",
+  ]
+  for (const chunk of chunks) {
+    message(chunk)
+    await sleep(isSlow ? 250 : 15)
+  }
+  out({ type: "result", subtype: "success", result: chunks.join(""), session_id: sessionId })
+  process.exit(0)
+}
+
+if (has("--chair-json")) {
+  // Real JSON array dump lines must still be removed even though section
+  // titles survive.
+  const chunks = [
+    "【采纳】\n",
+    "- 主席采纳点甲\n",
+    "【未采纳异议】\n",
+    "- 异议甲：理由甲\n",
+    "【残余风险】\n",
+    "- 风险丙\n",
+    '[{ "a": 1 }]\n',
+    "[1, 2]\n",
+  ]
+  for (const chunk of chunks) {
+    message(chunk)
+    await sleep(isSlow ? 250 : 15)
+  }
+  out({ type: "result", subtype: "success", result: chunks.join(""), session_id: sessionId })
+  process.exit(0)
+}
+
+if (has("--chair-long")) {
+  // More than 64KB of chair final body. Two distinct chunks are required: the
+  // adapter caps a single parsed message at 64KB bytes, so one giant message
+  // would never reach the 64K-character raw capture bound.
+  const prefix =
+    "【采纳】\n- 主席采纳点甲\n【未采纳异议】\n- 异议甲：理由甲\n【残余风险】\n- 风险丙\n"
+  const part1 = prefix + "A".repeat(40 * 1024)
+  const part2 = "B".repeat(40 * 1024)
+  message(part1)
+  await sleep(isSlow ? 250 : 15)
+  message(part2)
+  out({ type: "result", subtype: "success", result: part1 + part2, session_id: sessionId })
+  process.exit(0)
+}
+
 if (isChair) {
   const chunks = [
     "【采纳】\n",
