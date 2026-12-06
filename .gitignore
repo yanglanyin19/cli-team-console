@@ -60,3 +60,12 @@ notes/
 
 # Local test suite (kept locally, not pushed)
 tests/
+
+# Local verification, benchmark, preview and screenshot scripts (kept locally)
+scripts/check.mjs
+scripts/smoke.mjs
+scripts/ui-check.mjs
+scripts/qwen-smoke.mjs
+scripts/bench.mjs
+scripts/screenshot.mjs
+scripts/preview.mjs
