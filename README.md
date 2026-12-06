@@ -5,14 +5,14 @@
 ## 0.12.0 重点
 
 - **会议点选顺序表**：勾选即追加、取消即移除，未勾选 = 不参会；顺序在创建时冻结为 `orderSnapshot`，会议中锁定，支持上移/下移与键盘重排；顺序表不携带任何任务归属字段。
-- **主席治理与 Quorum**：可选主席开场 → 按冻结顺序轮次发言 → Final（Quorum 校验 + 主席裁决 + 纪要）；主席失败固定落盘 `decisionStatus='unavailable'`，**绝不自动换 CLI 顶替主席**；有效发言不足按 `partial_quorum` / `insufficient_quorum` 标记。
+- **主席治理与 Quorum**：可选主席开场 → 按冻结顺序轮次发言 → Final（Quorum 校验 + 主席裁决 + 纪要）；默认（`meetingAdjudicationParsing` 开启）下 `decisionStatus` 只由「主席结果 + 法定人数」决定，总结降级**不再**把裁决置为 `unavailable`，而是独立落盘 `summaryStatus`（`requiresHumanApproval` 仍保持 `true`，fail-closed）；关闭 `meetingAdjudicationParsing` 时恢复旧严格降级（总结降级/失败置为 `unavailable`），且仍不产生任何伪造异议；主席失败固定落盘 `decisionStatus='unavailable'`，**绝不自动换 CLI 顶替主席**；有效发言不足按 `partial_quorum` / `insufficient_quorum` 标记。
 - **人工复核与 ADR**：会议结束后可「人类确认」或「人工覆写」裁决，只写会议自身记录；ADR Markdown 一键只读导出（复制到剪贴板 + 面板内预览），不写任何文件。
 - **任务 DAG 与串并行**：增量字段 `dependsOn` / `order` / `executionMode` / `attempt`，服务端写入与读取都做环检测，成环依赖派发即拒收；区分自身失败 `failed` 与上游级联 `blocked_by_upstream`；单一事实写路径 + DAG 拓扑/旧状态双读投影，差异只输出为 shadow compare 诊断。
 - **可缩放平移画布**：流程页外置视口状态，支持缩放、平移、适配与重置及键盘导航，增量 Patch 渲染；`flow.canvas` 关闭时退回静态分层泳道，**绝不影响 `flow.dataSource`**。
 - **团队成员与只读上下文**：成员是 CLI 的只读投影与角色配置层，派发时冻结为不可变 `memberSnapshot`；`team_delegate` 契约不变（`memberId` 只解析为 `providerId`）；只读共享上下文按 `none` / `current_session` / `upstream_summary` 三档可见范围，白名单字段 + 二次脱敏 + 预算截断 + 非指令数据块封装。
 - **每 CLI 自定义头像（默认动物保留）**：保留全部内置动物形象作为默认兜底，每个 CLI 可独立切换内置形象或上传自定义头像（服务端格式/大小/魔数硬校验、SVG 脚本与外链拦截、受控目录重命名、原子写入、旧文件清理）；统一 `AvatarView` 回退链，一律 `<img>` 渲染。
 - **OpenCode 结构化 429 错误**：`CliInvocationError` 按白名单提取 `message` / `type` / `status` / `retryAfterMs`（换算 `retryAt`），429 与 `provider.free-limit` 归类为 `quota_exhausted` 且 `retryable=false`；适配器与会议引擎**零自动重试、严禁静默更换用户配置的模型**。
-- **7 个正交回退开关**：`adapter.structuredErrors`、`meeting.order`、`meeting.chairGovernance`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload` 互相独立、默认开启；关闭只降级各自读/装配路径，**绝不打开第二条写路径**。
+- **9 个正交回退开关**：`adapter.structuredErrors`、`meeting.order`、`meeting.chairGovernance`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`meeting.crossProcess`、`meeting.adjudicationParsing` 互相独立、默认开启；关闭只降级各自读/装配路径，**绝不打开第二条写路径**。
 
 ## 0.11.0 重点
 
@@ -100,11 +100,11 @@
 4. 上方为单一「同步会话框」：按轮次与发言者顺序流式展示，单条发言默认折叠 4 行、点击展开，正在发言自动滚动到可见位置；
 5. 下方为独立「结论框」：只显示总结者汇总，含总结者名称、是否 CLI 生成、生成时间、降级说明与纪要文件路径（可复制）；
 6. 会议结束（自然完成 / 用户停止 / 失败）都会尝试把纪要写成 Markdown 到 `<工作空间>/meetings/`，文件头记录最终状态与结束时间。工作空间解析优先级：① 会议表单或工具显式指定的「纪要目录」→ ② MCP `roots/list` 返回的宿主工作区根 → ③ 兜底插件 data 目录（结论框明确写「未能解析会话工作空间，已降级到插件数据目录」）。**不再使用 server 进程 cwd**。会议表单提供可选「纪要目录」输入并显示自动解析预览（含来源）；显式目录不存在或不可写会在创建时直接报错。结论框同时显示实际目录与来源层级；写入失败标注真实原因，0.10.0 历史记录显示「该会议在 0.11.0 之前结束，未生成纪要文件」；
-7. 可随时「停止会议」，立即终止当前子进程，已产生发言完整保留；
+7. 本进程发起的会议可随时「停止会议」，立即终止当前子进程，已产生发言完整保留；他进程会议的「停止会议」按钮已禁用，服务端 `stop()` 要求本进程持有有效租约且存在本地 runtime 才会执行，本阶段没有跨进程控制通道；
 8. 正常结束后由总结者 CLI 生成结构化纪要（议题 / 各方观点 / 分歧 / 结论建议）；总结失败时降级为自动摘要并明确标注「未经 CLI 总结」；会议记录持久化到插件数据目录 `meetings/`，重启后仍可回看。
 
 约束：
-- 同一时刻只允许一场进行中的会议（该锁为进程内，见已知限制）；
+- 同一时刻只允许一场进行中的会议（默认通过跨进程文件租约 `.lease.json` 协调，TTL 15 秒、心跳 5 秒，见已知限制）；
 - 会议进行中禁止对参与者执行安装/更新（互斥）；
 - 单个参与者失败不会中断会议，会记录失败发言并继续；
 - 每次发言要求结论先行、约 300 字以内；单条发言与整体 prompt 均有硬上限。
@@ -121,16 +121,16 @@
 **主席治理（`meeting.chairGovernance`）**
 
 - 创建会议时可指定主席（必须是参会者之一）。阶段机：`Phase 0 主席开场（可选）→ Round 1..N 按冻结顺序发言 → Final（Quorum 校验 + 主席裁决 + 纪要）`。
-- 主席调用失败或总结者退出码非 0 时固定落盘 `decisionStatus='unavailable'` 并保留原始错误，**绝不自动换其他 CLI 顶替主席**。
+- 主席调用失败时固定落盘 `decisionStatus='unavailable'` 并保留原始错误，**绝不自动换其他 CLI 顶替主席**。默认（`meetingAdjudicationParsing` 开启）下，`decisionStatus` 只由「主席结果 + 法定人数」决定：总结降级**不再**把裁决置为 `unavailable`，而是单独落盘 `summaryStatus`（`ok` / `degraded` / `failed` / `skipped`），但 `requiresHumanApproval` 仍为 `true`（fail-closed）；关闭 `meetingAdjudicationParsing` 时恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），且**仍然不产生任何伪造异议**。
 - Quorum：默认 `minValidSpeakers = ceil(参会人数 × 0.5)`；有效发言方指至少有一条 `status=done` 的普通轮次发言（主席开场/裁决不计）。低于阈值自动标记 `partial_quorum`，零有效发言标记 `insufficient_quorum`。
-- 落盘字段：`chairProviderId`、`quorumConfig`、`decisionStatus`、`finalDecision`（`adoptedPoints` / `rejectedDissents` 逐条理由 / `openRisks` / `requiresHumanApproval`）、`dissentRecords`（缺席原因 + 结构化 `CliInvocationError`）。
+- 落盘字段：`chairProviderId`、`quorumConfig`、`decisionStatus`、`summaryStatus`（`ok` / `degraded` / `failed` / `skipped`）、`chairDecisionStatus`（`ok` / `failed` / `skipped` / `not_configured`）、`finalDecision`（`adoptedPoints` / `rejectedDissents` / `openRisks` / `requiresHumanApproval`）、`dissentRecords`（缺席/失败原因 + 结构化 `CliInvocationError`）、`chairFinalText`（主席终裁完整原文，独立 32KB 字符上限，不受 4000 字符显示截断约束；原始捕获 64KB 上限，超限写截断告警）与 `parseWarnings`。其中 `summaryStatus` 与 `chairDecisionStatus` **不受开关门控**，旧记录按 `summary.byCli` 与是否存在 `done` 的 `phase:'final'` 发言推导；`rejectedDissents` **只**来自主席终裁正文中成功解析的条目，缺席/失败方独立展示在 `dissentRecords` 中，**不再**自动映射进 `rejectedDissents` 或补入「未说明理由」。
 
 **治理 UI 与人工复核（P1-3）**
 
-- 会议详情新增「治理裁决」面板：主席身份徽标、裁决状态胶囊（已形成结论 / 部分达标 / 无有效发言 / 裁决不可用 / 人工覆写）、Quorum 达标与缺席原因、异议对照区（采纳要点 / 未采纳异议 / 残余风险）、`需要人工确认` 标记。
-- 会议结束后提供**人类确认**（`approved`）与**人工覆写**（`override`）入口：确认只记录人工签署并清除 `requiresHumanApproval`；覆写用人工内容替换 `finalDecision` 并把状态置为 `human_override`。两者都只写会议自身记录，**不写任务、配置或归属**。
-- **ADR 一键导出**：只读生成 ADR Markdown（决策状态、法定人数、采纳点、未采纳异议、残余风险、缺席记录、人工确认、纪要），复制到剪贴板并在面板内预览；不写任何文件。
-- 新增 MCP 工具：`team_meeting_human_decision`（人工确认/覆写，App 页面使用）、`team_meeting_adr`（只读 ADR 导出）。
+- 会议详情新增「治理裁决」面板：主席身份徽标、裁决状态胶囊（已形成结论 / 部分达标 / 无有效发言 / 裁决不可用 / 人工覆写）、总结状态与主席终裁状态、Quorum 达标与缺席原因、异议对照区（采纳要点 / 未采纳异议 / 残余风险）、`需要人工确认` 标记；final 发言展开视图与治理面板均展示主席完整原文（`chairFinalText`）并标注清洗/截断状态与解析告警。
+- 会议结束后提供**人类确认**（`approved`）与**人工覆写**（`override`）入口：确认只记录人工签署并清除 `requiresHumanApproval`；覆写用人工内容替换 `finalDecision`（每条 `rejectedDissents` 要求 `point` 与 `reason` 均非空）并把状态置为 `human_override`。两者都只写会议自身记录，**不写任务、配置或归属**。
+- **ADR 一键导出**：只读生成 ADR Markdown（决策状态与总结/主席状态、法定人数、采纳点、未采纳异议、残余风险、缺席记录、人工确认、纪要，以及新增的「主席原始终裁」节及原文状态行），复制到剪贴板并在面板内预览；不写任何文件。
+- 新增 MCP 工具：`team_meeting_human_decision`（人工确认/覆写，App 页面使用）、`team_meeting_adr`（只读 ADR 导出）、`team_meeting_diagnostics`（只读跨进程与租约诊断，不写盘）。
 
 ## 任务依赖与流程 DAG 读投影
 
@@ -172,6 +172,8 @@
 | `flow.canvas` | `features.flowCanvas` | `CLI_TEAM_FLOW_CANVAS=0` | 流程视图退回静态分层泳道：缩放、平移、键盘导航与增量渲染全部停用；读投影与写路径不受影响，**绝不回退 `flow.dataSource`** |
 | `team.memberView` | `features.memberView` | `CLI_TEAM_MEMBER_VIEW=0` | UI 回退 Provider 基础视图；派发不冻结成员快照、不装配成员 brief 与协作上下文；`team_delegate` 契约不变 |
 | `avatar.customUpload` | `features.avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD=0` | 隐藏并拒绝自定义头像上传，全部回退内置动物形象；已保存配置保持只读 |
+| `meeting.crossProcess` | `features.meetingCrossProcess` | `CLI_TEAM_MEETING_CROSS_PROCESS=0` | 回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、数据目录来源、`team_meeting_diagnostics`）不受影响 |
+| `meeting.adjudicationParsing` | `features.meetingAdjudicationParsing` | `CLI_TEAM_MEETING_ADJUDICATION_PARSING=0` | 恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），仅展示主席原始正文、不写结构化裁决，且仍不产生任何伪造异议；`summaryStatus` / `chairDecisionStatus` 不受开关门控 |
 
 ## P3 退场说明
 
@@ -295,7 +297,7 @@ npm run package
 
 ## 0.10.0 – 0.12.0 交付状态与已验证范围
 
-**0.12.0 变更（2026-12-05）**：会议点选顺序表、主席治理与 Quorum、人工复核与只读 ADR 导出；任务依赖 DAG 与串/并行执行方式、单一事实写路径 + 双读投影 shadow compare；可缩放平移流程画布；CLI 团队成员化与只读脱敏上下文；每 CLI 自定义头像（保留默认动物形象）；OpenCode 等适配器结构化错误透传与 429 零重试/禁静默换模型护栏；7 个正交回退开关统一收敛到 `src/shared/features.ts`。P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 已完成，P3-1 按定稿延后到下一版本。
+**0.12.0 变更（2026-12-05）**：会议点选顺序表、主席治理与 Quorum、人工复核与只读 ADR 导出；任务依赖 DAG 与串/并行执行方式、单一事实写路径 + 双读投影 shadow compare；可缩放平移流程画布；CLI 团队成员化与只读脱敏上下文；每 CLI 自定义头像（保留默认动物形象）；OpenCode 等适配器结构化错误透传与 429 零重试/禁静默换模型护栏；跨进程会议文件租约与主席终裁解析；9 个正交回退开关统一收敛到 `src/shared/features.ts`。P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 已完成，P3-1 按定稿延后到下一版本。
 
 **0.11.2 变更（2026-12-04）**：任务流程改为紧凑 CLI 卡片，不再自动展开完整会话；保留两行实时信号与内联授权，完整日志通过“打开会话”查看；结束/空闲状态与并行上限一致显示；会议结论默认只显示 3 行短摘要并可展开，新纪要提示词收紧到 240 字内。
 
@@ -329,11 +331,11 @@ npm run package
 
 - OpenCode 官方文档称不支持 Windows 包管理器，但 npm 包内含 win32 二进制；本机已验证 npm 渠道可运行与 headless。
 - 安装/更新任务状态先变 succeeded，`installJob.health` 因 PATH 刷新与新探测约 5 秒后才挂上；UI 短暂显示「版本待刷新」，随后自动收敛，不需要重启。
-- 会议「同一时刻只允许一场」的锁是**进程内**的；若宿主同时运行多个 MCP Server 进程，应避免同时开会（详见 ARCHITECTURE「已知限制」）。
+- 会议「同一时刻只允许一场」已改为**跨进程文件租约**（会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒，过期接管由独立 `wx` 接管锁串行化校验）；关闭 `meetingCrossProcess` 时回退单进程锁。本阶段没有跨进程控制通道：他进程会议的「停止会议」按钮已禁用，服务端 `stop()` 要求本进程持有有效租约且存在本地 runtime 才会执行，否则拒绝（详见 ARCHITECTURE「会议模块」）。
 - 0.10.0 起，内置 CLI 的安装/更新/检测命令与文档链接以目录为准，升级时会自动刷新旧配置中的命令；用户模型等偏好保留，自定义 provider 不受影响。
 - 历史任务：升级前由已移除工具（iFlow/Crush/Amp/Cursor/Continue 等）产生的任务记录会作为历史保留并显示，这是有意行为（不删除用户数据）；这些工具不再出现在目录中，也不能再派发。
 - doubao/antigravity 仅按审计与官方政策更新目录，**未在本轮执行真实安装/登录验证**；豆包个人可直接注册；Antigravity 在中国大陆不在官方支持清单、香港/澳门/台湾可用（官方允许未修改 CLI headless 被 harness 调用）。TRAE CLI 经用户实测不可用，已从目录、适配、配置迁移与文档中整体移除。Qoder CLI 命令与链接取自官方文档，未在本机实测安装/登录。
-- 会议是纯讨论：CLI 输出经卫生处理（疑似 JSON/日志/目录列表会被移除），单条发言上限 4000 字符；总结只输出两节，异常 JSON 会降级为本地结构化摘要。
+- 会议是纯讨论：CLI 输出经卫生处理（生产清洗只豁免「整行都是节标题」的行，真实 JSON/数组 dump 与目录列表仍被过滤），普通单条发言显示上限 4000 字符，主席原始终裁 `chairFinalText` 独立使用 32KB 字符上限（原始捕获上限 64KB 并记录截断告警）；总结只输出两节，异常 JSON 会降级为本地结构化摘要。
 - 宿主（模型）发起会议必须显式提供纪要目录：未传 cwd 返回 needsInput；UI 会先通过 `team_meeting_workspace` 解析并始终显式传递。
 - 纪要目录不再采用 server 进程 cwd；未命中显式目录或 MCP roots 时固定回退插件 data 目录并在 UI 标注。
 - Antigravity（agy）已知会在父进程退出后延迟留下后台进程：插件会按本次派生的 PID 与其延迟子进程（或以 `agy.exe` 镜像名 + 启动时间）做短窗口补查清理，并写入会议审计日志（meeting.notes）与 server stderr。

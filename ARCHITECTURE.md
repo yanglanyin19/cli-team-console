@@ -10,11 +10,12 @@
 
 ### shared
 
-- `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、会议、主题契约；含 `CliInvocationError`、`FeatureFlags`、`MeetingOrderSnapshot`、治理字段（`chairProviderId`/`quorumConfig`/`decisionStatus`/`finalDecision`/`dissentRecords`/`humanReview`）与成员/头像模型。
-- `src/shared/features.ts`（纯函数）：正交回退开关注册表 `FEATURE_SWITCHES`（名称、环境变量、默认值、说明、`reserved`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、会议、主题契约；含 `CliInvocationError`、`FeatureFlags`、`MeetingOrderSnapshot`、治理与终裁字段（`chairProviderId`/`quorumConfig`/`decisionStatus`/`summaryStatus`/`chairDecisionStatus`/`finalDecision`/`dissentRecords`/`humanReview`/`chairFinalText`/`parseWarnings`/`origin`）与成员/头像模型。
+- `src/shared/features.ts`（纯函数）：9 个正交回退开关注册表 `FEATURE_SWITCHES`（名称、环境变量、默认值、说明、`reserved`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/cli-error.ts`（纯函数）：`parseCliInvocationError()` 白名单提取 + 截断、`normalizeCliInvocationError()`（`retryable` 由 category 重新推导，不信任落盘值）、`cliErrorHeadline()` / `describeCliError()` / `formatRetryAfter()`。
 - `src/shared/meeting-order.ts`（纯函数）：`dedupeOrder()`、`moveBy()`/`moveToIndex()`、`deterministicCatalogOrder()`（开关关闭时的确定性目录序）、`OWNERSHIP_WRITE_KEYS` 与 `findOwnershipWriteFields()` 权责隔离守卫。
-- `src/shared/meeting-governance.ts`（纯函数，只读）：治理读模型 `governanceView()`（主席、裁决状态、Quorum 达标/缺席、异议、最终裁决、人工确认、可否复核及原因）、`validSpeakers()`、`governanceSummaryLine()`，以及只读 ADR 导出 `buildMeetingAdr()`。
+- `src/shared/meeting-governance.ts`（纯函数，只读）：治理读模型 `governanceView()`（主席、裁决状态、总结与主席阶段状态、Quorum 达标/缺席、异议、最终裁决、人工确认、可否复核及原因）、`validSpeakers()`、`governanceSummaryLine()`，以及只读 ADR 导出 `buildMeetingAdr()`（含「主席原始终裁」节及原文状态行）。
+- `src/shared/meeting-adjudication.ts`（纯函数，无 I/O）：`parseAdjudicationText()` 主席终裁结构化解析器（支持 ASCII `[采纳]` 节标题、中文编号 `1、` / `1）` / `1)`、未知节标题终止上一节并产生可读告警且内容不并入任何节），输出 `parseStatus` 与 `parseWarnings`。
 - `src/shared/task-dag.ts`（纯函数）：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` / `CYCLIC_LANE`。
 - `src/shared/flow-projection.ts`（纯函数，只读）：`dagProjection()`、`legacyStatusProjection()`、开关感知的 `selectFlowProjection()`、`compareFlowProjections()`（shadow compare 诊断）、`legacyStatusRank()`。
 - `src/shared/flow-canvas.ts`（纯函数，不触 DOM）：画布视口状态 `FlowViewport`（`x`/`y`/`scale`/`userAdjusted`）、`normalizeViewport()`（缩放钳制 0.25–2.5，传输或落盘值一律重新归一）、`zoomViewportAt()`（锚点缩放）、`panViewport()`、`fitViewport()`、`defaultViewport()`、`viewportTransform()`、确定性分层布局 `layoutFlowCanvas()`、`flowCanvasEdgePath()`、键盘导航 `nearestNodeInDirection()` 与 `panIntoView()`。
@@ -30,11 +31,14 @@
 
 ### server
 
-- `src/server/index.ts`：MCP stdio 传输、初始化、工具调用分发、宿主上下文解析；装配 Store/Health/Tasks/Meetings 并注入互斥 guard。
+- `src/server/index.ts`：MCP stdio 传输、初始化、工具调用分发、宿主上下文解析；在进程启动最早期调用 `freezeDataDirInfo()` 冻结数据目录，并装配 Store/Health/Tasks/Meetings 与互斥 guard。
+- `src/server/paths.ts`：数据目录与插件根路径解析；`freezeDataDirInfo()` 在进程启动最早期解析并冻结一次，Store / Manager / 进程身份 / 会议租约共用同一不可变路径。
+- `src/server/process-identity.ts`：当前 Server 进程身份（PID、`pidStartTime`、启动时间、冻结数据目录及来源、插件根），用于会议来源标注与跨进程租约归属校验。
+- `src/server/meeting-lease.ts`：跨进程文件租约（会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）；过期接管由独立 `wx` 接管锁串行化并在锁内重读校验 `token` / `heartbeatAt`；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`。
 - `src/server/features.ts`：按环境变量读取正交开关（`featureEnabled(name)` / `featureFlags()`），每次调用实时读取，测试与宿主可随时观测当前值。
-- `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr`）；`team_snapshot.features` 暴露全部开关。
+- `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 9 个开关。
 - `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控。
-- `src/server/meetings.ts`：会议编排（顺序表冻结、阶段机、主席开场/最终裁决、Quorum、纪要、持久化）、人工确认/覆写 `applyHumanDecision()`、只读 ADR `exportAdr()`；创建与裁决受 `meeting.order` / `meeting.chairGovernance` 门控。
+- `src/server/meetings.ts`：会议编排（跨进程租约、顺序表冻结、阶段机、主席开场/最终裁决、Quorum、终裁解析、纪要、按会议串行化的不可变快照持久化）、人工确认/覆写 `applyHumanDecision()`、只读 ADR `exportAdr()`；分别受 `meeting.order` / `meeting.chairGovernance` / `meeting.crossProcess` / `meeting.adjudicationParsing` 门控（`summaryStatus` 与 `chairDecisionStatus` 不受开关门控）。
 - `src/server/adapters.ts`：每个 CLI 的参数构建与输出解析；通用文本 CLI 从目录读取 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验（格式/大小/魔数、SVG 脚本与外链拦截、路径穿越防护、原子写入、旧文件清理）；受 `avatar.customUpload` 门控。
 - `src/server/health.ts`：版本、认证、额度、更新探测；安装/更新任务状态与流式行缓冲；检测二次校验；损坏启动器识别；Python 解释器解析。
@@ -50,13 +54,13 @@
 - `src/ui/bridge.ts`：MCP Apps postMessage 桥接。
 - `src/ui/app.ts`：单页应用状态、轮询、后台更新检查、任务会话选择、审批动作、会议视图切换、主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条；读投影由 `flow.dataSource` 决定（DAG / 旧状态），成员徽标受 `team.memberView` 门控，可缩放平移画布受 `flow.canvas` 门控。
-- `src/ui/components/meetings.ts`：会议创建（含顺序表重排、主席选择）、进行中发言流、纪要、治理面板（主席徽标、裁决状态、Quorum、异议对照、人工确认/覆写、ADR 导出预览）与历史回看。
+- `src/ui/components/meetings.ts`：会议创建（含顺序表重排、主席选择）、进行中发言流（他进程会议禁用「停止会议」按钮；final 发言展开视图展示完整 `chairFinalText` 并标注清洗/截断状态）、纪要、治理面板（主席徽标、裁决状态、总结与主席阶段状态、Quorum、异议对照、主席原文与解析告警、人工确认/覆写、ADR 导出预览）与历史回看。
 - `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批、滚动保持。
 - `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、安装文档/官网双入口。
 - `src/ui/context.ts`：Token 估算、轮次、上下文摘要。
 - `src/ui/theme.ts`：主题预设、自定义颜色和对比色。
 - `src/ui/assets.ts`：内置动物头像与安全素材解析。
-- `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务/会议归一化；归一化治理字段（`quorumConfig`/`decisionStatus`/`finalDecision`/`dissentRecords`/`humanReview`）、`cliError` 与 `features`（`normalizeFeatureFlags`，缺失字段按文档默认值）。
+- `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务/会议归一化；归一化治理与终裁字段（`quorumConfig`/`decisionStatus`/`summaryStatus`/`chairDecisionStatus`/`finalDecision`/`dissentRecords`/`humanReview`/`chairFinalText`/`parseWarnings`/`origin`；旧记录的 `summaryStatus` 与 `chairDecisionStatus` 按 `summary.byCli` 与是否存在 `done` 的 `phase:'final'` 发言推导，不受开关门控）、`cliError` 与 `features`（`normalizeFeatureFlags`，缺失字段按文档默认值）。
 
 ## 数据流
 
@@ -78,7 +82,7 @@
 
 ### 数据模型
 
-- `Meeting`：主题、参与者、总结者、轮数、状态、当前轮次/发言人、发言列表、纪要、时间戳、revision。
+- `Meeting`：主题、参与者、总结者、轮数、状态、当前轮次/发言人、发言列表、纪要、治理与阶段状态（`summaryStatus`、`chairDecisionStatus`、`chairFinalText`、`parseWarnings`、`origin` 等）、时间戳、revision。
 - `MeetingUtterance`：轮次、发言人、状态（waiting/speaking/done/failed/skipped）、流式文本、错误、退出码、seq。
 - `MeetingSummary`：纪要正文、`byCli`（是否由 CLI 生成）、总结者、降级原因。
 
@@ -89,10 +93,10 @@ created → running → (finished | stopped | failed)
                  ↘ stopping → stopped
 ```
 
-- 同一时刻只允许一个进行中会议：创建路径串行锁 + 活动会议检查。
-- **已知限制**：该锁是**进程内**的（`MeetingManager` 实例字段）。宿主可能为 UI 与主控 Agent 各启动一个 MCP Server 进程（见跨进程测试）；两个进程各自开会不会冲突（会议文件 id 唯一、原子写），但「同一时刻只允许一场」只在单进程内强制，快照 `activeMeetingId` 也只反映本进程。实测与使用时应避免双进程同时开会。
-- 服务重启：`init()` 把残留 `created/running/stopping` 置为 `stopped`，进行中的发言置 `failed`。
-- 停止：置 `stopping` 并终止当前子进程；循环检测到停止标记后置 `stopped`，已产生发言保留。
+- 同一时刻只允许一个进行中会议：默认（`meetingCrossProcess` 开启）通过**跨进程文件租约**（`src/server/meeting-lease.ts`，租约文件位于会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）配合进程内创建串行锁与活动会议检查协调单写者；关闭 `meetingCrossProcess` 时回退单进程锁与现有磁盘刷新。
+- **跨进程租约与安全接管**：无租约时以 `wx` 独占创建；过期租约接管由**独立的 `wx` 接管锁**（`.lease.json.takeover.lock`）串行化，并在锁内重读校验租约仍已过期且 `token` / `heartbeatAt` 未变化后才迁出旧文件并创建新租约；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`，防止触碰陈旧或他进程租约。
+- **TTL 恢复**：`init()` 在租约**已过期**时会通过上述安全接管流程回收死持有者遗留的 `running` / `stopping` / `created` 会议并落可解释终态（进行中的发言置 `failed`）；租约仍在 TTL 内或持有者仍在运行时**不得**改写他进程会议。只读诊断工具（`team_meeting_diagnostics`）只读观测租约与会议状态，不写盘。
+- **停止与他进程限制**：服务端 `stop()` 要求本进程持有有效租约且存在本地 runtime，否则拒绝；UI 对他进程会议禁用「停止会议」按钮，本阶段**没有**跨进程控制通道。对本进程会议，停止操作置 `stopping` 并终止当前子进程；循环检测到停止标记后置 `stopped`，已产生发言保留。
 - 超时：单条发言超过时限（默认 5 分钟，可用 `CLI_TEAM_MEETING_UTTERANCE_TIMEOUT_MS` 覆盖）会被终止并记为 `failed`，已流式产生的部分文本保留，不当作完整发言。
 
 ### 发言协议（CLI 间通信）
@@ -109,29 +113,29 @@ created → running → (finished | stopped | failed)
 
 ### 持久化
 
-- 每场会议写入 `<data>/meetings/<id>.json`（原子写），状态变化即持久化。
-- 会议收尾统一走 `finish()`：**先写纪要文件、再暴露终态**（finished / stopped / failed 三种结局都会落盘），文件头记录最终状态与结束时间；没有总结的会议也会写 transcript-only 文件。成功写 `meeting.minutesFile.path`，失败写 `minutesFile.error`；老记录（无 `minutesFile`/`workspaceDir`）在 UI 显示「0.11.0 之前结束」。
+- 每场会议写入 `<data>/meetings/<id>.json`（原子写），状态变化即持久化；**写盘一致性**：同一会议的写盘使用调用时的**不可变快照与快照 revision**，并按会议串行化排队，避免乱序覆盖。
+- 会议收尾统一走 `finish()`：最终落盘会**等待延迟孤儿清理完成**，并**先写纪要文件、再暴露终态**（finished / stopped / failed 三种结局都会落盘），文件头记录最终状态与结束时间；没有总结的会议也会写 transcript-only 文件。成功写 `meeting.minutesFile.path`，失败写 `minutesFile.error`；老记录（无 `minutesFile`/`workspaceDir`）在 UI 显示「0.11.0 之前结束」。
 - 纪要目录解析：① 会议表单/工具显式目录（realpath 后校验存在且可写，不合格创建时报错）→ ② MCP `roots/list`（需客户端声明 roots，超时 3s，首个存在且可写的 file: 目录）→ ③ 兜底插件 data 目录（UI 明确提示降级）。**不使用 server 进程 cwd**。文件写入 `<workspace>/meetings/meeting-<时间>-<主题>-<id>.md`。
 - `src/server/roots.ts`：最小 MCP 客户端能力，`RootsRequester` 在 initialize 时记录客户端是否支持 roots，会议创建时发起 `roots/list` 并消费响应（响应在 `handleLine` 中优先拦截，不进入工具调用分发）。
 - 成功时 `summary.filePath` 为绝对路径；无法解析或写入失败时 `summary.fileError` 给出可读原因，纪要正文仍保留并显示，绝不静默失败。
-- `refreshFromDisk()` 合并其他进程写入；UI 快照含会议列表与 `activeMeetingId`。
+- `refreshFromDisk()` 合并其他进程写入；磁盘文件瞬时缺失时**不会**删除本地 dirty / active 会议记录；UI 快照含会议列表与 `activeMeetingId`。
 
 ### 会议 UI（0.11.0）
 
-- 上方单一「同步会话框」：按轮次/发言者顺序渲染，单条发言默认 4 行折叠（点击展开），流式发言自动滚动到可见位置；滚动位置按会议保存。
+- 上方单一「同步会话框」：按轮次/发言者顺序渲染，单条发言默认 4 行折叠（点击展开），流式发言自动滚动到可见位置；滚动位置按会议保存。其中 `phase:'final'` 发言展开视图会展示完整主席原文（`chairFinalText`）并标注清洗/截断状态；他进程会议的「停止会议」按钮已禁用。
 - 下方独立「结论框」：展示 summary 的生成者、是否 byCli、生成时间、降级说明、`filePath`（可复制）或 `fileError`。
 - 历史回看复用同一组件，只读。
 - 完整会话弹窗按 `taskId|status|eventCount|lastSeq|approvalStatus` 签名复用：签名不变不重建；变化时保留滚动位置、审批草稿与焦点，并提供初始焦点、Tab 焦点陷阱、Esc/遮罩关闭与关闭后焦点恢复。
 
 ### agy 后台进程清理（0.11.0）
 
-- Antigravity（agy）实测会在父进程退出后延迟产生后台进程。`process.ts::sweepOrphans()` 在会议发言结束/停止/超时后开启短窗口（约 6s、1s 轮询）：只清理 (a) 本次 spawn 的直接子进程，或 (b) catalog 显式声明 `orphanImages`（如 `agy.exe`）且启动时间晚于本次 spawn 的进程；每次清理写入 `meeting.notes` 与 server stderr，供审计。不会触碰用户自行启动的其它进程。
+- Antigravity（agy）实测会在父进程退出后延迟产生后台进程。`process.ts::sweepOrphans()` 在会议发言结束/停止/超时后开启短窗口（约 6s、1s 轮询）：只清理 (a) 本次 spawn 的直接子进程，或 (b) catalog 显式声明 `orphanImages`（如 `agy.exe`）且启动时间晚于本次 spawn 的进程；每次清理写入 `meeting.notes` 与 server stderr，供审计，且会议最终落盘会等待延迟孤儿清理完成。不会触碰用户自行启动的其它进程。
 - `ProviderConfig.orphanSweep` / `orphanImages` 可由自定义 provider 声明（测试用同名镜像验证）。
 
 ### 会议内容安全（0.11.1）
 
 - 发言 prompt 内置硬约束：禁止调用任何工具/读文件/执行 shell/输出日志、JSON、目录列表；各 CLI 可用时追加 `commands.meetingArgs`（例如 codebuddy `--tools ""`、opencode `--agent plan`、agy `--mode plan`）。
-- 输出卫生 `sanitizeMeetingText()`：去 ANSI；疑似 JSON/目录列表的整段输出替换为说明文本；单条发言上限 4000 字符（超出截断并标注）。
+- 输出卫生 `sanitizeMeetingBody()` / `sanitizeMeetingText()`：去 ANSI；生产清洗**只豁免「整行都是节标题」的行**（如 `【采纳】`、`[未采纳异议]`），真实 JSON/数组 dump 与目录列表仍被过滤；普通单条发言上限 4000 字符（超出截断并标注），主席原始终裁 `chairFinalText` 独立使用 32KB 字符上限。
 - 总结 prompt 只要求【各方观点】+【最终方案】（≤800 字）；`isInvalidSummary()` 检测 JSON/原始会议记录并降级为本地两节摘要。纪要文件只写这两节，完整发言仅在会议回看中保留。
 - 会议子进程 cwd 固定为插件 `tmp/`，不暴露 data/workspace 中的会议 JSON 或用户文件。
 
@@ -163,20 +167,23 @@ created → running → (finished | stopped | failed)
 ### 主席 / Quorum 治理底座（5a，P0-2）
 
 - 阶段机：`Phase 0 主席开场（可选）→ Round 1..N（按冻结顺序）→ Final（Quorum 校验 + 主席裁决 + 纪要）`；主席开场与最终裁决的发言 `phase` 分别为 `chair_opening` / `final`，不计入有效发言方。
-- 主席必须是参会者之一；主席调用失败或总结者退出码非 0 时固定落盘 `decisionStatus='unavailable'` 并保留原始错误，**绝不自动更换其他 CLI 顶替主席**。
+- 主席必须是参会者之一；主席调用失败时固定落盘 `decisionStatus='unavailable'` 并保留原始错误，**绝不自动更换其他 CLI 顶替主席**。
+- **裁决与总结解耦**：默认（`meetingAdjudicationParsing` 开启）下，`decisionStatus` 只由「主席结果 + 法定人数」决定；总结降级**不再**把裁决置为 `unavailable`，而是单独落盘 `summaryStatus`（`ok` / `degraded` / `failed` / `skipped`），但 `requiresHumanApproval` 仍为 `true`（fail-closed）。关闭 `meetingAdjudicationParsing` 时恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），且**仍然不产生任何伪造异议**。
+- **三态/四态阶段字段**：`Meeting.summaryStatus`（`ok` / `degraded` / `failed` / `skipped`）与 `Meeting.chairDecisionStatus`（`ok` / `failed` / `skipped` / `not_configured`）独立落盘，**不受开关门控**（保证新旧记录不混用）；旧记录按 `summary.byCli` 与「是否存在 `status='done'` 的 `phase:'final'` 发言」推导。
 - Quorum：`quorumConfig.minValidSpeakers` 默认 `ceil(参会人数 × 0.5)`；`validSpeakers()` 只统计至少有一条 `status=done` 普通轮次发言的参与者。`valid < min` → `partial_quorum`；`valid = 0` → `insufficient_quorum`。
-- `finalDecision` 强制四字段：`adoptedPoints`、`rejectedDissents`（逐条理由，缺席方自动补「未采纳：<原因>」）、`openRisks`（含法定人数不足与裁决不可用说明）、`requiresHumanApproval`（非 `decided` 时为 `true`）。
-- `dissentRecords` 记录每个无有效发言的参会方及其原因，失败发言的结构化 `CliInvocationError` 一并保留。
+- `finalDecision` 强制四字段：`adoptedPoints`、`rejectedDissents`（**只**来自主席终裁正文中成功解析的条目；缺席/失败方记录在 `dissentRecords` 中独立展示，**不再**被映射进 `rejectedDissents`，也**不再**存在「未说明理由」兜底）、`openRisks`（含法定人数不足与裁决不可用说明）、`requiresHumanApproval`（非 `decided` 或存在总结降级/解析告警时仍为 `true`）。
+- `dissentRecords` 记录每个无有效发言或失败的参会方及其原因，失败发言的结构化 `CliInvocationError` 一并保留。
+- **主席原文保留与解析器**：`Meeting.chairFinalText` 以独立 **32KB 上限（按字符数计）** 保留主席终裁正文，不受 4000 字符显示截断约束；原始捕获缓冲上限 64KB，超限时向 `Meeting.parseWarnings` 写入截断告警。解析器（`src/shared/meeting-adjudication.ts`）支持 ASCII `[采纳]` 节标题与中文编号（`1、` / `1）` / `1)`）；未知节标题会终止上一节并产生可读告警（其内容不并入任何节）。
 - 裁决层严格只读：不触发代码、配置或任务归属写操作。
 
 ### 治理 UI 与人工复核（5b，P1-3）
 
-- `src/ui/components/meetings.ts` 渲染只读治理面板，数据全部来自 `governanceView(meeting, features)`：主席身份徽标（参会者条与面板头）、裁决状态胶囊、Quorum 达标/缺席原因、采纳要点 / 未采纳异议 / 残余风险、`需要人工确认` 标记、缺席与异议记录（含结构化错误摘要）。
+- `src/ui/components/meetings.ts` 渲染只读治理面板，数据全部来自 `governanceView(meeting, features)`：主席身份徽标（参会者条与面板头）、裁决状态胶囊、总结状态与主席终裁状态、Quorum 达标/缺席原因、采纳要点 / 未采纳异议 / 残余风险、`需要人工确认` 标记、缺席与异议记录（含结构化错误摘要），并在治理面板及 final 发言展开视图中展示完整主席原文（`chairFinalText`）并标注清洗/截断状态与 `parseWarnings`。
 - 人工复核入口（`team_meeting_human_decision`）：
   - `approved`：写入 `humanReview` 并清除 `finalDecision.requiresHumanApproval`，裁决状态不变；
-  - `override`：用人工内容替换 `finalDecision`，`decisionStatus` 置为 `human_override`，`requiresHumanApproval=false`。
+  - `override`：用人工内容替换 `finalDecision`（`rejectedDissents` 每条要求 `point` 与 `reason` 均非空），`decisionStatus` 置为 `human_override`，`requiresHumanApproval=false`。
   - 前置条件：会议已结束、存在治理记录、`meeting.chairGovernance` 开启；否则明确拒绝。载荷仍受 `assertNoOwnershipWrite()` 守卫，且只写会议自身记录。
-- ADR 导出（`team_meeting_adr`）：`buildMeetingAdr()` 纯函数只读生成 Markdown，UI 复制到剪贴板并在面板内预览；不写任何文件、任务或配置。
+- ADR 导出（`team_meeting_adr`）：`buildMeetingAdr()` 纯函数只读生成 Markdown（除决策状态、总结/主席状态、采纳要点、未采纳异议、残余风险、缺席与异议记录、人工确认、会议纪要外，新增「主席原始终裁」节及原文状态行），UI 复制到剪贴板并在面板内预览；不写任何文件、任务或配置。
 - 开关关闭时：面板仍只读展示历史治理字段，隐藏人工确认/覆写入口并给出「主席治理开关已关闭」说明。
 
 ## 任务依赖与流程 DAG（P0-3）
@@ -217,7 +224,7 @@ created → running → (finished | stopped | failed)
 
 ## 正交回退开关
 
-- 全部开关在 `src/shared/features.ts` 单点声明，服务端 `src/server/features.ts` 每次调用读取环境变量，`team_snapshot.features` 暴露给 UI；UI 缺失字段时按文档默认值处理（不会静默翻转）。
+- 全部 9 个开关在 `src/shared/features.ts` 单点声明，服务端 `src/server/features.ts` 每次调用读取环境变量，`team_snapshot.features` 暴露给 UI；UI 缺失字段时按文档默认值处理（不会静默翻转）。
 - 关闭任一开关只降级其读/装配路径，**绝不打开第二条写路径**；任务与会议的单一写路径保持唯一。
 
 | 开关名 | 快照字段 | 环境变量 | 关闭行为 |
@@ -229,6 +236,8 @@ created → running → (finished | stopped | failed)
 | `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | 流程视图退回静态分层泳道：缩放、平移、键盘导航与增量渲染停用；读投影与写路径不受影响，**绝不回退 `flow.dataSource`** |
 | `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 回退 Provider 基础视图；不冻结成员快照、不装配 brief/上下文 |
 | `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 隐藏并拒绝自定义头像上传，全部回退内置动物形象 |
+| `meeting.crossProcess` | `meetingCrossProcess` | `CLI_TEAM_MEETING_CROSS_PROCESS` | 回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、数据目录来源、`team_meeting_diagnostics`）不受影响 |
+| `meeting.adjudicationParsing` | `meetingAdjudicationParsing` | `CLI_TEAM_MEETING_ADJUDICATION_PARSING` | 恢复旧严格降级（总结降级/失败将 `decisionStatus` 置为 `unavailable`），仅保留主席原始正文、不写结构化裁决，且仍不产生伪造异议；`summaryStatus` / `chairDecisionStatus` 不受门控 |
 
 ## P3 退场说明
 
@@ -321,6 +330,7 @@ created → running → (finished | stopped | failed)
 5. **数据目录**
    - 优先 `CLI_TEAM_DATA_DIR`，其次 `QODER_PLUGIN_DATA`。
    - 若存在 `~/.qoder-cn`，保持旧路径兼容；否则使用 `XDG_DATA_HOME/cli-team-console` 或 `~/.local/share/cli-team-console`。
+   - 在进程启动最早期通过 `freezeDataDirInfo()` 解析并**冻结**一次，Store / Manager / 进程身份 / 会议租约共用同一不可变路径；运行中创建 `~/.qoder-cn` 不会造成路径漂移。
    - 子目录：`tasks/`、`logs/`、`meetings/`、`worktrees/`、`bundles/`、`assets/`、`tmp/`。
 
 6. **插件根目录**
