@@ -749,3 +749,286 @@ test("B3: same-process data dir and lease path stay frozen after ~/.qoder-cn app
     `B3: 前后两次快照必须完全相等，期望 ${JSON.stringify(before)}，实际 ${JSON.stringify(after)}`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the B-4 / B-9 / N-6 recovery cases
+// ---------------------------------------------------------------------------
+
+/** Poll a meeting JSON file until `predicate` accepts it (or fail loudly). */
+async function waitForMeetingFile(file, predicate, timeout = 25000) {
+  const startedAt = Date.now()
+  let last
+  while (Date.now() - startedAt < timeout) {
+    try {
+      last = JSON.parse(await readFile(file, "utf8"))
+      if (predicate(last)) return last
+    } catch {
+      // Not written yet (or mid-rename on Windows); retry.
+    }
+    await sleep(100)
+  }
+  throw new Error(`meeting file did not reach the expected state: ${JSON.stringify(last)}`)
+}
+
+/** An already-expired lease record written by a process that is now gone. */
+function expiredLease(dataDir, { pid, pidStartTime, meetingId } = {}) {
+  const ttlMs = LEASE_TTL_MS
+  const staleAt = new Date(Date.now() - ttlMs - 60_000).toISOString()
+  return {
+    pid: pid ?? 424242,
+    pidStartTime: pidStartTime ?? "2000-01-01T00:00:00.000Z",
+    ttlMs,
+    heartbeatAt: staleAt,
+    acquiredAt: staleAt,
+    dataDir: path.resolve(dataDir),
+    ...(meetingId ? { meetingId } : {}),
+    token: "lease_fixture_expired",
+  }
+}
+
+// ---------------------------------------------------------------------------
+// B-4 — recovery after a hard kill must not depend on a new create
+// ---------------------------------------------------------------------------
+
+test("B4: after a hard kill the meeting converges once the TTL expires, without any new create", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-b4-"))
+  const workspace = path.join(temp, "workspace")
+  await mkdir(workspace, { recursive: true })
+
+  const a = createClient(baseEnv(temp))
+  let b
+  t.after(async () => {
+    await closeClient(a)
+    if (b) await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(a)
+  await configureMeetingProviders(a, ["m_alpha", "m_beta"], true)
+
+  const aPid = a.child.pid
+  const args = {
+    topic: "[[SLOW]] 强杀后无需新建即可收敛",
+    participantIds: ["m_alpha", "m_beta"],
+    rounds: 6,
+    summarizerProviderId: "m_alpha",
+    cwd: workspace,
+  }
+  const created = await call(a, "team_meeting_create", args)
+  assert.equal(created.isError, undefined, `B4: 进程 A 创建会议失败：${JSON.stringify(created).slice(0, 600)}`)
+  const meetingId = created.structuredContent.meeting.id
+  const meetingFile = path.join(temp, "meetings", `${meetingId}.json`)
+
+  const beforeKill = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "running")
+  assert.ok(beforeKill.revision >= 1, `B4 前置条件: running 记录应带 revision，实际 ${JSON.stringify(beforeKill.revision)}`)
+
+  await killHard(a)
+  assert.ok(existsSync(path.join(temp, "meetings", ".lease.json")), "B4 前置条件: 强杀后租约文件应仍存在")
+
+  // Wait for the TTL to lapse, then start a fresh Server. No create is called.
+  await sleep(LEASE_TTL_MS + 2500)
+  b = createClient(baseEnv(temp))
+  await initClient(b)
+
+  const converged = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "stopped")
+  assert.equal(converged.status, "stopped", `B4: 会议应收敛为 stopped，实际 ${converged.status}`)
+  assert.ok(
+    typeof converged.error === "string" && converged.error.includes("持有进程已退出"),
+    `B4: error 应说明持有进程已退出，实际 ${JSON.stringify(converged.error)}`,
+  )
+  assert.ok(
+    converged.error.includes(String(aPid)),
+    `B4: error 应包含原持有进程 PID ${aPid}，实际 ${JSON.stringify(converged.error)}`,
+  )
+  assert.notEqual(
+    converged.error,
+    "MCP Server 重启，会议中断（不会自动恢复）",
+    "B4: 不得退化为本进程重启提示",
+  )
+  assert.ok(
+    converged.revision > beforeKill.revision,
+    `B4: 收敛必须推进 revision，期望 > ${beforeKill.revision}，实际 ${converged.revision}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// B-9 — a foreign process can neither stop nor overwrite a hosted meeting
+// ---------------------------------------------------------------------------
+
+test("B9: a foreign process cannot stop a running meeting and cannot overwrite its terminal state", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-b9-"))
+  const workspace = path.join(temp, "workspace")
+  await mkdir(workspace, { recursive: true })
+
+  const a = createClient(baseEnv(temp))
+  let b
+  t.after(async () => {
+    await closeClient(a)
+    if (b) await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(a)
+  await configureMeetingProviders(a, ["m_alpha", "m_beta"], true)
+  b = createClient(baseEnv(temp))
+  await initClient(b)
+
+  const aPid = a.child.pid
+  const args = {
+    topic: "[[SLOW]] 他进程不得停止",
+    participantIds: ["m_alpha", "m_beta"],
+    rounds: 6,
+    summarizerProviderId: "m_alpha",
+    cwd: workspace,
+  }
+  const created = await call(a, "team_meeting_create", args)
+  assert.equal(created.isError, undefined, `B9: 进程 A 创建会议失败：${JSON.stringify(created).slice(0, 600)}`)
+  const meetingId = created.structuredContent.meeting.id
+  const meetingFile = path.join(temp, "meetings", `${meetingId}.json`)
+
+  const beforeStop = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "running")
+
+  // B must first learn about the foreign meeting from disk.
+  const listed = await call(b, "team_meeting_list")
+  assert.equal(listed.isError, undefined, `B9 前置条件: 进程 B 读取会议列表失败：${JSON.stringify(listed).slice(0, 600)}`)
+  assert.ok(
+    (listed.structuredContent.meetings ?? []).some((entry) => entry.id === meetingId),
+    `B9 前置条件: 进程 B 应从磁盘看到 A 的会议，实际 ${JSON.stringify(listed.structuredContent.meetings)}`,
+  )
+
+  const rejected = await call(b, "team_meeting_stop", { meetingId })
+  assert.equal(rejected.isError, true, `B9: 他进程 stop 必须被拒绝，实际 ${JSON.stringify(rejected).slice(0, 600)}`)
+  const rejectedText = errorText(rejected)
+  assert.ok(
+    rejectedText.includes(String(aPid)) || rejectedText.includes("其他进程"),
+    `B9: 拒绝原因应指出会议由其他进程主持，实际 ${rejectedText.slice(0, 600)}`,
+  )
+
+  const afterReject = JSON.parse(await readFile(meetingFile, "utf8"))
+  assert.equal(afterReject.status, "running", `B9: 被拒绝后 A 的会议状态不得被改写，实际 ${afterReject.status}`)
+  assert.equal(afterReject.revision, beforeStop.revision, `B9: 被拒绝后 revision 不得被改写，实际 ${afterReject.revision}`)
+
+  // A ends for real. Its terminal state must survive any stale view in B.
+  const stopped = await call(a, "team_meeting_stop", { meetingId })
+  assert.equal(stopped.isError, undefined, `B9: 持有者 A 自己停止会议失败：${JSON.stringify(stopped).slice(0, 600)}`)
+  const terminal = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "stopped")
+  assert.ok(
+    terminal.revision > afterReject.revision,
+    `B9: 持有者结束必须推进 revision，期望 > ${afterReject.revision}，实际 ${terminal.revision}`,
+  )
+
+  // Give B a chance to (wrongly) write its stale object back.
+  await sleep(700)
+  const finalRecord = JSON.parse(await readFile(meetingFile, "utf8"))
+  assert.equal(finalRecord.status, "stopped", `B9: 终态不得被他进程旧对象覆盖，实际 ${finalRecord.status}`)
+  assert.equal(finalRecord.revision, terminal.revision, `B9: 终态 revision 不得被他进程覆盖，实际 ${finalRecord.revision}`)
+
+  const detail = await call(b, "team_meeting_detail", { meetingId })
+  assert.equal(detail.isError, undefined, `B9: 进程 B 读取详情失败：${JSON.stringify(detail).slice(0, 600)}`)
+  assert.equal(detail.structuredContent.meeting.status, "stopped", "B9: 进程 B 的视图应收敛到真实终态")
+})
+
+// ---------------------------------------------------------------------------
+// N-6 — recovery matches origin by PID *and* start time, and by meetingId
+// ---------------------------------------------------------------------------
+
+test("N6a: recovery limited by lease.meetingId leaves other active meetings untouched", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-n6a-"))
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+  const pid = 424242
+  const start = "2000-01-01T00:00:00.000Z"
+  const targetId = "meeting_n6_target"
+  const otherId = "meeting_n6_other"
+  const origin = { pid, pidStartTime: start, dataDir: path.resolve(temp), pluginRoot: root, createdBy: "server" }
+  await writeFile(
+    path.join(meetingsDir, `${targetId}.json`),
+    `${JSON.stringify(meetingRecord({
+      id: targetId,
+      status: "running",
+      revision: 2,
+      startedAt: new Date().toISOString(),
+      origin,
+    }), null, 2)}\n`,
+    "utf8",
+  )
+  await writeFile(
+    path.join(meetingsDir, `${otherId}.json`),
+    `${JSON.stringify(meetingRecord({
+      id: otherId,
+      status: "running",
+      revision: 2,
+      startedAt: new Date().toISOString(),
+      origin,
+    }), null, 2)}\n`,
+    "utf8",
+  )
+  await writeFile(
+    path.join(meetingsDir, ".lease.json"),
+    `${JSON.stringify(expiredLease(temp, { pid, pidStartTime: start, meetingId: targetId }), null, 2)}\n`,
+    "utf8",
+  )
+
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(b)
+
+  const target = await waitForMeetingFile(path.join(meetingsDir, `${targetId}.json`), (meeting) => meeting.status === "stopped")
+  assert.ok(
+    typeof target.error === "string" && target.error.includes(String(pid)),
+    `N6a: 被回收会议应带原持有进程 PID ${pid}，实际 ${JSON.stringify(target.error)}`,
+  )
+  const other = JSON.parse(await readFile(path.join(meetingsDir, `${otherId}.json`), "utf8"))
+  assert.equal(
+    other.status,
+    "running",
+    `N6a: lease.meetingId 存在时只能回收该会议，其他会议不得被改写，实际 ${other.status}`,
+  )
+  assert.equal(other.revision, 2, `N6a: 其他会议 revision 不得变化，实际 ${other.revision}`)
+})
+
+test("N6b: recovery does not treat a reused PID with a different start time as the same process", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-n6b-"))
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+  const pid = 424243
+  const holderStart = "2000-01-01T00:00:00.000Z"
+  const meetingStart = "2001-01-01T00:00:00.000Z"
+  const meetingId = "meeting_n6_reused_pid"
+  const file = path.join(meetingsDir, `${meetingId}.json`)
+  await writeFile(
+    file,
+    `${JSON.stringify(meetingRecord({
+      id: meetingId,
+      status: "running",
+      revision: 4,
+      startedAt: new Date().toISOString(),
+      origin: { pid, pidStartTime: meetingStart, dataDir: path.resolve(temp), pluginRoot: root, createdBy: "server" },
+    }), null, 2)}\n`,
+    "utf8",
+  )
+  await writeFile(
+    path.join(meetingsDir, ".lease.json"),
+    `${JSON.stringify(expiredLease(temp, { pid, pidStartTime: holderStart }), null, 2)}\n`,
+    "utf8",
+  )
+
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(b)
+
+  // Recovery runs during init(); give it a moment to finish, then verify it
+  // did not touch a meeting owned by the same PID but a different process.
+  await sleep(1200)
+  const record = JSON.parse(await readFile(file, "utf8"))
+  assert.equal(
+    record.status,
+    "running",
+    `N6b: PID 相同但 pidStartTime 不同不得视为同一进程，实际 status=${record.status}`,
+  )
+  assert.equal(record.revision, 4, `N6b: 该会议 revision 不得变化，实际 ${record.revision}`)
+})

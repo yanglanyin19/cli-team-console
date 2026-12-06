@@ -37,6 +37,7 @@ import {
   ensureLeaseHeartbeat,
   isLeaseExpired,
   leaseBlocksOthers,
+  leaseHolderState,
   readLease,
   releaseLease,
   type LeaseRecord,
@@ -592,6 +593,10 @@ export class MeetingManager {
   private stamps = new Map<string, number>()
   /** Revision last written to (or read back from) disk for each meeting. */
   private persistedRevisions = new Map<string, number>()
+  /** Serialized write queue per meeting: an older snapshot never lands last. */
+  private persistQueues = new Map<string, Promise<void>>()
+  /** Fire-and-forget orphan sweeps that may still add notes to a meeting. */
+  private pendingSweeps = new Map<string, Set<Promise<void>>>()
   private shuttingDown = false
   private createLock: Promise<unknown> = Promise.resolve()
   private rootsProvider?: () => Promise<WorkspaceRoot[]>
@@ -649,10 +654,21 @@ export class MeetingManager {
       // may be converged into the "restart interrupted" terminal state.
       const lease = await readLease()
       const owned = !!lease && isThisProcess(lease.pid, lease.pidStartTime) && !isLeaseExpired(lease)
-      if (!owned || !lease?.meetingId) return
-      const meeting = this.meetings.get(lease.meetingId)
-      if (!meeting) return
-      await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
+      if (owned) {
+        if (!lease?.meetingId) return
+        const meeting = this.meetings.get(lease.meetingId)
+        if (!meeting) return
+        await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
+        return
+      }
+      // No valid lease held. A holder that died leaves a running meeting behind
+      // and nothing else would ever converge it (create is not guaranteed to be
+      // called again). Only an already-expired on-disk lease may be taken over;
+      // a lease inside its TTL, or one whose holder is still alive, is left
+      // completely untouched.
+      if (lease && !leaseBlocksOthers(lease) && leaseHolderState(lease) !== "alive") {
+        await this.recoverExpiredLease(lease)
+      }
       return
     }
     // Any meeting left "running" from a previous process is interrupted.
@@ -660,6 +676,26 @@ export class MeetingManager {
       if (meeting.status === "running" || meeting.status === "stopping" || meeting.status === "created") {
         await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
       }
+    }
+  }
+
+  /**
+   * Startup-only recovery of a dead holder's meetings. The takeover is the
+   * normal acquireLease() path (takeover lock + token/heartbeat validation), so
+   * two processes still cannot both reclaim; the lease is released afterwards
+   * because this process does not host a meeting.
+   */
+  private async recoverExpiredLease(observed: LeaseRecord): Promise<void> {
+    try {
+      const acquired = await acquireLease()
+      if (!acquired.ok) return
+      try {
+        await this.reclaimDeadHolderMeetings(acquired.tookOver ?? observed)
+      } finally {
+        await releaseLease().catch(() => undefined)
+      }
+    } catch (error) {
+      process.stderr.write(`cli-team-console: meeting recovery failed: ${formatError(error)}\n`)
     }
   }
 
@@ -719,10 +755,16 @@ export class MeetingManager {
 
     if (crossProcess) {
       // ① Set difference: a meeting whose file is gone must leave memory too.
+      // A transient missing file (e.g. the Windows unlink/rename window) must
+      // not erase a local record that still has unpersisted state or is being
+      // actively hosted by this process.
       for (const id of [...this.meetings.keys()]) {
         if (onDisk.has(`${id}.json`)) continue
+        const local = this.meetings.get(id)
+        if (local && (this.hasUnpersistedState(local) || this.isActiveLocalMeeting(local))) continue
         this.meetings.delete(id)
         this.persistedRevisions.delete(id)
+        this.stamps.delete(`${id}.json`)
         this.store.bumpRevision()
       }
       for (const entry of [...this.stamps.keys()]) {
@@ -770,14 +812,69 @@ export class MeetingManager {
     }
   }
 
-  private async persist(meeting: Meeting): Promise<void> {
-    const file = path.join(this.meetingsDir, `${meeting.id}.json`)
-    try {
-      await atomicWriteJson(file, meeting)
-      this.stamps.set(`${meeting.id}.json`, (await stat(file)).mtimeMs)
-      this.persistedRevisions.set(meeting.id, meeting.revision)
-    } catch (error) {
-      process.stderr.write(`cli-team-console: cannot persist meeting ${meeting.id}: ${formatError(error)}\n`)
+  /** True when memory carries state that has not reached disk yet. */
+  private hasUnpersistedState(meeting: Meeting): boolean {
+    return meeting.revision !== (this.persistedRevisions.get(meeting.id) ?? meeting.revision)
+  }
+
+  /** True when this process is actively hosting the meeting. */
+  private isActiveLocalMeeting(meeting: Meeting): boolean {
+    return meeting.status === "running" || meeting.status === "stopping" || this.runtimes.has(meeting.id)
+  }
+
+  /**
+   * Persist an immutable snapshot taken at CALL time, serialized per meeting.
+   *
+   * The snapshot's revision (not the live object's) is what becomes
+   * `persistedRevisions`, so a note added while the write is in flight leaves
+   * the local record dirty and protected from a stale refresh. The per-id
+   * queue guarantees that a write started later can never finish earlier.
+   */
+  private persist(meeting: Meeting): Promise<void> {
+    const id = meeting.id
+    const snapshot = structuredClone(meeting)
+    const revision = snapshot.revision
+    const file = path.join(this.meetingsDir, `${id}.json`)
+    const write = async (): Promise<void> => {
+      try {
+        await atomicWriteJson(file, snapshot)
+        this.stamps.set(`${id}.json`, (await stat(file)).mtimeMs)
+        this.persistedRevisions.set(id, revision)
+      } catch (error) {
+        process.stderr.write(`cli-team-console: cannot persist meeting ${id}: ${formatError(error)}\n`)
+      }
+    }
+    const previous = this.persistQueues.get(id) ?? Promise.resolve()
+    const next = previous.then(write, write)
+    this.persistQueues.set(id, next)
+    const clear = (): void => {
+      if (this.persistQueues.get(id) === next) this.persistQueues.delete(id)
+    }
+    void next.then(clear, clear)
+    return next
+  }
+
+  /** Track a fire-and-forget orphan sweep until it settles. */
+  private trackSweep(meetingId: string, sweep: Promise<void>): Promise<void> {
+    const active = this.pendingSweeps.get(meetingId) ?? new Set<Promise<void>>()
+    active.add(sweep)
+    this.pendingSweeps.set(meetingId, active)
+    return sweep
+      .catch(() => undefined)
+      .finally(() => {
+        active.delete(sweep)
+        if (active.size === 0 && this.pendingSweeps.get(meetingId) === active) {
+          this.pendingSweeps.delete(meetingId)
+        }
+      })
+  }
+
+  /** Wait until every sweep for a meeting has added its notes to memory. */
+  private async waitForSweeps(meetingId: string): Promise<void> {
+    while (true) {
+      const active = this.pendingSweeps.get(meetingId)
+      if (!active || active.size === 0) return
+      await Promise.all([...active].map((sweep) => sweep.catch(() => undefined)))
     }
   }
 
@@ -1038,17 +1135,28 @@ export class MeetingManager {
   }
 
   /**
-   * Lease takeover recovery. This runs as part of the takeover itself — never
-   * from init() — so a meeting left behind by a dead holder is only rewritten
-   * by the process that actually owns the lease now.
+   * Lease takeover recovery. It runs only after this process actually acquired
+   * the lease (a new create, or the startup recovery path for an already
+   * expired lease), so a meeting left behind by a dead holder is rewritten only
+   * by the process that owns the lease now.
    */
   private async reclaimDeadHolderMeetings(previous: LeaseRecord): Promise<void> {
     await this.refreshFromDisk()
     const reason = `持有进程已退出（租约过期），会议被标记为中断（原持有进程 PID ${previous.pid}）`
+    const belongsToDeadHolder = (meeting: Meeting): boolean => {
+      // A lease that names its meeting is the tightest possible scope: it may
+      // only ever reclaim that one meeting.
+      if (previous.meetingId && meeting.id !== previous.meetingId) return false
+      if (!meeting.origin) return true
+      // PID reuse is real: the origin must match both the PID and the recorded
+      // start time before it is treated as the same (dead) process.
+      if (meeting.origin.pid !== previous.pid) return false
+      return meeting.origin.pidStartTime === previous.pidStartTime
+    }
     for (const meeting of this.meetings.values()) {
       if (meeting.status !== "running" && meeting.status !== "stopping" && meeting.status !== "created") continue
       if (meeting.origin && isThisProcess(meeting.origin.pid, meeting.origin.pidStartTime)) continue
-      if (meeting.origin && meeting.origin.pid !== previous.pid) continue
+      if (!belongsToDeadHolder(meeting)) continue
       meeting.status = "stopped"
       meeting.error = reason
       meeting.finishedAt = meeting.finishedAt ?? nowIso()
@@ -1070,6 +1178,27 @@ export class MeetingManager {
     const meeting = this.meetings.get(id)
     if (!meeting) throw new Error(`会议不存在: ${id}`)
     if (meeting.status === "finished" || meeting.status === "stopped" || meeting.status === "failed") return meeting
+    if (featureEnabled("meetingCrossProcess")) {
+      // Cross-process stop is only allowed for a meeting this very process is
+      // hosting: a local runtime to kill AND an unexpired lease bound to it.
+      // Nothing is written and no local state changes when either is missing.
+      const runtime = this.runtimes.get(id)
+      const lease = await readLease()
+      const holdsLease =
+        !!lease &&
+        isThisProcess(lease.pid, lease.pidStartTime) &&
+        !isLeaseExpired(lease) &&
+        lease.meetingId === id
+      if (!runtime || !holdsLease) {
+        if (lease && !isThisProcess(lease.pid, lease.pidStartTime)) {
+          throw new Error(`该会议由其他进程主持（PID ${lease.pid}），本进程无法停止`)
+        }
+        if (lease?.meetingId && lease.meetingId !== id) {
+          throw new Error(`会议租约当前绑定其他会议（${lease.meetingId}），本进程无法停止`)
+        }
+        throw new Error("本进程未持有该会议的有效租约，无法停止（可能由其他进程主持）")
+      }
+    }
     const runtime = this.runtimes.get(id) ?? { stopRequested: false }
     runtime.stopRequested = true
     runtime.stopReason = reason
@@ -1591,6 +1720,9 @@ export class MeetingManager {
    * finished, stopped and failed. Write failures degrade into minutesFile.error.
    */
   private async finish(meeting: Meeting, status: MeetingStatus, error?: string): Promise<void> {
+    // Late orphan sweeps may still add audit notes. Wait for them so the final
+    // snapshot contains those notes instead of leaving them memory-only.
+    await this.waitForSweeps(meeting.id)
     // Write the file before exposing the terminal status, so a snapshot that
     // reports finished/stopped always has minutesFile set (or an explicit error).
     const finishedAt = nowIso()
@@ -1806,10 +1938,11 @@ export class MeetingManager {
     if (!utterance.text.trim() && state.resultText) applyText(state.resultText)
 
     if (runtime.stopRequested || timedOut) {
-      await this.sweepLateOrphans(meeting, participant.providerId, runtime)
+      await this.trackSweep(meeting.id, this.sweepLateOrphans(meeting, participant.providerId, runtime))
     } else if (provider.orphanSweep) {
       // Fire-and-forget for normal endings so the next speaker is not delayed.
-      void this.sweepLateOrphans(meeting, participant.providerId, runtime)
+      // finish() waits for the tracked sweep before its final persist.
+      void this.trackSweep(meeting.id, this.sweepLateOrphans(meeting, participant.providerId, runtime))
     }
     utterance.text = sanitizeMeetingText(utterance.text)
     utterance.finishedAt = nowIso()
