@@ -12,7 +12,7 @@
 - **团队成员与只读上下文**：成员是 CLI 的只读投影与角色配置层，派发时冻结为不可变 `memberSnapshot`；`team_delegate` 契约不变（`memberId` 只解析为 `providerId`）；只读共享上下文按 `none` / `current_session` / `upstream_summary` 三档可见范围，白名单字段 + 二次脱敏 + 预算截断 + 非指令数据块封装。
 - **每 CLI 自定义头像（默认动物保留）**：保留全部内置动物形象作为默认兜底，每个 CLI 可独立切换内置形象或上传自定义头像（服务端格式/大小/魔数硬校验、SVG 脚本与外链拦截、受控目录重命名、原子写入、旧文件清理）；统一 `AvatarView` 回退链，一律 `<img>` 渲染。
 - **OpenCode 结构化 429 错误**：`CliInvocationError` 按白名单提取 `message` / `type` / `status` / `retryAfterMs`（换算 `retryAt`），429 与 `provider.free-limit` 归类为 `quota_exhausted` 且 `retryable=false`；适配器与会议引擎**零自动重试、严禁静默更换用户配置的模型**。
-- **9 个正交回退开关**：`adapter.structuredErrors`、`meeting.order`、`meeting.chairGovernance`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`meeting.crossProcess`、`meeting.adjudicationParsing` 互相独立、默认开启；关闭只降级各自读/装配路径，**绝不打开第二条写路径**。
+- **11 个正交回退开关**：`adapter.structuredErrors`、`meeting.order`、`meeting.chairGovernance`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`meeting.crossProcess`、`meeting.adjudicationParsing`、`antigravity.scopedHeadless`、`antigravity.acpTransport` 互相独立（`antigravity.acpTransport` 默认关闭，其余默认开启）；关闭只降级各自读/装配路径，**绝不打开第二条写路径**。
 
 ## 0.11.0 重点
 
@@ -161,7 +161,7 @@
 
 ## 正交回退开关清单
 
-所有开关互相独立、默认开启；关闭只降级各自的读/装配路径，**绝不打开第二条写路径**，单一任务/会议写路径保持唯一。开关值通过 `team_snapshot.features` 暴露给 UI，UI 缺失字段时按文档默认值处理。
+所有开关互相独立；除 `antigravity.acpTransport`（默认关闭，仅灰度预留）外均默认开启。关闭只降级各自的读/装配路径，**绝不打开第二条写路径**，单一任务/会议写路径保持唯一。开关值通过 `team_snapshot.features` 暴露给 UI，UI 缺失字段时按文档默认值处理。
 
 | 开关名 | 快照字段 | 关闭环境变量 | 关闭后的确定性降级行为 |
 | --- | --- | --- | --- |
@@ -174,6 +174,16 @@
 | `avatar.customUpload` | `features.avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD=0` | 隐藏并拒绝自定义头像上传，全部回退内置动物形象；已保存配置保持只读 |
 | `meeting.crossProcess` | `features.meetingCrossProcess` | `CLI_TEAM_MEETING_CROSS_PROCESS=0` | 回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、数据目录来源、`team_meeting_diagnostics`）不受影响 |
 | `meeting.adjudicationParsing` | `features.meetingAdjudicationParsing` | `CLI_TEAM_MEETING_ADJUDICATION_PARSING=0` | 恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），仅展示主席原始正文、不写结构化裁决，且仍不产生任何伪造异议；`summaryStatus` / `chairDecisionStatus` 不受开关门控 |
+| `antigravity.scopedHeadless` | `features.antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS=0` | 不生成会话级 `--settings`（仍保留 `--mode/--effort/--add-dir`）；输出解析与 soft-deny 诊断不受开关门控 |
+| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=0` | 默认关闭；任务全部走 Phase 1 headless，开启仅为 Phase 2 灰度预留，当前不发生作用 |
+
+## Antigravity 权限与沙箱
+
+- **默认 `scoped`**：设置页可选 `strict` / `scoped` / `unrestricted`，缺省与旧配置都按 `scoped` 处理；`strict` 不自动放行任何规则。
+- **`--settings` 只写临时文件**：会话级权限写入本次任务自己的临时 settings 文件，任务结束即清理；**永不写全局 `~/.gemini/antigravity-cli/settings.json`**，也不改动用户全局配置。
+- **`unrestricted` 默认关闭**：仅在隔离开关与二次确认后启用；确认有效期 24 小时（超过需重新确认），且**只允许隔离 worktree 内的 edit 任务**，**永不用于只读任务或会议**。
+- **会议一律只读**：会议发言固定 `--mode plan` + 禁用写入与命令（`command(*)` / `write_file(*)` 等全部 Deny），不读取会话级放行规则。
+- **soft-deny 可观测**：CLI 结果中的 `denied_actions` 与工具错误会解析为 `permissionDenials` 会话告警（含建议规则），只用于展示与诊断，不会自动放行或重试。
 
 ## P3 退场说明
 
@@ -297,7 +307,7 @@ npm run package
 
 ## 0.10.0 – 0.12.0 交付状态与已验证范围
 
-**0.12.0 变更（2026-12-05）**：会议点选顺序表、主席治理与 Quorum、人工复核与只读 ADR 导出；任务依赖 DAG 与串/并行执行方式、单一事实写路径 + 双读投影 shadow compare；可缩放平移流程画布；CLI 团队成员化与只读脱敏上下文；每 CLI 自定义头像（保留默认动物形象）；OpenCode 等适配器结构化错误透传与 429 零重试/禁静默换模型护栏；跨进程会议文件租约与主席终裁解析；9 个正交回退开关统一收敛到 `src/shared/features.ts`。P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 已完成，P3-1 按定稿延后到下一版本。
+**0.12.0 变更（2026-12-05）**：会议点选顺序表、主席治理与 Quorum、人工复核与只读 ADR 导出；任务依赖 DAG 与串/并行执行方式、单一事实写路径 + 双读投影 shadow compare；可缩放平移流程画布；CLI 团队成员化与只读脱敏上下文；每 CLI 自定义头像（保留默认动物形象）；OpenCode 等适配器结构化错误透传与 429 零重试/禁静默换模型护栏；跨进程会议文件租约与主席终裁解析；11 个正交回退开关（含 `antigravityScopedHeadless`、`antigravityAcpTransport`）统一收敛到 `src/shared/features.ts`。P0-1/P0-2/P0-3/P1-1/P1-2/P1-3/P2-1 已完成，P3-1 按定稿延后到下一版本。
 
 **0.11.2 变更（2026-12-04）**：任务流程改为紧凑 CLI 卡片，不再自动展开完整会话；保留两行实时信号与内联授权，完整日志通过“打开会话”查看；结束/空闲状态与并行上限一致显示；会议结论默认只显示 3 行短摘要并可展开，新纪要提示词收紧到 240 字内。
 

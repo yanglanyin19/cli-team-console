@@ -99,6 +99,11 @@ export function renderTaskSession(
   provider: ProviderConfig | undefined,
 ): HTMLElement {
   const stats = contextStats(task, provider)
+  const unrestrictedEvent = task.events.find((event) => event.data?.kind === "unrestricted_enabled")
+  const sessionInit = task.events.find(
+    (event) => event.data?.kind === "session_init" && typeof event.data?.permissionMode === "string",
+  )
+  const downgrade = task.events.find((event) => event.data?.kind === "mode_downgraded")
   const section = document.createElement("section")
   section.className = "task-session"
   section.dataset.sessionTask = task.id
@@ -117,11 +122,81 @@ export function renderTaskSession(
   const live = document.createElement("i")
   live.className = `session-live${task.status === "running" ? " is-live" : ""}`
   left.append(title, state, live)
+  if (unrestrictedEvent) {
+    // Persistent, non-collapsible reminder that this run bypasses approvals.
+    const badge = document.createElement("span")
+    badge.dataset.unrestrictedBadge = ""
+    badge.textContent = "高权限免审"
+    badge.style.color = "#e5484d"
+    badge.style.fontWeight = "600"
+    left.appendChild(badge)
+  }
   const meta = document.createElement("span")
   meta.className = "task-session-meta"
   meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
-  head.append(left, meta)
+  head.append(left)
+  if (sessionInit) {
+    const permission = document.createElement("span")
+    permission.className = "task-session-permission"
+    permission.textContent = `权限模式：${String(sessionInit.data?.permissionMode)}`
+    head.appendChild(permission)
+  }
+  head.appendChild(meta)
   section.appendChild(head)
+
+  if (downgrade) {
+    const from = typeof downgrade.data?.from === "string" ? downgrade.data.from : "auto"
+    const to = typeof downgrade.data?.to === "string" ? downgrade.data.to : "default"
+    const reason = typeof downgrade.data?.reason === "string" ? downgrade.data.reason : "sandbox_unavailable"
+    const bar = document.createElement("p")
+    bar.className = "session-downgrade"
+    bar.dataset.modeDowngraded = ""
+    bar.setAttribute("role", "status")
+    bar.textContent = `请求 ${from} 但本机无沙箱，已降级为 ${to}（原因：${reason}）`
+    bar.style.background = "#3a3a3a"
+    bar.style.color = "#d0d0d0"
+    bar.style.padding = "6px 10px"
+    bar.style.borderRadius = "6px"
+    bar.style.margin = "8px 0"
+    section.appendChild(bar)
+  }
+
+  // Prefer the task's explicit denials. The UI model currently normalizes tasks
+  // without `permissionDenials`, so fall back to the same-source `permission_denied`
+  // events rather than dropping the warning entirely.
+  const denials: Array<{ action: string; displayName?: string; suggestedRule?: string }> =
+    task.permissionDenials && task.permissionDenials.length > 0
+      ? task.permissionDenials
+      : task.events
+          .filter((event) => event.data?.kind === "permission_denied")
+          .map((event) => ({
+            action: typeof event.data?.action === "string" ? event.data.action : "unknown",
+            displayName: typeof event.data?.displayName === "string" ? event.data.displayName : undefined,
+            suggestedRule: typeof event.data?.suggestedRule === "string" ? event.data.suggestedRule : undefined,
+          }))
+  if (denials.length > 0) {
+    const box = document.createElement("div")
+    box.className = "session-permission-denials"
+    box.dataset.permissionDenials = ""
+    box.style.background = "rgba(191, 135, 0, 0.12)"
+    box.style.borderRadius = "6px"
+    box.style.padding = "4px 10px"
+    box.style.margin = "8px 0"
+    const details = document.createElement("details")
+    const summary = document.createElement("summary")
+    summary.textContent = `本次执行有 ${denials.length} 项工具操作因权限限制被跳过（查看详情/建议规则）`
+    details.appendChild(summary)
+    const list = document.createElement("ul")
+    for (const denial of denials) {
+      const li = document.createElement("li")
+      const action = [denial.action, denial.displayName].filter(Boolean).join(" · ") || "未知操作"
+      li.textContent = `${action} — ${denial.suggestedRule ? `建议规则：${denial.suggestedRule}` : "无建议规则"}`
+      list.appendChild(li)
+    }
+    details.appendChild(list)
+    box.appendChild(details)
+    section.appendChild(box)
+  }
 
   const approval = renderTaskApproval(app, task)
   if (approval) section.appendChild(approval)
@@ -152,6 +227,11 @@ export function renderTaskSession(
   for (const event of task.events) {
     const row = document.createElement("article")
     row.className = eventClass(event)
+    if (event.data?.kind === "unrestricted_enabled") {
+      row.dataset.unrestricted = "true"
+      row.style.borderLeft = "3px solid #e5484d"
+      row.style.background = "rgba(229, 72, 77, 0.08)"
+    }
     const rowHead = document.createElement("div")
     rowHead.className = "session-row-head"
     const type = document.createElement("span")
