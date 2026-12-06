@@ -90,6 +90,12 @@ const UTTERANCE_TIMEOUT_MS = Math.max(
 )
 const SUMMARY_TIMEOUT_MS = 6 * 60_000
 const MAX_HISTORY = 100
+/**
+ * How often an already-running Server re-checks the on-disk lease so a meeting
+ * left `running` by a dead holder converges once the lease TTL lapses. Purely
+ * a read until every guard in recoverExpiredLeaseIfNeeded() passes.
+ */
+const RECOVERY_INTERVAL_MS = 5000
 /** Share of participants that must produce a valid ordinary utterance. */
 const DEFAULT_QUORUM_RATIO = 0.5
 
@@ -242,34 +248,78 @@ const ASCII_TITLE_OPEN_FRAGMENT =
 /** Closing half of an ASCII title broken by a hard wrap (`异议]`). */
 const ASCII_TITLE_CLOSE_FRAGMENT =
   /^[ \t]*([^{}\[\]",\r\n]{1,40})[】\]][】\]]?(?:\*{2})?[：:]?[ \t]*$/
+/** A middle segment of a title split over several hard-wrapped lines (`纳异`). */
+const ASCII_TITLE_MIDDLE_FRAGMENT = /^[ \t]*[^{}\[\]",\r\n]{1,40}$/
+/** A bullet/list line — never absorbed as a title segment. */
+const ASCII_LIST_LINE = /^[ \t]*[-*•][ \t]/
+/** A rejoined ASCII title may span at most 8 hard-wrapped segments. */
+const MAX_ASCII_TITLE_SEGMENTS = 8
 
 function isSectionTitleLine(line: string): boolean {
   return SECTION_TITLE_LINE.test(line)
 }
 
+function isAsciiTitleOpenFragment(line: string): boolean {
+  return ASCII_TITLE_OPEN_FRAGMENT.test(line)
+}
+
 /**
- * Rejoin an ASCII section title split by a hard wrap (`[未采纳\n异议]`).
- * Full-width `【】` titles are never classified as dumps, so only ASCII
- * openings are rejoined; this keeps every other chair-final line verbatim.
+ * Rejoin an ASCII section title split across hard wraps.
+ *
+ * A title may be broken into 2–8 segments (`[未采` / `纳异` / `议]`). For each
+ * opening fragment we accumulate 1–6 middle segments (never a list line) and
+ * close on a line matching the closing-fragment pattern. Only a combined line
+ * that passes `isSectionTitleLine()` replaces the source lines; if a closing
+ * line was found but the join is not a valid title, every source line is kept
+ * verbatim — never a partial join into another item.
+ *
+ * A dangling opening fragment (middle segments but no closing line) cannot be
+ * attributed to any section. It is preserved as one bracket-delimited line so
+ * the parser reports it as an unknown section instead of appending the
+ * fragments to a preceding list item.
  */
 function rejoinSplitAsciiTitles(text: string): string {
   if (!text.includes("\n")) return text
   const lines = text.split(/\r?\n/)
   const out: string[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const next = lines[i + 1]
-    if (next !== undefined && !/^[ \t]*[-*•][ \t]/.test(next)) {
-      const open = ASCII_TITLE_OPEN_FRAGMENT.exec(lines[i])?.[1]
-      const close = ASCII_TITLE_CLOSE_FRAGMENT.exec(next)?.[1]
-      if (open !== undefined && close !== undefined) {
-        const combined = `[${open}${close}]`
-        if (isSectionTitleLine(combined)) {
-          out.push(combined)
-          i += 1
-          continue
-        }
-      }
+  for (let i = 0; i < lines.length; i += 1) {
+    const open = ASCII_TITLE_OPEN_FRAGMENT.exec(lines[i])?.[1]
+    if (open === undefined) {
+      out.push(lines[i])
+      continue
     }
+
+    const middles: string[] = []
+    let closeIndex = -1
+    let closeValue = ""
+    for (let j = i + 1; j < lines.length && j - i < MAX_ASCII_TITLE_SEGMENTS; j += 1) {
+      const close = ASCII_TITLE_CLOSE_FRAGMENT.exec(lines[j])?.[1]
+      if (close !== undefined) {
+        closeIndex = j
+        closeValue = close
+        break
+      }
+      if (!ASCII_TITLE_MIDDLE_FRAGMENT.test(lines[j]) || ASCII_LIST_LINE.test(lines[j])) break
+      middles.push(lines[j].trim())
+    }
+
+    if (closeIndex >= 0) {
+      const combined = `[${open}${middles.join("")}${closeValue}]`
+      if (isSectionTitleLine(combined)) {
+        out.push(combined)
+      } else {
+        for (let k = i; k <= closeIndex; k += 1) out.push(lines[k])
+      }
+      i = closeIndex
+      continue
+    }
+
+    if (middles.length > 0) {
+      out.push(`[${open}${middles.join("")}]`)
+      i += middles.length
+      continue
+    }
+
     out.push(lines[i])
   }
   return out.join("\n")
@@ -277,7 +327,11 @@ function rejoinSplitAsciiTitles(text: string): string {
 
 function isDumpLine(line: string): boolean {
   const withoutCatN = line.replace(/^\s*\d+\s*(?:→|\t)\s*/, "")
-  if (/^\s*[\{\[]/.test(withoutCatN) && !isSectionTitleLine(withoutCatN)) return true
+  // An ASCII title opening fragment is legitimate chair text even when it could
+  // not be rejoined; it must not be mistaken for a JSON/array dump. Lines that
+  // still contain real JSON punctuation (`{ } [ ] " ,`) never match the
+  // fragment pattern and stay dumps.
+  if (/^\s*[\{\[]/.test(withoutCatN) && !isSectionTitleLine(withoutCatN) && !isAsciiTitleOpenFragment(withoutCatN)) return true
   if (/"(?:participants|utterances|meetingId|meeting_id|summary|transcript|apiKey|api_key|token|secret|authorization|password)"\s*:/i.test(withoutCatN)) return true
   if (/^\s*(?:drwx|[-d][rwx-]{9}|<DIR>|d-----)\s+/i.test(withoutCatN)) return true
   if (/^\s*(?:Directory of|Mode\s+LastWriteTime\s+Length\s+Name|Last Write Time\s+Length\s+Name)/i.test(withoutCatN)) return true
@@ -452,13 +506,30 @@ function normalizeOrderSnapshot(raw: unknown): MeetingOrderSnapshot | undefined 
   }
 }
 
-function normalizeFinalDecision(raw: unknown): MeetingFinalDecision | undefined {
+interface NormalizedFinalDecision {
+  decision: MeetingFinalDecision
+  /** Rejected dissents dropped because point or reason was blank. */
+  droppedDissents: number
+}
+
+/**
+ * Read-model normalization of a persisted final decision. A rejected dissent
+ * must carry a non-empty point AND reason; an entry missing either is dropped
+ * (never given a placeholder reason) and counted so the caller can surface a
+ * readable warning. Other fields keep their existing semantics.
+ */
+function normalizeFinalDecision(raw: unknown): NormalizedFinalDecision | undefined {
   if (!isRecord(raw)) return undefined
   const strings = (value: unknown): string[] =>
     Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : []
+  let droppedDissents = 0
   const rejectedDissents: MeetingRejectedDissent[] = Array.isArray(raw.rejectedDissents)
     ? raw.rejectedDissents.filter(isRecord).flatMap((item) => {
         if (typeof item.point !== "string" || typeof item.reason !== "string") return []
+        if (!item.point.trim() || !item.reason.trim()) {
+          droppedDissents += 1
+          return []
+        }
         return [{
           providerId: typeof item.providerId === "string" ? item.providerId : undefined,
           point: item.point,
@@ -467,10 +538,13 @@ function normalizeFinalDecision(raw: unknown): MeetingFinalDecision | undefined 
       })
     : []
   return {
-    adoptedPoints: strings(raw.adoptedPoints),
-    rejectedDissents,
-    openRisks: strings(raw.openRisks),
-    requiresHumanApproval: raw.requiresHumanApproval !== false,
+    decision: {
+      adoptedPoints: strings(raw.adoptedPoints),
+      rejectedDissents,
+      openRisks: strings(raw.openRisks),
+      requiresHumanApproval: raw.requiresHumanApproval !== false,
+    },
+    droppedDissents,
   }
 }
 
@@ -566,9 +640,16 @@ function normalizeMeeting(raw: unknown): Meeting | null {
       ? "ok"
       : "skipped"
   const chairFinalText = typeof raw.chairFinalText === "string" ? raw.chairFinalText : undefined
+  const normalizedDecision = normalizeFinalDecision(raw.finalDecision)
   const parseWarnings = Array.isArray(raw.parseWarnings)
     ? raw.parseWarnings.filter((item): item is string => typeof item === "string")
-    : undefined
+    : []
+  if (normalizedDecision?.droppedDissents) {
+    parseWarnings.push(
+      `历史裁决中有 ${normalizedDecision.droppedDissents} 条无效未采纳异议（缺 point 或 reason），已忽略`,
+    )
+  }
+  const mergedParseWarnings = [...new Set(parseWarnings)]
   return {
     id: raw.id,
     topic: raw.topic,
@@ -599,14 +680,14 @@ function normalizeMeeting(raw: unknown): Meeting | null {
     decisionStatus: DECISION_STATUSES.includes(raw.decisionStatus as MeetingDecisionStatus)
       ? (raw.decisionStatus as MeetingDecisionStatus)
       : undefined,
-    finalDecision: normalizeFinalDecision(raw.finalDecision),
+    finalDecision: normalizedDecision?.decision,
     dissentRecords: normalizeDissentRecords(raw.dissentRecords),
     humanReview: normalizeHumanReview(raw.humanReview),
     origin: normalizeOrigin(raw.origin),
     summaryStatus,
     chairDecisionStatus,
     chairFinalText,
-    parseWarnings: parseWarnings && parseWarnings.length ? parseWarnings : undefined,
+    parseWarnings: mergedParseWarnings.length ? mergedParseWarnings : undefined,
     minutesFile: isRecord(raw.minutesFile)
       ? {
           path: typeof raw.minutesFile.path === "string" ? raw.minutesFile.path : undefined,
@@ -647,6 +728,9 @@ export class MeetingManager {
   /** Fire-and-forget orphan sweeps that may still add notes to a meeting. */
   private pendingSweeps = new Map<string, Set<Promise<void>>>()
   private shuttingDown = false
+  /** Periodic dead-holder recovery for an already-running Server. */
+  private recoveryTimer?: ReturnType<typeof setInterval>
+  private recoveryInFlight = false
   private createLock: Promise<unknown> = Promise.resolve()
   private rootsProvider?: () => Promise<WorkspaceRoot[]>
 
@@ -704,20 +788,21 @@ export class MeetingManager {
       const lease = await readLease()
       const owned = !!lease && isThisProcess(lease.pid, lease.pidStartTime) && !isLeaseExpired(lease)
       if (owned) {
-        if (!lease?.meetingId) return
-        const meeting = this.meetings.get(lease.meetingId)
-        if (!meeting) return
-        await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
-        return
-      }
-      // No valid lease held. A holder that died leaves a running meeting behind
-      // and nothing else would ever converge it (create is not guaranteed to be
-      // called again). Only an already-expired on-disk lease may be taken over;
-      // a lease inside its TTL, or one whose holder is still alive, is left
-      // completely untouched.
-      if (lease && !leaseBlocksOthers(lease) && leaseHolderState(lease) !== "alive") {
+        if (lease?.meetingId) {
+          const meeting = this.meetings.get(lease.meetingId)
+          if (meeting) await this.interruptMeeting(meeting, "MCP Server 重启，会议中断（不会自动恢复）")
+        }
+      } else if (lease && !leaseBlocksOthers(lease) && leaseHolderState(lease) !== "alive") {
+        // Startup recovery: an already-expired on-disk lease may be taken over.
+        // A lease inside its TTL, or one whose holder is still alive, is left
+        // completely untouched.
         await this.recoverExpiredLease(lease)
       }
+      // Startup-only recovery cannot converge a lease that expires later while
+      // this Server keeps running, so a periodic read-only re-check is started
+      // here. It never writes unless every guard in recoverExpiredLeaseIfNeeded
+      // passes.
+      this.startRecoveryLoop()
       return
     }
     // Any meeting left "running" from a previous process is interrupted.
@@ -728,11 +813,55 @@ export class MeetingManager {
     }
   }
 
+  /** Start the periodic dead-holder recovery exactly once for this process. */
+  private startRecoveryLoop(): void {
+    if (this.recoveryTimer) return
+    const timer = setInterval(() => {
+      void this.recoverExpiredLeaseIfNeeded()
+    }, RECOVERY_INTERVAL_MS)
+    timer.unref()
+    this.recoveryTimer = timer
+  }
+
+  private stopRecoveryLoop(): void {
+    if (!this.recoveryTimer) return
+    clearInterval(this.recoveryTimer)
+    this.recoveryTimer = undefined
+  }
+
   /**
-   * Startup-only recovery of a dead holder's meetings. The takeover is the
-   * normal acquireLease() path (takeover lock + token/heartbeat validation), so
-   * two processes still cannot both reclaim; the lease is released afterwards
-   * because this process does not host a meeting.
+   * Periodic dead-holder recovery. It only acts when this process is idle
+   * (hosts no meeting and holds no valid lease) and the on-disk lease has
+   * expired and its holder is not alive. Everything else is left untouched, so
+   * no meeting inside its TTL or owned by a live holder is ever rewritten.
+   * Failures are reported to stderr and never thrown.
+   */
+  private async recoverExpiredLeaseIfNeeded(): Promise<void> {
+    if (this.shuttingDown || this.recoveryInFlight) return
+    if (this.runtimes.size > 0) return
+    this.recoveryInFlight = true
+    try {
+      const lease = await readLease()
+      // This process already holds a valid lease: never recover from under it.
+      if (lease && isThisProcess(lease.pid, lease.pidStartTime) && !isLeaseExpired(lease)) return
+      // Only an existing, expired lease whose holder is not alive is actionable.
+      if (!lease) return
+      if (leaseBlocksOthers(lease)) return
+      if (leaseHolderState(lease) === "alive") return
+      await this.recoverExpiredLease(lease)
+    } catch (error) {
+      process.stderr.write(`cli-team-console: meeting recovery failed: ${formatError(error)}\n`)
+    } finally {
+      this.recoveryInFlight = false
+    }
+  }
+
+  /**
+   * Recovery of a dead holder's meetings, used both by startup and by the
+   * periodic recovery loop. The takeover is the normal acquireLease() path
+   * (takeover lock + token/heartbeat validation), so two processes still cannot
+   * both reclaim; the lease is released afterwards because this process does
+   * not host a meeting.
    */
   private async recoverExpiredLease(observed: LeaseRecord): Promise<void> {
     try {
@@ -2319,6 +2448,7 @@ export class MeetingManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true
+    this.stopRecoveryLoop()
     const children: ChildProcess[] = []
     for (const runtime of this.runtimes.values()) {
       runtime.stopRequested = true

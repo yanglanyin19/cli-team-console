@@ -363,6 +363,60 @@ test("A-T1c: a foreign meeting file is visible, and deleting it removes it from 
 })
 
 // ---------------------------------------------------------------------------
+// A-T1c2 — a same-revision terminal change from another process is adopted
+// ---------------------------------------------------------------------------
+
+test("A-T1c2: a same-revision terminal change from another process is adopted", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-xproc-t1c2-"))
+  const meetingsDir = path.join(temp, "meetings")
+  await mkdir(meetingsDir, { recursive: true })
+  const meetingId = "meeting_fixture_t1c2"
+  const file = path.join(meetingsDir, `${meetingId}.json`)
+
+  const b = createClient(baseEnv(temp))
+  t.after(async () => {
+    await closeClient(b)
+    await cleanup(temp)
+  })
+  await initClient(b)
+
+  // ① Baseline: the external process wrote `stopped` at revision 5.
+  await writeFile(
+    file,
+    `${JSON.stringify(meetingRecord({ id: meetingId, status: "stopped", revision: 5, finishedAt: new Date().toISOString() }), null, 2)}\n`,
+    "utf8",
+  )
+  const before = await call(b, "team_snapshot")
+  assert.equal(before.isError, undefined, `A-T1c2: 基线 team_snapshot 失败：${JSON.stringify(before).slice(0, 600)}`)
+  const baseline = before.structuredContent.meetings.find((entry) => entry.id === meetingId)
+  assert.ok(baseline, `A-T1c2: 基线快照应看到外部写入的会议，实际 ${JSON.stringify(before.structuredContent.meetings)}`)
+  assert.equal(baseline.status, "stopped", `A-T1c2: 基线状态应为 stopped，实际 ${baseline.status}`)
+  const baselineStoreRevision = before.structuredContent.revision
+
+  // ② The other process changes the terminal state without bumping revision.
+  await writeFile(
+    file,
+    `${JSON.stringify(meetingRecord({ id: meetingId, status: "failed", revision: 5, finishedAt: new Date().toISOString() }), null, 2)}\n`,
+    "utf8",
+  )
+
+  // ③ A refresh adopts the new terminal state even though revision is unchanged.
+  const detail = await call(b, "team_meeting_detail", { meetingId })
+  assert.equal(detail.isError, undefined, `A-T1c2: team_meeting_detail 失败：${JSON.stringify(detail).slice(0, 600)}`)
+  const meeting = detail.structuredContent.meeting
+  assert.equal(meeting.status, "failed", `A-T1c2: 同 revision 的终态变化应被采纳，期望 failed，实际 ${meeting.status}`)
+  assert.equal(meeting.revision, 5, `A-T1c2: 同 revision 变化不得改写内存 revision，期望 5，实际 ${meeting.revision}`)
+
+  // ④ The store revision counter must have observed the change.
+  const after = await call(b, "team_snapshot")
+  assert.equal(after.isError, undefined, `A-T1c2: 结束 team_snapshot 失败：${JSON.stringify(after).slice(0, 600)}`)
+  assert.ok(
+    after.structuredContent.revision > baselineStoreRevision,
+    `A-T1c2: store.revision 应因采纳终态变化而增加，期望 > ${baselineStoreRevision}，实际 ${after.structuredContent.revision}`,
+  )
+})
+
+// ---------------------------------------------------------------------------
 // A-T2 — two processes creating the same meeting: exactly one wins
 // ---------------------------------------------------------------------------
 
@@ -787,7 +841,12 @@ function expiredLease(dataDir, { pid, pidStartTime, meetingId } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// B-4 — recovery after a hard kill must not depend on a new create
+// B-4 — an already-running Server converges a dead holder's meeting
+//
+// The defect this guards against is a Server that is already running and is
+// NOT restarted: startup-only recovery would never see the lease expire. So B
+// is started (and its recovery loop primed) BEFORE A is killed, and B is never
+// restarted and never issues a create after that point.
 // ---------------------------------------------------------------------------
 
 test("B4: after a hard kill the meeting converges once the TTL expires, without any new create", async (t) => {
@@ -817,19 +876,46 @@ test("B4: after a hard kill the meeting converges once the TTL expires, without 
   assert.equal(created.isError, undefined, `B4: 进程 A 创建会议失败：${JSON.stringify(created).slice(0, 600)}`)
   const meetingId = created.structuredContent.meeting.id
   const meetingFile = path.join(temp, "meetings", `${meetingId}.json`)
+  const leaseFile = path.join(temp, "meetings", ".lease.json")
 
   const beforeKill = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "running")
   assert.ok(beforeKill.revision >= 1, `B4 前置条件: running 记录应带 revision，实际 ${JSON.stringify(beforeKill.revision)}`)
 
-  await killHard(a)
-  assert.ok(existsSync(path.join(temp, "meetings", ".lease.json")), "B4 前置条件: 强杀后租约文件应仍存在")
-
-  // Wait for the TTL to lapse, then start a fresh Server. No create is called.
-  await sleep(LEASE_TTL_MS + 2500)
+  // ② Start B while A is still alive, then force its init() + recovery loop to
+  // have run. A read (list/snapshot), never a create.
   b = createClient(baseEnv(temp))
   await initClient(b)
+  const bPid = b.child.pid
+  const seenByB = await call(b, "team_meeting_list")
+  assert.equal(seenByB.isError, undefined, `B4: 进程 B 读取会议列表失败：${JSON.stringify(seenByB).slice(0, 600)}`)
+  assert.ok(
+    (seenByB.structuredContent.meetings ?? []).some((entry) => entry.id === meetingId && entry.status === "running"),
+    `B4 前置条件: 未强杀的 B 应看到 A 的 running 会议，实际 ${JSON.stringify(seenByB.structuredContent.meetings)}`,
+  )
 
-  const converged = await waitForMeetingFile(meetingFile, (meeting) => meeting.status === "stopped")
+  // ③ Kill A. B stays up and issues no create from here on.
+  await killHard(a)
+  assert.ok(existsSync(leaseFile), "B4 前置条件: 强杀后租约文件应仍存在")
+
+  // ④ Wait out the TTL plus one recovery interval while only polling reads on B.
+  const deadline = Date.now() + LEASE_TTL_MS + 6000
+  let observedStatus
+  while (Date.now() < deadline) {
+    const listed = await call(b, "team_meeting_list")
+    assert.equal(listed.isError, undefined, `B4: 轮询 team_meeting_list 失败：${JSON.stringify(listed).slice(0, 600)}`)
+    const entry = (listed.structuredContent.meetings ?? []).find((item) => item.id === meetingId)
+    observedStatus = entry?.status
+    if (observedStatus === "stopped") break
+    await sleep(500)
+  }
+  assert.equal(
+    observedStatus,
+    "stopped",
+    `B4: 运行中的 B 必须在 TTL 后自行把会议收敛为 stopped，实际 ${observedStatus}（A pid=${aPid} B pid=${bPid}）`,
+  )
+
+  // ⑤ The convergence is the dead-holder path, and B was never restarted.
+  const converged = JSON.parse(await readFile(meetingFile, "utf8"))
   assert.equal(converged.status, "stopped", `B4: 会议应收敛为 stopped，实际 ${converged.status}`)
   assert.ok(
     typeof converged.error === "string" && converged.error.includes("持有进程已退出"),
@@ -848,6 +934,7 @@ test("B4: after a hard kill the meeting converges once the TTL expires, without 
     converged.revision > beforeKill.revision,
     `B4: 收敛必须推进 revision，期望 > ${beforeKill.revision}，实际 ${converged.revision}`,
   )
+  assert.equal(b.child.pid, bPid, `B4: 周期恢复期间 B 不得被重启，期望 pid ${bPid}，实际 ${b.child.pid}`)
 })
 
 // ---------------------------------------------------------------------------
