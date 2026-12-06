@@ -18,9 +18,11 @@ import test from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-const leaseSource = path.join(root, "src/server/meeting-lease.ts")
 
 const LEASE_TTL_MS = 15_000
+/** Must match src/server/meeting-lease.ts. */
+const TAKEOVER_LOCK_TTL_MS = 10_000
+const TAKEOVER_LOCK_GRACE_MS = 2_000
 
 // --------------------------------------------------------------------------
 // In-memory `node:fs/promises` fake, injected into the bundle.
@@ -32,8 +34,10 @@ const LEASE_TTL_MS = 15_000
 // --------------------------------------------------------------------------
 const FAKE_FS_SOURCE = String.raw`
 const files = new Map()
+const mtimes = new Map()
 const pendingReads = []
 const renameGates = []
+const openGates = []
 let delayReadCount = 0
 
 function fsError(code, syscall, target) {
@@ -46,6 +50,10 @@ function fsError(code, syscall, target) {
 
 function asText(data) {
   return typeof data === "string" ? data : String(data)
+}
+
+function stamp(file, when) {
+  mtimes.set(file, when === undefined ? Date.now() : when)
 }
 
 export async function mkdir(dir, options) {
@@ -71,47 +79,74 @@ export async function rename(from, to) {
   }
   if (!files.has(from)) throw fsError("ENOENT", "rename", from)
   const content = files.get(from)
+  const when = mtimes.has(from) ? mtimes.get(from) : Date.now()
   files.delete(from)
+  mtimes.delete(from)
   files.set(to, content)
+  mtimes.set(to, when)
 }
 
 export async function unlink(file) {
   if (!files.has(file)) throw fsError("ENOENT", "unlink", file)
   files.delete(file)
+  mtimes.delete(file)
 }
 
 export async function writeFile(file, data, options) {
   files.set(file, asText(data))
+  stamp(file)
   return undefined
+}
+
+/** Minimal stat: the lease only reads mtimeMs to age an unparseable lock. */
+export async function stat(file) {
+  if (!files.has(file)) throw fsError("ENOENT", "stat", file)
+  const mtimeMs = mtimes.has(file) ? mtimes.get(file) : Date.now()
+  return {
+    mtimeMs: mtimeMs,
+    isFile: function () { return true },
+    isDirectory: function () { return false },
+  }
 }
 
 export async function open(file, flags) {
   if (flags === "wx") {
+    if (openGates.length > 0) {
+      const gate = openGates.shift()
+      await gate.promise
+    }
     if (files.has(file)) throw fsError("EEXIST", "open", file)
     files.set(file, "")
+    stamp(file)
     return {
       path: file,
-      writeFile: async function (data) { files.set(file, asText(data)) },
+      writeFile: async function (data) { files.set(file, asText(data)); stamp(file) },
       close: async function () {},
     }
   }
   if (!files.has(file)) throw fsError("ENOENT", "open", file)
   return {
     path: file,
-    writeFile: async function (data) { files.set(file, asText(data)) },
+    writeFile: async function (data) { files.set(file, asText(data)); stamp(file) },
     close: async function () {},
   }
 }
 
 function reset() {
   files.clear()
+  mtimes.clear()
   pendingReads.length = 0
   renameGates.length = 0
+  openGates.length = 0
   delayReadCount = 0
 }
-function seed(file, content) { files.set(file, content) }
-function setContent(file, content) { files.set(file, content) }
+function seed(file, content, mtimeMs) { files.set(file, content); stamp(file, mtimeMs) }
+function setContent(file, content) {
+  files.set(file, content)
+  if (!mtimes.has(file)) stamp(file)
+}
 function getContent(file) { return files.get(file) }
+function getMtime(file) { return mtimes.get(file) }
 function hasFile(file) { return files.has(file) }
 function keys() { return Array.from(files.keys()) }
 function delayNextReads(n) { delayReadCount = n }
@@ -130,18 +165,27 @@ function gateRename() {
   renameGates.push(gate)
   return gate
 }
+function gateOpen() {
+  let release
+  const promise = new Promise(function (resolve) { release = resolve })
+  const gate = { promise: promise, release: release }
+  openGates.push(gate)
+  return gate
+}
 
 globalThis.__FAKE_FS__ = {
   reset: reset,
   seed: seed,
   set: setContent,
   get: getContent,
+  mtime: getMtime,
   has: hasFile,
   keys: keys,
   delayNextReads: delayNextReads,
   pendingReads: pendingReadCount,
   resolvePendingReads: resolvePendingReads,
   gateRename: gateRename,
+  gateOpen: gateOpen,
 }
 `
 
@@ -175,7 +219,16 @@ async function loadLeaseWithFakeFs(temp) {
     },
   }
   await build({
-    entryPoints: [leaseSource],
+    // The entry re-exports the real process identity so B2f can seed a lock
+    // this very process owns: both modules share one bundle, hence one instance.
+    stdin: {
+      contents:
+        'export * from "./src/server/meeting-lease.ts"\n' +
+        'export { processStartTime } from "./src/server/process-identity.ts"\n',
+      resolveDir: root,
+      sourcefile: "lease-entry.ts",
+      loader: "ts",
+    },
     outfile,
     bundle: true,
     platform: "node",
@@ -186,7 +239,7 @@ async function loadLeaseWithFakeFs(temp) {
   const mod = await import(pathToFileURL(outfile).href)
   const fake = globalThis.__FAKE_FS__
   assert.ok(fake, "fake fs controller was not installed by the bundle")
-  return { lease: mod, fake }
+  return { lease: mod, processStartTime: mod.processStartTime, fake }
 }
 
 /** Per-test workspace: fresh temp dir + bundle with a fake fs + data dir env. */
@@ -217,6 +270,30 @@ function expiredLeaseJson(dataDir) {
     acquiredAt: heartbeatAt,
     dataDir,
     token: "L",
+  }, null, 2)}\n`
+}
+
+/** Sibling lock the takeover path creates next to `.lease.json`. */
+function takeoverLockPath(leasePath) {
+  return `${leasePath}.takeover.lock`
+}
+
+/** Metadata record of a take-over lock, as the fixed implementation writes it. */
+function takeoverLockJson({ pid, pidStartTime, acquiredAt, token }) {
+  return `${JSON.stringify({ pid, pidStartTime, acquiredAt, token }, null, 2)}\n`
+}
+
+/** A lease owned by another (alive-looking) process, as a completed takeover leaves it. */
+function foreignLeaseJson(dataDir, token) {
+  const now = new Date().toISOString()
+  return `${JSON.stringify({
+    pid: 987654,
+    pidStartTime: "2000-01-01T00:00:00.000Z",
+    ttlMs: LEASE_TTL_MS,
+    heartbeatAt: now,
+    acquiredAt: now,
+    dataDir,
+    token,
   }, null, 2)}\n`
 }
 
@@ -337,4 +414,217 @@ test("B2b: a takeover that races with a heartbeat renewal is refused", { timeout
   )
   const parsed = JSON.parse(fake.get(leasePath))
   assert.equal(parsed.token, "L", `B2b: the surviving lease must still be the renewed one, token=${parsed.token}`)
+})
+
+// --------------------------------------------------------------------------
+// B2c — a crash between open() and unlink() leaves an empty lock behind; once
+// it is older than the grace period it must be reclaimed instead of blocking
+// every future takeover forever.
+// --------------------------------------------------------------------------
+test("B2c: a crash left empty take-over lock is reclaimed after the grace period", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  // Written by a process that died after `open(..., "wx")` but before writing
+  // its metadata; its mtime is already well past the grace period.
+  fake.seed(lockPath, "", Date.now() - TAKEOVER_LOCK_GRACE_MS - 5000)
+
+  const result = await lease.acquireLease()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  assert.equal(
+    result.ok,
+    true,
+    `B2c: an aged empty lock must be reclaimed so the expired lease can be taken over, got ok=${result.ok}` +
+      (result.ok ? "" : ` holder=${JSON.stringify(result.holder)}`),
+  )
+  assert.equal(
+    fake.has(lockPath),
+    false,
+    `B2c: the reclaimed take-over lock must not remain, files=${JSON.stringify(fake.keys())}`,
+  )
+  const onDisk = JSON.parse(fake.get(leasePath))
+  assert.equal(onDisk.token, result.lease.token, `B2c: the surviving lease must be ours, disk=${onDisk.token}`)
+})
+
+// --------------------------------------------------------------------------
+// B2d — a lock that was just created (empty, mtime now) may belong to another
+// process that won `wx` and has not written metadata yet: never steal it.
+// --------------------------------------------------------------------------
+test("B2d: a fresh empty take-over lock is not stolen", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  fake.seed(lockPath, "", Date.now())
+
+  const result = await lease.acquireLease()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  assert.equal(
+    result.ok,
+    false,
+    `B2d: a fresh empty lock must be respected while it is inside the grace period, got ok=${result.ok}`,
+  )
+  assert.equal(
+    fake.has(lockPath),
+    true,
+    `B2d: the fresh lock must still exist, files=${JSON.stringify(fake.keys())}`,
+  )
+  assert.equal(fake.get(lockPath), "", "B2d: the fresh lock content must be untouched")
+  assert.equal(JSON.parse(fake.get(leasePath)).token, "L", "B2d: the expired lease must be left in place")
+})
+
+// --------------------------------------------------------------------------
+// B2e — a lock whose recorded owner is a dead PID is reclaimed immediately.
+// --------------------------------------------------------------------------
+test("B2e: a lock owned by a dead pid is reclaimed immediately", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  fake.seed(lockPath, takeoverLockJson({
+    pid: 999999,
+    pidStartTime: "2000-01-01T00:00:00.000Z",
+    acquiredAt: new Date(Date.now() - 60_000).toISOString(),
+    token: "lock_dead_owner",
+  }))
+
+  const result = await lease.acquireLease()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  assert.equal(
+    result.ok,
+    true,
+    `B2e: a lock whose owner is dead must be reclaimed, got ok=${result.ok}` +
+      (result.ok ? "" : ` holder=${JSON.stringify(result.holder)}`),
+  )
+  assert.equal(
+    fake.has(lockPath),
+    false,
+    `B2e: the reclaimed lock must be gone, files=${JSON.stringify(fake.keys())}`,
+  )
+  const onDisk = JSON.parse(fake.get(leasePath))
+  assert.equal(onDisk.token, result.lease.token, `B2e: the surviving lease must be ours, disk=${onDisk.token}`)
+})
+
+// --------------------------------------------------------------------------
+// B2f — a lock owned by this very live process is fresh and must never be
+// stolen, even though the lease it guards is already expired.
+// --------------------------------------------------------------------------
+test("B2f: a lock owned by a live process is never stolen", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake, processStartTime } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  const lockContent = takeoverLockJson({
+    pid: process.pid,
+    pidStartTime: processStartTime(),
+    acquiredAt: new Date().toISOString(),
+    token: "lock_live_owner",
+  })
+  fake.seed(lockPath, lockContent)
+
+  const result = await lease.acquireLease()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  assert.equal(
+    result.ok,
+    false,
+    `B2f: a live owner's lock must not be stolen, got ok=${result.ok}` +
+      (result.ok ? ` token=${result.lease.token}` : ""),
+  )
+  assert.equal(fake.has(lockPath), true, `B2f: the live lock must still exist, files=${JSON.stringify(fake.keys())}`)
+  assert.equal(fake.get(lockPath), lockContent, "B2f: the live lock content must be byte-for-byte untouched")
+})
+
+// --------------------------------------------------------------------------
+// B2g — a heartbeat renewal that waits for the take-over lock must re-read the
+// lease under the lock; if a takeover landed meanwhile, it must refuse instead
+// of writing its stale image over the new owner's lease.
+// --------------------------------------------------------------------------
+test("B2g: renew cannot clobber a lease taken over while it waits for the lock", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+
+  const first = await lease.acquireLease()
+  assert.equal(first.ok, true, `B2g 前置条件: the initial acquire must succeed, got ok=${first.ok}`)
+  lease.stopLeaseHeartbeat()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  const takenOver = foreignLeaseJson(temp, "T_TAKER")
+
+  // The renewal is held at the take-over lock. The fixed code waits in
+  // open(lock, "wx"); the unfixed code never opens a lock and is held on its
+  // first lease read instead. In both cases the takeover lands first.
+  const gate = fake.gateOpen()
+  fake.delayNextReads(1)
+  const renewal = lease.renewLease()
+
+  await tick()
+  await tick()
+  fake.set(leasePath, takenOver)
+  gate.release()
+
+  await waitFor(() => fake.pendingReads() === 1, "the renewal paused on its lease read")
+  fake.resolvePendingReads()
+
+  const renewed = await renewal
+  assert.equal(
+    renewed,
+    false,
+    "B2g: a renewal that sees a taken-over lease must refuse instead of writing its stale heartbeat",
+  )
+  assert.equal(
+    fake.get(leasePath),
+    takenOver,
+    "B2g: the takeover's lease must not be overwritten by the old holder's heartbeat",
+  )
+  assert.equal(
+    fake.has(lockPath),
+    false,
+    `B2g: the take-over lock must be released by its token, files=${JSON.stringify(fake.keys())}`,
+  )
+})
+
+// --------------------------------------------------------------------------
+// B2h — a release that waits for the take-over lock must not delete a lease
+// that another process took over while it waited.
+// --------------------------------------------------------------------------
+test("B2h: release does not delete a lease that was taken over", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+
+  const first = await lease.acquireLease()
+  assert.equal(first.ok, true, `B2h 前置条件: the initial acquire must succeed, got ok=${first.ok}`)
+  lease.stopLeaseHeartbeat()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  const takenOver = foreignLeaseJson(temp, "T_TAKER")
+
+  const gate = fake.gateOpen()
+  fake.delayNextReads(1)
+  const releasing = lease.releaseLease()
+
+  await tick()
+  await tick()
+  fake.set(leasePath, takenOver)
+  gate.release()
+
+  await waitFor(() => fake.pendingReads() === 1, "the release paused on its lease read")
+  fake.resolvePendingReads()
+
+  await releasing
+  assert.equal(
+    fake.has(leasePath),
+    true,
+    `B2h: a release must not delete a lease another process took over, files=${JSON.stringify(fake.keys())}`,
+  )
+  assert.equal(
+    fake.get(leasePath),
+    takenOver,
+    "B2h: the takeover's lease content must be untouched by the release",
+  )
+  assert.equal(
+    fake.has(lockPath),
+    false,
+    `B2h: the take-over lock must be released by its token, files=${JSON.stringify(fake.keys())}`,
+  )
 })
