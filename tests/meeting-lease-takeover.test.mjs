@@ -38,6 +38,7 @@ const mtimes = new Map()
 const pendingReads = []
 const renameGates = []
 const openGates = []
+const readHooks = []
 let delayReadCount = 0
 
 function fsError(code, syscall, target) {
@@ -61,6 +62,13 @@ export async function mkdir(dir, options) {
 }
 
 export async function readFile(file, encoding) {
+  if (readHooks.length > 0) {
+    const idx = readHooks.findIndex((h) => h.suffix.startsWith("=") ? file === h.suffix.slice(1) : file.includes(h.suffix))
+    if (idx >= 0) {
+      const hook = readHooks.splice(idx, 1)[0]
+      await hook.fn(file)
+    }
+  }
   const captured = files.has(file) ? files.get(file) : undefined
   if (delayReadCount > 0) {
     delayReadCount -= 1
@@ -74,8 +82,12 @@ export async function readFile(file, encoding) {
 
 export async function rename(from, to) {
   if (renameGates.length > 0) {
-    const gate = renameGates.shift()
-    await gate.promise
+    const idx = renameGates.findIndex((g) => !g.suffix || (g.suffix.startsWith("=") ? from === g.suffix.slice(1) : from.includes(g.suffix)))
+    if (idx >= 0) {
+      const gate = renameGates.splice(idx, 1)[0]
+      if (gate.onEnter) gate.onEnter(from, to)
+      await gate.promise
+    }
   }
   if (!files.has(from)) throw fsError("ENOENT", "rename", from)
   const content = files.get(from)
@@ -112,8 +124,12 @@ export async function stat(file) {
 export async function open(file, flags) {
   if (flags === "wx") {
     if (openGates.length > 0) {
-      const gate = openGates.shift()
-      await gate.promise
+      const idx = openGates.findIndex((g) => !g.suffix || (g.suffix.startsWith("=") ? file === g.suffix.slice(1) : file.includes(g.suffix)))
+      if (idx >= 0) {
+        const gate = openGates.splice(idx, 1)[0]
+        if (gate.onEnter) gate.onEnter(file)
+        await gate.promise
+      }
     }
     if (files.has(file)) throw fsError("EEXIST", "open", file)
     files.set(file, "")
@@ -138,6 +154,7 @@ function reset() {
   pendingReads.length = 0
   renameGates.length = 0
   openGates.length = 0
+  readHooks.length = 0
   delayReadCount = 0
 }
 function seed(file, content, mtimeMs) { files.set(file, content); stamp(file, mtimeMs) }
@@ -158,19 +175,22 @@ function resolvePendingReads() {
     else entry.resolve(entry.captured)
   }
 }
-function gateRename() {
+function gateRename(suffix, onEnter) {
   let release
   const promise = new Promise(function (resolve) { release = resolve })
-  const gate = { promise: promise, release: release }
+  const gate = { suffix: suffix || "", onEnter: onEnter, promise: promise, release: release }
   renameGates.push(gate)
   return gate
 }
-function gateOpen() {
+function gateOpen(suffix, onEnter) {
   let release
   const promise = new Promise(function (resolve) { release = resolve })
-  const gate = { promise: promise, release: release }
+  const gate = { suffix: suffix || "", onEnter: onEnter, promise: promise, release: release }
   openGates.push(gate)
   return gate
+}
+function hookNextRead(suffix, fn) {
+  readHooks.push({ suffix: suffix || "", fn: fn })
 }
 
 globalThis.__FAKE_FS__ = {
@@ -186,6 +206,7 @@ globalThis.__FAKE_FS__ = {
   resolvePendingReads: resolvePendingReads,
   gateRename: gateRename,
   gateOpen: gateOpen,
+  hookNextRead: hookNextRead,
 }
 `
 
@@ -507,10 +528,11 @@ test("B2e: a lock owned by a dead pid is reclaimed immediately", { timeout: 3000
 })
 
 // --------------------------------------------------------------------------
-// B2f — a lock owned by this very live process is fresh and must never be
-// stolen, even though the lease it guards is already expired.
+// B2f — a fresh lock owned by this very live process must not be stolen,
+// even though the lease it guards is already expired. (Beyond TTL a lock is
+// treated as abandoned; see B2f2.)
 // --------------------------------------------------------------------------
-test("B2f: a lock owned by a live process is never stolen", { timeout: 30000 }, async (t) => {
+test("B2f: a fresh lock owned by a live process is not stolen", { timeout: 30000 }, async (t) => {
   const { temp, leasePath, lease, fake, processStartTime } = await setup(t)
   const lockPath = takeoverLockPath(leasePath)
   fake.seed(leasePath, expiredLeaseJson(temp))
@@ -627,4 +649,175 @@ test("B2h: release does not delete a lease that was taken over", { timeout: 3000
     false,
     `B2h: the take-over lock must be released by its token, files=${JSON.stringify(fake.keys())}`,
   )
+})
+
+// --------------------------------------------------------------------------
+// B2f2 — TTL boundary: an aged lock beyond TAKEOVER_LOCK_TTL_MS is reclaimable
+// even when its PID is still alive, whereas one just inside TTL is respected.
+// --------------------------------------------------------------------------
+test("B2f2: takeover lock TTL boundary respects fresh live locks and reclaims expired ones", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake, processStartTime } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  const staleLiveLock = takeoverLockJson({
+    pid: process.pid,
+    pidStartTime: processStartTime(),
+    acquiredAt: new Date(Date.now() - TAKEOVER_LOCK_TTL_MS - 1000).toISOString(),
+    token: "lock_aged_live_owner",
+  })
+  fake.seed(lockPath, staleLiveLock)
+
+  const result = await lease.acquireLease()
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  assert.equal(result.ok, true, "B2f2: lock past TTL must be reclaimable")
+  assert.equal(fake.has(lockPath), false, "B2f2: reclaimed lock must be cleaned up")
+  assert.equal(JSON.parse(fake.get(leasePath)).token, result.lease.token)
+})
+
+// --------------------------------------------------------------------------
+// B2i — three-process stale-lock reclaim interleaving: P1 and P2 both inspect
+// the same stale empty lock; P1 reclaims it and enters the critical section
+// holding L1. P2 must never rename P1's L1 out from under P1 to open a window
+// where P3 can acquire L3 and also take over the expired lease.
+// --------------------------------------------------------------------------
+test("B2i: three-process stale-lock reclaim cannot produce two simultaneous takeovers", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+  // Crash-left empty stale lock past the grace period.
+  fake.seed(lockPath, "", Date.now() - TAKEOVER_LOCK_GRACE_MS - 5000)
+
+  // Step 1: hold both P1 and P2 on their readFile(lock) inside reclaim so both
+  // inspect the same stale empty lock A before anyone moves it.
+  let releaseBothReads
+  const bothReadsGate = new Promise((resolve) => { releaseBothReads = resolve })
+  let pausedLockReads = 0
+  let bothPausedResolve
+  const bothPaused = new Promise((resolve) => { bothPausedResolve = resolve })
+  fake.hookNextRead(".takeover.lock", async () => {
+    pausedLockReads += 1
+    if (pausedLockReads === 2) bothPausedResolve()
+    await bothReadsGate
+  })
+  fake.hookNextRead(".takeover.lock", async () => {
+    pausedLockReads += 1
+    if (pausedLockReads === 2) bothPausedResolve()
+    await bothReadsGate
+  })
+
+  // Gate the 1st `.takeover.lock` rename (let P1 pass immediately) and the 2nd
+  // `.takeover.lock` rename (hold P2 until P1 has created L1 and entered the
+  // critical section, so P2 is guaranteed to move P1's L1 aside!).
+  const lockRename1 = fake.gateRename(".takeover.lock")
+  lockRename1.release()
+  const lockRename2 = fake.gateRename(".takeover.lock")
+
+  // Hold P1 inside the critical section's exact `.lease.json` rename.
+  let p1InsideResolve
+  const p1Inside = new Promise((resolve) => { p1InsideResolve = resolve })
+  const p1LeaseRenameGate = fake.gateRename(`=${leasePath}`, () => {
+    p1InsideResolve()
+  })
+
+  // Hold P2 on its `.stale.` read after it moves P1's L1 aside (in unfixed code).
+  let releaseSecondAsideRead
+  const secondAsideReadGate = new Promise((resolve) => { releaseSecondAsideRead = resolve })
+  let secondAsidePausedResolve
+  const secondAsidePaused = new Promise((resolve) => { secondAsidePausedResolve = resolve })
+  let asideReadSeq = 0
+  const asideHook = async () => {
+    asideReadSeq += 1
+    if (asideReadSeq === 2) {
+      secondAsidePausedResolve()
+      await secondAsideReadGate
+    }
+  }
+  fake.hookNextRead(".stale.", asideHook)
+  fake.hookNextRead(".stale.", asideHook)
+
+  const p1 = lease.acquireLease("meeting_p1")
+  const p2 = lease.acquireLease("meeting_p2")
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  await Promise.race([bothPaused, new Promise((resolve) => setTimeout(resolve, 60))])
+  releaseBothReads()
+
+  // Wait for P1 to create L1 and reach the critical-section rename on `.lease.json`.
+  await p1Inside
+
+  // Now release P2's rename of `.takeover.lock` (moving P1's L1 aside in unfixed code)
+  // and wait until P2 pauses at `readFile(aside)`.
+  lockRename2.release()
+  await Promise.race([secondAsidePaused, new Promise((resolve) => setTimeout(resolve, 40))])
+
+  // Start P3 while P1 is paused inside its critical section (and in unfixed
+  // code P2 just moved L1 aside and paused at aside read).
+  const p3 = lease.acquireLease("meeting_p3")
+  for (let i = 0; i < 60; i += 1) await tick()
+
+  releaseSecondAsideRead()
+  p1LeaseRenameGate.release()
+
+  const results = await Promise.all([p1, p2, p3])
+  const wins = results.filter((r) => r.ok === true)
+  assert.equal(
+    wins.length,
+    1,
+    `B2i: at most one of P1/P2/P3 may win takeover, got ${wins.length}: ${JSON.stringify(results)}`,
+  )
+  const onDisk = JSON.parse(fake.get(leasePath))
+  assert.equal(onDisk.token, wins[0].lease.token, "B2i: disk lease must belong to the sole winner")
+  assert.equal(
+    fake.keys().filter((k) => k !== leasePath).length,
+    0,
+    `B2i: no lock leftovers may remain, files=${JSON.stringify(fake.keys())}`,
+  )
+})
+
+// --------------------------------------------------------------------------
+// B2j — releaseTakeoverLock must not unlink a lock replaced after its read.
+// --------------------------------------------------------------------------
+test("B2j: release does not unlink a takeover lock replaced after read", { timeout: 30000 }, async (t) => {
+  const { temp, leasePath, lease, fake, processStartTime } = await setup(t)
+  const lockPath = takeoverLockPath(leasePath)
+  fake.seed(leasePath, expiredLeaseJson(temp))
+
+  const foreignLock = takeoverLockJson({
+    pid: process.pid,
+    pidStartTime: processStartTime(),
+    acquiredAt: new Date().toISOString(),
+    token: "foreign_replacement_lock",
+  })
+
+  // Hold P1 inside `.lease.json` rename, then intercept the release read on
+  // `.lease.json.takeover.lock` so that *before* readFile returns P1's token,
+  // we inject `foreignLock` right after captured content was taken —Wait: in
+  // FAKE_FS_SOURCE, `hookNextRead` runs BEFORE `captured` is read! So use
+  // `delayNextReads(1)` during release instead, which captures P1's lock first,
+  // lets us swap `lockPath` to `foreignLock`, and then resolves P1's read!
+  let p1InsideResolve
+  const p1Inside = new Promise((resolve) => { p1InsideResolve = resolve })
+  const renameGate = fake.gateRename(`=${leasePath}`, () => { p1InsideResolve() })
+  const p = lease.acquireLease("m_release_race")
+  t.after(() => lease.stopLeaseHeartbeat())
+
+  await p1Inside
+  // Delay the next readFile (which in unfixed code is releaseTakeoverLock's
+  // read of `.takeover.lock`, and in fixed code is verify/release's read).
+  // Use hookNextRead to confirm whether release even reads without reclaim lock;
+  // better yet, delay 1 read inside release after P1 writes `.lease.json`:
+  fake.delayNextReads(1)
+  renameGate.release()
+  // Note: `readLease()` in takeoverExpiredLease happens BEFORE renameGate, so
+  // the next read after renameGate is inside releaseTakeoverLock (or post-create verify)!
+  // Wait until that read pauses, swap in foreignLock if it was `.takeover.lock`,
+  // and resolve.
+  await waitFor(() => fake.pendingReads() >= 1, "release/post-create read paused")
+  fake.set(lockPath, foreignLock)
+  fake.resolvePendingReads()
+
+  await p
+  assert.equal(fake.has(lockPath), true, "B2j: foreign replacement lock must not be unlinked")
+  assert.equal(JSON.parse(fake.get(lockPath)).token, "foreign_replacement_lock")
 })

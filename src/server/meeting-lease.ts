@@ -31,9 +31,13 @@ const START_TIME_TOLERANCE_MS = 10_000
  * renames LA and creates LB. The lock is a sibling exclusive-create file.
  */
 const TAKEOVER_LOCK_SUFFIX = ".takeover.lock"
+const TAKEOVER_RECLAIM_LOCK_SUFFIX = ".reclaim"
 const TAKEOVER_LOCK_ATTEMPTS = 40
 const TAKEOVER_LOCK_BASE_MS = 5
 const TAKEOVER_LOCK_MAX_MS = 50
+const TAKEOVER_RECLAIM_ATTEMPTS = 20
+const TAKEOVER_RECLAIM_BASE_MS = 2
+const TAKEOVER_RECLAIM_MAX_MS = 20
 /**
  * A take-over lock is a file that may be left behind by a crash between
  * `open(..., "wx")` and `unlink`. It is reclaimable when its recorded owner is
@@ -322,32 +326,38 @@ function isTakeoverLockStale(raw: string, mtimeMs: number, now = Date.now()): bo
   return now - mtimeMs > TAKEOVER_LOCK_GRACE_MS
 }
 
-/**
- * Reclaim a stale take-over lock. The move aside is an atomic rename, so only
- * one process can win it; reading the moved file back and comparing it byte for
- * byte with what was inspected proves the file we moved is the stale one and
- * not a lock some other process just created.
- */
-async function reclaimStaleTakeoverLock(lock: string): Promise<boolean> {
-  let raw: string
+/** Verify the take-over lock on disk still carries our token and is not stale. */
+async function verifyTakeoverLockOwned(lock: string, token: string): Promise<boolean> {
   try {
-    raw = await readFile(lock, "utf8")
+    const raw = await readFile(lock, "utf8")
+    const record = parseTakeoverLock(raw)
+    if (!record || record.token !== token) return false
+    const { mtimeMs } = await stat(lock)
+    return !isTakeoverLockStale(raw, mtimeMs)
   } catch {
     return false
   }
+}
+
+/**
+ * Reclaim a stale `.reclaim` meta-lock itself, using atomic rename + byte-for-byte
+ * verification so two reclaimers racing on a crashed `.reclaim` lock do not
+ * delete a live one.
+ */
+async function reclaimStaleReclaimLock(reclaimLock: string): Promise<boolean> {
+  let raw: string
   let mtimeMs: number
   try {
-    mtimeMs = (await stat(lock)).mtimeMs
+    raw = await readFile(reclaimLock, "utf8")
+    mtimeMs = (await stat(reclaimLock)).mtimeMs
   } catch {
     return false
   }
   if (!isTakeoverLockStale(raw, mtimeMs)) return false
-
-  const aside = `${lock}.stale.${process.pid}.${randomId("lock")}`
+  const aside = `${reclaimLock}.stale.${process.pid}.${randomId("reclaim")}`
   try {
-    await rename(lock, aside)
+    await rename(reclaimLock, aside)
   } catch {
-    // Someone else moved or removed it first; let the exclusive create decide.
     return false
   }
   let moved: string | null = null
@@ -357,17 +367,93 @@ async function reclaimStaleTakeoverLock(lock: string): Promise<boolean> {
     moved = null
   }
   if (moved !== raw) {
-    // We moved a lock that had already been replaced. Put it back if the path
-    // is free, but never delete it: it belongs to another process now.
     try {
-      await readFile(lock)
+      await readFile(reclaimLock)
     } catch {
-      await rename(aside, lock).catch(() => undefined)
+      await rename(aside, reclaimLock).catch(() => undefined)
     }
     return false
   }
   await unlink(aside).catch(() => undefined)
   return true
+}
+
+/** Acquire the short-lived `.reclaim` mutex that serializes stale-lock inspection/unlink. */
+async function acquireReclaimLock(reclaimLock: string): Promise<string | null> {
+  const token = randomId("reclaim")
+  const deadline = Date.now() + TAKEOVER_LOCK_GRACE_MS - 500
+  let delay = TAKEOVER_RECLAIM_BASE_MS
+  for (let attempt = 0; attempt < TAKEOVER_RECLAIM_ATTEMPTS; attempt += 1) {
+    if (await tryCreateTakeoverLock(reclaimLock, token)) return token
+    if (await reclaimStaleReclaimLock(reclaimLock)) continue
+    if (Date.now() >= deadline) break
+    await sleep(delay)
+    delay = Math.min(delay * 2, TAKEOVER_RECLAIM_MAX_MS)
+  }
+  return null
+}
+
+/** Release the `.reclaim` mutex only when it still carries our token. */
+async function releaseReclaimLock(reclaimLock: string, token: string): Promise<void> {
+  try {
+    const raw = await readFile(reclaimLock, "utf8")
+    const record = parseTakeoverLock(raw)
+    if (!record || record.token !== token) return
+    await unlink(reclaimLock)
+  } catch {
+    // Missing or unreadable: nothing of ours is left to release.
+  }
+}
+
+/**
+ * Reclaim a stale take-over lock and immediately create our own replacement
+ * under `.reclaim` serialization. Never touches `lock` when it is fresh/live,
+ * and never leaves an unprotected gap between reclaiming the stale lock and
+ * creating our own `token` lock.
+ */
+async function reclaimAndAcquireTakeoverLock(lock: string, token: string): Promise<boolean> {
+  const reclaimLock = `${lock}${TAKEOVER_RECLAIM_LOCK_SUFFIX}`
+  const reclaimToken = await acquireReclaimLock(reclaimLock)
+  if (!reclaimToken) return false
+  try {
+    let raw: string
+    let mtimeMs: number
+    try {
+      raw = await readFile(lock, "utf8")
+      mtimeMs = (await stat(lock)).mtimeMs
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return await tryCreateTakeoverLock(lock, token)
+      }
+      return false
+    }
+    if (!isTakeoverLockStale(raw, mtimeMs)) return false
+
+    const aside = `${lock}.stale.${process.pid}.${randomId("lock")}`
+    try {
+      await rename(lock, aside)
+    } catch {
+      return false
+    }
+    let moved: string | null = null
+    try {
+      moved = await readFile(aside, "utf8")
+    } catch {
+      moved = null
+    }
+    if (moved !== raw) {
+      try {
+        await readFile(lock)
+      } catch {
+        await rename(aside, lock).catch(() => undefined)
+      }
+      return false
+    }
+    await unlink(aside).catch(() => undefined)
+    return await tryCreateTakeoverLock(lock, token)
+  } finally {
+    await releaseReclaimLock(reclaimLock, reclaimToken)
+  }
 }
 
 /** Exclusive create + immediate metadata write, still inside the `wx` window. */
@@ -401,8 +487,8 @@ async function tryCreateTakeoverLock(lock: string, token: string): Promise<boole
 /**
  * Bounded, backed-off acquisition of the take-over lock; never spins forever.
  * Returns the token this process wrote into the lock, or null when it could not
- * be acquired. A stale lock found along the way is reclaimed and the exclusive
- * create is retried immediately.
+ * be acquired. Stale locks are reclaimed and immediately replaced under the
+ * `.reclaim` mutex so no third process can slip into an unlocked gap.
  */
 async function acquireTakeoverLock(lock: string): Promise<string | null> {
   const token = randomId("lock")
@@ -414,7 +500,7 @@ async function acquireTakeoverLock(lock: string): Promise<string | null> {
   let delay = TAKEOVER_LOCK_BASE_MS
   for (let attempt = 0; attempt < TAKEOVER_LOCK_ATTEMPTS; attempt += 1) {
     if (await tryCreateTakeoverLock(lock, token)) return token
-    if (await reclaimStaleTakeoverLock(lock)) continue
+    if (await reclaimAndAcquireTakeoverLock(lock, token)) return token
     if (Date.now() >= deadline) break
     await sleep(delay)
     delay = Math.min(delay * 2, TAKEOVER_LOCK_MAX_MS)
@@ -422,8 +508,11 @@ async function acquireTakeoverLock(lock: string): Promise<string | null> {
   return null
 }
 
-/** Remove the take-over lock only when it still carries our token. */
+/** Remove the take-over lock under `.reclaim` serialization only when it still carries our token. */
 async function releaseTakeoverLock(lock: string, token: string): Promise<void> {
+  const reclaimLock = `${lock}${TAKEOVER_RECLAIM_LOCK_SUFFIX}`
+  const reclaimToken = await acquireReclaimLock(reclaimLock)
+  if (!reclaimToken) return
   try {
     const raw = await readFile(lock, "utf8")
     const record = parseTakeoverLock(raw)
@@ -431,6 +520,8 @@ async function releaseTakeoverLock(lock: string, token: string): Promise<void> {
     await unlink(lock)
   } catch {
     // Missing or unreadable: nothing of ours is left to release.
+  } finally {
+    await releaseReclaimLock(reclaimLock, reclaimToken)
   }
 }
 
@@ -462,7 +553,20 @@ async function takeoverExpiredLease(
     return { kind: "refused", holder: await readLease() }
   }
   try {
-    const current = await readLease()
+    let rawLease: string | null = null
+    try {
+      rawLease = await readFile(file, "utf8")
+    } catch {
+      rawLease = null
+    }
+    let current: LeaseRecord | null = null
+    if (rawLease !== null) {
+      try {
+        current = normalizeLease(JSON.parse(rawLease))
+      } catch {
+        current = null
+      }
+    }
     if (current) {
       // ① Still expired? ② Same token? ③ Same heartbeat (no renewal slipped in)?
       if (leaseBlocksOthers(current)) return { kind: "refused", holder: current }
@@ -471,16 +575,65 @@ async function takeoverExpiredLease(
         if (current.heartbeatAt !== observed.heartbeatAt) return { kind: "refused", holder: current }
       }
     }
-    // Validated: move the stale lease aside (atomic) before creating ours.
-    const stale = `${file}.${process.pid}.${Date.now()}.stale`
-    try {
-      await rename(file, stale)
-    } catch {
-      // It vanished or another writer moved it; the exclusive create decides.
+    if (!(await verifyTakeoverLockOwned(lock, lockToken))) {
+      return { kind: "refused", holder: await readLease() }
     }
-    await unlink(stale).catch(() => undefined)
+    // Validated: move the stale lease aside (atomic), confirm bytes match what
+    // we inspected, and re-verify we still own the takeover lock before unlink.
+    const stale = `${file}.${process.pid}.${Date.now()}.stale`
+    if (rawLease !== null) {
+      let movedLease = false
+      try {
+        await rename(file, stale)
+        movedLease = true
+      } catch {
+        movedLease = false
+      }
+      if (movedLease) {
+        let movedContent: string | null = null
+        try {
+          movedContent = await readFile(stale, "utf8")
+        } catch {
+          movedContent = null
+        }
+        if (movedContent !== rawLease || !(await verifyTakeoverLockOwned(lock, lockToken))) {
+          try {
+            await readFile(file)
+          } catch {
+            await rename(stale, file).catch(() => undefined)
+          }
+          return { kind: "refused", holder: await readLease() }
+        }
+        await unlink(stale).catch(() => undefined)
+      }
+    }
+    if (!(await verifyTakeoverLockOwned(lock, lockToken))) {
+      return { kind: "refused", holder: await readLease() }
+    }
     if (await tryCreateExclusive(file, record)) {
-      return { kind: "acquired", tookOver: current ?? observed ?? undefined }
+      if (await verifyTakeoverLockOwned(lock, lockToken)) {
+        return { kind: "acquired", tookOver: current ?? observed ?? undefined }
+      }
+      // Our lock expired/disappeared during creation; withdraw our lease only
+      // if it is still ours on disk.
+      const rollbackAside = `${file}.rollback.${process.pid}.${randomId("lease")}`
+      try {
+        await rename(file, rollbackAside)
+        const rollbackRaw = await readFile(rollbackAside, "utf8")
+        const rollbackRecord = normalizeLease(JSON.parse(rollbackRaw))
+        if (rollbackRecord?.token === record.token) {
+          await unlink(rollbackAside).catch(() => undefined)
+        } else {
+          try {
+            await readFile(file)
+          } catch {
+            await rename(rollbackAside, file).catch(() => undefined)
+          }
+        }
+      } catch {
+        // Already replaced or absent.
+      }
+      return { kind: "refused", holder: await readLease() }
     }
     return { kind: "refused", holder: await readLease() }
   } finally {
@@ -494,12 +647,12 @@ async function takeoverExpiredLease(
  * takeover cannot land between them. When the lock cannot be acquired the
  * mutation fails closed instead of acting on the file.
  */
-async function withLeaseMutationLock<T>(fallback: T, work: () => Promise<T>): Promise<T> {
+async function withLeaseMutationLock<T>(fallback: T, work: (lock: string, token: string) => Promise<T>): Promise<T> {
   const lock = takeoverLockFile()
   const token = await acquireTakeoverLock(lock)
   if (!token) return fallback
   try {
-    return await work()
+    return await work(lock, token)
   } finally {
     await releaseTakeoverLock(lock, token)
   }
@@ -507,12 +660,13 @@ async function withLeaseMutationLock<T>(fallback: T, work: () => Promise<T>): Pr
 
 /** Refresh heartbeatAt while this process still owns an unexpired lease. */
 export async function renewLease(): Promise<boolean> {
-  return withLeaseMutationLock(false, async () => {
+  return withLeaseMutationLock(false, async (lock, token) => {
     const current = await readLease()
     if (!current) return false
     if (!isThisProcess(current.pid, current.pidStartTime)) return false
     if (!lastAcquiredToken || current.token !== lastAcquiredToken) return false
     if (isLeaseExpired(current)) return false
+    if (!(await verifyTakeoverLockOwned(lock, token))) return false
     try {
       await atomicWriteJson(leaseFile(), { ...current, heartbeatAt: nowIso() })
       return true
@@ -524,10 +678,11 @@ export async function renewLease(): Promise<boolean> {
 
 /** Attach the meeting id to a lease this process still owns. */
 export async function attachMeetingToLease(meetingId: string): Promise<void> {
-  await withLeaseMutationLock<void>(undefined, async () => {
+  await withLeaseMutationLock<void>(undefined, async (lock, token) => {
     const current = await readLease()
     if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
     if (!lastAcquiredToken || current.token !== lastAcquiredToken) return
+    if (!(await verifyTakeoverLockOwned(lock, token))) return
     try {
       await atomicWriteJson(leaseFile(), { ...current, meetingId })
     } catch {
@@ -539,12 +694,33 @@ export async function attachMeetingToLease(meetingId: string): Promise<void> {
 /** Release a lease this process owns. Never removes another process's lease. */
 export async function releaseLease(): Promise<void> {
   stopHeartbeat()
-  await withLeaseMutationLock<void>(undefined, async () => {
+  await withLeaseMutationLock<void>(undefined, async (lock, token) => {
+    const file = leaseFile()
     const current = await readLease()
     if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
     if (!lastAcquiredToken || current.token !== lastAcquiredToken) return
-    await unlink(leaseFile()).catch(() => undefined)
-    lastAcquiredToken = null
+    if (!(await verifyTakeoverLockOwned(lock, token))) return
+    const aside = `${file}.release.${process.pid}.${randomId("lease")}`
+    try {
+      await rename(file, aside)
+    } catch {
+      return
+    }
+    try {
+      const moved = normalizeLease(JSON.parse(await readFile(aside, "utf8")))
+      if (moved && isThisProcess(moved.pid, moved.pidStartTime) && moved.token === lastAcquiredToken) {
+        await unlink(aside).catch(() => undefined)
+        lastAcquiredToken = null
+        return
+      }
+    } catch {
+      // Put back below if unreadable/mismatched.
+    }
+    try {
+      await readFile(file)
+    } catch {
+      await rename(aside, file).catch(() => undefined)
+    }
   })
 }
 

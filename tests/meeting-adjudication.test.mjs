@@ -333,3 +333,30 @@ test("N1: Chinese numbering markers are recognised", async (t) => {
   assert.equal(result.parseStatus, "ok")
   assert.equal(result.sourceText, input)
 })
+
+test("B7-direct: unclosed and overlong section title fragments stay isolated in parseAdjudicationText", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-b7-"))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+
+  const { parseAdjudicationText } = await loadModule(
+    temp,
+    "meeting-adjudication",
+    "src/shared/meeting-adjudication.ts",
+  )
+
+  const input = [
+    "[采纳]",
+    "- 采纳要点一",
+    "[未采",
+    "- 异议乙：理由乙",
+    "[残余风险]",
+    "- 风险甲内容",
+  ].join("\n")
+
+  const result = parseAdjudicationText(input)
+  assert.deepEqual(result.adoptedPoints, ["采纳要点一"])
+  assert.deepEqual(result.openRisks, ["风险甲内容"])
+  assert.equal(result.parseStatus, "needs_human_confirmation")
+  assert.ok(result.parseWarnings.some((warning) => warning.includes("未闭合")))
+  assert.equal(result.sourceText, input)
+})

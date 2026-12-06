@@ -256,28 +256,30 @@ const ASCII_LIST_LINE = /^[ \t]*[-*•][ \t]/
 /** A rejoined ASCII title may span at most 8 hard-wrapped segments. */
 const MAX_ASCII_TITLE_SEGMENTS = 8
 
+/** Only the three canonical chair adjudication titles may be rejoined across hard wraps. */
+const KNOWN_ASCII_SECTION_TITLES = new Set(["采纳", "未采纳异议", "残余风险"])
+/** A bracketed text line without JSON punctuation or nested brackets is a candidate/fragmented heading, not a dump. */
+const POTENTIAL_TEXT_BRACKET_LINE =
+  /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?[【\[][^{}\[\]",\r\n]*[\p{L}\p{Script=Han}][^{}\[\]",\r\n]*[】\]\r\n]*$/u
+
 function isSectionTitleLine(line: string): boolean {
   return SECTION_TITLE_LINE.test(line)
 }
 
-function isAsciiTitleOpenFragment(line: string): boolean {
-  return ASCII_TITLE_OPEN_FRAGMENT.test(line)
+function isPotentialTextBracketLine(line: string): boolean {
+  return POTENTIAL_TEXT_BRACKET_LINE.test(line)
 }
 
 /**
  * Rejoin an ASCII section title split across hard wraps.
  *
- * A title may be broken into 2–8 segments (`[未采` / `纳异` / `议]`). For each
- * opening fragment we accumulate 1–6 middle segments (never a list line) and
- * close on a line matching the closing-fragment pattern. Only a combined line
- * that passes `isSectionTitleLine()` replaces the source lines; if a closing
- * line was found but the join is not a valid title, every source line is kept
- * verbatim — never a partial join into another item.
- *
- * A dangling opening fragment (middle segments but no closing line) cannot be
- * attributed to any section. It is preserved as one bracket-delimited line so
- * the parser reports it as an unknown section instead of appending the
- * fragments to a preceding list item.
+ * Only when the opening, optional middle lines, and closing line assemble into
+ * one of the three known canonical titles (`采纳` / `未采纳异议` / `残余风险`)
+ * are the source lines replaced. Unclosed fragments (single-line `[未采`,
+ * blank-line interrupted `[未采\n\n纳异`, or overlong/invalid closures) are left
+ * verbatim so `chairFinalText` never gets rewritten into a fabricated heading
+ * and the adjudication parser isolates them instead of appending them to the
+ * previous section.
  */
 function rejoinSplitAsciiTitles(text: string): string {
   if (!text.includes("\n")) return text
@@ -305,22 +307,16 @@ function rejoinSplitAsciiTitles(text: string): string {
     }
 
     if (closeIndex >= 0) {
-      const combined = `[${open}${middles.join("")}${closeValue}]`
-      if (isSectionTitleLine(combined)) {
+      const compactTitle = `${open}${middles.join("")}${closeValue}`.replace(/\s+/g, "")
+      const combined = `[${compactTitle}]`
+      if (KNOWN_ASCII_SECTION_TITLES.has(compactTitle) && isSectionTitleLine(combined)) {
         out.push(combined)
-      } else {
-        for (let k = i; k <= closeIndex; k += 1) out.push(lines[k])
+        i = closeIndex
+        continue
       }
-      i = closeIndex
-      continue
     }
 
-    if (middles.length > 0) {
-      out.push(`[${open}${middles.join("")}]`)
-      i += middles.length
-      continue
-    }
-
+    // Anything that cannot reliably rejoin into a known section title stays verbatim.
     out.push(lines[i])
   }
   return out.join("\n")
@@ -328,11 +324,15 @@ function rejoinSplitAsciiTitles(text: string): string {
 
 function isDumpLine(line: string): boolean {
   const withoutCatN = line.replace(/^\s*\d+\s*(?:→|\t)\s*/, "")
-  // An ASCII title opening fragment is legitimate chair text even when it could
-  // not be rejoined; it must not be mistaken for a JSON/array dump. Lines that
-  // still contain real JSON punctuation (`{ } [ ] " ,`) never match the
-  // fragment pattern and stay dumps.
-  if (/^\s*[\{\[]/.test(withoutCatN) && !isSectionTitleLine(withoutCatN) && !isAsciiTitleOpenFragment(withoutCatN)) return true
+  // Valid or fragmented bracketed text headings (never JSON punctuation `{ } [ ] " ,`)
+  // stay verbatim for the parser to isolate/warn on; JSON/number arrays stay dumps.
+  if (
+    /^\s*[\{\[]/.test(withoutCatN) &&
+    !isSectionTitleLine(withoutCatN) &&
+    !isPotentialTextBracketLine(withoutCatN)
+  ) {
+    return true
+  }
   if (/"(?:participants|utterances|meetingId|meeting_id|summary|transcript|apiKey|api_key|token|secret|authorization|password)"\s*:/i.test(withoutCatN)) return true
   if (/^\s*(?:drwx|[-d][rwx-]{9}|<DIR>|d-----)\s+/i.test(withoutCatN)) return true
   if (/^\s*(?:Directory of|Mode\s+LastWriteTime\s+Length\s+Name|Last Write Time\s+Length\s+Name)/i.test(withoutCatN)) return true
@@ -545,8 +545,11 @@ function normalizeFinalDecision(raw: unknown): NormalizedFinalDecision | undefin
     Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : []
   let droppedDissents = 0
   const rejectedDissents: MeetingRejectedDissent[] = Array.isArray(raw.rejectedDissents)
-    ? raw.rejectedDissents.filter(isRecord).flatMap((item) => {
-        if (typeof item.point !== "string" || typeof item.reason !== "string") return []
+    ? raw.rejectedDissents.flatMap((item) => {
+        if (!isRecord(item) || typeof item.point !== "string" || typeof item.reason !== "string") {
+          droppedDissents += 1
+          return []
+        }
         if (!item.point.trim() || !item.reason.trim()) {
           droppedDissents += 1
           return []

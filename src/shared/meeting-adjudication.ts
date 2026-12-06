@@ -63,11 +63,25 @@ const SECTION_HEADER_REGEX = new RegExp(
 const GENERIC_SECTION_HEADER_REGEX =
   /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?[【\[][ \t]*([^】\]\r\n]+?)[ \t]*[】\]][】\]]?(?:(?:\*{1,2})?[：:](?:\*{1,2})?[ \t]*.*|(?:\*{1,2})?[ \t]*)$/
 
+/**
+ * 识别未闭合的节标题起始碎片（如 `[未采`、`【残余`、`## **[未采`），
+ * 防止无闭合括号的标题碎片及后续列表项被合并进上一节。
+ */
+const UNCLOSED_SECTION_HEADER_REGEX =
+  /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?[【\[][ \t]*([^】\]\{\}",\[\r\n]+)$/
+
 function extractGenericSectionTitle(line: string): string | null {
   const match = GENERIC_SECTION_HEADER_REGEX.exec(line)
   if (!match) return null
   const title = match[1].trim()
   return title.length > 0 ? title : null
+}
+
+function extractUnclosedSectionTitle(line: string): string | null {
+  const match = UNCLOSED_SECTION_HEADER_REGEX.exec(line)
+  if (!match) return null
+  const fragment = match[1].trim()
+  return fragment.length > 0 ? fragment.slice(0, 40) : null
 }
 
 /** 第一步：把被硬换行拆开或存在中英文括号差异的节标题归一化为独占一行的标准标题。 */
@@ -308,6 +322,13 @@ function splitNormalizedSections(normalizedText: string): {
     const unknownTitle = extractGenericSectionTitle(line)
     if (unknownTitle !== null) {
       warnings.push(`发现未知节标题「${unknownTitle}」，其内容未并入任何节，需人工确认`)
+      state = { kind: "unknown" }
+      continue
+    }
+
+    const unclosedFragment = extractUnclosedSectionTitle(line)
+    if (unclosedFragment !== null) {
+      warnings.push(`发现未闭合的节标题片段「${unclosedFragment}」，其内容未并入任何节，需人工确认`)
       state = { kind: "unknown" }
       continue
     }

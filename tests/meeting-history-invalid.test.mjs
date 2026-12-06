@@ -84,7 +84,7 @@ function cleanup(dir) {
   return rm(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 })
 }
 
-/** Handwritten historical record with empty point and empty reason entries. */
+/** Handwritten historical record with 7 mixed invalid entries and 1 valid entry. */
 function invalidHistoryRecord(id) {
   return {
     id,
@@ -104,7 +104,12 @@ function invalidHistoryRecord(id) {
       adoptedPoints: ["保留采纳"],
       rejectedDissents: [
         { point: "", reason: "理由" },
+        { point: "   ", reason: "理由" },
         { point: "异议甲", reason: "" },
+        { point: "异议甲", reason: "   " },
+        { point: "缺理由字段" },
+        { point: 123, reason: "类型错误" },
+        "not-an-object",
         { point: "异议乙", reason: "理由乙" },
       ],
       openRisks: [],
@@ -154,8 +159,8 @@ test("N3s: a historical record with empty point or reason is filtered on read an
     `N3s: 不得生成默认理由，实际 ${JSON.stringify(dissents)}`,
   )
   assert.ok(
-    (meeting.parseWarnings ?? []).some((warning) => warning.includes("无效未采纳异议")),
-    `N3s: parseWarnings 至少一条应包含「无效未采纳异议」，实际 ${JSON.stringify(meeting.parseWarnings)}`,
+    (meeting.parseWarnings ?? []).some((warning) => warning.includes("7 条无效未采纳异议")),
+    `N3s: parseWarnings 应精确报告 7 条无效未采纳异议，实际 ${JSON.stringify(meeting.parseWarnings)}`,
   )
   assert.ok(
     (meeting.parseWarnings ?? []).includes("原有告警"),

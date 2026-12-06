@@ -95,8 +95,8 @@ created → running → (finished | stopped | failed)
 ```
 
 - 同一时刻只允许一个进行中会议：默认（`meetingCrossProcess` 开启）通过**跨进程文件租约**（`src/server/meeting-lease.ts`，租约文件位于会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）配合进程内创建串行锁与活动会议检查协调单写者；关闭 `meetingCrossProcess` 时回退单进程锁与现有磁盘刷新。
-- **跨进程租约与安全接管**：无租约时以 `wx` 独占创建；过期租约接管由**独立的 `wx` 接管锁**（`.lease.json.takeover.lock`）串行化，并在锁内重读校验租约仍已过期且 `token` / `heartbeatAt` 未变化后才迁出旧文件并创建新租约；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`，防止触碰陈旧或他进程租约。
-- **TTL 恢复**：`init()` 在租约**已过期**时会通过上述安全接管流程回收死持有者遗留的 `running` / `stopping` / `created` 会议并落可解释终态（进行中的发言置 `failed`）；租约仍在 TTL 内或持有者仍在运行时**不得**改写他进程会议。只读诊断工具（`team_meeting_diagnostics`）只读观测租约与会议状态，不写盘。
+- **跨进程租约与安全接管**：无租约时以 `wx` 独占创建；过期租约接管由**独立的 `wx` 接管锁**（`.lease.json.takeover.lock`）串行化，过期/崩溃接管锁本身的回收进一步受 `.lease.json.takeover.lock.reclaim` 互斥保护，并在锁内重读校验租约与接管锁双未变更后才迁出旧文件并创建新租约；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token` 与接管锁所有权，防止触碰陈旧或他进程租约。
+- **TTL 恢复（启动 + 运行中周期收敛）**：`init()` 以及运行中的 **5 秒周期定时器**（`unref()`，受 `recoveryInFlight` 单飞守卫保护，并在 `shutdown()` 时先 `clearInterval` 并等待在途恢复收尾）会在租约**已过期**时通过上述安全接管流程回收死持有者遗留的 `running` / `stopping` / `created` 会议并落可解释终态（进行中的发言置 `failed`）；租约仍在 TTL 内或持有者仍在运行时**不得**改写他进程会议。只读诊断工具（`team_meeting_diagnostics`）只读观测租约与会议状态，不写盘。
 - **停止与他进程限制**：服务端 `stop()` 要求本进程持有有效租约且存在本地 runtime，否则拒绝；UI 对他进程会议禁用「停止会议」按钮，本阶段**没有**跨进程控制通道。对本进程会议，停止操作置 `stopping` 并终止当前子进程；循环检测到停止标记后置 `stopped`，已产生发言保留。
 - 超时：单条发言超过时限（默认 5 分钟，可用 `CLI_TEAM_MEETING_UTTERANCE_TIMEOUT_MS` 覆盖）会被终止并记为 `failed`，已流式产生的部分文本保留，不当作完整发言。
 
