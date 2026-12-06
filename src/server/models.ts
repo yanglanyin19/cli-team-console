@@ -565,6 +565,21 @@ export function parseCodeBuddyModels(text: string): ProviderModelOption[] {
   return output
 }
 
+function parseQoderModels(stdout: string): ProviderModelOption[] {
+  const output: ProviderModelOption[] = []
+  const seen = new Set<string>()
+  for (const rawLine of stdout.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "").split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || /^model$/i.test(line) || /^[-=]+$/.test(line)) continue
+    const token = line.split(/\s+/)[0] || ""
+    const id = cleanModel(token)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    output.push({ id, source: "CLI 实时列表", origin: "vendor" })
+  }
+  return output
+}
+
 let lastPathRefresh = 0
 
 async function refreshPathForModels(): Promise<void> {
@@ -586,7 +601,7 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
       return { models: [], source, error: `未找到可执行文件 ${executable}` }
     }
   }
-  const result = await runCommand(executable, argv, { timeoutMs: 20_000, maxOutputBytes: 512 * 1024 })
+  const result = await runCommand(executable, argv, { timeoutMs: 8_000, maxOutputBytes: 512 * 1024 })
   if (result.error) return { models: [], source, error: result.error }
   if (result.code !== 0) {
     return { models: [], source, error: `命令退出码 ${result.code ?? "null"}` }
@@ -602,7 +617,9 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
         ? parseOpenCodeModels(text)
         : provider.id === "codebuddy"
           ? parseCodeBuddyModels(text)
-          : []
+          : provider.id === "qoder"
+            ? parseQoderModels(text)
+            : []
   if (!models.length) return { models: [], source, error: "命令输出中没有可解析的模型" }
   return { models, source }
 }

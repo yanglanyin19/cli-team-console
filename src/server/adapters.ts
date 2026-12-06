@@ -742,7 +742,7 @@ function buildAntigravity(input: InvocationInput): Invocation {
     args.push("--disable-slash-commands")
   }
   if (typeof agy?.printTimeoutMs === "number" && Number.isInteger(agy.printTimeoutMs) && agy.printTimeoutMs > 0) {
-    args.push("--print-timeout", String(agy.printTimeoutMs))
+    args.push("--print-timeout", `${agy.printTimeoutMs}ms`)
   }
   if (input.resumeSessionId) {
     args.push("--conversation", input.resumeSessionId)

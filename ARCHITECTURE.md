@@ -1,3 +1,5 @@
+**中文** | [English](ARCHITECTURE.en.md)
+
 # 架构说明（0.12.0）
 
 ## 目标
@@ -368,4 +370,4 @@ npm run bench 10 artifacts/metrics-0100.json
 npm run package
 ```
 
-证据：`artifacts/ui-check.json`、`artifacts/metrics-*.json`、`artifacts/screenshots/`、`artifacts/dev-0.10.0/`。
+证据：`artifacts/ui-check.json`、`artifacts/metrics-*.json`、`artifacts/screenshots/`；历史版本证据（含 `dev-0.10.0/`）已归档至 `archive/artifacts/legacy/`。

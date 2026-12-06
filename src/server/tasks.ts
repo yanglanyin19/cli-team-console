@@ -953,6 +953,23 @@ export class TaskManager {
         : await runner.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
       sessionId = sessionResult.sessionId
       runtime.acp.sessionId = sessionId
+
+      const prefResult = await runner.applySessionPreferences(sessionResult, {
+        mode: task.mode,
+        model: task.model || provider.model,
+        reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+      })
+      if (prefResult.applied.length > 0 || prefResult.warnings.length > 0) {
+        const parts: string[] = []
+        if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
+        if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
+        appendTaskEvent({
+          type: "status",
+          role: "system",
+          text: parts.join(" | "),
+          data: { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings },
+        })
+      }
     } catch (error) {
       const reason = formatError(error)
       const authError = error instanceof AcpAuthError

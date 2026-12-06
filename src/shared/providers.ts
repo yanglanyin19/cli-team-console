@@ -1,53 +1,8 @@
-import type { BuiltinProviderId, ProviderCommands } from "./types.js"
+import { qoderEntry } from "../providers/qoder/index.js"
+import { commands, POWERSHELL, PS_FLAGS, WINGET_FLAGS, type ProviderCatalogEntry, type ProviderIntegration } from "../providers/schema.js"
 
-export type ProviderIntegration = "verified" | "documented" | "unverified" | "deprecated"
-
-export interface ProviderCatalogEntry {
-  id: BuiltinProviderId
-  name: string
-  executable: string
-  color: string
-  group: "core" | "optional"
-  description: string
-  /** Official install/deployment documentation page (安装文档). */
-  installUrl: string
-  /** Official product homepage (官网), distinct from the install docs. */
-  homepageUrl: string
-  updateUrl: string
-  commands: ProviderCommands
-  integration: ProviderIntegration
-  /** Arguments placed before the prompt for generic text CLIs. Defaults to ["-p"]. */
-  promptArgs?: string[]
-  /** Whether this CLI supports a non-interactive single-turn run usable by meetings. */
-  headless?: boolean
-  /** Individual-developer availability: yes | conditional | no (from the 0.10.0 audit). */
-  individualUse?: "yes" | "conditional" | "no"
-  /** Human-readable availability caveat shown in settings. */
-  individualUseNotice?: string
-  /** Shown when no public update endpoint exists (checkUpdate intentionally empty). */
-  updateCheckNote?: string
-  /** Enable late-orphan process sweeping (agy leaves background processes). */
-  orphanSweep?: boolean
-  /** Image names swept by name (unique to this CLI). */
-  orphanImages?: string[]
-}
-
-function commands(input: Partial<ProviderCommands>): ProviderCommands {
-  return {
-    version: input.version ?? ["--version"],
-    auth: input.auth ?? [],
-    install: input.install ?? [],
-    update: input.update ?? [],
-    checkUpdate: input.checkUpdate ?? [],
-    quota: input.quota ?? [],
-    models: input.models ?? [],
-    meetingArgs: input.meetingArgs ?? [],
-  }
-}
-
-const POWERSHELL = "powershell"
-const PS_FLAGS = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]
-const WINGET_FLAGS = ["--exact", "--accept-package-agreements", "--accept-source-agreements", "--silent"]
+export type { ProviderCatalogEntry, ProviderIntegration }
+export { commands } from "../providers/schema.js"
 
 /**
  * Built-in CLI catalog, 0.11.1 edition.
@@ -383,25 +338,8 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
       checkUpdate: ["npm", "view", "cline", "version"],
     }),
   },
-  {
-    id: "qoder",
-    name: "Qoder CLI",
-    executable: "qoder",
-    color: "#27bd51",
-    group: "core",
-    description: "Qoder 官方 CLI（qoder.com）。推荐官方 PowerShell 安装器；npm 备选 @qoder-ai/qodercli（同时提供 qoder / qodercli 入口）。非交互用 -p（--print），可用 -o text|json|stream-json；CLI 默认自动升级，也可 qoder update。",
-    installUrl: "https://docs.qoder.com/zh/cli/installation",
-    homepageUrl: "https://qoder.com/cli",
-    updateUrl: "https://docs.qoder.com/zh/cli/installation",
-    integration: "documented",
-    promptArgs: ["-p"],
-    headless: true,
-    commands: commands({
-      install: [POWERSHELL, ...PS_FLAGS, "irm https://qoder.com/install.ps1 | iex"],
-      update: ["qoder", "update"],
-      checkUpdate: ["npm", "view", "@qoder-ai/qodercli", "version"],
-    }),
-  },
+  // Provider-specific entries live under src/providers/<id>/. New adapters go there.
+  qoderEntry,
 ]
 
 export const CORE_PROVIDER_IDS = PROVIDER_CATALOG.filter((entry) => entry.group === "core").map((entry) => entry.id)

@@ -1,0 +1,10 @@
+# Codex CLI (~/.codex/config.toml) MCP Server 配置片段
+# 使用方式：先在仓库根目录执行 npm run build（需 Node >= 22），
+# 再将下方片段合并到 ~/.codex/config.toml，并将 <REPO_ROOT> 替换为仓库绝对路径。
+
+[mcp_servers.cli-team-console]
+command = "node"
+args = ["<REPO_ROOT>/dist/server.mjs"]
+
+[mcp_servers.cli-team-console.env]
+CLI_TEAM_PLUGIN_ROOT = "<REPO_ROOT>"

@@ -64,7 +64,7 @@ interface PendingRequest {
 
 const PROTOCOL_VERSION = "2026-01-26"
 const INIT_TIMEOUT_MS = 10_000
-const READ_TIMEOUT_MS = 15_000
+const READ_TIMEOUT_MS = 25_000
 const WRITE_TIMEOUT_MS = 45_000
 
 export class HostBridge {

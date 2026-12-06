@@ -16,7 +16,7 @@ const providerSeed = [
   ["stepcode", "Step Code", "step", "#14b8a6"],
   ["opencode", "OpenCode", "opencode", "#64748b"],
   ["antigravity", "Antigravity", "agy", "#4285f4"],
-  ["qoder", "Qoder CLI", "qoder", "#27bd51"],
+  ["qoder", "Qoder CLI", "qodercli", "#27bd51"],
 ]
 const taskProviders = ["claude", "codex", "qwen", "codebuddy", "opencode", "claude"]
 const optionalProviders = {

@@ -48,6 +48,24 @@ export interface AcpHandshake {
   authMethods: Array<{ id: string; name?: string; description?: string }>
 }
 
+export interface AcpSessionConfigOption {
+  id: string
+  category?: string
+}
+
+export interface AcpSessionInfo {
+  sessionId: string
+  currentModeId?: string
+  availableModeIds?: string[]
+  availableModelIds?: string[]
+  configOptions?: AcpSessionConfigOption[]
+}
+
+export interface AcpSessionPreferencesResult {
+  applied: string[]
+  warnings: string[]
+}
+
 export interface AcpPromptResult {
   stopReason: string
   usage?: Record<string, unknown>
@@ -601,8 +619,8 @@ export class AcpSessionRunner extends EventEmitter {
     const raw = await this.sendRequest("initialize", {
       protocolVersion: 1,
       clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: true },
-        terminal: true,
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
       },
       clientInfo: {
         name: "cli-team-console",
@@ -639,7 +657,47 @@ export class AcpSessionRunner extends EventEmitter {
     return this.handshake
   }
 
-  async newSession(opts: { cwd: string; additionalDirectories?: string[] }): Promise<{ sessionId: string }> {
+  private parseSessionInfo(raw: unknown, fallbackSessionId?: string): AcpSessionInfo {
+    const rec = isRecord(raw) ? raw : {}
+    const sessionId =
+      asNonEmptyString(rec.sessionId) ?? asNonEmptyString(rec.session_id) ?? fallbackSessionId
+    if (!sessionId) throw new Error("ACP 会话响应未返回有效 sessionId")
+
+    const modes = isRecord(rec.modes) ? rec.modes : undefined
+    const currentModeId = asNonEmptyString(modes?.currentModeId)
+    const availableModeIds = Array.isArray(modes?.availableModes)
+      ? modes.availableModes.filter(isRecord).flatMap((m) => {
+          const id = asNonEmptyString(m.id)
+          return id ? [id] : []
+        })
+      : undefined
+
+    const models = isRecord(rec.models) ? rec.models : undefined
+    const availableModelIds = Array.isArray(models?.availableModels)
+      ? models.availableModels.filter(isRecord).flatMap((m) => {
+          const id = asNonEmptyString(m.modelId) ?? asNonEmptyString(m.id)
+          return id ? [id] : []
+        })
+      : undefined
+
+    const configOptions = Array.isArray(rec.configOptions)
+      ? rec.configOptions.filter(isRecord).flatMap((opt) => {
+          const id = asNonEmptyString(opt.id)
+          if (!id) return []
+          return [{ id, category: asNonEmptyString(opt.category) }]
+        })
+      : undefined
+
+    return {
+      sessionId,
+      ...(currentModeId ? { currentModeId } : {}),
+      ...(availableModeIds?.length ? { availableModeIds } : {}),
+      ...(availableModelIds?.length ? { availableModelIds } : {}),
+      ...(configOptions?.length ? { configOptions } : {}),
+    }
+  }
+
+  async newSession(opts: { cwd: string; additionalDirectories?: string[] }): Promise<AcpSessionInfo> {
     const params: Record<string, unknown> = {
       cwd: opts.cwd,
       mcpServers: [],
@@ -648,36 +706,122 @@ export class AcpSessionRunner extends EventEmitter {
       params.additionalDirectories = opts.additionalDirectories
     }
     const raw = await this.sendRequest("session/new", params)
-    const sessionId = isRecord(raw) ? asNonEmptyString(raw.sessionId) ?? asNonEmptyString(raw.session_id) : undefined
-    if (!sessionId) throw new Error("ACP session/new 未返回有效 sessionId")
-    this.activeSessionId = sessionId
-    return { sessionId }
+    const info = this.parseSessionInfo(raw)
+    this.activeSessionId = info.sessionId
+    return info
   }
 
-  async loadSession(sessionId: string): Promise<{ sessionId: string }> {
+  async loadSession(sessionId: string): Promise<AcpSessionInfo> {
     const caps = this.handshake?.agentCapabilities
     const sessionCaps = isRecord(caps?.sessionCapabilities) ? caps.sessionCapabilities : {}
     if ("resume" in sessionCaps) {
       try {
         const resumed = await this.sendRequest("session/resume", { sessionId, cwd: this.opts.cwd })
-        const resolved =
-          (isRecord(resumed) ? asNonEmptyString(resumed.sessionId) ?? asNonEmptyString(resumed.session_id) : undefined) ??
-          sessionId
-        this.activeSessionId = resolved
-        return { sessionId: resolved }
+        const info = this.parseSessionInfo(resumed, sessionId)
+        this.activeSessionId = info.sessionId
+        return info
       } catch {
         // Specification §7.4: tolerate `session/resume` failures and fall back to `session/load`.
       }
     }
     if (caps?.loadSession === true || "load" in sessionCaps) {
       const loaded = await this.sendRequest("session/load", { sessionId, cwd: this.opts.cwd })
-      const resolved =
-        (isRecord(loaded) ? asNonEmptyString(loaded.sessionId) ?? asNonEmptyString(loaded.session_id) : undefined) ??
-        sessionId
-      this.activeSessionId = resolved
-      return { sessionId: resolved }
+      const info = this.parseSessionInfo(loaded, sessionId)
+      this.activeSessionId = info.sessionId
+      return info
     }
     throw new Error("ACP 服务端不支持 session/resume 或 session/load")
+  }
+
+  /**
+   * Best-effort application of task-level mode, model, and reasoning effort over ACP RPCs.
+   * Individual RPC failures are reported as warnings rather than aborting the session so
+   * partial or older ACP servers degrade gracefully.
+   */
+  async applySessionPreferences(
+    session: AcpSessionInfo,
+    prefs: {
+      mode?: "read" | "edit"
+      model?: string
+      reasoningEffort?: string
+    },
+  ): Promise<AcpSessionPreferencesResult> {
+    const applied: string[] = []
+    const warnings: string[] = []
+    const sessionId = session.sessionId
+
+    // 1. 会话模式（read -> plan；edit -> accept-edits）
+    const targetModeId =
+      prefs.mode === "read"
+        ? "plan"
+        : prefs.mode === "edit" && (!session.availableModeIds || session.availableModeIds.includes("accept-edits"))
+          ? "accept-edits"
+          : undefined
+    if (
+      targetModeId &&
+      session.currentModeId !== targetModeId &&
+      (!session.availableModeIds || session.availableModeIds.includes(targetModeId))
+    ) {
+      try {
+        await this.sendRequest("session/set_mode", { sessionId, modeId: targetModeId })
+        applied.push(`mode=${targetModeId}`)
+      } catch (error) {
+        warnings.push(`ACP 模式切换（${targetModeId}）未生效：${formatError(error)}`)
+      }
+    }
+
+    // 2. 模型选择（优先 session/set_model，不支持时尝试 configOptions 中的 model 项）
+    const targetModel = prefs.model?.trim()
+    if (targetModel) {
+      if (session.availableModelIds && !session.availableModelIds.includes(targetModel)) {
+        warnings.push(`ACP 服务端可用模型列表不包含 ${targetModel}，保持默认模型`)
+      } else {
+        try {
+          await this.sendRequest("session/set_model", { sessionId, modelId: targetModel })
+          applied.push(`model=${targetModel}`)
+        } catch (error) {
+          const modelOpt = session.configOptions?.find(
+            (opt) => opt.category === "model" || opt.id.toLowerCase() === "model",
+          )
+          if (modelOpt) {
+            try {
+              await this.sendRequest("session/set_config_option", {
+                sessionId,
+                configId: modelOpt.id,
+                value: targetModel,
+              })
+              applied.push(`model=${targetModel}`)
+            } catch (cfgErr) {
+              warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(cfgErr)}`)
+            }
+          } else {
+            warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(error)}`)
+          }
+        }
+      }
+    }
+
+    // 3. 推理强度（忽略 minimal，仅在服务端声明了对应 configOption 时下发）
+    const targetEffort = prefs.reasoningEffort?.trim()
+    if (targetEffort && targetEffort.toLowerCase() !== "minimal") {
+      const effortOpt = session.configOptions?.find((opt) =>
+        /effort|reasoning|thought/i.test(`${opt.category ?? ""} ${opt.id}`),
+      )
+      if (effortOpt) {
+        try {
+          await this.sendRequest("session/set_config_option", {
+            sessionId,
+            configId: effortOpt.id,
+            value: targetEffort,
+          })
+          applied.push(`effort=${targetEffort}`)
+        } catch (error) {
+          warnings.push(`ACP 推理强度设置（${targetEffort}）未生效：${formatError(error)}`)
+        }
+      }
+    }
+
+    return { applied, warnings }
   }
 
   /** Run one `session/prompt` turn; prompt turns can run much longer than control RPCs. */

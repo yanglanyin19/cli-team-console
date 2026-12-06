@@ -10,6 +10,8 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url))
 function looksLikePluginRoot(dir: string): boolean {
   return (
     existsSync(path.join(dir, "dist", "app.html")) ||
+    existsSync(path.join(dir, "plugin.json")) ||
+    existsSync(path.join(dir, "mcp_config.json")) ||
     existsSync(path.join(dir, ".mcp.json")) ||
     existsSync(path.join(dir, ".qoder-plugin", "plugin.json"))
   )

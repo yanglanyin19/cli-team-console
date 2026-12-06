@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cli-team-console": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/../dist/server.mjs"],
+      "env": {
+        "CLI_TEAM_PLUGIN_ROOT": "${PLUGIN_ROOT}/..",
+        "CLI_TEAM_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

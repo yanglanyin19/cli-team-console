@@ -96,10 +96,16 @@ function entryIcons(): Array<{ src: string; mimeType: string; theme: "light" | "
 
 function uiMeta(entrypoint: "global" | "thread" | "settings" | null, fullscreenTool = false): Record<string, unknown> {
   if (entrypoint) {
-    return {
+    const meta: Record<string, unknown> = {
       ui: { resourceUri: UI_RESOURCE_URI, visibility: ["app"] },
       "qoder/ui": { entrypoints: [{ type: entrypoint }] },
     }
+    if (entrypoint === "global") {
+      meta["com.google.antigravity/ui"] = { entrypoints: [{ type: "global", title: "CLI 团队控制台" }] }
+    } else if (entrypoint === "thread") {
+      meta["com.google.antigravity/ui"] = { entrypoints: [{ type: "aux_pane", title: "CLI 团队控制台" }] }
+    }
+    return meta
   }
   if (fullscreenTool) return { ui: { resourceUri: UI_RESOURCE_URI, visibility: ["app", "model"] } }
   return appOnlyMeta
@@ -979,8 +985,14 @@ export async function callTool(
           return ok(modelsText(models), { provider: models })
         }
         const providers: Record<string, ProviderModels> = {}
-        for (const provider of Object.values(deps.store.config.providers)) {
-          providers[provider.id] = await discoverProviderModels(provider)
+        const entries = await Promise.all(
+          Object.values(deps.store.config.providers).map(async (provider) => [
+            provider.id,
+            await discoverProviderModels(provider),
+          ] as const),
+        )
+        for (const [id, discovered] of entries) {
+          providers[id] = discovered
         }
         const text = Object.values(providers).map(modelsText).join("\n\n")
         return ok(text || "没有可读取的 provider 模型。", { providers })

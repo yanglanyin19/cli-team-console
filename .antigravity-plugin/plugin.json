@@ -1,0 +1,12 @@
+{
+  "name": "cli-team-console",
+  "displayName": "CLI 团队控制台",
+  "version": "0.12.0",
+  "description": "轻量单页 CLI 团队控制台：统一编排本机多款编程 CLI（Claude Code、Codex、CodeBuddy、QwenCode、Antigravity、Qoder CLI 等），支持多 CLI 会议与纪要落盘、实时任务流程、流式会话、内联审批与一键安装更新。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 CLI 团队控制台，查看本机可用 CLI 状态",
+    "帮我组建多 CLI 团队并行完成当前仓库的代码审查",
+    "召开一次多 CLI 架构评审会议并输出纪要"
+  ]
+}

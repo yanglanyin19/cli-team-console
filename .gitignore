@@ -13,3 +13,47 @@ artifacts/
 # 系统与编辑器杂项
 .DS_Store
 Thumbs.db
+
+# ---------------------------------------------------------------------------
+# 开发设计 / 思路总结 / 过程记录：只保留在本地，不推送
+# ---------------------------------------------------------------------------
+# 仍推送的产品入口文档：README.md、ARCHITECTURE.md、THIRD_PARTY_NOTICES.md、skills/**/*.md
+# 说明：ignore 不会自动停止已跟踪文件的推送。
+AGENTS.md
+DEVELOPMENT_BRIEF.md
+DESIGN.md
+NOTES.md
+THOUGHTS.md
+SUMMARY.md
+ROADMAP.md
+TODO.md
+
+# 实施 / 评审 / 验收 / 方案 / 交接 / 会议报告
+*_IMPLEMENTATION*.md
+*_REVIEW*.md
+*_REPORT.md
+*_REPORT_*.md
+*IMPROVEMENT_PLAN*.md
+HANDOFF_*.md
+ANTIGRAVITY_*.md
+AGY_*.md
+P0_*.md
+P0A_*.md
+P0B_*.md
+CLI_TEAM_*.md
+ACCEPTANCE_*.md
+meeting-*.md
+
+# 开发记录 / 会议 / 报告 / 证据 / 探针 / 日志 / 设计目录
+archive/
+meetings/
+reports/
+evidence/
+probes/
+logs/
+docs/
+design/
+notes/
+
+# 日志与临时记录
+*.log

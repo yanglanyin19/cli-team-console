@@ -118,7 +118,7 @@ describe("Antigravity adapter build", () => {
     assert.equal(args[args.indexOf("--model") + 1], "m1")
     assert.equal(args[args.indexOf("--effort") + 1], "xhigh")
     assert.equal(args[args.indexOf("--add-dir") + 1], "d1")
-    assert.equal(args[args.indexOf("--print-timeout") + 1], "5000")
+    assert.equal(args[args.indexOf("--print-timeout") + 1], "5000ms")
     assert.equal(args[args.indexOf("--conversation") + 1], "conv-1")
   })
 

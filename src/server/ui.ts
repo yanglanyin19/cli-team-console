@@ -87,6 +87,9 @@ export function uiResourceListEntry(): Record<string, unknown> {
     description: "CLI 团队任务、会话、技能与 provider 状态。",
     mimeType: UI_MIME_TYPE,
     _meta: {
+      ui: {
+        prefersBorder: false,
+      },
       "qoder/ui": {
         availableDisplayModes: ["inline", "fullscreen"],
         preferredDisplayMode: "fullscreen",
