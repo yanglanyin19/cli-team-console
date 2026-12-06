@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, multi-CLI meetings, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.12.0`. This document describes the features and usage of the current version only.
+Current version: `0.12.1`. This document describes the features and usage of the current version only.
 
 ## Features
 
@@ -66,7 +66,8 @@ The plugin does not bundle any vendor CLI binaries; one-click install runs only 
 1. Ask the lead agent to delegate work to local CLIs, or invoke the `/cli-team` skill.
 2. The lead agent calls `team_snapshot` to inspect enabled CLIs, health, configured models, concurrency limits, and skills.
 3. Open the console panel to monitor the **Task Flow** (master → CLI nodes, serial/parallel badges, compact & full streaming sessions, inline approval) and **Meetings** (live discussion, governance adjudication, minutes export, history).
-4. Use **Settings** to install/update CLIs, select real-time discovered models (`qodercli --list-models`, `agy models`, `doubao model list`, `codebuddy --help`, `opencode models`, and local user configs), adjust reasoning effort/context window, and customize themes or avatars.
+4. Use **Settings** to install/update CLIs, select discovered models (`qodercli --list-models`, `agy models`, `doubao model list`, `codebuddy --help`, `opencode models`, and local user configs) backed by an in-memory + disk SWR cache (`models-cache.json`, 10m TTL, 5s per-CLI timeout, 3m failure cooldown) with manual force-refresh, adjust reasoning effort/context window, and customize themes or avatars.
+5. **Startup & Polling Performance**: MCP handshake responds immediately without waiting for historical `.jsonl` logs (lazy-loaded on `team_task_detail`). The UI polls with `sinceRevision` conditional responses and `eventLimit=20` (1s while active, 4s while idle, paused when hidden).
 
 ## Antigravity Permissions & Sandbox
 
@@ -102,3 +103,7 @@ npm run package
 - `winget` installs may fail in restricted network environments; manual commands are always displayed.
 - Antigravity CLI regional availability follows Google's official supported-region list (HK/Macau/Taiwan supported; Mainland China not listed).
 - `qwen` requires user authentication (`qwen --auth-type qwen-oauth` or API credentials) before first use.
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for full terms. Third-party CLI names, binaries, and trademarks belong to their respective owners (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
