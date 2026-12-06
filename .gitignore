@@ -69,3 +69,6 @@ scripts/qwen-smoke.mjs
 scripts/bench.mjs
 scripts/screenshot.mjs
 scripts/preview.mjs
+
+# 本地产品宣传视频子工程（不推送）
+promo-video/

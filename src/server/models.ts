@@ -4,6 +4,7 @@ import path from "node:path"
 import { gunzipSync } from "node:zlib"
 import type { BuiltinProviderId, ProviderConfig, ProviderModelOption, ProviderModels } from "../shared/types.js"
 import { refreshWindowsPath, runCommand, which } from "./process.js"
+import { providerSpawnEnv } from "./cli-env.js"
 import { VENDOR_MODEL_CATALOG } from "./vendor-catalog.js"
 import { isRecord, resolveHome } from "./util.js"
 
@@ -601,7 +602,7 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
       return { models: [], source, error: `未找到可执行文件 ${executable}` }
     }
   }
-  const result = await runCommand(executable, argv, { timeoutMs: 8_000, maxOutputBytes: 512 * 1024 })
+  const result = await runCommand(executable, argv, { timeoutMs: 8_000, maxOutputBytes: 512 * 1024, env: providerSpawnEnv(provider.id) })
   if (result.error) return { models: [], source, error: result.error }
   if (result.code !== 0) {
     return { models: [], source, error: `命令退出码 ${result.code ?? "null"}` }

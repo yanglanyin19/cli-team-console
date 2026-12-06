@@ -29,6 +29,7 @@ import { dedupeOrder, deterministicCatalogOrder, findOwnershipWriteFields } from
 import { buildMeetingAdr } from "../shared/meeting-governance.js"
 import { adapterFor, createParseState, type ParseState } from "./adapters.js"
 import { buildMeetingSessionSettings } from "./antigravity-policy.js"
+import { providerSpawnEnv } from "./cli-env.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
@@ -2120,7 +2121,7 @@ export class MeetingManager {
     const child = spawn(spec.file, spec.args, {
       // Discussion-only runs must not see meeting JSON or workspace files.
       cwd: this.store.paths.tmp,
-      env: { ...process.env, NO_COLOR: "1", CLI_TEAM_MEETING_ID: meeting.id, CLI_TEAM_SPEAKER: participant.providerId },
+      env: { ...providerSpawnEnv(participant.providerId), NO_COLOR: "1", CLI_TEAM_MEETING_ID: meeting.id, CLI_TEAM_SPEAKER: participant.providerId },
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -2338,7 +2339,7 @@ export class MeetingManager {
     const child = spawn(spec.file, spec.args, {
       // Discussion-only runs must not see meeting JSON or workspace files.
       cwd: this.store.paths.tmp,
-      env: { ...process.env, NO_COLOR: "1", CLI_TEAM_MEETING_ID: meeting.id },
+      env: { ...providerSpawnEnv(summarizer.id), NO_COLOR: "1", CLI_TEAM_MEETING_ID: meeting.id },
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",

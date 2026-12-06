@@ -4,6 +4,7 @@ import { readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
+import { providerSpawnEnv } from "./cli-env.js"
 import { runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
@@ -412,7 +413,7 @@ export class HealthService {
     // with a parseable version before treating the CLI as installed.
     const versionArgv = commandArgv(provider, provider.commands.version)
     const versionResult = executablePath && versionArgv
-      ? await runCommand(versionArgv.command, versionArgv.args, { timeoutMs: 12_000 })
+      ? await runCommand(versionArgv.command, versionArgv.args, { timeoutMs: 12_000, env: providerSpawnEnv(providerId) })
       : null
 
     const versionOk = !!versionResult && versionResult.code === 0 && !!looksLikeVersion(versionResult.stdout || versionResult.stderr)
@@ -469,7 +470,7 @@ export class HealthService {
     }
 
     const authArgv = commandArgv(provider, provider.commands.auth)
-    const authResult = authArgv ? await runCommand(authArgv.command, authArgv.args, { timeoutMs: 15_000 }) : null
+    const authResult = authArgv ? await runCommand(authArgv.command, authArgv.args, { timeoutMs: 15_000, env: providerSpawnEnv(providerId) }) : null
 
     const version = extractVersion(versionResult?.stdout || versionResult?.stderr || "")
 

@@ -323,7 +323,7 @@ export async function runCommand(
     try {
       child = spawn(spec.file, spec.args, {
         cwd: options.cwd,
-        env: { ...process.env, ...options.env },
+        env: options.env ?? process.env,
         shell: false,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
@@ -441,7 +441,7 @@ export async function runCommandStreaming(
     try {
       child = spawn(spec.file, spec.args, {
         cwd: options.cwd,
-        env: { ...process.env, ...options.env },
+        env: options.env ?? process.env,
         shell: false,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],

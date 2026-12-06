@@ -27,6 +27,7 @@ import {
 } from "./acp-runner.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
+import { providerSpawnEnv } from "./cli-env.js"
 import {
   assertAcyclic,
   normalizeAttempt,
@@ -1617,7 +1618,7 @@ export class TaskManager {
       child = spawn(spec.file, spec.args, {
         cwd,
         env: {
-          ...process.env,
+          ...providerSpawnEnv(task.providerId),
           NO_COLOR: "1",
           CLI_TEAM_TASK_ID: task.id,
           CLI_TEAM_TASK_MODE: task.mode,
