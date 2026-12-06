@@ -11,12 +11,12 @@ await mkdir(path.join(target, "assets"), { recursive: true })
 await cp(path.join(agySrc, "plugin.json"), path.join(target, "plugin.json"))
 await cp(path.join(agySrc, "assets", "logo.svg"), path.join(target, "assets", "logo.svg"))
 
-await rm(path.join(target, "dist"), { recursive: true, force: true })
-await cp(path.join(root, "dist"), path.join(target, "dist"), { recursive: true })
+await rm(path.join(target, "dist"), { recursive: true, force: true }).catch(() => undefined)
+await cp(path.join(root, "dist"), path.join(target, "dist"), { recursive: true, force: true })
 
-await rm(path.join(target, "skills"), { recursive: true, force: true })
+await rm(path.join(target, "skills"), { recursive: true, force: true }).catch(() => undefined)
 await mkdir(path.join(target, "skills"), { recursive: true })
-await cp(path.join(root, "skills", "cli-team"), path.join(target, "skills", "cli-team"), { recursive: true })
+await cp(path.join(root, "skills", "cli-team"), path.join(target, "skills", "cli-team"), { recursive: true, force: true })
 
 const mcpConfig = {
   mcpServers: {
