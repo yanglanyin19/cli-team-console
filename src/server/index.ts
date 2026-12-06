@@ -23,7 +23,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.12.0"
+  return "0.12.1"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -39,6 +39,11 @@ const meetings = new MeetingManager(store, health, paths.meetings)
 const roots = new RootsRequester((message) => writeMessage(message))
 meetings.setRootsProvider(() => roots.list())
 let closing = false
+let readyPromise: Promise<void> | null = null
+
+async function ensureReady(): Promise<void> {
+  if (readyPromise) await readyPromise
+}
 
 // Meetings and install/update share the same CLIs; refuse to install/update a
 // CLI that is currently taking part in a running meeting.
@@ -147,6 +152,7 @@ async function handleRequest(request: unknown): Promise<void> {
   try {
     switch (method) {
       case "initialize":
+        await ensureReady()
         reply(id, initialize(params))
         return
       case "ping":
@@ -175,6 +181,7 @@ async function handleRequest(request: unknown): Promise<void> {
           replyError(id, -32602, `Resource not found: ${params.uri}`)
           return
         }
+        if (isAvatar) await ensureReady()
         try {
           reply(id, await resourcesReadResult(params.uri, paths))
         } catch (error) {
@@ -192,6 +199,7 @@ async function handleRequest(request: unknown): Promise<void> {
           replyError(id, -32602, "Tool arguments must be an object")
           return
         }
+        await ensureReady()
         const result = await callTool(params.name, params.arguments, toolContext(params), { store, tasks, health, meetings })
         reply(id, result as unknown as Record<string, unknown>)
         return
@@ -240,6 +248,7 @@ async function shutdown(reason: string): Promise<void> {
   if (closing) return
   closing = true
   process.stderr.write(`cli-team-console: shutting down (${reason}) at ${nowIso()}\n`)
+  await ensureReady().catch(() => undefined)
   try {
     await tasks.shutdown()
   } catch (error) {
@@ -258,9 +267,9 @@ async function shutdown(reason: string): Promise<void> {
   process.exit(0)
 }
 
-async function main(): Promise<void> {
-  // process-identity already rounds startedAt/pidStartTime once at module load;
-  // touch it here so the identity is materialised before the first request.
+const STARTUP_HEALTH_TTL_MS = 5 * 60_000
+
+async function bootstrap(): Promise<void> {
   const identity = serverIdentity()
   try {
     await store.init()
@@ -279,14 +288,30 @@ async function main(): Promise<void> {
     `cli-team-console identity: pid=${identity.pid} pidStartTime=${identity.pidStartTime} startedAt=${identity.startedAt} dataDirSource=${identity.dataDirSource}\n`,
   )
 
-  const enabledIds = Object.values(store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
-  const probeTimer = setTimeout(() => {
-    void health.probeMany(enabledIds, { force: false }).catch((error) => {
-      process.stderr.write(`cli-team-console: background health probe failed: ${(error as Error).message}\n`)
+  // Only probe enabled providers missing a recent persisted health snapshot.
+  const now = Date.now()
+  const staleIds = Object.values(store.config.providers)
+    .filter((provider) => {
+      if (!provider.enabled) return false
+      const cached = store.health[provider.id]
+      const checkedAt = cached?.checkedAt ? Date.parse(cached.checkedAt) : NaN
+      return !cached || !Number.isFinite(checkedAt) || now - checkedAt > STARTUP_HEALTH_TTL_MS
     })
-  }, 600)
-  probeTimer.unref()
+    .map((provider) => provider.id)
+  if (staleIds.length) {
+    const probeTimer = setTimeout(() => {
+      if (closing) return
+      void health.probeMany(staleIds, { force: false, lightweight: true }).catch((error) => {
+        process.stderr.write(`cli-team-console: background health probe failed: ${(error as Error).message}\n`)
+      })
+    }, 1500)
+    probeTimer.unref()
+  }
+}
 
+async function main(): Promise<void> {
+  // Attach stdin listeners immediately so MCP initialize/tools/list/resources/list
+  // respond with zero disk-init blocking while store & meetings load concurrently.
   let buffer = ""
   let discardedLongLine = false
   process.stdin.setEncoding("utf8")
@@ -329,6 +354,9 @@ async function main(): Promise<void> {
   })
   // Keep the process alive while stdin is open, even if no other handles remain.
   process.stdin.resume()
+
+  readyPromise = bootstrap()
+  await readyPromise
 }
 
 void main().catch((error) => {

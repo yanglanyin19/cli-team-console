@@ -30,7 +30,7 @@ import { discoverProviderModels } from "./models.js"
 import { distDir, serverPaths, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
 import { providerCatalogEntry } from "../shared/providers.js"
-import { skillCatalogEntries } from "./skills.js"
+import { invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
 import type { RequestContext, TaskManager, DelegateResult } from "./tasks.js"
 import { taskSummary } from "./tasks.js"
@@ -81,7 +81,10 @@ const emptySchema: JsonSchema = { type: "object", properties: {}, additionalProp
 
 const appOnlyMeta = { ui: { visibility: ["app"] } }
 
+let cachedEntryIcons: Array<{ src: string; mimeType: string; theme: "light" | "dark" }> | null = null
+
 function entryIcons(): Array<{ src: string; mimeType: string; theme: "light" | "dark" }> {
+  if (cachedEntryIcons) return cachedEntryIcons
   const icons: Array<{ src: string; mimeType: string; theme: "light" | "dark" }> = []
   for (const theme of ["light", "dark"] as const) {
     try {
@@ -91,6 +94,7 @@ function entryIcons(): Array<{ src: string; mimeType: string; theme: "light" | "
       // Icons are optional while running from an incomplete source tree.
     }
   }
+  if (icons.length > 0) cachedEntryIcons = icons
   return icons
 }
 
@@ -123,6 +127,8 @@ export function toolDefinitions(): ToolDefinition[] {
         properties: {
           refreshHealth: { type: "boolean", description: "为 true 时并行探测 provider 版本与认证状态（只读命令）。" },
           sessionId: { type: "string", maxLength: 200, description: "App 传入当前宿主会话 ID，用于仅返回该会话任务。" },
+          sinceRevision: { type: "integer", minimum: 0, description: "App 传入上次已知 revision；若服务端状态未变更，仅返回 unchanged=true 与当前 revision。" },
+          eventLimit: { type: "integer", minimum: 1, maximum: 200, description: "每个任务在快照中保留的尾部事件条数，默认 80（轮询可传更小值）。" },
         },
         additionalProperties: false,
       },
@@ -298,11 +304,13 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_provider_models",
       title: "读取 CLI 模型",
-      description: "只读各 CLI 的用户配置、厂商缓存与内置模型目录，返回模型 ID、显示名、来源和厂商/用户标记；不读取或返回 API Key、Token、请求地址等配置值。",
+      description: "优先读取模型缓存、用户配置、厂商缓存与内置模型目录，并支持按需或强制刷新 CLI 实时模型列表；不读取或返回 API Key、Token、请求地址等配置值。",
       inputSchema: {
         type: "object",
         properties: {
           providerId: { type: "string", description: "省略时读取全部 provider。" },
+          force: { type: "boolean", description: "为 true 时跳过缓存与冷却，强制执行实时 CLI 模型命令。" },
+          cachedOnly: { type: "boolean", description: "为 true 时仅返回缓存与本地配置，不启动子进程。" },
         },
         additionalProperties: false,
       },
@@ -710,9 +718,18 @@ function taskStatusSummary(task: TeamTask): string {
   return `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${result}${error}`
 }
 
-async function buildSnapshot(deps: ToolDependencies, eventLimit = 60, currentSessionId?: string): Promise<TeamSnapshot> {
+async function buildSnapshot(
+  deps: ToolDependencies,
+  eventLimit = 80,
+  currentSessionId?: string,
+  skipMeetingRefresh = false,
+): Promise<TeamSnapshot> {
   const taskList = deps.store.listTasks().map((task) => publicTask(task, eventLimit))
-  await deps.meetings.refreshFromDisk()
+  if (!skipMeetingRefresh) await deps.meetings.refreshFromDisk()
+  const [skillCatalog, snapshotAssets] = await Promise.all([
+    skillCatalogEntries(deps.store.config),
+    buildSnapshotAssets(deps.store),
+  ])
   return {
     revision: deps.store.revision,
     currentSessionId,
@@ -730,9 +747,9 @@ async function buildSnapshot(deps: ToolDependencies, eventLimit = 60, currentSes
       deps.store.runs.slice(-50).flatMap((run) => run.taskIds),
     ),
     scheduler: deps.tasks.schedulerInfo(),
-    skillCatalog: await skillCatalogEntries(deps.store.config),
+    skillCatalog,
     assets: {
-      ...(await buildSnapshotAssets(deps.store)),
+      ...snapshotAssets,
       avatars: buildSnapshotAvatars(deps.store.config),
     },
     features: { ...featureFlags(), avatarCustomUpload: avatarCustomUploadEnabled() },
@@ -873,14 +890,31 @@ export async function callTool(
     const args = requireArgs(rawArgs)
     switch (name) {
       case "team_snapshot": {
-        assertKeys(args, ["refreshHealth", "sessionId"], name)
+        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "eventLimit"], name)
         if (args.refreshHealth !== undefined && typeof args.refreshHealth !== "boolean") throw new Error("refreshHealth 必须是布尔值")
         const requestedSession = args.sessionId === undefined ? undefined : assertPlainText(args.sessionId, "sessionId", 200).trim()
+        let sinceRevision: number | undefined
+        if (args.sinceRevision !== undefined) {
+          const num = Number(args.sinceRevision)
+          if (!Number.isInteger(num) || num < 0) throw new Error("sinceRevision 必须是非负整数")
+          sinceRevision = num
+        }
+        const eventLimit = args.eventLimit === undefined ? 80 : Number(args.eventLimit)
+        if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 200) {
+          throw new Error("eventLimit 必须是 1..200 的整数")
+        }
         if (args.refreshHealth) {
           const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
           await deps.health.probeMany(enabled, { checkUpdate: false })
         }
-        const snapshot = await buildSnapshot(deps, 80, requestedSession || context.sessionId)
+        await deps.meetings.refreshFromDisk()
+        if (sinceRevision !== undefined && !args.refreshHealth && deps.store.revision === sinceRevision) {
+          return ok(`团队快照无变化（revision=${deps.store.revision}）。`, {
+            unchanged: true,
+            revision: deps.store.revision,
+          })
+        }
+        const snapshot = await buildSnapshot(deps, eventLimit, requestedSession || context.sessionId, true)
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
@@ -976,26 +1010,45 @@ export async function callTool(
         return ok(text, { health })
       }
       case "team_provider_models": {
-        assertKeys(args, ["providerId"], name)
+        assertKeys(args, ["providerId", "force", "cachedOnly"], name)
+        if (args.force !== undefined && typeof args.force !== "boolean") throw new Error("force 必须是布尔值")
+        if (args.cachedOnly !== undefined && typeof args.cachedOnly !== "boolean") throw new Error("cachedOnly 必须是布尔值")
+        const force = args.force === true
+        const cachedOnly = args.cachedOnly === true
         if (args.providerId !== undefined) {
           const providerId = assertId(args.providerId, "providerId")
           const provider = deps.store.config.providers[providerId]
           if (!provider) throw new Error(`未知 provider: ${providerId}`)
-          const models = await discoverProviderModels(provider)
+          const models = await discoverProviderModels(provider, {
+            cacheFile: deps.store.paths.modelsCache,
+            force,
+            cachedOnly,
+          })
           return ok(modelsText(models), { provider: models })
         }
         const providers: Record<string, ProviderModels> = {}
+        const staleProviderIds: string[] = []
         const entries = await Promise.all(
-          Object.values(deps.store.config.providers).map(async (provider) => [
-            provider.id,
-            await discoverProviderModels(provider),
-          ] as const),
+          Object.values(deps.store.config.providers).map(async (provider) => {
+            const skipRealtime = !force && (!provider.enabled || deps.store.health[provider.id]?.installed === false)
+            const discovered = await discoverProviderModels(provider, {
+              cacheFile: deps.store.paths.modelsCache,
+              force,
+              cachedOnly,
+              skipRealtime,
+            })
+            return [provider.id, discovered] as const
+          }),
         )
         for (const [id, discovered] of entries) {
           providers[id] = discovered
+          if (discovered.stale) staleProviderIds.push(id)
         }
         const text = Object.values(providers).map(modelsText).join("\n\n")
-        return ok(text || "没有可读取的 provider 模型。", { providers })
+        return ok(
+          text || "没有可读取的 provider 模型。",
+          staleProviderIds.length ? { providers, staleProviderIds } : { providers },
+        )
       }
       case "team_provider_install": {
         assertKeys(args, ["providerId"], name)
@@ -1068,6 +1121,7 @@ export async function callTool(
         assertKeys(args, ["patch"], name)
         if (!isRecord(args.patch)) throw new Error("patch 必须是对象")
         const config = await deps.store.patchConfig(args.patch)
+        invalidateSkillCatalogCache()
         deps.tasks.pump()
         const enabled = Object.values(config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
         void deps.health.probeMany(enabled, { force: true }).catch(() => undefined)

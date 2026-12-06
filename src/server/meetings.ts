@@ -926,19 +926,27 @@ export class MeetingManager {
     } catch {
       return
     }
-    for (const entry of entries) {
-      // Dot files are internal state (e.g. the cross-process lease), never meetings.
-      if (!entry.endsWith(".json") || entry.startsWith(".")) continue
-      const file = path.join(this.meetingsDir, entry)
-      try {
-        const raw = JSON.parse(await readFile(file, "utf8"))
-        const meeting = normalizeMeeting(raw)
-        if (!meeting) continue
-        this.meetings.set(meeting.id, meeting)
-        this.stamps.set(entry, (await stat(file)).mtimeMs)
-        this.persistedRevisions.set(meeting.id, meeting.revision)
-      } catch {
-        // Ignore torn or unreadable meeting files.
+    const jsonEntries = entries.filter((entry) => entry.endsWith(".json") && !entry.startsWith("."))
+    const BATCH_SIZE = 12
+    for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
+      const batch = jsonEntries.slice(index, index + BATCH_SIZE)
+      const results = await Promise.all(
+        batch.map(async (entry) => {
+          const file = path.join(this.meetingsDir, entry)
+          try {
+            const [content, info] = await Promise.all([readFile(file, "utf8"), stat(file)])
+            const meeting = normalizeMeeting(JSON.parse(content))
+            return meeting ? { entry, meeting, stamp: info.mtimeMs } : null
+          } catch {
+            return null
+          }
+        }),
+      )
+      for (const item of results) {
+        if (!item) continue
+        this.meetings.set(item.meeting.id, item.meeting)
+        this.stamps.set(item.entry, item.stamp)
+        this.persistedRevisions.set(item.meeting.id, item.meeting.revision)
       }
     }
   }
@@ -975,43 +983,50 @@ export class MeetingManager {
       }
     }
 
-    for (const entry of jsonEntries) {
-      const file = path.join(this.meetingsDir, entry)
-      let stamp = 0
-      try {
-        stamp = (await stat(file)).mtimeMs
-      } catch {
-        continue
+    const BATCH_SIZE = 12
+    for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
+      const batch = jsonEntries.slice(index, index + BATCH_SIZE)
+      const loaded = await Promise.all(
+        batch.map(async (entry) => {
+          const file = path.join(this.meetingsDir, entry)
+          let stamp = 0
+          try {
+            stamp = (await stat(file)).mtimeMs
+          } catch {
+            return null
+          }
+          // Same-millisecond rewrites must not be missed: with the cross-process
+          // switch on we always re-read and compare revision/status instead of
+          // trusting the mtime alone.
+          if (!crossProcess && stamp <= (this.stamps.get(entry) ?? 0)) return null
+          this.stamps.set(entry, stamp)
+          try {
+            const meeting = normalizeMeeting(JSON.parse(await readFile(file, "utf8")))
+            return meeting
+          } catch {
+            return null
+          }
+        }),
+      )
+      for (const meeting of loaded) {
+        if (!meeting) continue
+        const local = this.meetings.get(meeting.id)
+        // Do not clobber an in-flight local meeting with a stale file.
+        if (local && local.revision >= meeting.revision && (local.status === "running" || local.status === "stopping")) continue
+        // ② Revision rollback and terminal-state changes coming from another
+        // process must be visible to this process's revision counter.
+        //
+        // A local record that is ahead of what this process last wrote carries
+        // un-persisted in-memory state (e.g. an audit note), so disk is behind by
+        // construction and must never overwrite it. Only a record whose memory
+        // copy equals the last persisted revision can be compared with disk.
+        if (local && local.revision !== (this.persistedRevisions.get(meeting.id) ?? local.revision)) continue
+        const changed = !local || local.revision !== meeting.revision || local.status !== meeting.status
+        if (!changed) continue
+        this.meetings.set(meeting.id, meeting)
+        this.persistedRevisions.set(meeting.id, meeting.revision)
+        if (crossProcess) this.store.bumpRevision()
       }
-      // Same-millisecond rewrites must not be missed: with the cross-process
-      // switch on we always re-read and compare revision/status instead of
-      // trusting the mtime alone.
-      if (!crossProcess && stamp <= (this.stamps.get(entry) ?? 0)) continue
-      this.stamps.set(entry, stamp)
-      let meeting: Meeting | null = null
-      try {
-        meeting = normalizeMeeting(JSON.parse(await readFile(file, "utf8")))
-      } catch {
-        // Skip corrupt file.
-        continue
-      }
-      if (!meeting) continue
-      const local = this.meetings.get(meeting.id)
-      // Do not clobber an in-flight local meeting with a stale file.
-      if (local && local.revision >= meeting.revision && (local.status === "running" || local.status === "stopping")) continue
-      // ② Revision rollback and terminal-state changes coming from another
-      // process must be visible to this process's revision counter.
-      //
-      // A local record that is ahead of what this process last wrote carries
-      // un-persisted in-memory state (e.g. an audit note), so disk is behind by
-      // construction and must never overwrite it. Only a record whose memory
-      // copy equals the last persisted revision can be compared with disk.
-      if (local && local.revision !== (this.persistedRevisions.get(meeting.id) ?? local.revision)) continue
-      const changed = !local || local.revision !== meeting.revision || local.status !== meeting.status
-      if (!changed) continue
-      this.meetings.set(meeting.id, meeting)
-      this.persistedRevisions.set(meeting.id, meeting.revision)
-      if (crossProcess) this.store.bumpRevision()
     }
   }
 

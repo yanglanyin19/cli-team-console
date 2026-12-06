@@ -416,6 +416,9 @@ export interface ProviderModels {
   configuredModel?: string
   models: ProviderModelOption[]
   detail?: string
+  cached?: boolean
+  stale?: boolean
+  cachedAt?: string
 }
 
 export type MeetingStatus = "created" | "running" | "stopping" | "stopped" | "finished" | "failed"

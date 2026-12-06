@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises"
+import { readFile, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { TeamConfig } from "../shared/types.js"
 import { distDir, type ServerPaths } from "./paths.js"
@@ -69,13 +69,23 @@ export function detectImageMime(bytes: Buffer): "image/png" | "image/webp" | nul
   return null
 }
 
+const imageDataCache = new Map<string, { stamp: string; dataUrl: string }>()
+
 async function readImageAsDataUrl(candidate: string): Promise<string | null> {
   const mime = extensionMime(path.extname(candidate))
   if (!mime) return null
   try {
+    const info = await stat(candidate)
+    if (!info.isFile() || !info.size || info.size > MAX_ASSET_BYTES) return null
+    const stamp = `${info.mtimeMs}:${info.size}`
+    const cached = imageDataCache.get(candidate)
+    if (cached && cached.stamp === stamp) return cached.dataUrl
     const bytes = await readFile(candidate)
     if (!bytes.length || bytes.length > MAX_ASSET_BYTES) return null
-    return toBase64DataUrl(mime, bytes)
+    const dataUrl = toBase64DataUrl(mime, bytes)
+    if (imageDataCache.size > 128) imageDataCache.clear()
+    imageDataCache.set(candidate, { stamp, dataUrl })
+    return dataUrl
   } catch {
     return null
   }
@@ -99,11 +109,18 @@ function resolveAssetRef(ref: string, paths: ServerPaths): string | null {
 
 export async function buildSnapshotAssets(store: Store): Promise<SnapshotAssets> {
   const assets: SnapshotAssets = { cats: {} }
-  for (const [providerId, ref] of Object.entries(store.config.appearance.catAssets)) {
-    const resolved = resolveAssetRef(ref, store.paths)
-    if (!resolved) continue
-    const dataUrl = await readImageAsDataUrl(resolved)
-    if (dataUrl) assets.cats[providerId] = dataUrl
+  const entries = Object.entries(store.config.appearance.catAssets)
+  if (!entries.length) return assets
+  const resolvedList = await Promise.all(
+    entries.map(async ([providerId, ref]) => {
+      const resolved = resolveAssetRef(ref, store.paths)
+      if (!resolved) return null
+      const dataUrl = await readImageAsDataUrl(resolved)
+      return dataUrl ? ([providerId, dataUrl] as const) : null
+    }),
+  )
+  for (const item of resolvedList) {
+    if (item) assets.cats[item[0]] = item[1]
   }
   return assets
 }

@@ -1210,7 +1210,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   reloadModels.addEventListener("click", () => {
     if (reloadModels.disabled) return
     reloadModels.disabled = true
-    void app.loadProviderModels(provider.id).finally(() => {
+    void app.loadProviderModels(provider.id, { force: true }).finally(() => {
       reloadModels.disabled = false
     })
   })

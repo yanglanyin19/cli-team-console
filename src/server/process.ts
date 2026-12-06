@@ -63,9 +63,31 @@ function pathCandidates(command: string): string[] {
   return [command]
 }
 
-/** Locate an executable without invoking a shell. */
+const WHICH_CACHE_TTL_MS = 60_000
+const whichCache = new Map<string, { value: string | null; at: number }>()
+let refreshPathInflight: Promise<boolean> | null = null
+
+/** Clear cached executable lookups (e.g. after PATH updates). */
+export function clearWhichCache(): void {
+  whichCache.clear()
+}
+
+/** Locate an executable without invoking a shell (with short in-process TTL cache). */
 export async function which(command: string): Promise<string | null> {
   if (!command.trim()) return null
+  const pathValue = process.env.PATH ?? process.env.Path ?? ""
+  const cacheKey = `${pathValue}\0${command}`
+  const cached = whichCache.get(cacheKey)
+  if (cached && Date.now() - cached.at < WHICH_CACHE_TTL_MS) {
+    return cached.value
+  }
+  const resolved = await resolveWhichUncached(command, pathValue)
+  if (whichCache.size > 512) whichCache.clear()
+  whichCache.set(cacheKey, { value: resolved, at: Date.now() })
+  return resolved
+}
+
+async function resolveWhichUncached(command: string, pathValue: string): Promise<string | null> {
   const hasSeparator = command.includes("/") || command.includes("\\") || path.isAbsolute(command)
   if (hasSeparator) {
     for (const candidate of pathCandidates(path.resolve(command))) {
@@ -73,7 +95,6 @@ export async function which(command: string): Promise<string | null> {
     }
     return null
   }
-  const pathValue = process.env.PATH ?? process.env.Path ?? ""
   const entries = pathValue.split(path.delimiter).map((entry) => entry.replace(/^"|"$/g, "")).filter(Boolean)
   if (process.platform === "win32" && !path.extname(command)) {
     // Prefer real Windows executables across the whole PATH before falling back
@@ -271,14 +292,31 @@ export function mergePathEntries(current: string, additions: string[], delimiter
  */
 export async function refreshWindowsPath(): Promise<boolean> {
   if (process.platform !== "win32") return false
+  if (refreshPathInflight) return refreshPathInflight
+  refreshPathInflight = doRefreshWindowsPath().finally(() => {
+    refreshPathInflight = null
+  })
+  return refreshPathInflight
+}
+
+async function doRefreshWindowsPath(): Promise<boolean> {
+  clearWhichCache()
   const additions: string[] = []
-  for (const scope of ["User", "Machine"]) {
-    const result = await runCommand(
-      "powershell",
-      ["-NoProfile", "-NonInteractive", "-Command", `[Environment]::GetEnvironmentVariable('Path','${scope}')`],
-      { timeoutMs: 20_000 },
-    ).catch(() => null)
-    if (result && result.code === 0 && result.stdout.trim()) additions.push(result.stdout.trim())
+  const result = await runCommand(
+    "powershell",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::GetEnvironmentVariable('Path','Machine')",
+    ],
+    { timeoutMs: 20_000 },
+  ).catch(() => null)
+  if (result && result.code === 0 && result.stdout.trim()) {
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (trimmed) additions.push(trimmed)
+    }
   }
   const extra = process.env.CLI_TEAM_EXTRA_PATH
   if (extra) additions.push(extra)
@@ -288,6 +326,7 @@ export async function refreshWindowsPath(): Promise<boolean> {
   if (merged === current) return false
   process.env.PATH = merged
   if (process.env.Path !== undefined) process.env.Path = merged
+  clearWhichCache()
   return true
 }
 

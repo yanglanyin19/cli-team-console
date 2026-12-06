@@ -144,20 +144,33 @@ async function walkSkillFiles(root: string, depth: number, output: string[]): Pr
   }
 }
 
+const TRUSTED_CACHE_TTL_MS = 15_000
+let trustedCache: { key: string; at: number; entries: SkillDefinition[] } | null = null
+
+export function invalidateSkillCatalogCache(): void {
+  trustedCache = null
+}
+
 export async function trustedSkillCatalog(config: TeamConfig): Promise<SkillDefinition[]> {
+  const dirs = config.trustedSkillDirectories.slice(0, 32)
+  const key = dirs.join("\0")
+  if (trustedCache && trustedCache.key === key && Date.now() - trustedCache.at < TRUSTED_CACHE_TTL_MS) {
+    return trustedCache.entries
+  }
   const catalog: SkillDefinition[] = []
   const seen = new Set<string>()
-  for (const dir of config.trustedSkillDirectories.slice(0, 32)) {
+  for (const dir of dirs) {
     const files: string[] = []
     await walkSkillFiles(dir, 0, files)
-    for (const file of files) {
-      const definition = await definitionFromFile(file, "trusted")
+    const defs = await Promise.all(files.map((file) => definitionFromFile(file, "trusted")))
+    for (const definition of defs) {
       if (!definition) continue
       if (seen.has(definition.id)) continue
       seen.add(definition.id)
       catalog.push(definition)
     }
   }
+  trustedCache = { key, at: Date.now(), entries: catalog }
   return catalog
 }
 
@@ -447,7 +460,7 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
       await mkdir(path.join(pluginRoot, ".codebuddy-plugin"), { recursive: true })
       await writeFile(
         path.join(pluginRoot, ".codebuddy-plugin", "plugin.json"),
-        `${JSON.stringify({ name: `cli-team-task-${taskId}`, version: "0.12.0", description: "Task-scoped skills injected by CLI Team Console." }, null, 2)}\n`,
+        `${JSON.stringify({ name: `cli-team-task-${taskId}`, version: "0.12.1", description: "Task-scoped skills injected by CLI Team Console." }, null, 2)}\n`,
         "utf8",
       )
       for (const skill of skills) {

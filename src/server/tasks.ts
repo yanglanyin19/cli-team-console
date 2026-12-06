@@ -675,7 +675,7 @@ export class TaskManager {
   }
 
   async send(taskId: string, prompt: string, context: RequestContext): Promise<TeamTask> {
-    const task = this.store.getTask(taskId)
+    const task = await this.store.ensureTaskLogLoaded(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
     if (task.status === "running" || task.status === "queued" || task.status === "waiting_approval") {
       throw new Error("任务仍在运行，请等待完成或先取消")
@@ -1883,7 +1883,7 @@ export class TaskManager {
   }
 
   async detail(taskId: string, eventLimit = 400): Promise<TeamTask | undefined> {
-    const task = this.store.getTask(taskId)
+    const task = await this.store.ensureTaskLogLoaded(taskId)
     if (!task) return undefined
     return publicTask(task, Math.max(1, Math.min(eventLimit, 2000)))
   }
