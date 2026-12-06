@@ -68,10 +68,12 @@ const MAX_UTTERANCE_CHARS = 4000
 /**
  * Independent character cap for the raw chair final text. It must NOT share the
  * 4000-char utterance display cap: the chair adjudication body is preserved in
- * full (sanitized) up to this bound.
+ * full (sanitized) up to this bound. The bound is measured in JS string length
+ * (UTF-16 code units / characters), NOT bytes — multi-byte CJK text is counted
+ * per character.
  */
 const MAX_CHAIR_FINAL_CHARS = 32 * 1024
-/** Upper bound for the untruncated per-utterance capture buffer (chair final). */
+/** Upper bound for the untruncated per-utterance capture buffer (chair final), in characters. */
 const MAX_RAW_CAPTURE_CHARS = 64 * 1024
 /**
  * Prompt budget. Windows argv limits a single argument to roughly 32K chars
@@ -183,6 +185,8 @@ interface SpeakOutcome {
    * must not destroy the adjudication text.
    */
   rawText?: string
+  /** True when the untruncated capture hit `MAX_RAW_CAPTURE_CHARS` and was cut. */
+  rawCaptureTruncated?: boolean
 }
 
 /**
@@ -225,10 +229,55 @@ export function capMeetingText(text: string): string {
  * Output hygiene: meetings are discussion-only. Strip ANSI and replace outputs
  * that are clearly a JSON/config/transcript dump (the failure mode that filled
  * a real meeting with a 28K directory dump).
+ *
+ * A line that is exactly a section title (`【采纳】`, `[未采纳异议]`, `## **[残余风险]**：`)
+ * is legitimate meeting text, not a dump. The title body may not contain JSON
+ * punctuation (`{ } [ ] " ,`), so `[1, 2]` and `[{ "a": 1 }]` stay dumps.
  */
+const SECTION_TITLE_LINE =
+  /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{2})?[【\[]([^{}\[\]",\r\n]{1,40})[】\]][】\]]?(?:\*{2})?[：:]?[ \t]*$/
+/** Opening half of an ASCII title broken by a hard wrap (`[未采纳`). */
+const ASCII_TITLE_OPEN_FRAGMENT =
+  /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{2})?\[([^{}\[\]",\r\n]{1,40})$/
+/** Closing half of an ASCII title broken by a hard wrap (`异议]`). */
+const ASCII_TITLE_CLOSE_FRAGMENT =
+  /^[ \t]*([^{}\[\]",\r\n]{1,40})[】\]][】\]]?(?:\*{2})?[：:]?[ \t]*$/
+
+function isSectionTitleLine(line: string): boolean {
+  return SECTION_TITLE_LINE.test(line)
+}
+
+/**
+ * Rejoin an ASCII section title split by a hard wrap (`[未采纳\n异议]`).
+ * Full-width `【】` titles are never classified as dumps, so only ASCII
+ * openings are rejoined; this keeps every other chair-final line verbatim.
+ */
+function rejoinSplitAsciiTitles(text: string): string {
+  if (!text.includes("\n")) return text
+  const lines = text.split(/\r?\n/)
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const next = lines[i + 1]
+    if (next !== undefined && !/^[ \t]*[-*•][ \t]/.test(next)) {
+      const open = ASCII_TITLE_OPEN_FRAGMENT.exec(lines[i])?.[1]
+      const close = ASCII_TITLE_CLOSE_FRAGMENT.exec(next)?.[1]
+      if (open !== undefined && close !== undefined) {
+        const combined = `[${open}${close}]`
+        if (isSectionTitleLine(combined)) {
+          out.push(combined)
+          i += 1
+          continue
+        }
+      }
+    }
+    out.push(lines[i])
+  }
+  return out.join("\n")
+}
+
 function isDumpLine(line: string): boolean {
   const withoutCatN = line.replace(/^\s*\d+\s*(?:→|\t)\s*/, "")
-  if (/^\s*[\{\[]/.test(withoutCatN)) return true
+  if (/^\s*[\{\[]/.test(withoutCatN) && !isSectionTitleLine(withoutCatN)) return true
   if (/"(?:participants|utterances|meetingId|meeting_id|summary|transcript|apiKey|api_key|token|secret|authorization|password)"\s*:/i.test(withoutCatN)) return true
   if (/^\s*(?:drwx|[-d][rwx-]{9}|<DIR>|d-----)\s+/i.test(withoutCatN)) return true
   if (/^\s*(?:Directory of|Mode\s+LastWriteTime\s+Length\s+Name|Last Write Time\s+Length\s+Name)/i.test(withoutCatN)) return true
@@ -252,7 +301,7 @@ export interface SanitizedMeetingBody {
 export function sanitizeMeetingBody(text: string, label = "输出"): SanitizedMeetingBody {
   const stripped = text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
   if (!stripped.trim()) return { text: "", removedLines: 0, allRemoved: false }
-  const lines = stripped.split(/\r?\n/)
+  const lines = rejoinSplitAsciiTitles(stripped).split(/\r?\n/)
   const kept = lines.filter((line) => !isDumpLine(line))
   const removed = lines.length - kept.length
   const cleaned = kept.join("\n").trim()
@@ -1269,11 +1318,14 @@ export class MeetingManager {
             }
             const point = assertPlainText(record.point, `rejectedDissents[${index}].point`, MAX_HUMAN_ITEM_CHARS).trim()
             const reason = assertPlainText(record.reason, `rejectedDissents[${index}].reason`, MAX_HUMAN_ITEM_CHARS).trim()
-            if (!point && !reason) return []
+            // A rejected dissent must carry BOTH a point and a reason. Never
+            // invent a placeholder reason for an empty entry.
+            if (!point) throw new Error(`rejectedDissents[${index}] 的 point 不能为空`)
+            if (!reason) throw new Error(`rejectedDissents[${index}] 的 reason 不能为空`)
             return [{
               providerId: typeof record.providerId === "string" ? record.providerId : undefined,
               point,
-              reason: reason || "未说明理由",
+              reason,
             }]
           })
         : []
@@ -1511,15 +1563,18 @@ export class MeetingManager {
     }
     const valid = this.validSpeakers(meeting)
     const quorum = meeting.quorumConfig ?? defaultQuorum(this.orderedIds(meeting).length)
+    const parsingEnabled = featureEnabled("meetingAdjudicationParsing")
     let chairError = chairFailure
     let chairRawText = ""
     let chairSpoke = false
+    let chairRawTruncated = false
 
     // Minutes first, so the chair adjudication is not fed back into the minutes.
     await this.summarize(meeting, runtime)
 
-    // Summary stage status is independent of the decision: a degraded summary
-    // must NEVER be promoted into a decision failure.
+    // Summary stage status is stored regardless of the switch so old and new
+    // records never mix. Whether a degraded summary also makes the *decision*
+    // unavailable depends on the parsing switch (see below).
     meeting.summaryStatus = this.summaryStatusOf(meeting)
 
     if (meeting.chairProviderId && !chairError && !runtime.stopRequested) {
@@ -1540,6 +1595,7 @@ export class MeetingManager {
         if (outcome.state === "done") {
           chairSpoke = true
           chairRawText = outcome.rawText ?? outcome.text
+          chairRawTruncated = outcome.rawCaptureTruncated === true
         } else {
           chairError = outcome.error ?? "主席裁决失败"
         }
@@ -1551,9 +1607,11 @@ export class MeetingManager {
 
     // Chair final body: sanitize WITHOUT the 4000-char display cap, then apply
     // its own independent 32KB bound. Filtered dump lines become parse warnings.
+    // The 64KB capture truncation is a separate, honest signal.
     const sanitizeWarnings: string[] = []
     let chairFinalText = ""
     if (chairSpoke && chairRawText.trim()) {
+      if (chairRawTruncated) sanitizeWarnings.push("主席终裁原始捕获超过 64KB，已截断")
       const body = sanitizeMeetingBody(chairRawText, "主席终裁")
       if (body.removedLines > 0) {
         sanitizeWarnings.push(`主席终裁已过滤 ${body.removedLines} 行疑似原始转储`)
@@ -1568,11 +1626,22 @@ export class MeetingManager {
       meeting.chairFinalText = undefined
     }
 
-    // decisionStatus is decided ONLY by the chair outcome + quorum. A degraded
-    // or failed summary never makes the decision itself "unavailable".
+    // Parsing switch ON: decisionStatus is decided ONLY by the chair outcome +
+    // quorum; a degraded summary never makes the decision itself unavailable.
+    // Parsing switch OFF: restore the legacy strict degradation, where a
+    // degraded/failed summary also makes the decision unavailable.
+    const summaryFailed = !!meeting.summary && meeting.summary.byCli !== true
+    const unavailableReason =
+      chairError ??
+      (parsingEnabled
+        ? undefined
+        : summaryFailed
+          ? meeting.summary?.error ?? "总结者未产出有效纪要"
+          : undefined)
+
     let status: MeetingDecisionStatus
     if (valid.length === 0) status = "insufficient_quorum"
-    else if (chairError) status = "unavailable"
+    else if (unavailableReason) status = "unavailable"
     else if (valid.length < quorum.minValidSpeakers) status = "partial_quorum"
     else status = "decided"
 
@@ -1583,7 +1652,7 @@ export class MeetingManager {
       status,
       chairFinalText,
       sanitizeWarnings,
-      chairError,
+      unavailableReason,
       valid.length,
       quorum,
     )
@@ -1842,6 +1911,7 @@ export class MeetingManager {
     // only ever needs the 4000-char display cap, so raw capture is gated here.
     const captureRaw = phase === "final"
     let rawText = ""
+    let rawCaptureTruncated = false
     const flushSoon = (): void => {
       if (dirty) return
       dirty = true
@@ -1852,14 +1922,23 @@ export class MeetingManager {
       }, 400)
     }
 
+    /**
+     * Apply one streamed chunk. A chunk that already ends with a newline keeps
+     * its own line break: appending another one would insert blank lines and
+     * make the chair final body diverge from the CLI's verbatim output.
+     */
     const applyText = (chunk: string): void => {
       if (!chunk.trim()) return
+      const piece = /[\r\n]$/.test(chunk) ? chunk : `${chunk}\n`
       if (captureRaw) {
-        rawText = mergeStreamText(rawText, chunk)
-        if (rawText.length > MAX_RAW_CAPTURE_CHARS) rawText = rawText.slice(0, MAX_RAW_CAPTURE_CHARS)
+        rawText = mergeStreamText(rawText, piece)
+        if (rawText.length > MAX_RAW_CAPTURE_CHARS) {
+          rawText = rawText.slice(0, MAX_RAW_CAPTURE_CHARS)
+          rawCaptureTruncated = true
+        }
         utterance.text = capMeetingText(rawText)
       } else {
-        utterance.text = capMeetingText(mergeStreamText(utterance.text, chunk))
+        utterance.text = capMeetingText(mergeStreamText(utterance.text, piece))
       }
       flushSoon()
     }
@@ -1870,14 +1949,14 @@ export class MeetingManager {
       try {
         events = adapter.parseLine(line, state)
       } catch {
-        applyText(`${line}\n`)
+        applyText(line)
         return
       }
       for (const event of events) {
         // Prefer streamed assistant messages; `result` usually repeats the same
         // text (NDJSON CLIs emit both) and mergeStreamText drops duplicates.
-        if (event.type === "message" && event.role !== "user") applyText(`${event.text}\n`)
-        else if (event.type === "result") applyText(`${event.text}\n`)
+        if (event.type === "message" && event.role !== "user") applyText(event.text)
+        else if (event.type === "result") applyText(event.text)
       }
     }
 
@@ -1979,7 +2058,14 @@ export class MeetingManager {
         : timedOut
           ? "timeout"
           : "failed"
-    return { state: slotState, error: utterance.error, cliError: utterance.cliError, text: utterance.text, rawText: captureRaw ? rawText : undefined }
+    return {
+      state: slotState,
+      error: utterance.error,
+      cliError: utterance.cliError,
+      text: utterance.text,
+      rawText: captureRaw ? rawText : undefined,
+      rawCaptureTruncated: captureRaw ? rawCaptureTruncated : undefined,
+    }
   }
 
   private addMeetingNote(meeting: Meeting, note: string): void {
