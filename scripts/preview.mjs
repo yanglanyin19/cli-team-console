@@ -154,6 +154,21 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       : { status: id === "codebuddy" ? "available" : id === brokenId ? "unsupported" : "current", current: "1.2.0", latest: id === "codebuddy" ? "1.3.0" : "1.2.0", source: "npm registry", channelMismatch: id === "codebuddy" },
     checkedAt: new Date(now - 20000).toISOString(),
   }]))
+  const demoChairFinalText = [
+    "一、采纳要点",
+    "- 轮流发言并携带完整记录，确保各参与者基于一致上下文展开质疑与收敛。",
+    "- 总结失败时降级为结构化摘要并明确标注来源与降级原因，禁止伪造结论。",
+    "",
+    "二、未采纳异议",
+    "- 只带最近一轮记录：会丢失跨轮反驳所需的上下文（codex）。",
+    "",
+    "三、残余风险与审计记录",
+    ...Array.from({ length: 42 }, (_, idx) =>
+      `第 ${idx + 1} 条审计补充说明：在多 CLI 圆桌会议治理流程中，主席原始终裁正文独立于 4000 字符的单条发言展示上限，完整落盘并可在治理面板与终裁发言展开视图中直接审计，以便在结构化解析关闭或降级时仍能追溯完整裁决依据、各方观点演变与人工确认前提。`,
+    ),
+    "",
+    "CHAIR-FINAL-TAIL-MARKER-END",
+  ].join("\n")
   const demoMeeting = {
     id: "meeting_demo_1",
     topic: "为控制台设计会议功能，讨论交互与风险",
@@ -168,6 +183,7 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
     decisionStatus: "partial_quorum",
     summaryStatus: "ok",
     chairDecisionStatus: "ok",
+    chairFinalText: demoChairFinalText,
     parseWarnings: [
       "主席终裁已过滤 2 行疑似原始转储",
       "未采纳异议第 3 条缺少理由分隔符",
@@ -267,6 +283,61 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       chairDecisionStatus: undefined,
       parseWarnings: undefined,
       summary: { ...demoMeeting.summary, filePath: undefined, fileError: undefined },
+    }, {
+      id: "meeting_demo_foreign_running",
+      topic: "他进程进行中会议示例",
+      participants: [
+        { providerId: "claude", providerName: "Claude Code", color: "#d97757", isSummarizer: true },
+        { providerId: "codex", providerName: "Codex", color: "#10a37f" },
+      ],
+      summarizerProviderId: "claude",
+      rounds: 2,
+      status: "running",
+      createdAt: new Date(now - 1200000).toISOString(),
+      startedAt: new Date(now - 1190000).toISOString(),
+      currentRound: 1,
+      currentProviderId: "codex",
+      workspaceDir: "D:/other-host/workspace",
+      workspaceSource: "roots",
+      origin: {
+        pid: 8888,
+        pidStartTime: new Date(now - 1800000).toISOString(),
+        dataDir: "D:/workspace/demo/data",
+        pluginRoot: "D:/workspace/demo/plugin",
+        createdBy: "server",
+      },
+      utterances: [
+        { id: "uf1", meetingId: "meeting_demo_foreign_running", round: 1, providerId: "claude", providerName: "Claude Code", status: "done", seq: 1, text: "已由另一进程发起讨论，正在同步第一轮观点。", finishedAt: new Date(now - 1180000).toISOString() },
+        { id: "uf2", meetingId: "meeting_demo_foreign_running", round: 1, providerId: "codex", providerName: "Codex", status: "speaking", seq: 2, text: "正在评估跨进程租约边界…", startedAt: new Date(now - 1170000).toISOString() },
+      ],
+      revision: 2,
+    }, {
+      id: "meeting_demo_pid_reuse",
+      topic: "PID 复用他进程会议示例",
+      participants: [
+        { providerId: "claude", providerName: "Claude Code", color: "#d97757", isSummarizer: true },
+        { providerId: "codex", providerName: "Codex", color: "#10a37f" },
+      ],
+      summarizerProviderId: "claude",
+      rounds: 2,
+      status: "running",
+      createdAt: new Date(now - 1500000).toISOString(),
+      startedAt: new Date(now - 1490000).toISOString(),
+      currentRound: 1,
+      currentProviderId: "claude",
+      workspaceDir: "D:/workspace/demo",
+      workspaceSource: "roots",
+      origin: {
+        pid: 4242,
+        pidStartTime: new Date(now - 2400000).toISOString(),
+        dataDir: "D:/workspace/demo/data",
+        pluginRoot: "D:/workspace/demo/plugin",
+        createdBy: "server",
+      },
+      utterances: [
+        { id: "up1", meetingId: "meeting_demo_pid_reuse", round: 1, providerId: "claude", providerName: "Claude Code", status: "done", seq: 1, text: "该会议与当前 Server 共享同一 PID，但进程启动时间不同，属于 PID 复用场景。", finishedAt: new Date(now - 1480000).toISOString() },
+      ],
+      revision: 1,
     }],
     scheduler: { maxParallel: 3, runningCount: 1, queuedCount: 1, activeCwds: ["D:/workspace/demo"], cwdBlockedQueued: 0 },
     skillCatalog: [

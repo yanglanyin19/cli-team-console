@@ -326,7 +326,10 @@ try {
     name: "meeting-history-origin-badges-and-no-filtering",
     ok: await evaluateApp(`(() => {
       const items = [...document.querySelectorAll('.meeting-history-item')];
-      if (items.length !== 3) return false;
+      const ids = items.map(item => item.dataset.meetingId).sort();
+      const expected = ['meeting_demo_1','meeting_demo_fallback','meeting_demo_legacy','meeting_demo_foreign_running','meeting_demo_pid_reuse'].sort();
+      if (ids.length !== expected.length) return false;
+      if (ids.some((id, index) => id !== expected[index])) return false;
       return items.every(item => !!item.querySelector('.meeting-origin-badge'));
     })()`),
   })
@@ -688,6 +691,71 @@ try {
         && !document.querySelector('[data-flow-projection="legacy_status"]');
     })()`),
     noOverflow: await noOverflow(),
+  })
+
+  // ---- B-6 / B-9 / N-3 / N-6：主席完整原文、他进程停会保护、人工覆写校验、PID 复用识别 ----
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`)
+  await evaluateApp(`[...document.querySelectorAll('.view-tab')].find(t=>t.textContent.includes('会议'))?.click()`)
+  await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_1"]')`)
+
+  report.cases.push({
+    name: "B6-ui-chair-final-text-beyond-4000",
+    ok: await evaluateApp(`(() => {
+      const node = document.querySelector('[data-chair-final-text="true"]');
+      const text = node?.textContent ?? '';
+      return !!node && text.length > 4000 && text.includes('CHAIR-FINAL-TAIL-MARKER-END');
+    })()`),
+    noOverflow: await noOverflow(),
+  })
+
+  await evaluateApp(`(() => {
+    document.querySelector('[data-review-action="override"]')?.click();
+    const form = document.querySelector('.meeting-governance-override');
+    const rejected = form?.querySelector('textarea[data-override-field="rejectedDissents"]');
+    if (rejected) rejected.value = ':理由';
+    const submit = [...(form?.querySelectorAll('button') ?? [])].find(b => b.textContent.includes('提交人工覆写'));
+    submit?.click();
+  })()`)
+  report.cases.push({
+    name: "N3-ui-override-rejects-empty-point-or-reason",
+    ok: await evaluateApp(`(() => {
+      const form = document.querySelector('.meeting-governance-override');
+      const err = form?.querySelector('.inline-error');
+      const submit = [...(form?.querySelectorAll('button') ?? [])].find(b => b.textContent.includes('提交人工覆写'));
+      const decision = document.querySelector('[data-decision-status]');
+      return !!err && !err.hidden && (err.textContent ?? '').trim().length > 0
+        && !!submit && !submit.disabled
+        && decision?.dataset.decisionStatus === 'partial_quorum';
+    })()`),
+  })
+
+  await evaluateApp(`document.querySelector('.meeting-history-item[data-meeting-id="meeting_demo_foreign_running"]')?.click()`)
+  await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_foreign_running"]')`)
+  report.cases.push({
+    name: "B9-ui-foreign-running-has-no-usable-stop",
+    ok: await evaluateApp(`(() => {
+      const active = document.querySelector('.meeting-active[data-meeting-id="meeting_demo_foreign_running"]');
+      if (!active) return false;
+      const stopButtons = [...active.querySelectorAll('button')].filter(b => b.textContent.includes('停止会议'));
+      const hasUsableStop = stopButtons.some(b => !b.disabled);
+      return !hasUsableStop && !!active.querySelector('.meeting-foreign-running');
+    })()`),
+  })
+
+  await evaluateApp(`document.querySelector('.meeting-history-item[data-meeting-id="meeting_demo_pid_reuse"]')?.click()`)
+  await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_pid_reuse"]')`)
+  report.cases.push({
+    name: "N6-ui-pid-reuse-is-foreign",
+    ok: await evaluateApp(`(() => {
+      const active = document.querySelector('.meeting-active[data-meeting-id="meeting_demo_pid_reuse"]');
+      if (!active) return false;
+      const origin = active.querySelector('.meeting-origin');
+      const notice = active.querySelector('.meeting-foreign-running');
+      const stopButtons = [...active.querySelectorAll('button')].filter(b => b.textContent.includes('停止会议'));
+      const hasUsableStop = stopButtons.some(b => !b.disabled);
+      return origin?.dataset.foreign === 'true' && !!notice && !hasUsableStop;
+    })()`),
   })
 
   report.ok = report.cases.every(item => item.noOverflow !== false && item.ok !== false) && exceptions.length === 0

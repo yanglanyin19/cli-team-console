@@ -53,10 +53,10 @@ function isActive(meeting: Meeting): boolean {
   return meeting.status === "running" || meeting.status === "stopping" || meeting.status === "created"
 }
 
-/** 仅当会议来源与当前 Server 进程身份均存在且 PID 不同时判定为他进程。 */
+/** 仅当会议来源与当前 Server 进程身份均存在，且 PID 或进程启动时间任一不同时判定为他进程（防止 PID 复用误判）。 */
 function isForeignMeeting(meeting: Meeting, serverIdentity?: ServerIdentity): boolean {
   if (!meeting.origin || !serverIdentity) return false
-  return meeting.origin.pid !== serverIdentity.pid
+  return meeting.origin.pid !== serverIdentity.pid || meeting.origin.pidStartTime !== serverIdentity.pidStartTime
 }
 
 /** 他进程正在运行或停止中的会议（当前进程无法直接控制，需在界面明确标注）。 */
@@ -568,9 +568,24 @@ function buildParticipantStrip(app: App, meeting: Meeting): HTMLElement {
   return strip
 }
 
+/** 根据会议解析告警判断主席原始终裁正文的清洗与截断状态文案。 */
+function chairFinalTextStatus(meeting: Meeting): string {
+  const warnings = meeting.parseWarnings ?? []
+  const truncated = warnings.some((warning) => warning.includes("截断"))
+  const filtered = warnings.some((warning) => warning.includes("过滤"))
+  if (truncated && filtered) return "已清洗 · 已截断至 32KB"
+  if (truncated) return "已截断至 32KB"
+  if (filtered) return "已清洗 · 未截断"
+  return "未截断"
+}
+
 function buildUtterance(app: App, meeting: Meeting, utterance: MeetingUtterance): HTMLElement {
   const provider = app.providers.find((item) => item.id === utterance.providerId)
   const expanded = app.isUtteranceExpanded(meeting.id, utterance.id)
+  const chairFinal =
+    utterance.phase === "final" && typeof meeting.chairFinalText === "string" && meeting.chairFinalText.trim().length > 0
+      ? meeting.chairFinalText
+      : undefined
   const card = document.createElement("article")
   card.className = `meeting-utterance is-${utterance.status}${expanded ? " is-expanded" : ""}`
   card.dataset.utteranceId = utterance.id
@@ -592,8 +607,17 @@ function buildUtterance(app: App, meeting: Meeting, utterance: MeetingUtterance)
 
   const body = document.createElement("p")
   body.className = "meeting-utterance-text"
-  if (utterance.text.trim()) {
-    body.textContent = utterance.text
+  const displayText = chairFinal && expanded
+    ? chairFinal
+    : utterance.text.trim()
+      ? utterance.text
+      : chairFinal ?? ""
+  if (displayText.trim()) {
+    body.textContent = displayText
+    if (chairFinal && expanded) {
+      body.style.whiteSpace = "pre-wrap"
+      body.style.overflowWrap = "anywhere"
+    }
   } else if (utterance.status === "speaking") {
     body.classList.add("is-pending")
     body.textContent = "等待 CLI 输出…"
@@ -605,7 +629,18 @@ function buildUtterance(app: App, meeting: Meeting, utterance: MeetingUtterance)
     body.textContent = "（无文本输出）"
   }
   card.appendChild(body)
-  if (utterance.text.trim().length > 140) {
+  if (chairFinal && expanded) {
+    const statusNote = document.createElement("p")
+    statusNote.className = "muted-note meeting-utterance-chair-status"
+    statusNote.dataset.chairFinalStatus = "true"
+    statusNote.style.margin = "4px 0 0"
+    statusNote.textContent = `主席原始终裁状态：${chairFinalTextStatus(meeting)}（${chairFinal.length} 字符）`
+    card.appendChild(statusNote)
+  }
+  const expandable =
+    (chairFinal ? Math.max(utterance.text.trim().length, chairFinal.trim().length) : utterance.text.trim().length) > 140
+    || (!!chairFinal && chairFinal !== utterance.text)
+  if (expandable) {
     const toggle = document.createElement("button")
     toggle.type = "button"
     toggle.className = "meeting-utterance-expand"
@@ -842,13 +877,38 @@ function parseLines(value: string): string[] {
     .filter(Boolean)
 }
 
-/** `异议：理由` per line; a line without a separator is the dissent itself. */
-function parseRejectedDissents(value: string): Array<{ point: string; reason: string }> {
-  return parseLines(value).map((line) => {
+/**
+ * 解析人工覆写表单中的未采纳异议：每行必须按「异议：理由」分隔，
+ * 且异议内容（point）与未采纳理由（reason）均不可为空，不自动补填默认理由。
+ */
+function parseRejectedDissents(value: string): {
+  items: Array<{ point: string; reason: string }>
+  errors: string[]
+} {
+  const items: Array<{ point: string; reason: string }> = []
+  const errors: string[] = []
+  parseLines(value).forEach((line, idx) => {
+    const lineNo = idx + 1
     const index = line.search(/[：:]/)
-    if (index < 0) return { point: line, reason: "未说明理由" }
-    return { point: line.slice(0, index).trim(), reason: line.slice(index + 1).trim() || "未说明理由" }
+    if (index < 0) {
+      errors.push(`第 ${lineNo} 条异议缺少「异议：理由」分隔符，请按「异议：理由」格式填写。`)
+      return
+    }
+    const point = line.slice(0, index).trim()
+    const reason = line.slice(index + 1).trim()
+    if (!point || !reason) {
+      errors.push(
+        !point && !reason
+          ? `第 ${lineNo} 条异议的异议内容（point）与理由（reason）均为空，请按「异议：理由」完整填写。`
+          : !point
+            ? `第 ${lineNo} 条异议缺少异议内容（point 为空），请按「异议：理由」格式填写。`
+            : `第 ${lineNo} 条异议缺少未采纳理由（reason 为空），请按「异议：理由」格式填写。`,
+      )
+      return
+    }
+    items.push({ point, reason })
   })
+  return { items, errors }
 }
 
 function buildHumanReviewEntry(app: App, meeting: Meeting, view: GovernanceView): HTMLElement {
@@ -950,7 +1010,14 @@ function buildHumanReviewEntry(app: App, meeting: Meeting, view: GovernanceView)
   submit.addEventListener("click", () => {
     error.hidden = true
     const adoptedPoints = parseLines(adoptedArea.value)
-    const rejectedDissents = parseRejectedDissents(rejectedArea.value)
+    const parsedDissents = parseRejectedDissents(rejectedArea.value)
+    if (parsedDissents.errors.length) {
+      error.textContent = parsedDissents.errors[0]
+      error.hidden = false
+      rejectedArea.focus()
+      return
+    }
+    const rejectedDissents = parsedDissents.items
     const openRisks = parseLines(risksArea.value)
     if (!adoptedPoints.length && !rejectedDissents.length && !openRisks.length) {
       error.textContent = "人工覆写至少需要填写采纳要点、未采纳异议或残余风险中的一项。"
@@ -1063,6 +1130,35 @@ function buildGovernance(app: App, meeting: Meeting): HTMLElement | null {
     ),
   )
   section.appendChild(governanceList("残余风险", view.final?.openRisks ?? [], "（无残余风险）"))
+
+  const chairFinalBlock = document.createElement("div")
+  chairFinalBlock.className = "meeting-governance-block"
+  const chairFinalHeading = document.createElement("h4")
+  chairFinalHeading.textContent = "主席原始终裁"
+  chairFinalBlock.appendChild(chairFinalHeading)
+  const rawChairFinal =
+    typeof meeting.chairFinalText === "string" && meeting.chairFinalText.trim().length > 0
+      ? meeting.chairFinalText
+      : ""
+  if (rawChairFinal) {
+    const statusNote = document.createElement("p")
+    statusNote.className = "meeting-governance-note"
+    statusNote.dataset.chairFinalStatus = "true"
+    statusNote.textContent = `原文状态：${chairFinalTextStatus(meeting)}（${rawChairFinal.length} 字符）`
+    chairFinalBlock.appendChild(statusNote)
+    const pre = document.createElement("pre")
+    pre.className = "meeting-adr-preview"
+    pre.dataset.chairFinalText = "true"
+    pre.textContent = rawChairFinal
+    chairFinalBlock.appendChild(pre)
+  } else {
+    const empty = document.createElement("p")
+    empty.className = "meeting-governance-empty"
+    empty.dataset.chairFinalText = "true"
+    empty.textContent = "（未记录主席原始终裁正文）"
+    chairFinalBlock.appendChild(empty)
+  }
+  section.appendChild(chairFinalBlock)
 
   if (view.final?.requiresHumanApproval) {
     const flag = document.createElement("p")
@@ -1178,7 +1274,12 @@ function buildActiveMeeting(app: App, meeting: Meeting, serverIdentity?: ServerI
     stop.className = "btn btn-danger-quiet btn-small"
     stop.appendChild(icon("stop", 11))
     stop.appendChild(document.createTextNode("停止会议"))
-    stop.addEventListener("click", () => void app.stopMeeting(meeting.id, stop))
+    if (isForeignMeeting(meeting, serverIdentity)) {
+      stop.disabled = true
+      stop.title = `该会议由其他 Server 进程（PID ${meeting.origin?.pid ?? "未知"}）主持，本进程无法停止`
+    } else {
+      stop.addEventListener("click", () => void app.stopMeeting(meeting.id, stop))
+    }
     actions.appendChild(stop)
   }
   head.appendChild(actions)
@@ -1303,7 +1404,8 @@ export function renderMeetings(app: App, snapshot: TeamSnapshot, container: HTML
   const title = document.createElement("h1")
   title.textContent = "会议"
   const sub = document.createElement("p")
-  const active = snapshot.meetings.find((meeting) => meeting.id === snapshot.activeMeetingId) ?? snapshot.meetings.find(isActive)
+  const active = snapshot.meetings.find((meeting) => meeting.id === snapshot.activeMeetingId)
+    ?? snapshot.meetings.find((meeting) => isActive(meeting) && !isForeignMeeting(meeting, snapshot.serverIdentity))
   sub.textContent = active
     ? `「${active.topic}」正在进行，各 CLI 轮流发言。`
     : "创建一个多 CLI 会议：设定主题、选择参与者，各 CLI 轮流发言，结束生成纪要并可回看。"
