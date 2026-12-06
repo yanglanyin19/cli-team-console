@@ -5,9 +5,12 @@
  * The lease is a single file inside the meetings directory; acquiring it is an
  * atomic exclusive create, never a read-then-write.
  *
- * This phase deliberately has no fencing token: the single-writer guarantee
- * comes from the TTL window plus the holder identity, not from a token check on
- * every write. No credential is ever read here.
+ * This phase deliberately has no per-write fencing token on meeting writes: the
+ * single-writer guarantee comes from the TTL window plus the holder identity.
+ * The lease record does carry a token that this process remembers after a
+ * successful acquire, and renewal / attach / release only act on a lease whose
+ * token matches it, so a stale or foreign file is never touched. No credential
+ * is ever read here.
  */
 import { spawnSync } from "node:child_process"
 import { open, readFile, rename, unlink } from "node:fs/promises"
@@ -20,6 +23,24 @@ export const LEASE_TTL_MS = 15_000
 export const LEASE_HEARTBEAT_MS = 5_000
 /** `process.uptime()` and the OS start time may differ by a few hundred ms. */
 const START_TIME_TOLERANCE_MS = 10_000
+
+/**
+ * A takeover (moving an expired lease aside and creating our own) must be
+ * serialized across processes, otherwise two takers of the same expired lease
+ * can both succeed: A renames L, creates LA; B still holds the old L it read,
+ * renames LA and creates LB. The lock is a sibling exclusive-create file.
+ */
+const TAKEOVER_LOCK_SUFFIX = ".takeover.lock"
+const TAKEOVER_LOCK_ATTEMPTS = 40
+const TAKEOVER_LOCK_BASE_MS = 5
+const TAKEOVER_LOCK_MAX_MS = 50
+
+/**
+ * Token of the lease this process most recently acquired. `renewLease`,
+ * `attachMeetingToLease` and `releaseLease` must match it, so a stale or
+ * foreign lease file is never renewed, mutated or deleted by this process.
+ */
+let lastAcquiredToken: string | null = null
 
 export interface LeaseRecord {
   pid: number
@@ -201,36 +222,109 @@ function startHeartbeat(): void {
 }
 
 /**
- * Atomically take the lease. On conflict the existing lease is read back and
- * judged; an expired lease is taken over by renaming it aside first, so two
- * takers can never both win.
+ * Atomically take the lease. The no-lease path is a bare exclusive create. When
+ * a lease already exists it is judged; an expired one is taken over only while
+ * holding a cross-process takeover lock, and only after the lease is re-read
+ * and confirmed unchanged from what the caller saw, so two takers (or a taker
+ * racing a heartbeat renewal) can never both win.
  */
 export async function acquireLease(meetingId?: string): Promise<AcquireResult> {
   const file = leaseFile()
   await ensureDir(path.dirname(file))
   const record = buildRecord(meetingId)
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (await tryCreateExclusive(file, record)) {
-      startHeartbeat()
-      return { ok: true, lease: record }
+  // Fast path: no lease file yet — an exclusive create needs no takeover lock.
+  if (await tryCreateExclusive(file, record)) {
+    lastAcquiredToken = record.token
+    startHeartbeat()
+    return { ok: true, lease: record }
+  }
+
+  const observed = await readLease()
+  if (leaseBlocksOthers(observed)) return { ok: false, holder: observed }
+
+  const outcome = await takeoverExpiredLease(file, `${file}${TAKEOVER_LOCK_SUFFIX}`, observed, record)
+  if (outcome.kind === "acquired") {
+    lastAcquiredToken = record.token
+    startHeartbeat()
+    return { ok: true, lease: record, tookOver: outcome.tookOver }
+  }
+  return { ok: false, holder: outcome.holder }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function tryCreateLockFile(lock: string): Promise<boolean> {
+  let handle
+  try {
+    handle = await open(lock, "wx")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false
+    throw error
+  }
+  await handle.close()
+  return true
+}
+
+/** Bounded, backed-off acquisition of the takeover lock; never spins forever. */
+async function acquireTakeoverLock(lock: string): Promise<boolean> {
+  let delay = TAKEOVER_LOCK_BASE_MS
+  for (let attempt = 0; attempt < TAKEOVER_LOCK_ATTEMPTS; attempt += 1) {
+    if (await tryCreateLockFile(lock)) return true
+    await sleep(delay)
+    delay = Math.min(delay * 2, TAKEOVER_LOCK_MAX_MS)
+  }
+  return false
+}
+
+type TakeoverOutcome =
+  | { kind: "acquired"; tookOver: LeaseRecord | undefined }
+  | { kind: "refused"; holder: LeaseRecord | null }
+
+/**
+ * Take over the expired lease at `file` while holding `lock`.
+ *
+ * Inside the lock the lease is re-read and checked against what the caller saw
+ * outside it: it must still be expired, and its token and heartbeatAt must be
+ * byte-for-byte the same. A renewal or another taker therefore forces a refusal
+ * instead of a rename that would move a file the caller never inspected.
+ */
+async function takeoverExpiredLease(
+  file: string,
+  lock: string,
+  observed: LeaseRecord | null,
+  record: LeaseRecord,
+): Promise<TakeoverOutcome> {
+  if (!(await acquireTakeoverLock(lock))) {
+    return { kind: "refused", holder: await readLease() }
+  }
+  try {
+    const current = await readLease()
+    if (current) {
+      // ① Still expired? ② Same token? ③ Same heartbeat (no renewal slipped in)?
+      if (leaseBlocksOthers(current)) return { kind: "refused", holder: current }
+      if (observed) {
+        if (current.token !== observed.token) return { kind: "refused", holder: current }
+        if (current.heartbeatAt !== observed.heartbeatAt) return { kind: "refused", holder: current }
+      }
     }
-    const holder = await readLease()
-    if (leaseBlocksOthers(holder)) return { ok: false, holder }
-    // Stale lease: move it aside (rename is atomic) before creating our own.
-    const stale = `${file}.${process.pid}.${attempt}.stale`
+    // Validated: move the stale lease aside (atomic) before creating ours.
+    const stale = `${file}.${process.pid}.${Date.now()}.stale`
     try {
       await rename(file, stale)
     } catch {
-      // Another taker already moved it; retry the exclusive create.
+      // It vanished or another writer moved it; the exclusive create decides.
     }
     await unlink(stale).catch(() => undefined)
     if (await tryCreateExclusive(file, record)) {
-      startHeartbeat()
-      return { ok: true, lease: record, tookOver: holder ?? undefined }
+      return { kind: "acquired", tookOver: current ?? observed ?? undefined }
     }
+    return { kind: "refused", holder: await readLease() }
+  } finally {
+    await unlink(lock).catch(() => undefined)
   }
-  return { ok: false, holder: await readLease() }
 }
 
 /** Refresh heartbeatAt while this process still owns an unexpired lease. */
@@ -238,6 +332,7 @@ export async function renewLease(): Promise<boolean> {
   const current = await readLease()
   if (!current) return false
   if (!isThisProcess(current.pid, current.pidStartTime)) return false
+  if (!lastAcquiredToken || current.token !== lastAcquiredToken) return false
   if (isLeaseExpired(current)) return false
   try {
     await atomicWriteJson(leaseFile(), { ...current, heartbeatAt: nowIso() })
@@ -251,6 +346,7 @@ export async function renewLease(): Promise<boolean> {
 export async function attachMeetingToLease(meetingId: string): Promise<void> {
   const current = await readLease()
   if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
+  if (!lastAcquiredToken || current.token !== lastAcquiredToken) return
   try {
     await atomicWriteJson(leaseFile(), { ...current, meetingId })
   } catch {
@@ -263,7 +359,9 @@ export async function releaseLease(): Promise<void> {
   stopHeartbeat()
   const current = await readLease()
   if (!current || !isThisProcess(current.pid, current.pidStartTime)) return
+  if (!lastAcquiredToken || current.token !== lastAcquiredToken) return
   await unlink(leaseFile()).catch(() => undefined)
+  lastAcquiredToken = null
 }
 
 export function stopLeaseHeartbeat(): void {
