@@ -272,6 +272,68 @@ test("ADR export is pure, complete and read-only", async (t) => {
   assert.match(overridden, /人工已覆写（2026-12-05T01:00:00.000Z）：人工收口/)
 })
 
+test("B6: ADR contains the full chair final text including text beyond 4000 chars", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-gov-adr-b6-"))
+  t.after(() => cleanup(temp))
+  const governance = await loadModule(temp, "meeting-governance", "src/shared/meeting-governance.ts")
+
+  const tailMarker = "TAIL-MARKER-END"
+  const longChairText = `${"主席原始终裁审计正文内容。".repeat(380)}\n${tailMarker}`
+  assert.ok(longChairText.length > 4000, `测试夹具长度必须大于 4000，实际为 ${longChairText.length}`)
+
+  const adr = governance.buildMeetingAdr(
+    {
+      ...GOVERNANCE_MEETING,
+      chairFinalText: longChairText,
+      parseWarnings: [],
+    },
+    "2026-12-05T00:00:00.000Z",
+  )
+
+  assert.match(adr, /## 主席原始终裁/)
+  assert.ok(adr.includes(longChairText), "ADR 必须完整输出 chairFinalText，不得做二次裁剪")
+  assert.ok(adr.includes(tailMarker), "ADR 必须包含 4000 字符之后的唯一尾串")
+  assert.match(adr, /- 原文状态：未截断/)
+
+  const truncatedAdr = governance.buildMeetingAdr(
+    {
+      ...GOVERNANCE_MEETING,
+      chairFinalText: longChairText,
+      parseWarnings: ["主席原始终裁超过上限，已截断"],
+    },
+    "2026-12-05T00:00:00.000Z",
+  )
+  assert.match(truncatedAdr, /- 原文状态：.*已截断/)
+
+  const filteredAdr = governance.buildMeetingAdr(
+    {
+      ...GOVERNANCE_MEETING,
+      chairFinalText: longChairText,
+      parseWarnings: ["已过滤部分控制字符噪音"],
+    },
+    "2026-12-05T00:00:00.000Z",
+  )
+  assert.match(filteredAdr, /- 原文状态：.*已清洗/)
+})
+
+test("B6b: ADR reports a missing chair final text", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-gov-adr-b6b-"))
+  t.after(() => cleanup(temp))
+  const governance = await loadModule(temp, "meeting-governance", "src/shared/meeting-governance.ts")
+
+  const adr = governance.buildMeetingAdr(
+    {
+      ...GOVERNANCE_MEETING,
+      chairFinalText: undefined,
+    },
+    "2026-12-05T00:00:00.000Z",
+  )
+
+  assert.match(adr, /## 主席原始终裁/)
+  assert.ok(adr.includes("（未记录主席原始终裁正文）"), "缺少 chairFinalText 时必须明确说明未记录")
+  assert.match(adr, /- 原文状态：/)
+})
+
 // ---- integration: chair governance, human review and ADR ----
 
 test("chair governance records a decision and supports human approve, override and ADR export", async (t) => {

@@ -223,6 +223,18 @@ function bulletList(items: readonly string[], empty: string): string[] {
   return items.map((item) => `- ${item}`)
 }
 
+/** 根据会议记录事实判断主席原始终裁正文状态文案（纯函数、只读）。 */
+function chairFinalTextStatus(meeting: Meeting, hasChairFinalText: boolean): string {
+  if (!hasChairFinalText) return "未记录"
+  const warnings = meeting.parseWarnings ?? []
+  const isTruncated = warnings.some((warning) => warning.includes("截断"))
+  const isFiltered = warnings.some((warning) => warning.includes("过滤"))
+  if (isTruncated && isFiltered) return "已截断且已清洗"
+  if (isTruncated) return "已截断"
+  if (isFiltered) return "已清洗"
+  return "未截断"
+}
+
 /**
  * ADR (Architecture Decision Record) Markdown for one meeting.
  * Pure and read-only: the same meeting facts always produce the same document.
@@ -230,6 +242,8 @@ function bulletList(items: readonly string[], empty: string): string[] {
 export function buildMeetingAdr(meeting: Meeting, generatedAt = new Date().toISOString()): string {
   const view = governanceView(meeting)
   const order = orderedIds(meeting)
+  const hasChairFinalText =
+    typeof meeting.chairFinalText === "string" && meeting.chairFinalText.trim().length > 0
   const lines: string[] = [
     `# ADR：${meeting.topic}`,
     "",
@@ -281,6 +295,12 @@ export function buildMeetingAdr(meeting: Meeting, generatedAt = new Date().toISO
     "## 会议纪要",
     "",
     meeting.summary?.text?.trim() || "（本次会议未生成结论）",
+    "",
+    "## 主席原始终裁",
+    "",
+    hasChairFinalText ? meeting.chairFinalText! : "- （未记录主席原始终裁正文）",
+    "",
+    `- 原文状态：${chairFinalTextStatus(meeting, hasChairFinalText)}`,
     "",
     "---",
     "",

@@ -161,3 +161,180 @@ test("B-T6：规范文本不回归（护栏）", async (t) => {
   assert.equal(result.parseStatus, "ok")
   assert.equal(result.sourceText, canonicalText)
 })
+
+test("B8: an unknown section title ends the previous section and is not merged", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-b8-"))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+
+  const { parseAdjudicationText } = await loadModule(
+    temp,
+    "meeting-adjudication",
+    "src/shared/meeting-adjudication.ts",
+  )
+
+  const input = [
+    "【采纳】",
+    "- 采用A",
+    "【额外说明】",
+    "仅灰度启用",
+    "- 不应并入",
+    "【未采纳异议】",
+    "- 异议甲：理由甲",
+    "【残余风险】",
+    "- 风险甲内容",
+  ].join("\n")
+
+  const result = parseAdjudicationText(input)
+
+  assert.deepEqual(result.adoptedPoints, ["采用A"])
+  assert.ok(
+    result.adoptedPoints.every(
+      (item) => !item.includes("额外说明") && !item.includes("不应并入") && !item.includes("仅灰度启用"),
+    ),
+    `adoptedPoints 不得并入未知节内容，实际值: ${JSON.stringify(result.adoptedPoints)}`,
+  )
+  const normalizedDissents = result.rejectedDissents.map((item) =>
+    Object.fromEntries(
+      Object.entries(item).filter(([key, value]) => !(key === "providerId" && value === undefined)),
+    ),
+  )
+  assert.deepEqual(normalizedDissents, [{ point: "异议甲", reason: "理由甲" }])
+  assert.deepEqual(result.openRisks, ["风险甲内容"])
+  assert.ok(
+    result.parseWarnings.some((warning) => warning.includes("额外说明")),
+    `parseWarnings 必须包含关于「额外说明」的可读告警，实际值: ${JSON.stringify(result.parseWarnings)}`,
+  )
+  assert.equal(result.parseStatus, "needs_human_confirmation")
+  assert.equal(result.sourceText, input)
+
+  // 带前导空白、Markdown 标题前缀、粗体包裹与冒号的方括号未知节同样必须终止上一节
+  const styledInput = [
+    "【采纳】",
+    "- 采用A",
+    "  ## **[附加备注]**：",
+    "不可混入上一节",
+    "- 不可并入采纳",
+    "【未采纳异议】",
+    "- 异议甲：理由甲",
+    "【残余风险】",
+    "- 风险甲内容",
+  ].join("\n")
+
+  const styledResult = parseAdjudicationText(styledInput)
+  assert.deepEqual(styledResult.adoptedPoints, ["采用A"])
+  assert.ok(
+    styledResult.parseWarnings.some((warning) => warning.includes("附加备注")),
+    `parseWarnings 必须包含关于「附加备注」的可读告警，实际值: ${JSON.stringify(styledResult.parseWarnings)}`,
+  )
+  assert.equal(styledResult.parseStatus, "needs_human_confirmation")
+  assert.equal(styledResult.sourceText, styledInput)
+})
+
+test("B8b: text outside any section produces a readable warning", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-b8b-"))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+
+  const { parseAdjudicationText } = await loadModule(
+    temp,
+    "meeting-adjudication",
+    "src/shared/meeting-adjudication.ts",
+  )
+
+  const input = [
+    "以下是主席开场白，位于任何正式节标题之外。",
+    "【采纳】",
+    "- 采用A",
+    "【未采纳异议】",
+    "- 异议甲：理由甲",
+    "【残余风险】",
+    "- 风险甲内容",
+  ].join("\n")
+
+  const result = parseAdjudicationText(input)
+
+  assert.deepEqual(result.adoptedPoints, ["采用A"])
+  assert.ok(
+    result.parseWarnings.length > 0 &&
+      result.parseWarnings.every((warning) => typeof warning === "string" && warning.trim().length > 0),
+    `节外文本必须产生可读告警，实际值: ${JSON.stringify(result.parseWarnings)}`,
+  )
+  assert.notEqual(result.parseStatus, "ok")
+  assert.equal(result.parseStatus, "needs_human_confirmation")
+  assert.equal(result.sourceText, input)
+})
+
+test("B8c: a duplicate section still warns and does not corrupt the first section", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-b8c-"))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+
+  const { parseAdjudicationText } = await loadModule(
+    temp,
+    "meeting-adjudication",
+    "src/shared/meeting-adjudication.ts",
+  )
+
+  const input = [
+    "【采纳】",
+    "- 采纳要点一",
+    "【采纳】",
+    "- 重复节中的条目二",
+    "【未采纳异议】",
+    "- 异议甲：理由甲",
+    "【残余风险】",
+    "- 风险甲内容",
+  ].join("\n")
+
+  const result = parseAdjudicationText(input)
+
+  assert.deepEqual(result.adoptedPoints, ["采纳要点一"])
+  assert.ok(
+    result.adoptedPoints.every((item) => !item.includes("重复节中的条目二")),
+    `重复节内容不得污染首个同节结果，实际值: ${JSON.stringify(result.adoptedPoints)}`,
+  )
+  assert.ok(
+    result.parseWarnings.some((warning) => warning.includes("【采纳】") && warning.includes("重复")),
+    `重复节必须保留可读告警，实际值: ${JSON.stringify(result.parseWarnings)}`,
+  )
+  assert.equal(result.parseStatus, "needs_human_confirmation")
+  assert.equal(result.sourceText, input)
+})
+
+test("N1: Chinese numbering markers are recognised", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-n1-"))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+
+  const { parseAdjudicationText } = await loadModule(
+    temp,
+    "meeting-adjudication",
+    "src/shared/meeting-adjudication.ts",
+  )
+
+  const input = [
+    "【采纳】",
+    "1、采纳方案甲",
+    "   - 缩进子项说明",
+    "2）采纳方案乙",
+    "【未采纳异议】",
+    "1、异议甲：理由甲",
+    "2）异议乙：理由乙",
+    "【残余风险】",
+    "3)风险丙完整描述",
+  ].join("\n")
+
+  const result = parseAdjudicationText(input)
+
+  assert.deepEqual(result.adoptedPoints, ["采纳方案甲\n- 缩进子项说明", "采纳方案乙"])
+  const normalizedDissents = result.rejectedDissents.map((item) =>
+    Object.fromEntries(
+      Object.entries(item).filter(([key, value]) => !(key === "providerId" && value === undefined)),
+    ),
+  )
+  assert.deepEqual(normalizedDissents, [
+    { point: "异议甲", reason: "理由甲" },
+    { point: "异议乙", reason: "理由乙" },
+  ])
+  assert.deepEqual(result.openRisks, ["风险丙完整描述"])
+  assert.deepEqual(result.parseWarnings, [])
+  assert.equal(result.parseStatus, "ok")
+  assert.equal(result.sourceText, input)
+})

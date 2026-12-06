@@ -50,11 +50,25 @@ const CANONICAL_TO_DEFINITION = new Map<string, SectionDefinition>(
  * - `【采纳]】` / `[采纳]` / `## 【采纳】`
  */
 const SECTION_HEADER_REGEX = new RegExp(
-  `(^|\\n)[ \\t]*(?:#{1,6}[ \\t]+)?(?:\\*{1,2})?[【\\[]\\s*(${SECTION_DEFINITIONS.map((def) =>
+  `(^|\\n)[ \\t]*(?:#{1,6}[ \\t]*)?(?:\\*{1,2})?[【\\[]\\s*(${SECTION_DEFINITIONS.map((def) =>
     Array.from(def.title).join("\\s*"),
-  ).join("|")})\\s*[】\\]][】\\]]?(?:\\*{1,2})?[：:]?[ \\t]*([^\\n]*)`,
+  ).join("|")})\\s*[】\\]][】\\]]?(?:\\*{1,2})?[：:]?(?:\\*{1,2})?[ \\t]*([^\\n]*)`,
   "g",
 )
+
+/**
+ * 识别任意形如 `【…】` / `[…]` 的节标题行（允许前导空白、`#` 标题前缀、`**` 粗体包裹、后接 `：`/`:`）。
+ * 用于在切节阶段终止上一节，防止未知节内容静默并入上一节。
+ */
+const GENERIC_SECTION_HEADER_REGEX =
+  /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*{1,2})?[【\[][ \t]*([^】\]\r\n]+?)[ \t]*[】\]][】\]]?(?:(?:\*{1,2})?[：:](?:\*{1,2})?[ \t]*.*|(?:\*{1,2})?[ \t]*)$/
+
+function extractGenericSectionTitle(line: string): string | null {
+  const match = GENERIC_SECTION_HEADER_REGEX.exec(line)
+  if (!match) return null
+  const title = match[1].trim()
+  return title.length > 0 ? title : null
+}
 
 /** 第一步：把被硬换行拆开或存在中英文括号差异的节标题归一化为独占一行的标准标题。 */
 function normalizeSectionHeaders(text: string): string {
@@ -111,7 +125,7 @@ interface ParsedSection {
  * 第二步：在单节内按列表标记合并硬换行。
  * 规则：
  * 1. 仅当 `-` / `*` / `•` 后跟空格，且不处于未闭合 `**` 粗体跨度内时，才视为项目标记；
- * 2. 编号条目（`数字+.`）下的缩进子项（如 `   - P0：…`）并入父条目，不提升为同级条目；
+ * 2. 编号条目（`数字` 后跟 `.` / `、` / `）` / `)`）下的缩进子项（如 `   - P0：…`）并入父条目，不提升为同级条目；
  * 3. 空条目直接丢弃并记录丢弃计数到 warnings。
  */
 function parseSectionLines(def: SectionDefinition, lines: string[]): ParsedSection {
@@ -164,23 +178,34 @@ function parseSectionLines(def: SectionDefinition, lines: string[]): ParsedSecti
         continue
       }
 
-      // 2. 检查编号条目：`数字+.` 后跟空格，或 `数字+.` 独占一行（如硬换行把 `1. **...` 拆成 `1.` 与 ` **...`）
-      const numberedMatch = /^([ \t]*)(\d+)\.(?:[ \t]+(.*)|$)/.exec(line)
+      // 2. 检查编号条目：
+      // - `数字+.` 后跟空格、非小数/英文标识符字符，或独占一行（保留硬换行把 `1.` 拆成两行的兼容）
+      // - `数字` 后跟 `、` / `）` / `)`（允许紧跟正文、可选空白或独占一行）
+      const numberedMatch =
+        /^([ \t]*)(\d+)(?:(\.)(?:[ \t]+(.*)|([^\dA-Za-z_.\s].*)|$)|([、）\)])[ \t]*(.*))$/.exec(
+          line,
+        )
       if (numberedMatch) {
         const indent = numberedMatch[1].length
         const num = numberedMatch[2]
-        const hasInlineSpace = numberedMatch[3] !== undefined
+        const dotMarker = numberedMatch[3]
+        const cjkMarker = numberedMatch[6]
+        const marker = dotMarker ?? cjkMarker ?? "."
+        const inlineContent =
+          dotMarker !== undefined ? (numberedMatch[4] ?? numberedMatch[5]) : (numberedMatch[7] ?? "")
+        const hasInlineContent = inlineContent !== undefined
         const nextLine = lines[i + 1]
         const isStandaloneNumber =
-          !hasInlineSpace &&
+          !hasInlineContent &&
           (current === null || (nextLine !== undefined && !/^\d/.test(nextLine)))
 
-        if (hasInlineSpace || isStandaloneNumber) {
-          const content = numberedMatch[3] ?? ""
+        if (hasInlineContent || isStandaloneNumber) {
+          const content = inlineContent ?? ""
           if (current !== null && indent > current.indent) {
+            const prefix = marker === "." ? `${num}. ` : `${num}${marker}`
             current.raw = current.raw
-              ? `${current.raw}\n${num}. ${content}`
-              : `${num}. ${content}`
+              ? `${current.raw}\n${prefix}${content}`
+              : `${prefix}${content}`
             continue
           }
 
@@ -247,7 +272,13 @@ function findDissentSeparator(entry: string): number {
   return -1
 }
 
-/** 第三步：按归一化后的标准节标题切分三节。 */
+type SplitSectionState =
+  | { kind: "none" }
+  | { kind: "standard"; key: SectionKey }
+  | { kind: "unknown" }
+  | { kind: "duplicate" }
+
+/** 第三步：按归一化后的标准节标题切分三节，同时识别未知节标题与节外文本。 */
 function splitNormalizedSections(normalizedText: string): {
   sections: Map<SectionKey, string[]>
   warnings: string[]
@@ -255,7 +286,8 @@ function splitNormalizedSections(normalizedText: string): {
   const sections = new Map<SectionKey, string[]>()
   const warnings: string[] = []
   const seenCounts = new Map<SectionKey, number>()
-  let activeKey: SectionKey | null = null
+  let state: SplitSectionState = { kind: "none" }
+  let outsideLineCount = 0
 
   for (const line of normalizedText.split("\n")) {
     const trimmed = line.trim()
@@ -264,17 +296,31 @@ function splitNormalizedSections(normalizedText: string): {
       const count = (seenCounts.get(def.key) ?? 0) + 1
       seenCounts.set(def.key, count)
       if (count > 1) {
-        warnings.push(`${def.canonical}节重复出现（第 ${count} 次），需人工确认`)
-      }
-      activeKey = def.key
-      if (!sections.has(def.key)) {
+        warnings.push(`${def.canonical}节重复出现（第 ${count} 次），重复节内容未并入首次出现的节，需人工确认`)
+        state = { kind: "duplicate" }
+      } else {
         sections.set(def.key, [])
+        state = { kind: "standard", key: def.key }
       }
       continue
     }
-    if (activeKey !== null) {
-      sections.get(activeKey)!.push(line)
+
+    const unknownTitle = extractGenericSectionTitle(line)
+    if (unknownTitle !== null) {
+      warnings.push(`发现未知节标题「${unknownTitle}」，其内容未并入任何节，需人工确认`)
+      state = { kind: "unknown" }
+      continue
     }
+
+    if (state.kind === "standard") {
+      sections.get(state.key)!.push(line)
+    } else if (state.kind === "none" && trimmed.length > 0) {
+      outsideLineCount++
+    }
+  }
+
+  if (outsideLineCount > 0) {
+    warnings.push(`发现 ${outsideLineCount} 行位于任何节标题之外的文本，未并入任何节，需人工确认`)
   }
 
   for (const def of SECTION_DEFINITIONS) {
