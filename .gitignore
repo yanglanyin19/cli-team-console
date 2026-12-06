@@ -57,3 +57,6 @@ notes/
 
 # 日志与临时记录
 *.log
+
+# Local test suite (kept locally, not pushed)
+tests/
