@@ -142,7 +142,13 @@ test("every switch is declared with an env var, a default and a label", async (t
     "memberView",
     "meetingCrossProcess",
     "meetingAdjudicationParsing",
+    "antigravityScopedHeadless",
+    "antigravityAcpTransport",
   ])
+  // The two Antigravity switches ship with fixed defaults: scoped headless is
+  // on, ACP transport stays off until Phase 2.
+  assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityScopedHeadless, true)
+  assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityAcpTransport, false)
   for (const entry of features.FEATURE_SWITCHES) {
     assert.match(entry.env, /^CLI_TEAM_[A-Z_]+$/)
     assert.ok(entry.label.length > 0 && entry.description.length > 0)

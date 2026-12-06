@@ -39,6 +39,8 @@ const DEFAULT_FEATURES = {
   memberView: true,
   meetingCrossProcess: true,
   meetingAdjudicationParsing: true,
+  antigravityScopedHeadless: true,
+  antigravityAcpTransport: false,
 }
 
 /** `?switches=chairGovernance:0,memberView:0` renders the degraded views. */
@@ -136,6 +138,47 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
     startedAt: new Date(now - 3590000).toISOString(),
     finishedAt: new Date(now - 3580000).toISOString(),
   })
+  // Independent Antigravity audit task: its own session/run keeps it out of the
+  // current-session flow (which stays at 6 nodes) while still rendering the
+  // unrestricted gate, permission denials and scoped-headless diagnostics.
+  const auditConfirmedAt = new Date(now - 1800000).toISOString()
+  tasks.push({
+    id: "task_demo_unrestricted_audit",
+    runId: "run_unrestricted_audit",
+    sessionId: "session_unrestricted_audit",
+    providerId: "antigravity",
+    providerName: providers.antigravity.name,
+    title: "受控 headless 权限审计",
+    prompt: "在隔离 worktree 中以受控 headless 运行 Antigravity，并记录每一次权限拒绝。",
+    mode: "edit",
+    model: providers.antigravity.model,
+    reasoningEffort: providers.antigravity.reasoningEffort,
+    contextWindow: providers.antigravity.contextWindow,
+    status: "running",
+    createdAt: new Date(now - 2400000).toISOString(),
+    startedAt: new Date(now - 2300000).toISOString(),
+    cwd: "D:/workspace/demo",
+    worktreePath: "D:/workspace/demo/.worktrees/agy-audit",
+    branch: "cli-team/agy-audit",
+    providerSessionId: "session_antigravity_audit",
+    resumeMode: "none",
+    skillIds: [],
+    injectedSkills: [],
+    dependsOn: [],
+    executionMode: "standalone",
+    attempt: 1,
+    events: [
+      { seq: 1, at: new Date(now - 2300000).toISOString(), type: "status", role: "system", text: "已启用 unrestricted 审计", data: { kind: "unrestricted_enabled", worktreePath: "D:/workspace/demo/.worktrees/agy-audit", branch: "cli-team/agy-audit", confirmedAt: auditConfirmedAt, platform: "win32", sandboxAvailable: false } },
+      { seq: 2, at: new Date(now - 2200000).toISOString(), type: "status", role: "system", text: "CLI 会话已初始化", data: { kind: "session_init", permissionMode: "auto", toolCount: 12 } },
+      { seq: 3, at: new Date(now - 2100000).toISOString(), type: "status", role: "system", text: "权限请求被拒绝: command(git status)", data: { kind: "permission_denied", action: "command", displayName: "Bash", suggestedRule: "command(git status)" } },
+      { seq: 4, at: new Date(now - 2000000).toISOString(), type: "status", role: "system", text: "沙箱不可用，已降级为 accept-edits", data: { kind: "mode_downgraded", from: "auto", to: "accept-edits", reason: "sandbox_unavailable" } },
+      { seq: 5, at: new Date(now - 1900000).toISOString(), type: "message", role: "assistant", text: "正在以受控 headless 方式执行审计任务。" },
+    ],
+    permissionDenials: [
+      { kind: "permission_denied", action: "command", displayName: "Bash", tool: "command", target: "git status", suggestedRule: "command(git status)", source: "result", at: new Date(now - 2100000).toISOString() },
+    ],
+    progress: { phase: "working", label: "审计中" },
+  })
   const brokenId = "opencode"
   const health = Object.fromEntries(providerSeed.map(([id], index) => [id, {
     providerId: id,
@@ -153,6 +196,9 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       ? { status: "unsupported", detail: "无公开版本端点（官方未提供版本查询接口）；一键更新仍可用" }
       : { status: id === "codebuddy" ? "available" : id === brokenId ? "unsupported" : "current", current: "1.2.0", latest: id === "codebuddy" ? "1.3.0" : "1.2.0", source: "npm registry", channelMismatch: id === "codebuddy" },
     checkedAt: new Date(now - 20000).toISOString(),
+    capabilities: id === "antigravity"
+      ? { sandbox: { available: false, platform: "win32", reason: "当前 Windows 版本（Build 19045）不支持 Antigravity 原生终端沙箱（需 Windows 11 24H2 / 2026-08+ 更新）", checkedAt: new Date(now - 20000).toISOString() } }
+      : undefined,
   }]))
   const demoChairFinalText = [
     "一、采纳要点",

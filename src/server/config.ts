@@ -1,17 +1,20 @@
 import path from "node:path"
 import { chmod, readFile, writeFile } from "node:fs/promises"
 import type {
+  AntigravityPermissionProfile,
   AvatarConfig,
   BuiltinProviderId,
   CustomProviderConfig,
   ProviderCommands,
   ProviderConfig,
+  ProviderPermissionPolicy,
   TeamConfig,
   ThemePreset,
 } from "../shared/types.js"
 import { defaultAvatarConfig, normalizeAvatarConfig } from "../shared/avatars.js"
 import { findMemberPrivilegeFields, normalizeTeamMember, normalizeTeamMembers } from "../shared/team-members.js"
 import { CORE_PROVIDER_IDS, OFFLINE_PROVIDER_IDS, PROVIDER_CATALOG, RESTORED_PROVIDER_IDS, providerCatalogEntry } from "../shared/providers.js"
+import { validateExtraAllowCommands } from "./antigravity-policy.js"
 import {
   asBoolean,
   asNumber,
@@ -163,6 +166,37 @@ function normalizeContextWindow(value: unknown, fallback = ""): string {
   return text === "400k" || text === "1m" ? text : ""
 }
 
+const ANTIGRAVITY_PROFILES: AntigravityPermissionProfile[] = ["strict", "scoped", "unrestricted"]
+
+/** Trim, drop empties and keep only the rules the policy module accepts. */
+function normalizeExtraAllow(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const list = value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean)
+  return validateExtraAllowCommands(list).accepted
+}
+
+function normalizePermissionPolicy(raw: unknown): ProviderPermissionPolicy | undefined {
+  if (!isRecord(raw)) return undefined
+  const profileRaw = asString(raw.profile, "").trim()
+  const profile: AntigravityPermissionProfile = ANTIGRAVITY_PROFILES.includes(profileRaw as AntigravityPermissionProfile)
+    ? (profileRaw as AntigravityPermissionProfile)
+    : "scoped"
+  const policy: ProviderPermissionPolicy = { profile }
+  const extraAllowCommands = normalizeExtraAllow(raw.extraAllowCommands)
+  const extraAllowReadUrls = normalizeExtraAllow(raw.extraAllowReadUrls)
+  const extraAllowMcp = normalizeExtraAllow(raw.extraAllowMcp)
+  if (extraAllowCommands.length) policy.extraAllowCommands = extraAllowCommands
+  if (extraAllowReadUrls.length) policy.extraAllowReadUrls = extraAllowReadUrls
+  if (extraAllowMcp.length) policy.extraAllowMcp = extraAllowMcp
+  if (typeof raw.unrestrictedConfirmedAt === "string" && !Number.isNaN(Date.parse(raw.unrestrictedConfirmedAt))) {
+    policy.unrestrictedConfirmedAt = raw.unrestrictedConfirmedAt
+  }
+  return policy
+}
+
 export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderConfig): ProviderConfig | null {
   if (!isRecord(raw)) return fallback ? { ...fallback, commands: { ...fallback.commands } } : null
   const base = fallback ?? {
@@ -218,6 +252,7 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     updateCheckNote: catalogEntry?.updateCheckNote,
     orphanSweep: catalogEntry ? catalogEntry.orphanSweep : (custom?.orphanSweep ?? base.orphanSweep ?? false),
     orphanImages: catalogEntry ? catalogEntry.orphanImages : (custom?.orphanImages ?? base.orphanImages),
+    permissionPolicy: normalizePermissionPolicy(raw.permissionPolicy),
   }
   if (custom) provider.custom = custom
   // Legacy configs stored an asset source string in `avatar`; keep it under

@@ -586,7 +586,13 @@ test("antigravity front-loads options and inserts meeting flags before -p", asyn
   assert.equal(created.isError, undefined, JSON.stringify(created))
   const finished = await waitForMeeting(client, created.structuredContent.meeting.id, (meeting) => meeting.status === "finished")
   assert.equal(finished.summary?.byCli, true, JSON.stringify(finished.summary))
-  const calls = (await readFile(record, "utf8")).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+  const recorded = (await readFile(record, "utf8")).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+  // antigravity 新增 quota 探测：`agy usage --output-format json`。把它与会议/总结调用分开断言，
+  // 既保留本条用例的原有意图（两次调用都携带正确参数顺序），也固化新增的探测调用。
+  const quotaCalls = recorded.filter((args) => args[0] === "usage")
+  const calls = recorded.filter((args) => args[0] !== "usage")
+  assert.equal(quotaCalls.length, 1, JSON.stringify(recorded))
+  assert.deepEqual(quotaCalls[0], ["usage", "--output-format", "json"], JSON.stringify(recorded))
   assert.equal(calls.length, 2, JSON.stringify(calls))
   for (const args of calls) {
     assert.equal(args[0], "--output-format")

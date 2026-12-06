@@ -245,6 +245,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
       install: [POWERSHELL, ...PS_FLAGS, "irm https://antigravity.google/cli/install.ps1 | iex"],
       update: ["agy", "update"],
       checkUpdate: [],
+      quota: ["usage", "--output-format", "json"],
       models: ["models"],
       meetingArgs: ["--mode", "plan"],
     }),

@@ -84,6 +84,20 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     description: "关闭后保留当前严格降级策略，仅展示主席原始正文，不写结构化裁决。",
     defaultEnabled: true,
   },
+  {
+    name: "antigravityScopedHeadless",
+    env: "CLI_TEAM_AGY_SCOPED_HEADLESS",
+    label: "Antigravity 受控 headless",
+    description: "关闭后不生成会话级 --settings（仍保留 --mode/--effort/--add-dir）；解析与 soft-deny 诊断不受开关门控。",
+    defaultEnabled: true,
+  },
+  {
+    name: "antigravityAcpTransport",
+    env: "CLI_TEAM_AGY_ACP_TRANSPORT",
+    label: "Antigravity ACP 通道",
+    description: "关闭时任务全部走 Phase 1 headless；开启为 Phase 2 灰度预留，当前不发生作用。",
+    defaultEnabled: false,
+  },
 ]
 
 const SWITCH_BY_NAME = new Map(FEATURE_SWITCHES.map((entry) => [entry.name, entry]))

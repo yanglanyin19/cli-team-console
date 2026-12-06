@@ -116,6 +116,21 @@ export interface ProviderCommands {
   meetingArgs?: string[]
 }
 
+export type AntigravityPermissionProfile = "strict" | "scoped" | "unrestricted"
+
+/**
+ * Declarative permission policy for the Antigravity CLI. It is data only: the
+ * server turns it into session-level `--settings` and never grants anything the
+ * provider itself would not accept.
+ */
+export interface ProviderPermissionPolicy {
+  profile: AntigravityPermissionProfile
+  extraAllowCommands?: string[]
+  extraAllowReadUrls?: string[]
+  extraAllowMcp?: string[]
+  unrestrictedConfirmedAt?: string
+}
+
 export interface CustomProviderConfig {
   id: string
   name: string
@@ -167,6 +182,8 @@ export interface ProviderConfig {
   orphanSweep?: boolean
   /** Image names swept by name in addition to direct children. */
   orphanImages?: string[]
+  /** Antigravity permission profile and extra allow rules (optional). */
+  permissionPolicy?: ProviderPermissionPolicy
   custom?: CustomProviderConfig
 }
 
@@ -243,6 +260,21 @@ export interface TaskApproval {
   decision?: ApprovalDecision
 }
 
+/**
+ * A single permission refusal observed while streaming a task, attached to the
+ * task as read-only diagnostics (never a grant or a retry trigger).
+ */
+export interface PermissionDenial {
+  kind: "permission_denied"
+  action: string
+  displayName?: string
+  tool?: string
+  target?: string
+  suggestedRule?: string
+  source: "result" | "stderr"
+  at: string
+}
+
 export interface TeamTask {
   id: string
   runId: string
@@ -286,6 +318,8 @@ export interface TeamTask {
   blockedByUpstream?: string[]
   /** Member facts frozen at dispatch time; absent for provider-only dispatches. */
   memberSnapshot?: MemberSnapshot
+  /** Permission refusals captured from the CLI stream (read-only diagnostics). */
+  permissionDenials?: PermissionDenial[]
 }
 
 export interface TeamRun {
@@ -296,6 +330,13 @@ export interface TeamRun {
   status: "running" | "completed" | "failed" | "cancelled"
   /** Batch-level default; a per-task `executionMode` wins over it. */
   executionMode: TaskExecutionMode
+}
+
+export interface SandboxCapability {
+  available: boolean | "probe"
+  platform: string
+  reason?: string
+  checkedAt: string
 }
 
 export interface ProviderHealth {
@@ -339,6 +380,8 @@ export interface ProviderHealth {
     channelMismatch?: boolean
   }
   checkedAt?: string
+  /** Runtime capabilities probed for this provider (e.g. native sandbox). */
+  capabilities?: { sandbox?: SandboxCapability }
 }
 
 export interface ProviderModelOption {
@@ -608,6 +651,10 @@ export interface FeatureFlags {
   meetingCrossProcess: boolean
   /** Chair final-decision parser (write path only). */
   meetingAdjudicationParsing: boolean
+  /** Antigravity 受控 headless：关闭后不生成会话级 --settings（仍保留 --mode/--effort/--add-dir）。 */
+  antigravityScopedHeadless: boolean
+  /** Antigravity ACP 通道：Phase 2 灰度预留，当前不发生作用。 */
+  antigravityAcpTransport: boolean
 }
 
 export interface TeamSnapshot {
