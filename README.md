@@ -175,7 +175,7 @@
 | `meeting.crossProcess` | `features.meetingCrossProcess` | `CLI_TEAM_MEETING_CROSS_PROCESS=0` | 回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、数据目录来源、`team_meeting_diagnostics`）不受影响 |
 | `meeting.adjudicationParsing` | `features.meetingAdjudicationParsing` | `CLI_TEAM_MEETING_ADJUDICATION_PARSING=0` | 恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），仅展示主席原始正文、不写结构化裁决，且仍不产生任何伪造异议；`summaryStatus` / `chairDecisionStatus` 不受开关门控 |
 | `antigravity.scopedHeadless` | `features.antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS=0` | 不生成会话级 `--settings`（仍保留 `--mode/--effort/--add-dir`）；输出解析与 soft-deny 诊断不受开关门控 |
-| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=0` | 默认关闭；任务全部走 Phase 1 headless，开启仅为 Phase 2 灰度预留，当前不发生作用 |
+| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=1`（默认 `false`） | 任务全部走 Phase 1 headless；开启后通过 `agy acp --stdio` 实时审批通道运行（握手/鉴权失败确定性回退 Phase 1 并记录 `acp_fallback`）；会议永远走 Phase 1 |
 
 ## Antigravity 权限与沙箱
 
@@ -184,6 +184,7 @@
 - **`unrestricted` 默认关闭**：仅在隔离开关与二次确认后启用；确认有效期 24 小时（超过需重新确认），且**只允许隔离 worktree 内的 edit 任务**，**永不用于只读任务或会议**。
 - **会议一律只读**：会议发言固定 `--mode plan` + 禁用写入与命令（`command(*)` / `write_file(*)` 等全部 Deny），不读取会话级放行规则。
 - **soft-deny 可观测**：CLI 结果中的 `denied_actions` 与工具错误会解析为 `permissionDenials` 会话告警（含建议规则），只用于展示与诊断，不会自动放行或重试。
+- **Phase 2 ACP 实时审批（默认关闭灰度）**：`antigravity.acpTransport` 默认 `false`，可通过 `CLI_TEAM_AGY_ACP_TRANSPORT=1` 开启；`agy acp --stdio` 不支持 `--settings`，规则需由用户在设置页「Phase 2（ACP）首次配置」只读复制后手动合并粘贴进 `~/.gemini/antigravity-cli/settings.json`，**插件永不写全局配置**；运行时将 `session/request_permission` 接入 `waiting_approval` / `team_approve`，并在握手/鉴权失败时自动回退 Phase 1。
 
 ## P3 退场说明
 

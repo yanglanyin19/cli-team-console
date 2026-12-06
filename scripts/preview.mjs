@@ -172,7 +172,8 @@ function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_
       { seq: 2, at: new Date(now - 2200000).toISOString(), type: "status", role: "system", text: "CLI 会话已初始化", data: { kind: "session_init", permissionMode: "auto", toolCount: 12 } },
       { seq: 3, at: new Date(now - 2100000).toISOString(), type: "status", role: "system", text: "权限请求被拒绝: command(git status)", data: { kind: "permission_denied", action: "command", displayName: "Bash", suggestedRule: "command(git status)" } },
       { seq: 4, at: new Date(now - 2000000).toISOString(), type: "status", role: "system", text: "沙箱不可用，已降级为 accept-edits", data: { kind: "mode_downgraded", from: "auto", to: "accept-edits", reason: "sandbox_unavailable" } },
-      { seq: 5, at: new Date(now - 1900000).toISOString(), type: "message", role: "assistant", text: "正在以受控 headless 方式执行审计任务。" },
+      { seq: 5, at: new Date(now - 1950000).toISOString(), type: "status", role: "system", text: "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段", data: { kind: "acp_rule_denied", tool: "run_command", target: "git push" } },
+      { seq: 6, at: new Date(now - 1900000).toISOString(), type: "message", role: "assistant", text: "正在以受控 headless 方式执行审计任务。" },
     ],
     permissionDenials: [
       { kind: "permission_denied", action: "command", displayName: "Bash", tool: "command", target: "git status", suggestedRule: "command(git status)", source: "result", at: new Date(now - 2100000).toISOString() },

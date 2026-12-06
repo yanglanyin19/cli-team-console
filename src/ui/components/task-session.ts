@@ -41,6 +41,20 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   question.textContent = approval.question
   panel.append(head, question)
 
+  const latestAcpPermission = [...task.events]
+    .reverse()
+    .find((event) => event.data?.kind === "acp_permission" && typeof event.data?.suggestedAllowRule === "string")
+  const suggestedAllowRule = typeof latestAcpPermission?.data?.suggestedAllowRule === "string"
+    ? latestAcpPermission.data.suggestedAllowRule
+    : undefined
+  if (suggestedAllowRule) {
+    const hint = document.createElement("p")
+    hint.className = "inline-approval-note"
+    hint.dataset.acpSuggestedAllow = ""
+    hint.textContent = `可在全局 allow 中加入 ${suggestedAllowRule} 以减少弹窗（需手动粘贴到全局 settings.json）`
+    panel.appendChild(hint)
+  }
+
   let commandInput: HTMLTextAreaElement | null = null
   if (approval.command) {
     const label = document.createElement("label")
@@ -206,6 +220,51 @@ export function renderTaskSession(
     details.appendChild(list)
     box.appendChild(details)
     section.appendChild(box)
+  }
+
+  const acpBroadDeny = task.events.find((event) => event.data?.kind === "acp_broad_deny")
+  if (acpBroadDeny) {
+    const bar = document.createElement("p")
+    bar.className = "session-acp-broad-deny"
+    bar.dataset.acpBroadDeny = ""
+    bar.setAttribute("role", "status")
+    bar.textContent = "全局 deny 过于宽泛，ACP 审批不会触发"
+    bar.style.background = "rgba(217, 119, 6, 0.14)"
+    bar.style.color = "#f59e0b"
+    bar.style.padding = "6px 10px"
+    bar.style.borderRadius = "6px"
+    bar.style.margin = "8px 0"
+    section.appendChild(bar)
+  }
+
+  const acpRuleDenied = task.events.find((event) => event.data?.kind === "acp_rule_denied")
+  if (acpRuleDenied) {
+    const bar = document.createElement("div")
+    bar.className = "session-acp-rule-denied"
+    bar.dataset.acpRuleDenied = ""
+    bar.setAttribute("role", "status")
+    bar.style.background = "rgba(234, 88, 12, 0.15)"
+    bar.style.borderLeft = "3px solid #ea580c"
+    bar.style.color = "#fdba74"
+    bar.style.padding = "6px 10px"
+    bar.style.borderRadius = "6px"
+    bar.style.margin = "8px 0"
+    bar.style.display = "flex"
+    bar.style.alignItems = "center"
+    bar.style.justifyContent = "space-between"
+    bar.style.gap = "8px"
+    const text = document.createElement("span")
+    text.textContent = "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段"
+    const jump = document.createElement("button")
+    jump.type = "button"
+    jump.className = "btn btn-small"
+    jump.dataset.acpCopyRulesJump = ""
+    jump.textContent = "复制规则片段"
+    jump.addEventListener("click", () => {
+      app.openAntigravityAcpSnippet()
+    })
+    bar.append(text, jump)
+    section.appendChild(bar)
   }
 
   const approval = renderTaskApproval(app, task)

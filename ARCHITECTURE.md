@@ -36,9 +36,10 @@
 - `src/server/process-identity.ts`：当前 Server 进程身份（PID、`pidStartTime`、启动时间、冻结数据目录及来源、插件根），用于会议来源标注与跨进程租约归属校验。
 - `src/server/meeting-lease.ts`：跨进程文件租约（会议目录 `.lease.json`，TTL 15 秒、心跳 5 秒）；过期接管由独立 `wx` 接管锁串行化并在锁内重读校验 `token` / `heartbeatAt`；`renew` / `attach` / `release` 均校验本进程 acquire 到的 `token`。
 - `src/server/features.ts`：按环境变量读取正交开关（`featureEnabled(name)` / `featureFlags()`），每次调用实时读取，测试与宿主可随时观测当前值。
-- `src/server/antigravity-policy.ts`（纯函数）：Antigravity 权限策略装配——`detectSandboxCapability()`、`buildSessionSettings()`（profile → 会话 `--settings`）、`builtinDenyRules()`、`safeAllowRules()`、`validateExtraAllowCommands()`、`resolveUnrestricted()` 与只读全局规则片段；不触碰文件系统/进程/网络。
+- `src/server/antigravity-policy.ts`（纯函数）：Antigravity 权限策略装配——`detectSandboxCapability()`、`buildSessionSettings()`（profile → 会话 `--settings`）、`builtinDenyRules()`、`safeAllowRules()`、`validateExtraAllowCommands()`、`resolveUnrestricted()` 与只读全局规则片段 `buildGlobalRulesSnippet()`；不触碰文件系统/进程/网络。
+- `src/server/acp-runner.ts`（Phase 2 ACP 通道）：`AcpSessionRunner`（`agy acp --stdio` NDJSON 客户端：握手、建/续接会话、`session/update` 映射、`session/request_permission` 实时审批、取消与进程树清理）以及 `buildAcpArgs()`、`parseAcpPermissionRequest()`、`buildAcpPermissionResult()`、`mapAcpSessionUpdate()`、`diagnoseGlobalAcpRules()`、`suggestAllowRuleForCommand()`；零文件写接口，永不写全局配置。
 - `src/server/tools.ts`：工具定义与参数校验；Provider 增删、模型发现、安装/更新任务、更新检查、会议工具入口（含 `team_meeting_human_decision`、`team_meeting_adr` 与只读不写盘的 `team_meeting_diagnostics`）；`team_snapshot.features` 暴露全部 11 个开关。
-- `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控；Antigravity 任务把会话级 `--settings` 写入本次任务的临时文件（永不写全局），并记录 soft-deny 告警。
+- `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、跨进程同步触发；DAG 环检测与依赖增量字段；成员 brief/上下文装配受 `team.memberView` 门控；Antigravity 任务默认把会话级 `--settings` 写入本次任务的临时文件（永不写全局）并记录 soft-deny 告警；当 `antigravityAcpTransport` 开启时走 `AcpSessionRunner` 实时审批通道（握手/鉴权失败确定性回退 Phase 1 headless，并记录 `acp_fallback`/`acp_rule_denied`/`acp_broad_deny`）。
 - `src/server/meetings.ts`：会议编排（跨进程租约、顺序表冻结、阶段机、主席开场/最终裁决、Quorum、终裁解析、纪要、按会议串行化的不可变快照持久化）、人工确认/覆写 `applyHumanDecision()`、只读 ADR `exportAdr()`；分别受 `meeting.order` / `meeting.chairGovernance` / `meeting.crossProcess` / `meeting.adjudicationParsing` 门控（`summaryStatus` 与 `chairDecisionStatus` 不受开关门控）。
 - `src/server/adapters.ts`：每个 CLI 的参数构建与输出解析；通用文本 CLI 从目录读取 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控；Antigravity 显式构建 `--settings/--mode/--effort/--add-dir` 并解析 init / result / soft-deny 事件。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验（格式/大小/魔数、SVG 脚本与外链拦截、路径穿越防护、原子写入、旧文件清理）；受 `avatar.customUpload` 门控。
@@ -56,8 +57,8 @@
 - `src/ui/app.ts`：单页应用状态、轮询、后台更新检查、任务会话选择、审批动作、会议视图切换、主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条；读投影由 `flow.dataSource` 决定（DAG / 旧状态），成员徽标受 `team.memberView` 门控，可缩放平移画布受 `flow.canvas` 门控。
 - `src/ui/components/meetings.ts`：会议创建（含顺序表重排、主席选择）、进行中发言流（他进程会议禁用「停止会议」按钮；final 发言展开视图展示完整 `chairFinalText` 并标注清洗/截断状态）、纪要、治理面板（主席徽标、裁决状态、总结与主席阶段状态、Quorum、异议对照、主席原文与解析告警、人工确认/覆写、ADR 导出预览）与历史回看。
-- `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批、滚动保持；会话头权限告警（`permissionDenials` 可展开详情、`mode_downgraded` 灰色提示、`unrestricted_enabled` 常驻红色徽标与首条事件高亮、`session_init.permissionMode` 展示）。
-- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、安装文档/官网双入口；Antigravity 权限编辑器（profile 选择与 unrestricted 二次确认、额外放行规则同源校验与被拒列表、只读内置 Deny、沙箱状态、保存）。
+- `src/ui/components/task-session.ts`：紧凑会话窗口（默认 4 行）、完整会话弹窗内容、内联审批（含 ACP `suggestedAllowRule` 提示）、滚动保持；会话头权限告警（`permissionDenials` 可展开详情、`mode_downgraded` 灰色提示、`unrestricted_enabled` 常驻红色徽标与首条事件高亮、`session_init.permissionMode` 展示、`acp_rule_denied` 橙色提示条与复制跳转按钮、`acp_broad_deny` 提示）。
+- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、安装文档/官网双入口；Antigravity 权限编辑器（profile 选择与 unrestricted 二次确认、额外放行规则同源校验与被拒列表、只读内置 Deny、沙箱状态、保存、Phase 2 ACP 只读规则片段折叠区与复制按钮）。
 - `src/ui/context.ts`：Token 估算、轮次、上下文摘要。
 - `src/ui/theme.ts`：主题预设、自定义颜色和对比色。
 - `src/ui/assets.ts`：内置动物头像与安全素材解析。

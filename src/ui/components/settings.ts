@@ -9,7 +9,11 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
-import { builtinDenyRules, validateExtraAllowCommands } from "../../server/antigravity-policy.js"
+import {
+  buildGlobalRulesSnippet,
+  builtinDenyRules,
+  validateExtraAllowCommands,
+} from "../../server/antigravity-policy.js"
 import type { App } from "../app.js"
 import {
   assetPathLabel,
@@ -710,6 +714,96 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
       })
   })
   section.append(save, status)
+
+  // §7.10 Phase 2 (ACP) first-time configuration: read-only snippet + copy button only.
+  // Never provides an auto-write/apply button or writes global settings.json.
+  const acpSnippetDetails = document.createElement("details")
+  acpSnippetDetails.className = "agy-acp-snippet"
+  acpSnippetDetails.dataset.agyAcpSnippet = ""
+  if (app.settingsOpenAgySnippet) {
+    acpSnippetDetails.open = true
+    app.settingsOpenAgySnippet = false
+  }
+  const acpSnippetSummary = document.createElement("summary")
+  acpSnippetSummary.textContent = "Phase 2（ACP）首次配置（只读规则片段）"
+  const acpSnippetIntro = document.createElement("p")
+  acpSnippetIntro.className = "settings-note"
+  acpSnippetIntro.textContent =
+    "agy acp 不支持会话级 --settings；插件永不写入全局配置文件。请手动复制下面只读规则片段，合并粘贴到 ~/.gemini/antigravity-cli/settings.json 的 permissions 中。"
+
+  const snippet = buildGlobalRulesSnippet(denyPlatform, sandbox?.available ?? "probe")
+  const acpSnippetTime = document.createElement("p")
+  acpSnippetTime.className = "settings-note"
+  acpSnippetTime.textContent = `片段生成时间：${snippet.generatedAt}`
+
+  const staleWarn = document.createElement("p")
+  staleWarn.className = "settings-status tone-warn"
+  staleWarn.dataset.agyAcpSnippetStale = ""
+  staleWarn.hidden = true
+  staleWarn.textContent = "片段可能已过期，请重新复制"
+  try {
+    const prevJson = window.localStorage.getItem("cli-team-agy-snippet-json")
+    if (prevJson && prevJson !== snippet.json) staleWarn.hidden = false
+  } catch {
+    // Ignore storage access restriction in sandboxed webviews.
+  }
+
+  const snippetLinesTitle = document.createElement("p")
+  snippetLinesTitle.className = "field-label"
+  snippetLinesTitle.textContent = `规则行清单（allow ${snippet.allow.length} 条 / deny ${snippet.deny.length} 条）`
+  const snippetLinesPre = document.createElement("pre")
+  snippetLinesPre.className = "agy-acp-snippet-lines"
+  snippetLinesPre.textContent = [
+    "// allow:",
+    ...snippet.allow,
+    "",
+    "// deny:",
+    ...snippet.deny,
+  ].join("\n")
+
+  const snippetJsonTitle = document.createElement("p")
+  snippetJsonTitle.className = "field-label"
+  snippetJsonTitle.textContent = "完整只读 JSON 片段"
+  const snippetJsonPre = document.createElement("pre")
+  snippetJsonPre.className = "agy-acp-snippet-json"
+  snippetJsonPre.dataset.agyAcpSnippetJson = ""
+  snippetJsonPre.textContent = snippet.json
+
+  const copySnippetBtn = document.createElement("button")
+  copySnippetBtn.type = "button"
+  copySnippetBtn.className = "btn btn-small"
+  copySnippetBtn.dataset.agyCopySnippet = ""
+  copySnippetBtn.textContent = "复制规则片段"
+  const copySnippetStatus = document.createElement("p")
+  copySnippetStatus.className = "settings-status tone-success"
+  copySnippetStatus.setAttribute("role", "status")
+  copySnippetStatus.hidden = true
+  copySnippetBtn.addEventListener("click", () => {
+    void app.copyText(snippet.json, "Antigravity 全局规则片段")
+    try {
+      window.localStorage.setItem("cli-team-agy-snippet-json", snippet.json)
+    } catch {
+      // Ignore storage failures.
+    }
+    staleWarn.hidden = true
+    copySnippetStatus.hidden = false
+    copySnippetStatus.textContent =
+      "已复制，请粘贴到 ~/.gemini/antigravity-cli/settings.json 的 permissions 中（合并，勿整体覆盖）"
+  })
+
+  acpSnippetDetails.append(
+    acpSnippetSummary,
+    acpSnippetIntro,
+    acpSnippetTime,
+    staleWarn,
+    snippetLinesTitle,
+    snippetLinesPre,
+    snippetJsonTitle,
+    snippetJsonPre,
+    copySnippetBtn,
+    copySnippetStatus,
+  )
+  section.appendChild(acpSnippetDetails)
   return section
 }
 

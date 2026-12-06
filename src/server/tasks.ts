@@ -16,6 +16,15 @@ import type {
   TaskMode,
   TaskStatus,
 } from "../shared/types.js"
+import {
+  AcpAuthError,
+  AcpSessionRunner,
+  diagnoseGlobalAcpRules,
+  mapAcpSessionUpdate,
+  suggestAllowRuleForCommand,
+  type AcpPermissionOption,
+  type AcpPermissionRequest,
+} from "./acp-runner.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
 import {
@@ -86,6 +95,14 @@ interface TaskRuntime {
   cancelReason?: string
   interruptReason?: string
   child?: ChildProcess
+  acp?: {
+    runner: AcpSessionRunner
+    sessionId?: string
+    pendingPermission?: {
+      requestId: string | number
+      options: AcpPermissionOption[]
+    }
+  }
   skills?: SelectedSkill[]
   allowedRoots: string[]
   worktreeRequested: boolean
@@ -731,12 +748,20 @@ export class TaskManager {
       this.store.appendEvent(taskId, { type: "status", role: "system", text: `任务已取消：${reason}` })
       this.store.recomputeRunStatus(task.runId)
       if (runtime.child) await killProcessTree(runtime.child, 6000)
+      if (runtime.acp) {
+        if (runtime.acp.sessionId) await runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined)
+        await runtime.acp.runner.close().catch(() => undefined)
+      }
       return this.store.getTask(taskId) as TeamTask
     }
     this.store.appendEvent(taskId, { type: "status", role: "system", text: `正在取消任务：${reason}` })
     this.store.updateTask(taskId, (current) => {
       current.progress = { phase: "finishing", label: "取消中" }
     })
+    if (runtime.acp) {
+      if (runtime.acp.sessionId) await runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined)
+      await runtime.acp.runner.close().catch(() => undefined)
+    }
     if (runtime.child) await killProcessTree(runtime.child, 6000)
     return (this.store.getTask(taskId) ?? task) as TeamTask
   }
@@ -749,17 +774,23 @@ export class TaskManager {
       throw new Error("该任务当前没有等待中的授权请求")
     }
     const runtime = this.runtimeFor(taskId)
-    const pending = runtime.pendingApproval
-    const stdin = runtime.child?.stdin
-    if (!pending || !stdin || stdin.destroyed || !stdin.writable) {
-      throw new Error("CLI 没有保持可写的标准输入，无法从插件回传授权；请在 CLI 原终端完成确认。")
+    const acpPending = runtime.acp?.pendingPermission
+    if (acpPending && runtime.acp) {
+      runtime.acp.runner.respondPermission(acpPending.requestId, decision, acpPending.options)
+      runtime.acp.pendingPermission = undefined
+    } else {
+      const pending = runtime.pendingApproval
+      const stdin = runtime.child?.stdin
+      if (!pending || !stdin || stdin.destroyed || !stdin.writable) {
+        throw new Error("CLI 没有保持可写的标准输入，无法从插件回传授权；请在 CLI 原终端完成确认。")
+      }
+      const edited = command?.trim()
+      stdin.write(
+        decision === "allow" && edited ? `${edited}\n` : decision === "allow" ? pending.allowInput : pending.denyInput,
+        "utf8",
+      )
+      runtime.pendingApproval = undefined
     }
-    const edited = command?.trim()
-    stdin.write(
-      decision === "allow" && edited ? `${edited}\n` : decision === "allow" ? pending.allowInput : pending.denyInput,
-      "utf8",
-    )
-    runtime.pendingApproval = undefined
     const at = nowIso()
     const status = decision === "allow" ? "approved" : "denied"
     await this.store.updateTask(
@@ -826,21 +857,296 @@ export class TaskManager {
     })
   }
 
-  /** Read only permissions.deny and permissions.ask from the Antigravity global settings. */
-  private async readGlobalAntigravityRules(): Promise<{ deny: string[]; ask: string[] }> {
+  /** Read-only check of Antigravity global permissions JSON for ACP rule diagnosis. */
+  private async readGlobalAntigravityRaw(): Promise<unknown> {
     const file = path.join(homedir(), ".gemini", "antigravity-cli", "settings.json")
     try {
-      const parsed = JSON.parse(await readFile(file, "utf8")) as unknown
-      if (!isRecord(parsed)) return { deny: [], ask: [] }
-      const permissions = isRecord(parsed.permissions) ? parsed.permissions : undefined
-      const stringsOf = (value: unknown): string[] =>
-        Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
-      return {
-        deny: stringsOf(permissions?.deny),
-        ask: stringsOf(permissions?.ask),
-      }
+      return JSON.parse(await readFile(file, "utf8")) as unknown
     } catch {
-      return { deny: [], ask: [] }
+      return undefined
+    }
+  }
+
+  /** Read only permissions.deny and permissions.ask from the Antigravity global settings. */
+  private async readGlobalAntigravityRules(): Promise<{ deny: string[]; ask: string[] }> {
+    const parsed = await this.readGlobalAntigravityRaw()
+    if (!isRecord(parsed)) return { deny: [], ask: [] }
+    const permissions = isRecord(parsed.permissions) ? parsed.permissions : undefined
+    const stringsOf = (value: unknown): string[] =>
+      Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+    return {
+      deny: stringsOf(permissions?.deny),
+      ask: stringsOf(permissions?.ask),
+    }
+  }
+
+  /**
+   * Run an Antigravity task over ACP stdio (`agy acp --stdio`).
+   * Returns `"handled"` when the ACP session ran to a terminal state (or the
+   * unrestricted gate rejected the task), or `"fallback"` when handshake / auth /
+   * session initialization failed so `execute()` falls back cleanly to Phase 1.
+   */
+  private async tryRunAntigravityAcp(input: {
+    task: TeamTask
+    runtime: TaskRuntime
+    provider: ProviderConfig
+    prompt: string
+    effectiveCwd: string
+    addDirs: string[]
+    resumeSessionId?: string
+    worktreePath?: string
+  }): Promise<"handled" | "fallback"> {
+    const { task, runtime, provider, prompt, effectiveCwd, addDirs, resumeSessionId, worktreePath } = input
+    const rawProfile = provider.permissionPolicy?.profile
+    const profile: AntigravityPermissionProfile =
+      rawProfile === "strict" || rawProfile === "scoped" || rawProfile === "unrestricted" ? rawProfile : "scoped"
+    const policy = provider.permissionPolicy ?? { profile: "scoped" }
+    const sandboxAvailable = this.store.health["antigravity"]?.capabilities?.sandbox?.available ?? "probe"
+    const decision = resolveUnrestricted({
+      profile,
+      confirmedAt: policy.unrestrictedConfirmedAt,
+      now: Date.now(),
+      mode: task.mode,
+      worktreePath: task.worktreePath,
+      cwd: effectiveCwd,
+      scopedHeadlessEnabled: featureEnabled("antigravityScopedHeadless"),
+    })
+    if (profile === "unrestricted" && !decision.allowed) {
+      const code = decision.reasonCode ?? "unrestricted_not_confirmed"
+      await this.failTask(task, `${code}：${UNRESTRICTED_FAILURE_TEXT[code] ?? "高权限免审不可用"}`)
+      return "handled"
+    }
+    const unrestricted = profile === "unrestricted" && decision.allowed
+
+    const runner = AcpSessionRunner.create({
+      executable: provider.executable,
+      cwd: effectiveCwd,
+      addDirs,
+      sandboxAvailable,
+      mode: task.mode,
+      unrestricted,
+      env: {
+        CLI_TEAM_TASK_ID: task.id,
+        CLI_TEAM_TASK_MODE: task.mode,
+        ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
+      },
+    })
+    runtime.acp = { runner }
+    const appendTaskEvent = (event: {
+      type: "status" | "message" | "tool" | "result" | "error" | "raw"
+      role?: "assistant" | "user" | "system" | "tool"
+      text: string
+      data?: Record<string, unknown>
+    }): void => {
+      this.store.appendEvent(
+        task.id,
+        unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
+      )
+    }
+
+    let sessionId: string
+    let handshake
+    try {
+      handshake = await runner.start()
+      const sessionResult = resumeSessionId
+        ? await runner.loadSession(resumeSessionId).catch(() => runner.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs }))
+        : await runner.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
+      sessionId = sessionResult.sessionId
+      runtime.acp.sessionId = sessionId
+    } catch (error) {
+      const reason = formatError(error)
+      const authError = error instanceof AcpAuthError
+      await runner.close().catch(() => undefined)
+      runtime.acp = undefined
+      if (runtime.cancelRequested || runtime.interruptReason || this.shuttingDown) {
+        throw error
+      }
+      this.store.appendEvent(task.id, {
+        type: "status",
+        role: "system",
+        text: `ACP 通道不可用，已回退到 Phase 1 headless：${reason}`,
+        data: { kind: "acp_fallback", reason, authError },
+      })
+      return "fallback"
+    }
+
+    const promptedToolCalls = new Set<string>()
+    let assistantText = ""
+    let ruleDeniedReason: string | undefined
+    let latestUsage: Record<string, unknown> | undefined
+    const seenToolCalls = new Set<string>()
+
+    runner.on("stderr", (chunk: string) => {
+      const text = String(chunk ?? "").trim()
+      if (!text) return
+      appendTaskEvent({
+        type: "raw",
+        role: "system",
+        text: truncateBytes(text, 16 * 1024),
+        data: { stream: "stderr", transport: "acp" },
+      })
+    })
+
+    runner.on("permission", (req: AcpPermissionRequest) => {
+      if (req.toolCallId) promptedToolCalls.add(req.toolCallId)
+      if (!runtime.acp) return
+      runtime.acp.pendingPermission = { requestId: req.requestId, options: req.options }
+      const suggestedAllowRule = suggestAllowRuleForCommand(req.command, process.platform)
+      const publicApproval: TaskApproval = {
+        id: randomId("approval"),
+        question: req.question,
+        command: req.command,
+        status: "pending",
+        requestedAt: nowIso(),
+      }
+      void this.store.updateTask(
+        task.id,
+        (current) => {
+          current.status = "waiting_approval"
+          current.approval = publicApproval
+          current.progress = { phase: "reviewing", label: "等待授权（ACP）" }
+        },
+        true,
+      )
+      appendTaskEvent({
+        type: "status",
+        role: "system",
+        text: suggestedAllowRule
+          ? `CLI 请求授权：${req.question}（可在全局 allow 中加入 ${suggestedAllowRule} 以减少弹窗）`
+          : `CLI 请求授权：${req.question}`,
+        data: {
+          kind: "acp_permission",
+          approval: publicApproval,
+          options: req.options,
+          ...(suggestedAllowRule ? { suggestedAllowRule } : {}),
+        },
+      })
+    })
+
+    runner.on("update", (params: unknown) => {
+      const mapped = mapAcpSessionUpdate(params)
+      if (mapped.assistantDelta) {
+        assistantText = truncateBytes(assistantText + mapped.assistantDelta, 64 * 1024)
+      }
+      if (mapped.usage) latestUsage = mapped.usage
+      for (const event of mapped.events) {
+        const callId = typeof event.data?.toolCallId === "string" ? event.data.toolCallId : undefined
+        if (callId && event.type === "tool") seenToolCalls.add(callId)
+        appendTaskEvent(event)
+      }
+      if (mapped.deniedWithoutPrompt) {
+        const { toolCallId, tool, target } = mapped.deniedWithoutPrompt
+        if (!toolCallId || !promptedToolCalls.has(toolCallId)) {
+          ruleDeniedReason = `命令被全局权限规则直接拒绝：${target ?? tool}`
+          appendTaskEvent({
+            type: "status",
+            role: "system",
+            text: "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段",
+            data: { kind: "acp_rule_denied", tool, target },
+          })
+        }
+      }
+    })
+
+    try {
+      await this.store.updateTask(task.id, (current) => {
+        current.providerSessionId = sessionId
+        current.resumeMode = "native"
+        current.progress = { phase: "working", label: "执行中（ACP）" }
+      })
+      appendTaskEvent({
+        type: "status",
+        role: "system",
+        text: `已启动 ${provider.name}（ACP ${handshake.agentInfo?.version ?? "v1"}）`,
+        data: {
+          kind: "acp_session_init",
+          transport: "acp",
+          sessionId,
+          agentName: handshake.agentInfo?.name,
+          agentVersion: handshake.agentInfo?.version,
+        },
+      })
+      if (unrestricted) {
+        appendTaskEvent({
+          type: "status",
+          role: "system",
+          text: "Antigravity 高权限免审已启用（ACP）",
+          data: {
+            kind: "unrestricted_enabled",
+            worktreePath,
+            branch: task.branch,
+            confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
+            platform: process.platform,
+            sandboxAvailable,
+          },
+        })
+      }
+      const globalDiagnosis = diagnoseGlobalAcpRules(await this.readGlobalAntigravityRaw())
+      if (globalDiagnosis.broadDeny) {
+        appendTaskEvent({
+          type: "status",
+          role: "system",
+          text: "全局 deny 过于宽泛，ACP 审批不会触发",
+          data: { kind: "acp_broad_deny", rules: globalDiagnosis.matchedDenyRules },
+        })
+      }
+
+      const promptResult = await runner.prompt(sessionId, prompt)
+      if (promptResult.usage) latestUsage = promptResult.usage
+      if (runtime.interruptReason || this.shuttingDown) {
+        await this.finalizeInterrupted(task, runtime)
+        return "handled"
+      }
+      if (runtime.cancelRequested || promptResult.stopReason === "cancelled") {
+        await this.finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消")
+        return "handled"
+      }
+
+      const finalText = assistantText.trim()
+      const failedByRule = !!ruleDeniedReason && !finalText
+      const resultText = finalText || (failedByRule ? "" : "任务完成（ACP 回合结束，无文本输出）。")
+      await this.store.updateTask(
+        task.id,
+        (current) => {
+          current.status = failedByRule ? "failed" : "succeeded"
+          current.finishedAt = nowIso()
+          current.exitCode = failedByRule ? 1 : 0
+          current.providerSessionId = sessionId
+          current.result = resultText ? truncateBytes(resultText, 64 * 1024) : undefined
+          current.error = failedByRule ? ruleDeniedReason : undefined
+          current.progress = { phase: "done", label: failedByRule ? "失败" : "已完成" }
+        },
+        true,
+      )
+      if (failedByRule) {
+        appendTaskEvent({ type: "error", role: "system", text: ruleDeniedReason! })
+      } else {
+        appendTaskEvent({
+          type: "result",
+          role: "assistant",
+          text: truncateBytes(resultText, 64 * 1024),
+          data: {
+            transport: "acp",
+            stopReason: promptResult.stopReason,
+            ...(latestUsage ? { usage: latestUsage } : {}),
+            toolCount: seenToolCalls.size,
+          },
+        })
+      }
+      this.store.recomputeRunStatus(task.runId)
+      await this.store.flushTask(task.id)
+      return "handled"
+    } finally {
+      if (unrestricted) {
+        this.store.appendEvent(task.id, {
+          type: "status",
+          role: "system",
+          text: "Antigravity 高权限免审会话结束",
+          data: { kind: "unrestricted_finished", unrestricted: true },
+        })
+      }
+      await runner.close().catch(() => undefined)
+      runtime.acp = undefined
     }
   }
 
@@ -1047,6 +1353,20 @@ export class TaskManager {
           current.model = effectiveModel
         }, true)
       }
+      if (task.providerId === "antigravity" && featureEnabled("antigravityAcpTransport")) {
+        const acpOutcome = await this.tryRunAntigravityAcp({
+          task,
+          runtime,
+          provider,
+          prompt,
+          effectiveCwd,
+          addDirs: [...plan.pluginDirs, ...plan.addDirs],
+          resumeSessionId,
+          worktreePath,
+        })
+        if (acpOutcome === "handled") return
+      }
+
       const agy = task.providerId === "antigravity"
         ? await this.buildAntigravitySession(task, provider, effectiveCwd)
         : undefined
@@ -1584,14 +1904,24 @@ export class TaskManager {
     this.shuttingDown = true
     const reason = "MCP Server 已停止，任务中断（不会自动恢复）"
     const pending: ChildProcess[] = []
+    const acpCloses: Promise<void>[] = []
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue
       const runtime = this.runtimeFor(task.id)
       runtime.interruptReason = reason
       runtime.cancelRequested = true
       if (runtime.child) pending.push(runtime.child)
+      if (runtime.acp) {
+        if (runtime.acp.sessionId) {
+          acpCloses.push(runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined))
+        }
+        acpCloses.push(runtime.acp.runner.close().catch(() => undefined))
+      }
     }
-    await Promise.all(pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)))
+    await Promise.all([
+      ...pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)),
+      ...acpCloses,
+    ])
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue
       await this.finalizeInterrupted(task, this.runtimeFor(task.id))

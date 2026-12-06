@@ -810,6 +810,21 @@ try {
       return text.includes('不允许全局通配') && !text.includes('command(git status)');
     })()`),
   })
+  report.cases.push({
+    name: "AGY-settings-acp-readonly-snippet",
+    ok: await evaluateApp(`(() => {
+      const card=document.querySelector('.provider-card[data-provider-id="antigravity"]');
+      const details=card?.querySelector('details[data-agy-acp-snippet]');
+      if(!details || details.open) return false;
+      details.open=true;
+      const jsonText=details.querySelector('[data-agy-acp-snippet-json]')?.textContent ?? '';
+      const copyBtn=details.querySelector('button[data-agy-copy-snippet]');
+      const hasApplyBtn=[...details.querySelectorAll('button')].some(b=>/一键写入|应用到全局/.test(b.textContent ?? ''));
+      let validJson=false;
+      try { const p=JSON.parse(jsonText); validJson=Array.isArray(p?.permissions?.allow)&&Array.isArray(p?.permissions?.deny); } catch {}
+      return !!copyBtn && !hasApplyBtn && validJson;
+    })()`),
+  })
 
   // ---- Antigravity 会话告警（§5.5）：切到独立的 unrestricted 审计任务 ----
   await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
@@ -847,6 +862,14 @@ try {
       const badge=document.querySelector('.task-dialog [data-unrestricted-badge]');
       return !!badge && badge.textContent.includes('高权限免审')
         && !!document.querySelector('.task-dialog .task-session');
+    })()`),
+  })
+  report.cases.push({
+    name: "AGY-session-acp-rule-denied",
+    ok: await evaluateApp(`(() => {
+      const bar=document.querySelector('.task-dialog [data-acp-rule-denied]');
+      const btn=bar?.querySelector('button[data-acp-copy-rules-jump]');
+      return !!bar && !!btn && bar.textContent.includes('命令被全局权限规则直接拒绝');
     })()`),
   })
 

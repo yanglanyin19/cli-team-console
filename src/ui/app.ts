@@ -66,6 +66,7 @@ export class App {
   private dialogScrollTop = 0
   selectedMeetingId: string | null = null
   settingsFocusProviderId: string | null = null
+  settingsOpenAgySnippet = false
   providerModels: Record<string, ProviderModels> = {}
   readonly expandedProviders = new Set<string>()
   /** Loaded custom avatar data URLs, keyed by providerId. */
@@ -676,6 +677,13 @@ export class App {
     this.render()
     void this.loadProviderModels()
     this.announce("已打开 provider 设置")
+  }
+
+  openAntigravityAcpSnippet(): void {
+    if (this.disposed) return
+    this.fullTaskId = null
+    this.settingsOpenAgySnippet = true
+    this.openProviderSettings("antigravity")
   }
 
   async loadProviderModels(providerId?: string): Promise<void> {

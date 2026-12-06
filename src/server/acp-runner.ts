@@ -1,0 +1,774 @@
+/**
+ * Antigravity ACP (Agent Client Protocol v1 over stdio NDJSON) session runner.
+ *
+ * Implements the interactive `agy acp --stdio` transport for Phase 2:
+ * - Handshake (`initialize`), session creation/resume/load, prompt, cancel, close
+ * - Real-time `session/update` mapping and `session/request_permission` handling
+ * - Read-only diagnosis of global `permissions.deny` rules and allow-rule hints
+ *
+ * This module NEVER writes `~/.gemini/antigravity-cli/settings.json` or any
+ * user global config; it contains zero filesystem write imports.
+ */
+import { spawn, type ChildProcess } from "node:child_process"
+import { EventEmitter } from "node:events"
+import { safeAllowRules } from "./antigravity-policy.js"
+import type { ParsedEvent } from "./adapters.js"
+import { buildSpawnSpec, killProcessTree, LineSplitter } from "./process.js"
+import { formatError, isRecord, truncateBytes } from "./util.js"
+
+const MAX_ACP_TEXT_BYTES = 64 * 1024
+const MAX_ACP_INFO_CHARS = 2000
+const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
+const DEFAULT_RPC_TIMEOUT_MS = 30_000
+
+const PERMISSION_DENIED_TEXT_RE =
+  /permission denied|auto-denied|denied by.*(?:rule|policy)|not allowed|blocked by (?:rule|policy)/i
+
+export interface AcpPermissionOption {
+  optionId: string
+  name?: string
+  kind?: string
+}
+
+export interface AcpPermissionRequest {
+  requestId: string | number
+  sessionId?: string
+  toolCallId?: string
+  toolName: string
+  title: string
+  command?: string
+  question: string
+  options: AcpPermissionOption[]
+}
+
+export interface AcpHandshake {
+  protocolVersion: number
+  agentCapabilities: Record<string, unknown>
+  agentInfo?: { name?: string; version?: string }
+  authMethods: Array<{ id: string; name?: string; description?: string }>
+}
+
+export interface AcpPromptResult {
+  stopReason: string
+  usage?: Record<string, unknown>
+}
+
+export interface AcpRunnerOptions {
+  executable: string
+  cwd: string
+  addDirs?: string[]
+  sandboxAvailable?: boolean | "probe"
+  mode?: "read" | "edit"
+  unrestricted?: boolean
+  env?: Record<string, string | undefined>
+  idleTimeoutMs?: number
+  rpcTimeoutMs?: number
+  clientVersion?: string
+}
+
+export interface AcpUpdateMapped {
+  events: ParsedEvent[]
+  assistantDelta?: string
+  usage?: Record<string, unknown>
+  deniedWithoutPrompt?: {
+    toolCallId?: string
+    tool: string
+    target?: string
+  }
+}
+
+export interface GlobalAcpRuleDiagnosis {
+  broadDeny: boolean
+  matchedDenyRules: string[]
+}
+
+/** Build `agy acp` CLI flags. Never appends `--dangerously-skip-permissions` unless explicitly gated `true`. */
+export function buildAcpArgs(opts: {
+  addDirs?: string[]
+  sandboxAvailable?: boolean | "probe"
+  mode?: "read" | "edit"
+  unrestricted?: boolean
+}): string[] {
+  const args = ["acp", "--stdio"]
+  const seen = new Set<string>()
+  for (const dir of opts.addDirs ?? []) {
+    if (!dir || seen.has(dir)) continue
+    seen.add(dir)
+    args.push("--add-dir", dir)
+  }
+  if (opts.mode === "edit" && opts.sandboxAvailable === true) {
+    args.push("--sandbox")
+  }
+  if (opts.unrestricted === true) {
+    args.push("--dangerously-skip-permissions")
+  }
+  return args
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined
+}
+
+function extractCommandString(toolCall: Record<string, unknown>): string | undefined {
+  const rawInput = isRecord(toolCall.rawInput) ? toolCall.rawInput : undefined
+  const args = isRecord(toolCall.args) ? toolCall.args : undefined
+  const direct =
+    asNonEmptyString(rawInput?.CommandLine) ??
+    asNonEmptyString(rawInput?.command) ??
+    asNonEmptyString(rawInput?.cmd) ??
+    asNonEmptyString(args?.CommandLine) ??
+    asNonEmptyString(args?.command) ??
+    asNonEmptyString(args?.cmd)
+  if (direct) return direct.slice(0, 4000)
+  const kind = asNonEmptyString(toolCall.kind)
+  const title = asNonEmptyString(toolCall.title)
+  if (kind === "execute" && title) return title.slice(0, 4000)
+  return undefined
+}
+
+function serializeBounded(value: unknown): string {
+  if (value === undefined || value === null) return ""
+  let raw = ""
+  if (typeof value === "string") {
+    raw = value
+  } else {
+    try {
+      raw = JSON.stringify(value)
+    } catch {
+      raw = "[unserializable]"
+    }
+  }
+  return raw.length > MAX_ACP_INFO_CHARS ? raw.slice(0, MAX_ACP_INFO_CHARS) : raw
+}
+
+/** Parse a `session/request_permission` request payload verified against Antigravity ACP 1.5.25. */
+export function parseAcpPermissionRequest(
+  requestId: string | number,
+  params: unknown,
+): AcpPermissionRequest {
+  const record = isRecord(params) ? params : {}
+  const toolCall = isRecord(record.toolCall) ? record.toolCall : {}
+  const toolName = asNonEmptyString(toolCall.name) ?? asNonEmptyString(toolCall.kind) ?? "tool"
+  const title = asNonEmptyString(toolCall.title) ?? toolName
+  const command = extractCommandString(toolCall)
+  const rawOptions = Array.isArray(record.options) ? record.options : []
+  const options: AcpPermissionOption[] = rawOptions
+    .filter(isRecord)
+    .flatMap((opt) => {
+      const optionId = asNonEmptyString(opt.optionId)
+      if (!optionId) return []
+      return [{
+        optionId,
+        name: asNonEmptyString(opt.name),
+        kind: asNonEmptyString(opt.kind),
+      }]
+    })
+  const question = command
+    ? `Antigravity 请求授权执行 ${toolName}：${command}`
+    : `Antigravity 请求授权：${title}`
+  return {
+    requestId,
+    sessionId: asNonEmptyString(record.sessionId),
+    toolCallId: asNonEmptyString(toolCall.toolCallId),
+    toolName,
+    title,
+    command,
+    question: question.slice(0, 800),
+    options,
+  }
+}
+
+/** Build the JSON-RPC `result` object for a `session/request_permission` response. */
+export function buildAcpPermissionResult(
+  options: readonly AcpPermissionOption[],
+  decision: "allow" | "deny",
+): { outcome: { outcome: "selected"; optionId: string } } {
+  const matchers =
+    decision === "allow"
+      ? [
+          (o: AcpPermissionOption) => o.kind === "allow_once",
+          (o: AcpPermissionOption) => o.kind === "allow_always",
+          (o: AcpPermissionOption) => /allow|approve/i.test(`${o.kind ?? ""} ${o.optionId} ${o.name ?? ""}`),
+        ]
+      : [
+          (o: AcpPermissionOption) => o.kind === "reject_once",
+          (o: AcpPermissionOption) => o.kind === "reject_always",
+          (o: AcpPermissionOption) => /reject|deny|cancel/i.test(`${o.kind ?? ""} ${o.optionId} ${o.name ?? ""}`),
+        ]
+  let selected: AcpPermissionOption | undefined
+  for (const matcher of matchers) {
+    selected = options.find(matcher)
+    if (selected) break
+  }
+  const optionId = selected?.optionId ?? (decision === "allow" ? "allow" : "deny")
+  return { outcome: { outcome: "selected", optionId } }
+}
+
+function extractUpdateChunkText(update: Record<string, unknown>): string {
+  const content = update.content
+  if (typeof content === "string") return content
+  if (isRecord(content) && typeof content.text === "string") return content.text
+  if (Array.isArray(content)) {
+    return content
+      .map((item) => {
+        if (typeof item === "string") return item
+        if (isRecord(item) && typeof item.text === "string") return item.text
+        if (isRecord(item) && isRecord(item.content) && typeof item.content.text === "string") {
+          return item.content.text
+        }
+        return ""
+      })
+      .join("")
+  }
+  if (typeof update.text === "string") return update.text
+  return ""
+}
+
+/** Map one `session/update` notification into `TaskEvent` fragments without throwing. */
+export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
+  if (!isRecord(params) || !isRecord(params.update)) {
+    return {
+      events: [
+        {
+          type: "raw",
+          role: "system",
+          text: truncateBytes(serializeBounded(params), MAX_ACP_TEXT_BYTES),
+          data: { source: "acp" },
+        },
+      ],
+    }
+  }
+  const update = params.update
+  const kind = asNonEmptyString(update.sessionUpdate) ?? "unknown"
+
+  if (kind === "agent_message_chunk") {
+    const chunk = extractUpdateChunkText(update)
+    if (!chunk) return { events: [] }
+    return {
+      assistantDelta: chunk,
+      events: [{ type: "message", role: "assistant", text: truncateBytes(chunk, MAX_ACP_TEXT_BYTES) }],
+    }
+  }
+
+  if (kind === "agent_thought_chunk") {
+    const chunk = extractUpdateChunkText(update)
+    if (!chunk) return { events: [] }
+    return {
+      events: [
+        {
+          type: "message",
+          role: "assistant",
+          text: truncateBytes(chunk, MAX_ACP_TEXT_BYTES),
+          data: { thought: true },
+        },
+      ],
+    }
+  }
+
+  if (kind === "tool_call" || kind === "tool_call_update") {
+    const toolName = asNonEmptyString(update.name) ?? asNonEmptyString(update.kind) ?? "tool"
+    const toolCallId = asNonEmptyString(update.toolCallId)
+    const status = asNonEmptyString(update.status)
+    const title = asNonEmptyString(update.title)
+    const command = extractCommandString(update)
+    const rawOutputText = serializeBounded(update.rawOutput ?? update.content)
+    const data: Record<string, unknown> = {
+      toolName,
+      ...(toolCallId ? { toolCallId } : {}),
+      ...(status ? { state: status } : {}),
+      ...(title ? { title } : {}),
+      ...(update.rawInput !== undefined ? { rawInput: serializeBounded(update.rawInput) } : {}),
+      ...(rawOutputText ? { rawOutput: rawOutputText } : {}),
+    }
+    const denied =
+      (status === "failed" || status === "error" || status === "denied") &&
+      PERMISSION_DENIED_TEXT_RE.test(rawOutputText)
+    return {
+      events: [
+        {
+          type: "tool",
+          role: "tool",
+          text: title ? `${toolName}: ${title}` : toolName,
+          data,
+        },
+      ],
+      ...(denied
+        ? {
+            deniedWithoutPrompt: {
+              toolCallId,
+              tool: toolName,
+              target: command ?? title,
+            },
+          }
+        : {}),
+    }
+  }
+
+  if (kind === "usage_update") {
+    const usage: Record<string, unknown> = {}
+    if (typeof update.used === "number") usage.used = update.used
+    if (typeof update.size === "number") usage.size = update.size
+    return {
+      usage,
+      events: [
+        {
+          type: "status",
+          role: "system",
+          text:
+            typeof update.used === "number" && typeof update.size === "number"
+              ? `ACP 上下文用量：${update.used}/${update.size}`
+              : "ACP 用量更新",
+          data: { kind: "usage_update", usage },
+        },
+      ],
+    }
+  }
+
+  return {
+    events: [
+      {
+        type: "raw",
+        role: "system",
+        text: truncateBytes(serializeBounded(update), MAX_ACP_TEXT_BYTES),
+        data: { source: "acp", sessionUpdate: kind },
+      },
+    ],
+  }
+}
+
+const BROAD_DENY_PATTERNS: readonly RegExp[] = [
+  /^command\(\*\)$/i,
+  /^command\(regex:\s*\.\*\s*\)$/i,
+  /^command\(regex:\s*\^\.\*\$\s*\)$/i,
+  /^command\(regex:\s*\.\+\s*\)$/i,
+  /^command\(regex:\s*\^\.\+\$\s*\)$/i,
+]
+
+/** Inspect user global `settings.json` (read-only) for overly broad command deny rules that suppress ACP prompts. */
+export function diagnoseGlobalAcpRules(rawSettings: unknown): GlobalAcpRuleDiagnosis {
+  if (!isRecord(rawSettings) || !isRecord(rawSettings.permissions)) {
+    return { broadDeny: false, matchedDenyRules: [] }
+  }
+  const deny = Array.isArray(rawSettings.permissions.deny)
+    ? rawSettings.permissions.deny.filter((item): item is string => typeof item === "string")
+    : []
+  const matched = deny.filter((rule) => BROAD_DENY_PATTERNS.some((re) => re.test(rule.trim())))
+  return { broadDeny: matched.length > 0, matchedDenyRules: matched }
+}
+
+/** Check if a command matches one of the built-in safe allow rules so the UI can suggest adding it (read-only). */
+export function suggestAllowRuleForCommand(
+  command: string | undefined,
+  platform: string,
+): string | undefined {
+  const cmd = command?.trim()
+  if (!cmd) return undefined
+  const rules = safeAllowRules(platform, "scoped", "edit")
+  for (const rule of rules) {
+    const match = /^command\((.+)\)$/.exec(rule)
+    if (!match) continue
+    const target = match[1]
+    if (target.startsWith("regex:")) {
+      try {
+        const re = new RegExp(`^${target.slice("regex:".length)}$`, "i")
+        if (re.test(cmd)) return rule
+      } catch {
+        continue
+      }
+    } else if (cmd === target || cmd.startsWith(`${target} `)) {
+      return rule
+    }
+  }
+  return undefined
+}
+
+export class AcpAuthError extends Error {
+  readonly isAuthError = true
+  constructor(message: string) {
+    super(message)
+    this.name = "AcpAuthError"
+  }
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void
+  reject: (reason: Error) => void
+  timer: NodeJS.Timeout
+}
+
+/**
+ * Stateful JSON-RPC 2.0 over stdio NDJSON client for one `agy acp --stdio` child process.
+ */
+export class AcpSessionRunner extends EventEmitter {
+  private readonly opts: AcpRunnerOptions
+  private child: ChildProcess | null = null
+  private splitter = new LineSplitter(2 * 1024 * 1024)
+  private nextId = 0
+  private pending = new Map<string, PendingRpc>()
+  private handshake: AcpHandshake | null = null
+  private activeSessionId: string | undefined
+  private closed = false
+  private idleTimer: NodeJS.Timeout | null = null
+  private stderrTail = ""
+
+  private constructor(opts: AcpRunnerOptions) {
+    super()
+    this.opts = opts
+  }
+
+  static create(opts: AcpRunnerOptions): AcpSessionRunner {
+    return new AcpSessionRunner(opts)
+  }
+
+  getHandshake(): AcpHandshake | null {
+    return this.handshake
+  }
+
+  getStderrTail(): string {
+    return this.stderrTail
+  }
+
+  private bumpIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+    if (this.closed) return
+    const ms = this.opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+    if (ms <= 0) return
+    this.idleTimer = setTimeout(() => {
+      this.emit("idleTimeout")
+      void this.close()
+    }, ms)
+    this.idleTimer.unref()
+  }
+
+  private writeFrame(frame: Record<string, unknown>): void {
+    const stdin = this.child?.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      throw new Error("ACP 标准输入不可写")
+    }
+    this.bumpIdleTimer()
+    stdin.write(`${JSON.stringify(frame)}\n`, "utf8")
+  }
+
+  private sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (this.closed) return Promise.reject(new Error("ACP 会话已关闭"))
+    const id = ++this.nextId
+    const key = String(id)
+    const timeoutMs = this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(key)
+        reject(new Error(`ACP 请求超时（${method}）`))
+      }, timeoutMs)
+      this.pending.set(key, { resolve, reject, timer })
+      try {
+        this.writeFrame({ jsonrpc: "2.0", id, method, params })
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(key)
+        reject(error instanceof Error ? error : new Error(formatError(error)))
+      }
+    })
+  }
+
+  private sendNotification(method: string, params: Record<string, unknown>): void {
+    if (this.closed) return
+    try {
+      this.writeFrame({ jsonrpc: "2.0", method, params })
+    } catch {
+      // Ignore write failures during shutdown/cancel.
+    }
+  }
+
+  private handleLine(line: string): void {
+    if (!line.trim()) return
+    this.bumpIdleTimer()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!isRecord(parsed)) return
+
+    // Server -> Client request (has `method` and `id`).
+    if (typeof parsed.method === "string" && parsed.id !== undefined && parsed.id !== null) {
+      const reqId = parsed.id as string | number
+      if (parsed.method === "session/request_permission") {
+        const request = parseAcpPermissionRequest(reqId, parsed.params)
+        this.emit("permission", request)
+        return
+      }
+      // Refuse unsupported reverse RPCs cleanly so the server does not stall.
+      try {
+        this.writeFrame({
+          jsonrpc: "2.0",
+          id: reqId,
+          error: { code: -32601, message: `Unsupported client method: ${parsed.method}` },
+        })
+      } catch {
+        // Ignore if closing.
+      }
+      return
+    }
+
+    // Server -> Client notification.
+    if (typeof parsed.method === "string") {
+      if (parsed.method === "session/update") {
+        this.emit("update", parsed.params)
+      }
+      return
+    }
+
+    // Response to one of our requests.
+    if (parsed.id !== undefined && parsed.id !== null) {
+      const key = String(parsed.id)
+      const entry = this.pending.get(key)
+      if (!entry) return
+      this.pending.delete(key)
+      clearTimeout(entry.timer)
+      if (isRecord(parsed.error)) {
+        const code = typeof parsed.error.code === "number" ? parsed.error.code : undefined
+        const message = typeof parsed.error.message === "string" ? parsed.error.message : "ACP RPC 错误"
+        if (code === -32000 || /auth|login|unauthenticated/i.test(message)) {
+          entry.reject(new AcpAuthError(`${message}（请先运行 agy acp --login 完成登录）`))
+        } else {
+          entry.reject(new Error(code !== undefined ? `[${code}] ${message}` : message))
+        }
+        return
+      }
+      entry.resolve(parsed.result)
+    }
+  }
+
+  private rejectAllPending(reason: string): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(new Error(reason))
+    }
+    this.pending.clear()
+  }
+
+  async start(): Promise<AcpHandshake> {
+    if (this.handshake) return this.handshake
+    const args = buildAcpArgs({
+      addDirs: this.opts.addDirs,
+      sandboxAvailable: this.opts.sandboxAvailable,
+      mode: this.opts.mode,
+      unrestricted: this.opts.unrestricted,
+    })
+    const spec = await buildSpawnSpec(this.opts.executable, args)
+    const child = spawn(spec.file, spec.args, {
+      cwd: this.opts.cwd,
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        ...(this.opts.env ?? {}),
+      },
+      shell: false,
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    this.child = child
+    child.stdin?.on("error", () => undefined)
+    child.stdout?.setEncoding("utf8")
+    child.stderr?.setEncoding("utf8")
+    child.stdout?.on("data", (chunk: string) => {
+      for (const line of this.splitter.push(chunk)) this.handleLine(line)
+    })
+    child.stderr?.on("data", (chunk: string) => {
+      this.stderrTail = truncateBytes(this.stderrTail + chunk, 64 * 1024)
+      this.emit("stderr", chunk)
+    })
+    child.on("error", (error) => {
+      this.rejectAllPending(`ACP 进程启动失败: ${formatError(error)}`)
+      this.emit("exit", { code: null, signal: null, error: formatError(error) })
+    })
+    child.on("close", (code, signal) => {
+      for (const line of this.splitter.flush()) this.handleLine(line)
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer)
+        this.idleTimer = null
+      }
+      this.rejectAllPending(`ACP 进程已退出（code=${code ?? "null"}）`)
+      this.emit("exit", { code, signal })
+    })
+    this.bumpIdleTimer()
+
+    const raw = await this.sendRequest("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: true },
+        terminal: true,
+      },
+      clientInfo: {
+        name: "cli-team-console",
+        version: this.opts.clientVersion ?? "0.12.0",
+      },
+    })
+    if (!isRecord(raw) || raw.protocolVersion !== 1) {
+      throw new Error(`ACP 握手版本不兼容：${serializeBounded(raw)}`)
+    }
+    const authMethods = Array.isArray(raw.authMethods)
+      ? raw.authMethods.filter(isRecord).flatMap((item) => {
+          const id = asNonEmptyString(item.id)
+          if (!id) return []
+          return [{
+            id,
+            name: asNonEmptyString(item.name),
+            description: asNonEmptyString(item.description),
+          }]
+        })
+      : []
+    const agentInfo = isRecord(raw.agentInfo)
+      ? { name: asNonEmptyString(raw.agentInfo.name), version: asNonEmptyString(raw.agentInfo.version) }
+      : undefined
+    const agentCapabilities = isRecord(raw.agentCapabilities) ? raw.agentCapabilities : {}
+    if (authMethods.length === 0) {
+      throw new AcpAuthError("ACP 未返回可用认证方式，请先运行 agy acp --login")
+    }
+    this.handshake = {
+      protocolVersion: 1,
+      agentCapabilities,
+      agentInfo,
+      authMethods,
+    }
+    return this.handshake
+  }
+
+  async newSession(opts: { cwd: string; additionalDirectories?: string[] }): Promise<{ sessionId: string }> {
+    const params: Record<string, unknown> = {
+      cwd: opts.cwd,
+      mcpServers: [],
+    }
+    if (opts.additionalDirectories?.length) {
+      params.additionalDirectories = opts.additionalDirectories
+    }
+    const raw = await this.sendRequest("session/new", params)
+    const sessionId = isRecord(raw) ? asNonEmptyString(raw.sessionId) ?? asNonEmptyString(raw.session_id) : undefined
+    if (!sessionId) throw new Error("ACP session/new 未返回有效 sessionId")
+    this.activeSessionId = sessionId
+    return { sessionId }
+  }
+
+  async loadSession(sessionId: string): Promise<{ sessionId: string }> {
+    const caps = this.handshake?.agentCapabilities
+    const sessionCaps = isRecord(caps?.sessionCapabilities) ? caps.sessionCapabilities : {}
+    if ("resume" in sessionCaps) {
+      try {
+        const resumed = await this.sendRequest("session/resume", { sessionId, cwd: this.opts.cwd })
+        const resolved =
+          (isRecord(resumed) ? asNonEmptyString(resumed.sessionId) ?? asNonEmptyString(resumed.session_id) : undefined) ??
+          sessionId
+        this.activeSessionId = resolved
+        return { sessionId: resolved }
+      } catch {
+        // Specification §7.4: tolerate `session/resume` failures and fall back to `session/load`.
+      }
+    }
+    if (caps?.loadSession === true || "load" in sessionCaps) {
+      const loaded = await this.sendRequest("session/load", { sessionId, cwd: this.opts.cwd })
+      const resolved =
+        (isRecord(loaded) ? asNonEmptyString(loaded.sessionId) ?? asNonEmptyString(loaded.session_id) : undefined) ??
+        sessionId
+      this.activeSessionId = resolved
+      return { sessionId: resolved }
+    }
+    throw new Error("ACP 服务端不支持 session/resume 或 session/load")
+  }
+
+  /** Run one `session/prompt` turn; prompt turns can run much longer than control RPCs. */
+  async prompt(sessionId: string, text: string, promptTimeoutMs = 30 * 60_000): Promise<AcpPromptResult> {
+    if (this.closed) throw new Error("ACP 会话已关闭")
+    const id = ++this.nextId
+    const key = String(id)
+    const result = await new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(key)
+        reject(new Error("ACP session/prompt 超时"))
+      }, promptTimeoutMs)
+      this.pending.set(key, { resolve, reject, timer })
+      try {
+        this.writeFrame({
+          jsonrpc: "2.0",
+          id,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text }] },
+        })
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(key)
+        reject(error instanceof Error ? error : new Error(formatError(error)))
+      }
+    })
+    if (!isRecord(result)) return { stopReason: "end_turn" }
+    return {
+      stopReason: asNonEmptyString(result.stopReason) ?? "end_turn",
+      usage: isRecord(result.usage) ? result.usage : undefined,
+    }
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    this.sendNotification("session/cancel", { sessionId })
+  }
+
+  respondPermission(
+    requestId: string | number,
+    decision: "allow" | "deny",
+    options: readonly AcpPermissionOption[] = [],
+  ): void {
+    this.writeFrame({
+      jsonrpc: "2.0",
+      id: requestId,
+      result: buildAcpPermissionResult(options, decision),
+    })
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+    if (this.activeSessionId && this.child?.stdin?.writable) {
+      try {
+        this.writeFrame({
+          jsonrpc: "2.0",
+          id: ++this.nextId,
+          method: "session/close",
+          params: { sessionId: this.activeSessionId },
+        })
+      } catch {
+        // Best-effort close notification.
+      }
+    }
+    this.rejectAllPending("ACP 会话已关闭")
+    const child = this.child
+    this.child = null
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.stdin?.end()
+      } catch {
+        // Ignore stdin end errors.
+      }
+      const exitedQuickly = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => {
+          child.off("close", onClose)
+          resolve(false)
+        }, 150)
+        const onClose = (): void => {
+          clearTimeout(timer)
+          resolve(true)
+        }
+        child.once("close", onClose)
+      })
+      if (!exitedQuickly && child.exitCode === null && child.signalCode === null) {
+        await killProcessTree(child, 6000).catch(() => undefined)
+      }
+    }
+  }
+}
