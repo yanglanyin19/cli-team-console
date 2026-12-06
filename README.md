@@ -167,7 +167,7 @@
 | --- | --- | --- | --- |
 | `adapter.structuredErrors` | `features.adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS=0` | 仅退回基础错误文本抽取与展示；仍禁止静默换模型、仍零重试 |
 | `meeting.order` | `features.meetingOrder` | `CLI_TEAM_MEETING_ORDER=0` | 前端隐藏重排控件；服务端忽略提交顺序，回退确定性 `providerId` 目录序（参会名单与权责隔离守卫不变） |
-| `meeting.chairGovernance` | `features.chairGovernance` | `CLI_TEAM_MEETING_CHAIR_GOVERNANCE=0` | 跳过主席开场与最终裁决，退化为普通顺序讨论（不写任何治理字段）；历史治理字段只读展示、人工确认/覆写入口关闭 |
+| `meeting.chairGovernance` | `features.chairGovernance` | `CLI_TEAM_MEETING_CHAIR_GOVERNANCE=0` | 跳过主席开场与最终裁决，退化为普通顺序讨论（不写主席裁决相关字段 `chairProviderId` / `quorumConfig` / `decisionStatus` / `finalDecision` / `dissentRecords`，但阶段状态字段 `summaryStatus` / `chairDecisionStatus` 仍会落盘以保证新旧记录不混用）；历史治理字段只读展示、人工确认/覆写入口关闭 |
 | `flow.dataSource` | `features.flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE=0` | 流程读路径切回旧状态投影；单一事实写路径与增量字段不受影响 |
 | `flow.canvas` | `features.flowCanvas` | `CLI_TEAM_FLOW_CANVAS=0` | 流程视图退回静态分层泳道：缩放、平移、键盘导航与增量渲染全部停用；读投影与写路径不受影响，**绝不回退 `flow.dataSource`** |
 | `team.memberView` | `features.memberView` | `CLI_TEAM_MEMBER_VIEW=0` | UI 回退 Provider 基础视图；派发不冻结成员快照、不装配成员 brief 与协作上下文；`team_delegate` 契约不变 |

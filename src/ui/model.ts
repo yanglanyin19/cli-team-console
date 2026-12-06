@@ -487,15 +487,12 @@ function normalizeFinalDecision(value: unknown): MeetingFinalDecision | undefine
   if (!isRecord(value)) return undefined
   const rejectedDissents = asArray(value.rejectedDissents)
     .filter((item): item is Record<string, unknown> => isRecord(item))
-    .flatMap((item) => {
+    .flatMap((item): MeetingFinalDecision["rejectedDissents"] => {
       const point = asString(item.point)
       const reason = asString(item.reason)
-      if (!point && !reason) return []
-      return [{
-        providerId: asString(item.providerId) || undefined,
-        point,
-        reason: reason || "未说明理由",
-      }]
+      if (!point.trim() || !reason.trim()) return []
+      const providerId = asString(item.providerId) || undefined
+      return [providerId ? { providerId, point, reason } : { point, reason }]
     })
   return {
     adoptedPoints: stringArray(value.adoptedPoints),

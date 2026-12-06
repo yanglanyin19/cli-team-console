@@ -758,6 +758,22 @@ try {
     })()`),
   })
 
+  await evaluateApp(`document.querySelector('.meeting-history-item[data-meeting-id="meeting_demo_legacy"]')?.click()`)
+  await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_legacy"]') && document.querySelector('.meeting-active')?.textContent.includes('0.10 历史会议')`)
+  report.cases.push({
+    name: "N-legacy-derived-stage-status",
+    ok: await evaluateApp(`(() => {
+      const panel = document.querySelector('.meeting-governance');
+      if (!panel) return false;
+      const summary = panel.querySelector('[data-summary-status]');
+      const chair = panel.querySelector('[data-chair-status]');
+      return !!summary && summary.dataset.summaryStatus === 'ok' && (summary.textContent ?? '').includes('总结阶段：正常')
+        && !!chair && chair.dataset.chairStatus === 'skipped' && (chair.textContent ?? '').includes('主席阶段：已跳过');
+    })()`),
+  })
+  await evaluateApp(`document.querySelector('.meeting-history-item[data-meeting-id="meeting_demo_1"]')?.click()`)
+  await waitFor(`!!document.querySelector('.meeting-active[data-meeting-id="meeting_demo_1"]')`)
+
   report.ok = report.cases.every(item => item.noOverflow !== false && item.ok !== false) && exceptions.length === 0
   await writeFile(path.join(artifacts, "ui-check.json"), JSON.stringify(report, null, 2))
   if (!report.ok) throw new Error(`UI checks failed: ${JSON.stringify(report)}`)
