@@ -107,17 +107,47 @@ export async function ensureDir(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true })
 }
 
+const REPLACE_FILE_ATTEMPTS = 25
+const REPLACE_FILE_BASE_MS = 5
+const REPLACE_FILE_MAX_MS = 40
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Replace `target` with `tmp` atomically.
+ *
+ * On Windows `rename` over an existing file can transiently fail (EPERM/EACCES/
+ * EEXIST/EBUSY) while a reader or scanner holds it. Retry with bounded backoff
+ * first. Removing the target is only the last resort, because that opens a
+ * window where the meeting file does not exist at all — a concurrent refresh
+ * must never observe such a window unless every retry already failed.
+ */
 async function replaceFile(tmp: string, target: string): Promise<void> {
-  try {
-    await rename(tmp, target)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (process.platform === "win32" && (code === "EPERM" || code === "EEXIST" || code === "EACCES")) {
-      await unlink(target).catch(() => undefined)
+  let backoff = REPLACE_FILE_BASE_MS
+  let lastError: unknown
+  for (let attempt = 0; attempt < REPLACE_FILE_ATTEMPTS; attempt += 1) {
+    try {
       await rename(tmp, target)
       return
+    } catch (error) {
+      lastError = error
+      const code = (error as NodeJS.ErrnoException).code
+      const transient =
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EEXIST" || code === "EACCES" || code === "EBUSY")
+      if (!transient) throw error
+      await delay(backoff)
+      backoff = Math.min(backoff * 2, REPLACE_FILE_MAX_MS)
     }
-    throw error
+  }
+  // Every retry failed: fall back to the shortest possible unlink+rename window.
+  try {
+    await unlink(target).catch(() => undefined)
+    await rename(tmp, target)
+  } catch (error) {
+    throw lastError ?? error
   }
 }
 
