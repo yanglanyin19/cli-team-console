@@ -1,7 +1,9 @@
-import type { ProviderConfig, ProviderHealth, ProviderInstallJob } from "../shared/types.js"
+import type { ProviderConfig, ProviderHealth, ProviderInstallJob, SandboxCapability } from "../shared/types.js"
 import { randomUUID } from "node:crypto"
 import { stat } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
+import { detectSandboxCapability } from "./antigravity-policy.js"
 import { runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
@@ -208,6 +210,7 @@ export class HealthService {
   private installInflight = new Set<string>()
   private pythonPromise: Promise<PythonResolution | null> | null = null
   private npmRootPromise: Promise<string | null> | null = null
+  private agySandbox?: { value: SandboxCapability; at: number }
 
   constructor(store: Store) {
     this.store = store
@@ -333,12 +336,25 @@ export class HealthService {
     return await promise
   }
 
+  /** Probe (cached for 5 minutes) whether Antigravity's native terminal sandbox is available. */
+  private detectAntigravitySandbox(): SandboxCapability {
+    const now = Date.now()
+    if (this.agySandbox && now - this.agySandbox.at < 5 * 60_000) return this.agySandbox.value
+    const value: SandboxCapability = {
+      ...detectSandboxCapability(process.platform, os.release()),
+      checkedAt: nowIso(),
+    }
+    this.agySandbox = { value, at: now }
+    return value
+  }
+
   private async runProbe(providerId: string, options: ProbeOptions): Promise<ProviderHealth> {
     const provider = this.store.config.providers[providerId]
     const checkedAt = nowIso()
     if (!provider) {
       throw new Error(`未知 provider: ${providerId}`)
     }
+    const capabilities = providerId === "antigravity" ? { sandbox: this.detectAntigravitySandbox() } : undefined
     const executable = effectiveExecutable(provider)
     let executablePath = await which(executable)
     if (!executablePath && (await this.refreshPathOnce())) {
@@ -379,6 +395,7 @@ export class HealthService {
             status: options.checkUpdate ? "unsupported" : "unknown",
             detail: options.checkUpdate ? "启动器不可用，无法检查更新" : undefined,
           },
+          capabilities,
           checkedAt,
         }
         this.lastProbe.set(providerId, Date.now())
@@ -400,6 +417,7 @@ export class HealthService {
           status: options.checkUpdate ? "unsupported" : "unknown",
           detail: options.checkUpdate ? "未安装，无法检查更新" : undefined,
         },
+        capabilities,
         checkedAt,
       }
       this.lastProbe.set(providerId, Date.now())
@@ -439,6 +457,7 @@ export class HealthService {
       authDetail,
       quota: await this.quotaFor(provider),
       update,
+      capabilities,
       checkedAt,
     }
     this.lastProbe.set(providerId, Date.now())

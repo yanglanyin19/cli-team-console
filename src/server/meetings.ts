@@ -28,6 +28,7 @@ import { providerCatalogEntry } from "../shared/providers.js"
 import { dedupeOrder, deterministicCatalogOrder, findOwnershipWriteFields } from "../shared/meeting-order.js"
 import { buildMeetingAdr } from "../shared/meeting-governance.js"
 import { adapterFor, createParseState, type ParseState } from "./adapters.js"
+import { buildMeetingSessionSettings } from "./antigravity-policy.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
@@ -377,10 +378,30 @@ export function sanitizeMeetingText(text: string, label = "输出"): string {
   return capMeetingText(withNote)
 }
 
-/** Insert meeting-only flags without breaking CLIs whose -p consumes a prompt. */
-function withMeetingArgs(args: string[], prompt: string, extra: string[]): string[] {
-  if (!extra.length) return args
+/** Flags an extra meeting setting must never duplicate; the meeting's own value wins. */
+const MEETING_VALUE_FLAGS = ["--mode", "--settings"] as const
+const MEETING_BARE_FLAGS = ["--sandbox"] as const
+
+/** Remove the first occurrence of each exclusive flag (and its value) from `args`. */
+function stripExclusiveMeetingFlags(args: string[]): string[] {
   const output = [...args]
+  for (const flag of MEETING_VALUE_FLAGS) {
+    const index = output.indexOf(flag)
+    if (index < 0) continue
+    output.splice(index, 1)
+    if (index < output.length && !output[index].startsWith("-")) output.splice(index, 1)
+  }
+  for (const flag of MEETING_BARE_FLAGS) {
+    const index = output.indexOf(flag)
+    if (index >= 0) output.splice(index, 1)
+  }
+  return output
+}
+
+/** Insert meeting-only flags (deduplicated) without breaking CLIs whose -p consumes a prompt. */
+export function withMeetingArgs(args: string[], prompt: string, extra: string[]): string[] {
+  if (!extra.length) return args
+  const output = stripExclusiveMeetingFlags(args)
   const printIndex = output.findIndex((arg) => arg === "-p" || arg === "--print" || arg === "--prompt")
   if (printIndex >= 0) {
     output.splice(printIndex, 0, ...extra)
@@ -2016,7 +2037,11 @@ export class MeetingManager {
     })
     // Meeting calls must stay discussion-only: insert the provider's declared
     // no-tool/plan flags before the print flag (or trailing prompt) when present.
-    invocation.args = withMeetingArgs(invocation.args, prompt, provider.commands.meetingArgs ?? [])
+    // `--settings` is Antigravity-only; other CLIs would reject the unknown flag.
+    invocation.args = withMeetingArgs(invocation.args, prompt, [
+      ...(provider.commands.meetingArgs ?? []),
+      ...(provider.id === "antigravity" ? ["--settings", buildMeetingSessionSettings()] : []),
+    ])
 
     let spec
     try {
@@ -2275,7 +2300,11 @@ export class MeetingManager {
     })
     // Meeting calls must stay discussion-only: insert the provider's declared
     // no-tool/plan flags before the print flag (or trailing prompt) when present.
-    invocation.args = withMeetingArgs(invocation.args, prompt, summarizer.commands.meetingArgs ?? [])
+    // `--settings` is Antigravity-only; other CLIs would reject the unknown flag.
+    invocation.args = withMeetingArgs(invocation.args, prompt, [
+      ...(summarizer.commands.meetingArgs ?? []),
+      ...(summarizer.id === "antigravity" ? ["--settings", buildMeetingSessionSettings()] : []),
+    ])
     let spec
     try {
       spec = await buildSpawnSpec(invocation.command, invocation.args)

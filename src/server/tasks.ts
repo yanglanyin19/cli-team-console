@@ -1,9 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { realpath, stat } from "node:fs/promises"
+import { readFile, realpath, stat, unlink } from "node:fs/promises"
+import { homedir } from "node:os"
 import path from "node:path"
 import type {
   ApprovalDecision,
+  AntigravityPermissionProfile,
   DelegateTaskInput,
+  PermissionDenial,
   ProviderConfig,
   TaskApproval,
   TaskExecutionMode,
@@ -14,6 +17,7 @@ import type {
   TaskStatus,
 } from "../shared/types.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
+import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
 import {
   assertAcyclic,
   normalizeAttempt,
@@ -42,8 +46,10 @@ import {
 import { isTerminalStatus, publicTask, type Store } from "./store.js"
 import {
   assertPlainText,
+  atomicWriteText,
   formatError,
   isPathInside,
+  isRecord,
   isValidId,
   nowIso,
   pathKey,
@@ -96,6 +102,31 @@ class TaskCancelledError extends Error {
 const MAX_PROMPT_BYTES = 200 * 1024
 const MAX_TASKS_PER_DELEGATE = 12
 const MAX_CONTEXT_CHARS = 16_000
+
+const AGY_SESSION_TMP_PREFIX = "agy-settings"
+
+/** One resolved Antigravity `--settings` session, or a refusal when the gate fails. */
+interface AntigravitySessionBuild {
+  sandboxAvailable: boolean | "probe"
+  sessionSettingsPath?: string
+  sessionMode?: "plan" | "auto" | "accept-edits"
+  disableSlashCommands?: boolean
+  unrestricted?: boolean
+}
+
+/** Human-readable text for each unrestricted-gate refusal code. */
+const UNRESTRICTED_FAILURE_TEXT: Record<string, string> = {
+  unrestricted_not_confirmed: "高权限免审未确认或已过期（24h），请在设置页重新确认",
+  unrestricted_requires_worktree: "高权限免审仅允许在隔离 Git worktree 内使用",
+  unrestricted_read_forbidden: "只读任务不允许高权限免审",
+  unrestricted_switch_off: "未启用 Antigravity 受控 headless，高权限免审不可用",
+}
+
+/** Antigravity headless auto-denies any tool that needed an interactive prompt. */
+const AGY_SOFT_DENY = /headless mode cannot prompt for, so it was auto-denied/i
+const AGY_DENY_TOOL = /a tool required the "([a-z_]+)" permission/i
+const AGY_DENY_HINT = /\(e\.g\.\s*([a-z_]+\(<target>\))\)/i
+const AGY_MODE_DOWN = /warning:\s*--mode\s+([a-z-]+)\s+is not available:.*continuing in the default mode\./i
 
 function clamp(textValue: string, limit: number): string {
   return textValue.length > limit ? `${textValue.slice(0, limit)}…` : textValue
@@ -794,12 +825,94 @@ export class TaskManager {
     })
   }
 
+  /** Read only permissions.deny and permissions.ask from the Antigravity global settings. */
+  private async readGlobalAntigravityRules(): Promise<{ deny: string[]; ask: string[] }> {
+    const file = path.join(homedir(), ".gemini", "antigravity-cli", "settings.json")
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8")) as unknown
+      if (!isRecord(parsed)) return { deny: [], ask: [] }
+      const permissions = isRecord(parsed.permissions) ? parsed.permissions : undefined
+      const stringsOf = (value: unknown): string[] =>
+        Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+      return {
+        deny: stringsOf(permissions?.deny),
+        ask: stringsOf(permissions?.ask),
+      }
+    } catch {
+      return { deny: [], ask: [] }
+    }
+  }
+
+  /**
+   * Assemble the Antigravity session-level `--settings` for one task, or fail
+   * the task and return `undefined` when the unrestricted gate rejects it.
+   */
+  private async buildAntigravitySession(
+    task: TeamTask,
+    provider: ProviderConfig,
+    effectiveCwd: string,
+  ): Promise<AntigravitySessionBuild | undefined> {
+    const rawProfile = provider.permissionPolicy?.profile
+    const profile: AntigravityPermissionProfile =
+      rawProfile === "strict" || rawProfile === "scoped" || rawProfile === "unrestricted" ? rawProfile : "scoped"
+    const policy = provider.permissionPolicy ?? { profile: "scoped" }
+    const sandboxAvailable = this.store.health["antigravity"]?.capabilities?.sandbox?.available ?? "probe"
+    const scopedHeadless = featureEnabled("antigravityScopedHeadless")
+    const globalRules = await this.readGlobalAntigravityRules()
+    const decision = resolveUnrestricted({
+      profile,
+      confirmedAt: policy.unrestrictedConfirmedAt,
+      now: Date.now(),
+      mode: task.mode,
+      worktreePath: task.worktreePath,
+      cwd: effectiveCwd,
+      scopedHeadlessEnabled: scopedHeadless,
+    })
+    if (profile === "unrestricted" && !decision.allowed) {
+      const code = decision.reasonCode ?? "unrestricted_not_confirmed"
+      await this.failTask(task, `${code}：${UNRESTRICTED_FAILURE_TEXT[code] ?? "高权限免审不可用"}`)
+      return undefined
+    }
+    if (!scopedHeadless) {
+      return { sandboxAvailable, unrestricted: false }
+    }
+    const settings = buildSessionSettings({
+      platform: process.platform,
+      profile,
+      mode: task.mode,
+      sandboxAvailable,
+      taskCwd: effectiveCwd,
+      homeDir: homedir(),
+      extraAllowCommands: policy.extraAllowCommands,
+      extraAllowReadUrls: policy.extraAllowReadUrls,
+      extraAllowMcp: policy.extraAllowMcp,
+      globalDeny: globalRules.deny,
+      globalAsk: globalRules.ask,
+    })
+    const file = path.join(this.store.paths.tmp, `${AGY_SESSION_TMP_PREFIX}-${task.id}-${randomId()}.json`)
+    try {
+      await atomicWriteText(file, `${JSON.stringify(settings.settings, null, 2)}\n`)
+    } catch (error) {
+      await this.failTask(task, `无法写入 Antigravity 会话设置：${formatError(error)}`)
+      return undefined
+    }
+    return {
+      sandboxAvailable,
+      sessionSettingsPath: file,
+      sessionMode: settings.mode,
+      disableSlashCommands: task.mode === "read",
+      unrestricted: decision.allowed && profile === "unrestricted",
+    }
+  }
+
   private async execute(taskId: string): Promise<void> {
     const task = this.store.getTask(taskId)
     if (!task) return
     if (task.status !== "queued") return
     const runtime = this.runtimeFor(taskId)
     let releaseLock: (() => void) | undefined
+    let agySettingsPath: string | undefined
+    let agyUnrestricted = false
     runtime.pendingApproval = undefined
     try {
       if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
@@ -933,6 +1046,13 @@ export class TaskManager {
           current.model = effectiveModel
         }, true)
       }
+      const agy = task.providerId === "antigravity"
+        ? await this.buildAntigravitySession(task, provider, effectiveCwd)
+        : undefined
+      // A rejected unrestricted gate already failed the task; stop before spawning.
+      if (task.providerId === "antigravity" && !agy) return
+      agySettingsPath = agy?.sessionSettingsPath
+      agyUnrestricted = agy?.unrestricted === true
       const invocation = adapter.build({
         provider,
         prompt,
@@ -944,6 +1064,7 @@ export class TaskManager {
         preferContinue,
         addDirs: plan.addDirs,
         pluginDirs: plan.pluginDirs,
+        antigravity: agy,
       })
       if (resumeMode !== "native" && followUp && !contextBlock) {
         resumeMode = invocation.resumeMode
@@ -970,6 +1091,21 @@ export class TaskManager {
           contextWindow: task.contextWindow || provider.contextWindow || undefined,
         },
       })
+      if (agy?.unrestricted) {
+        this.store.appendEvent(taskId, {
+          type: "status",
+          role: "system",
+          text: "Antigravity 高权限免审已启用",
+          data: {
+            kind: "unrestricted_enabled",
+            worktreePath,
+            branch: task.branch,
+            confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
+            platform: process.platform,
+            sandboxAvailable: agy.sandboxAvailable,
+          },
+        })
+      }
       await this.runProcess(
         task,
         runtime,
@@ -978,6 +1114,7 @@ export class TaskManager {
         effectiveCwd,
         invocation.stdin,
         provider.custom ? provider.custom.keepStdinOpen === true : false,
+        agyUnrestricted,
       )
     } catch (error) {
       if (runtime.interruptReason || this.shuttingDown) {
@@ -990,6 +1127,15 @@ export class TaskManager {
     } finally {
       runtime.child = undefined
       if (releaseLock) releaseLock()
+      if (agyUnrestricted) {
+        this.store.appendEvent(taskId, {
+          type: "status",
+          role: "system",
+          text: "Antigravity 高权限免审会话结束",
+          data: { kind: "unrestricted_finished" },
+        })
+      }
+      if (agySettingsPath) await unlink(agySettingsPath).catch(() => undefined)
     }
   }
 
@@ -1051,6 +1197,7 @@ export class TaskManager {
     cwd: string,
     stdin: string | undefined,
     keepStdinOpen: boolean,
+    unrestricted: boolean,
   ): Promise<void> {
     const state = createParseState()
     const stdoutSplitter = new LineSplitter()
@@ -1059,6 +1206,51 @@ export class TaskManager {
     let stderrTail = ""
     let sessionRecorded = false
     let firstOutput = true
+    const permissionDenials: PermissionDenial[] = []
+    const denialSeen = new Set<string>()
+    const recordDenial = (denial: PermissionDenial): void => {
+      const key = denial.tool ?? denial.action
+      if (denialSeen.has(key)) return
+      denialSeen.add(key)
+      permissionDenials.push(denial)
+      task.permissionDenials = [...permissionDenials]
+    }
+    // Antigravity auto-denies tools in headless mode; surface those refusals as
+    // read-only diagnostics instead of letting the run look successful.
+    const handleAntigravityStderr = (line: string): void => {
+      if (AGY_SOFT_DENY.test(line)) {
+        const tool = AGY_DENY_TOOL.exec(line)?.[1]
+        const suggestedRule = AGY_DENY_HINT.exec(line)?.[1]
+        this.store.appendEvent(task.id, {
+          type: "status",
+          role: "system",
+          text: tool ? `headless 权限被拒：${tool}` : "headless 权限被拒（stderr）",
+          data: { kind: "permission_denied", source: "stderr", tool, suggestedRule },
+        })
+        recordDenial({
+          kind: "permission_denied",
+          action: tool ?? "command",
+          tool,
+          suggestedRule,
+          source: "stderr",
+          at: nowIso(),
+        })
+      }
+      const modeMatch = AGY_MODE_DOWN.exec(line)
+      if (modeMatch) {
+        this.store.appendEvent(task.id, {
+          type: "status",
+          role: "system",
+          text: `--mode ${modeMatch[1]} 不可用，已回退默认模式`,
+          data: {
+            kind: "mode_downgraded",
+            requested: modeMatch[1],
+            effective: "default",
+            reason: truncateBytes(line.trim(), 300),
+          },
+        })
+      }
+    }
 
     let child: ChildProcess
     try {
@@ -1133,6 +1325,7 @@ export class TaskManager {
           text: truncateBytes(line, 32 * 1024),
           data: { stream: "stderr" },
         })
+        if (task.providerId === "antigravity") handleAntigravityStderr(line)
         const detectedApproval = detectApprovalPrompt(line)
         if (detectedApproval) this.requestApproval(task.id, runtime, detectedApproval)
       }
@@ -1164,6 +1357,7 @@ export class TaskManager {
     for (const line of stderrSplitter.flush()) {
       if (!line.trim()) continue
       this.store.appendEvent(task.id, { type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
+      if (task.providerId === "antigravity") handleAntigravityStderr(line)
     }
 
     if (runtime.interruptReason) {
@@ -1182,10 +1376,23 @@ export class TaskManager {
         .reverse()
         .find((event) => event.seq > runStartSeq && (event.type === "message" || event.type === "result"))?.text ||
       ""
-    const failure =
+    let failure =
       outcome.spawnError ||
       state.errorText ||
       (outcome.code !== 0 ? `CLI 退出码 ${outcome.code ?? "null"}${outcome.signal ? `，信号 ${outcome.signal}` : ""}` : "")
+    const denialCount = permissionDenials.length
+    if (task.providerId === "antigravity") {
+      if (!failure && !resultText && denialCount > 0) {
+        const tools = permissionDenials.map((item) => item.tool ?? item.action).join(", ")
+        failure = `headless 权限被拒且无产出（${denialCount} 项：${tools}）`
+      }
+      if (unrestricted && denialCount > 0) {
+        failure = "高权限免审下仍被拒，疑似全局 deny 或环境限制"
+      }
+      if (outcome.code === 3) {
+        failure = failure || "CLI 退出码 3（print timeout 截断）"
+      }
+    }
     const succeeded = !failure
     const result = resultText || (succeeded ? "任务完成（CLI 未返回文本输出）。" : "")
     const error = failure
@@ -1201,6 +1408,7 @@ export class TaskManager {
         current.result = result ? truncateBytes(result, 64 * 1024) : undefined
         current.error = error ? truncateBytes(error, 8000) : undefined
         current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
+        if (denialCount > 0) current.permissionDenials = [...permissionDenials]
         if (state.sessionId) current.providerSessionId = state.sessionId
         if (state.usage) {
           const last = current.events.at(-1)
