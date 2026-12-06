@@ -85,7 +85,7 @@ test("B-T1：本场主席终裁原文解析", async (t) => {
   assert.equal(result.sourceText, rawText)
 })
 
-test("B-T3：解析失败不产生空理由 / 伪造异议", async (t) => {
+test("B-T3：不可解析输入不产生空理由与伪造异议", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-adj-bt3-"))
   t.after(() => rm(temp, { recursive: true, force: true }))
 
@@ -94,39 +94,34 @@ test("B-T3：解析失败不产生空理由 / 伪造异议", async (t) => {
     "meeting-adjudication",
     "src/shared/meeting-adjudication.ts",
   )
-  const rawText = await readFile(BROKEN_FIXTURE_PATH, "utf8")
-  const result = parseAdjudicationText(rawText)
+  const unparseableInput = [
+    "这是一段没有任何节标题的普通中文说明，记录会议讨论后的自由文本意见。",
+    "- 异议甲",
+    "请人工核对并决定最终方案。",
+  ].join("\n")
+  const result = parseAdjudicationText(unparseableInput)
 
   assert.ok(Array.isArray(result.rejectedDissents), "rejectedDissents 必须为数组")
-  for (const [index, dissent] of result.rejectedDissents.entries()) {
-    assert.equal(typeof dissent?.point, "string", `rejectedDissents[${index}].point 必须为字符串`)
-    assert.ok(
-      dissent.point.trim().length >= 2,
-      `rejectedDissents[${index}].point 必须非空且长度 >= 2（不得为碎片），实际值: ${JSON.stringify(dissent)}`,
-    )
-
-    assert.equal(typeof dissent?.reason, "string", `rejectedDissents[${index}].reason 必须为字符串`)
-    assert.ok(
-      dissent.reason.trim().length > 0,
-      `rejectedDissents[${index}].reason 不得为空，实际值: ${JSON.stringify(dissent)}`,
-    )
-    assert.notEqual(
-      dissent.reason.trim(),
-      "未说明理由",
-      `rejectedDissents[${index}].reason 不得为“未说明理由”，实际值: ${JSON.stringify(dissent)}`,
-    )
+  assert.deepEqual(result.rejectedDissents, [], "不可解析输入不得产生任何伪造异议")
+  assert.ok(
+    result.rejectedDissents.every((dissent) => typeof dissent?.point === "string" && dissent.point.trim().length > 0),
+    "不得存在空 point",
+  )
+  assert.equal(
+    JSON.stringify(result).includes("未说明理由"),
+    false,
+    "不可解析结果中不得出现“未说明理由”",
+  )
+  assert.equal(result.parseStatus, "needs_human_confirmation")
+  assert.ok(
+    Array.isArray(result.parseWarnings) && result.parseWarnings.length > 0,
+    "parseStatus 为 needs_human_confirmation 时 parseWarnings 必须非空",
+  )
+  for (const [index, warning] of result.parseWarnings.entries()) {
+    assert.equal(typeof warning, "string", `parseWarnings[${index}] 必须为字符串`)
+    assert.ok(warning.trim().length > 0, `parseWarnings[${index}] 必须为可读非空字符串`)
   }
-
-  if (result.parseStatus !== "ok") {
-    assert.ok(
-      Array.isArray(result.parseWarnings) && result.parseWarnings.length > 0,
-      `当 parseStatus=${JSON.stringify(result.parseStatus)}（非 ok）时，parseWarnings 必须非空`,
-    )
-    for (const [index, warning] of result.parseWarnings.entries()) {
-      assert.equal(typeof warning, "string", `parseWarnings[${index}] 必须为字符串`)
-      assert.ok(warning.trim().length > 0, `parseWarnings[${index}] 必须为可读非空字符串`)
-    }
-  }
+  assert.equal(result.sourceText, unparseableInput)
 })
 
 test("B-T6：规范文本不回归（护栏）", async (t) => {

@@ -171,7 +171,7 @@ created → running → (finished | stopped | failed)
 - **裁决与总结解耦**：默认（`meetingAdjudicationParsing` 开启）下，`decisionStatus` 只由「主席结果 + 法定人数」决定；总结降级**不再**把裁决置为 `unavailable`，而是单独落盘 `summaryStatus`（`ok` / `degraded` / `failed` / `skipped`），但 `requiresHumanApproval` 仍为 `true`（fail-closed）。关闭 `meetingAdjudicationParsing` 时恢复旧严格降级（总结降级/失败会把 `decisionStatus` 置为 `unavailable`），且**仍然不产生任何伪造异议**。
 - **三态/四态阶段字段**：`Meeting.summaryStatus`（`ok` / `degraded` / `failed` / `skipped`）与 `Meeting.chairDecisionStatus`（`ok` / `failed` / `skipped` / `not_configured`）独立落盘，**不受开关门控**（保证新旧记录不混用）；旧记录按 `summary.byCli` 与「是否存在 `status='done'` 的 `phase:'final'` 发言」推导。
 - Quorum：`quorumConfig.minValidSpeakers` 默认 `ceil(参会人数 × 0.5)`；`validSpeakers()` 只统计至少有一条 `status=done` 普通轮次发言的参与者。`valid < min` → `partial_quorum`；`valid = 0` → `insufficient_quorum`。
-- `finalDecision` 强制四字段：`adoptedPoints`、`rejectedDissents`（**只**来自主席终裁正文中成功解析的条目；缺席/失败方记录在 `dissentRecords` 中独立展示，**不再**被映射进 `rejectedDissents`，也**不再**存在「未说明理由」兜底）、`openRisks`（含法定人数不足与裁决不可用说明）、`requiresHumanApproval`（非 `decided` 或存在总结降级/解析告警时仍为 `true`）。
+- `finalDecision` 强制四字段：`adoptedPoints`、`rejectedDissents`（**只**来自主席终裁正文中成功解析的条目；缺席/失败方记录在 `dissentRecords` 中独立展示，**不再**被映射进 `rejectedDissents`；新写入路径与自动主席解析均**不再**存在「未说明理由」兜底，历史记录的读模型会**过滤**无效条目（空 `point` 或空 `reason`）并在服务端以 `parseWarnings` 记录无效条目数）、`openRisks`（含法定人数不足与裁决不可用说明）、`requiresHumanApproval`（非 `decided` 或存在总结降级/解析告警时仍为 `true`）。
 - `dissentRecords` 记录每个无有效发言或失败的参会方及其原因，失败发言的结构化 `CliInvocationError` 一并保留。
 - **主席原文保留与解析器**：`Meeting.chairFinalText` 以独立 **32KB 上限（按字符数计）** 保留主席终裁正文，不受 4000 字符显示截断约束；原始捕获缓冲上限 64KB，超限时向 `Meeting.parseWarnings` 写入截断告警。解析器（`src/shared/meeting-adjudication.ts`）支持 ASCII `[采纳]` 节标题与中文编号（`1、` / `1）` / `1)`）；未知节标题会终止上一节并产生可读告警（其内容不并入任何节）。
 - 裁决层严格只读：不触发代码、配置或任务归属写操作。
@@ -231,7 +231,7 @@ created → running → (finished | stopped | failed)
 | --- | --- | --- | --- |
 | `adapter.structuredErrors` | `adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS` | 退回基础错误文本；保留零重试与禁静默换模型 |
 | `meeting.order` | `meetingOrder` | `CLI_TEAM_MEETING_ORDER` | 隐藏重排控件；服务端回退确定性目录序；权责隔离守卫与历史读取不变 |
-| `meeting.chairGovernance` | `chairGovernance` | `CLI_TEAM_MEETING_CHAIR_GOVERNANCE` | 跳过主席开场与最终裁决、不写治理字段；历史治理字段只读、人工复核入口关闭 |
+| `meeting.chairGovernance` | `chairGovernance` | `CLI_TEAM_MEETING_CHAIR_GOVERNANCE` | 跳过主席开场与最终裁决，不写主席裁决相关字段（`chairProviderId` / `quorumConfig` / `decisionStatus` / `finalDecision` / `dissentRecords`），但阶段状态字段 `summaryStatus` / `chairDecisionStatus` 仍会落盘（保证新旧记录不混用）；历史治理字段只读、人工复核入口关闭 |
 | `flow.dataSource` | `flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE` | 读路径切回旧状态投影；写路径与增量字段不受影响 |
 | `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | 流程视图退回静态分层泳道：缩放、平移、键盘导航与增量渲染停用；读投影与写路径不受影响，**绝不回退 `flow.dataSource`** |
 | `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 回退 Provider 基础视图；不冻结成员快照、不装配 brief/上下文 |
