@@ -39,6 +39,26 @@ export class DataError extends Error {
   }
 }
 
+/** 并发上限：全局与单 CLI 各自独立（types.ts 统一扩展前的本地常量）。 */
+export const MAX_GLOBAL_PARALLEL = 32
+export const MAX_PER_PROVIDER_PARALLEL = 16
+export const DEFAULT_PER_PROVIDER_PARALLEL = 2
+
+/** 局部扩展类型：共享类型尚未声明的 0.14.0 字段在此安全读取。 */
+type UiConfig = TeamConfig & { maxParallelPerProvider?: number }
+type UiScheduler = TeamSnapshot["scheduler"] & {
+  maxParallelPerProvider: number
+  activeByProvider?: Record<string, number>
+  readOnlyMode?: boolean
+  readOnlyReason?: string
+}
+type UiTask = TeamTask & {
+  instanceNumber?: number
+  scopePaths?: string[]
+  modifiedFiles?: string[]
+  crossModifiedFiles?: string[]
+}
+
 const TASK_STATUSES: TaskStatus[] = ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"]
 const EVENT_TYPES: TaskEvent["type"][] = ["status", "message", "tool", "result", "error", "raw"]
 const PROGRESS_PHASES: TeamTask["progress"]["phase"][] = ["queued", "starting", "working", "reviewing", "finishing", "done"]
@@ -204,7 +224,7 @@ function normalizeMember(memberId: string, value: unknown, providerIds: readonly
   }
 }
 
-function normalizeConfig(value: unknown): TeamConfig {
+function normalizeConfig(value: unknown): UiConfig {
   if (!isRecord(value)) throw new DataError("快照缺少 config")
   if (!isRecord(value.providers) || Object.keys(value.providers).length === 0) {
     throw new DataError("快照 config.providers 为空")
@@ -241,7 +261,12 @@ function normalizeConfig(value: unknown): TeamConfig {
   return {
     version: 1,
     selectionMode: value.selectionMode === "manual" ? "manual" : "auto",
-    maxParallel: Math.max(1, asNumber(value.maxParallel, 1)),
+    maxParallel: Math.min(MAX_GLOBAL_PARALLEL, Math.max(1, Math.round(asNumber(value.maxParallel, 3)))),
+    // 旧快照没有单 CLI 上限：回退 2，保持原有行为。
+    maxParallelPerProvider: Math.min(
+      MAX_PER_PROVIDER_PARALLEL,
+      Math.max(1, Math.round(asNumber(value.maxParallelPerProvider, DEFAULT_PER_PROVIDER_PARALLEL))),
+    ),
     defaultView,
     dialogLayout,
     trustedSkillDirectories: stringArray(value.trustedSkillDirectories),
@@ -315,7 +340,7 @@ function normalizeDegradedParams(value: unknown): TeamTask["degradedParams"] {
   return list.length ? list : undefined
 }
 
-function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
+function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
   if (!isRecord(value)) return null
   const events = asArray(value.events)
     .map((event, index) => normalizeEvent(event, index))
@@ -332,6 +357,14 @@ function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
       : fallback?.resumeMode ?? "none"
   const id = asString(value.id, fallback?.id ?? "")
   if (!id) return null
+  // 独立实例号与写作用域：0.14.0 新增，旧快照缺省即省略。
+  const instanceNumber =
+    typeof value.instanceNumber === "number" && Number.isInteger(value.instanceNumber) && value.instanceNumber > 0
+      ? value.instanceNumber
+      : undefined
+  const scopePaths = stringArray(value.scopePaths)
+  const modifiedFiles = stringArray(value.modifiedFiles)
+  const crossModifiedFiles = stringArray(value.crossModifiedFiles)
   return {
     id,
     runId: asString(value.runId, fallback?.runId ?? ""),
@@ -378,6 +411,10 @@ function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
     blockedByUpstream: Array.isArray(value.blockedByUpstream) ? stringArray(value.blockedByUpstream) : undefined,
     permissionDenials: normalizePermissionDenials(value.permissionDenials) ?? fallback?.permissionDenials,
     memberSnapshot: normalizeMemberSnapshot(value.memberSnapshot) ?? fallback?.memberSnapshot,
+    ...(instanceNumber ? { instanceNumber } : {}),
+    ...(scopePaths.length ? { scopePaths } : {}),
+    ...(modifiedFiles.length ? { modifiedFiles } : {}),
+    ...(crossModifiedFiles.length ? { crossModifiedFiles } : {}),
   }
 }
 
@@ -542,15 +579,36 @@ function normalizeSnapshotPerf(value: unknown): TeamSnapshot["_perf"] {
   }
 }
 
-function normalizeScheduler(value: unknown, fallbackMax: number): TeamSnapshot["scheduler"] {
+function normalizeActiveByProvider(value: unknown): Record<string, number> | undefined {
+  if (!isRecord(value)) return undefined
+  const counts: Record<string, number> = {}
+  for (const [id, count] of Object.entries(value)) {
+    const n = typeof count === "number" ? count : Number(count)
+    if (!Number.isFinite(n)) continue
+    counts[id] = Math.max(0, Math.round(n))
+  }
+  return Object.keys(counts).length ? counts : undefined
+}
+
+function normalizeScheduler(value: unknown, fallbackMax: number): UiScheduler {
   const record = isRecord(value) ? value : {}
-  return {
-    maxParallel: Math.max(1, Math.min(8, asNumber(record.maxParallel, fallbackMax || 1))),
+  const scheduler: UiScheduler = {
+    maxParallel: Math.max(1, Math.min(MAX_GLOBAL_PARALLEL, asNumber(record.maxParallel, fallbackMax || 1))),
     runningCount: Math.max(0, asNumber(record.runningCount, 0)),
     queuedCount: Math.max(0, asNumber(record.queuedCount, 0)),
     activeCwds: stringArray(record.activeCwds),
     cwdBlockedQueued: Math.max(0, asNumber(record.cwdBlockedQueued, 0)),
+    maxParallelPerProvider: Math.max(
+      1,
+      Math.min(MAX_PER_PROVIDER_PARALLEL, Math.round(asNumber(record.maxParallelPerProvider, DEFAULT_PER_PROVIDER_PARALLEL))),
+    ),
   }
+  const activeByProvider = normalizeActiveByProvider(record.activeByProvider)
+  if (activeByProvider) scheduler.activeByProvider = activeByProvider
+  if (record.readOnlyMode === true) scheduler.readOnlyMode = true
+  const readOnlyReason = asString(record.readOnlyReason)
+  if (readOnlyReason) scheduler.readOnlyReason = readOnlyReason
+  return scheduler
 }
 
 export function normalizeSnapshot(value: unknown): TeamSnapshot {

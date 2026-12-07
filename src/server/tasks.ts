@@ -55,7 +55,9 @@ import {
   type SpawnSpec,
 } from "./process.js"
 import { discoverProviderModels } from "./models.js"
-import { createTaskWorktree, isGitRepository } from "./worktree.js"
+import { detectCrossModifiedFiles, detectScopeOverlaps } from "./concurrency-guard.js"
+import { processStartTime } from "./process-identity.js"
+import { createTaskWorktree, isGitRepository, listWorktreeChangedFiles } from "./worktree.js"
 import {
   prepareSkillPlan,
   resolveSelectedSkills,
@@ -143,6 +145,22 @@ class TaskCancelledError extends Error {
 const MAX_PROMPT_BYTES = 200 * 1024
 const MAX_TASKS_PER_DELEGATE = 12
 const MAX_CONTEXT_CHARS = 16_000
+
+function parseScopePaths(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== "string") continue
+    const value = item.trim().replace(/\\/g, "/")
+    const key = value.replace(/^\.\/+/, "").replace(/\/+$/, "").toLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    result.push(value)
+    if (result.length >= 32) break
+  }
+  return result.length ? result : undefined
+}
 
 const AGY_SESSION_TMP_PREFIX = "agy-settings"
 
@@ -325,10 +343,46 @@ export class TaskManager {
     this.health = health
   }
 
+  /** 全局并发上限：不再被 8 截断，最大 32。 */
+  private globalMaxParallel(): number {
+    return Math.max(1, Math.min(32, this.store.config.maxParallel))
+  }
+
+  private perProviderMaxParallel(): number {
+    const raw = Number(this.store.config.maxParallelPerProvider)
+    return Math.max(1, Math.min(16, Number.isFinite(raw) && raw > 0 ? raw : 2))
+  }
+
+  /** 各 provider 当前活跃任务数（running / waiting_approval / 本管理器正在启动）。 */
+  private activeProviderCounts(): Map<string, number> {
+    const counts = new Map<string, number>()
+    const counted = new Set<string>()
+    for (const task of this.store.listTasks()) {
+      if (task.status !== "running" && task.status !== "waiting_approval") continue
+      counts.set(task.providerId, (counts.get(task.providerId) ?? 0) + 1)
+      counted.add(task.id)
+    }
+    for (const id of this.active) {
+      if (counted.has(id)) continue
+      const task = this.store.getTask(id)
+      if (!task) continue
+      counts.set(task.providerId, (counts.get(task.providerId) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  private readOnlyState(): { mode: boolean; reason?: string } {
+    const mode = this.store.isReadOnly?.() === true
+    const reason = this.store.readOnlyReasonText?.()
+    return { mode, reason: reason?.trim() || undefined }
+  }
+
   pump(): void {
     if (this.shuttingDown) return
     this.resolveBlockedTasks()
-    const max = Math.max(1, Math.min(8, this.store.config.maxParallel))
+    const max = this.globalMaxParallel()
+    const perProvider = this.perProviderMaxParallel()
+    const activeByProvider = this.activeProviderCounts()
     while (this.active.size < max) {
       const next = this.store
         .listTasks()
@@ -338,9 +392,12 @@ export class TaskManager {
             !this.active.has(task.id) &&
             !this.starting.has(task.id) &&
             this.dependenciesSatisfied(task) &&
-            this.serialSlotFree(task),
+            this.serialSlotFree(task) &&
+            (activeByProvider.get(task.providerId) ?? 0) < perProvider,
         )
       if (!next) break
+      // 同批同步累加，保证同一 Provider 不会超过单 CLI 并发上限。
+      activeByProvider.set(next.providerId, (activeByProvider.get(next.providerId) ?? 0) + 1)
       this.starting.add(next.id)
       this.active.add(next.id)
       void this.execute(next.id)
@@ -430,10 +487,14 @@ export class TaskManager {
   /** Real scheduler state for the flow view (concurrency + same-cwd mutex). */
   schedulerInfo(): {
     maxParallel: number
+    maxParallelPerProvider: number
     runningCount: number
     queuedCount: number
     activeCwds: string[]
     cwdBlockedQueued: number
+    activeByProvider: Record<string, number>
+    readOnlyMode: boolean
+    readOnlyReason?: string
   } {
     const tasks = this.store.listTasks()
     const running = tasks.filter((task) => task.status === "running" || task.status === "waiting_approval")
@@ -445,12 +506,19 @@ export class TaskManager {
         .map((task) => pathKey(task.cwd)),
     )
     const waiterCount = [...this.cwdWaiters.values()].reduce((sum, value) => sum + value, 0)
+    const activeByProvider: Record<string, number> = {}
+    for (const [providerId, count] of this.activeProviderCounts()) activeByProvider[providerId] = count
+    const readOnly = this.readOnlyState()
     return {
-      maxParallel: Math.max(1, Math.min(8, this.store.config.maxParallel)),
+      maxParallel: this.globalMaxParallel(),
+      maxParallelPerProvider: this.perProviderMaxParallel(),
       runningCount: running.length,
       queuedCount: queued.length,
       activeCwds: [...new Set(running.map((task) => task.cwd))],
       cwdBlockedQueued: Math.max(waiterCount, queued.filter((task) => lockedCwds.has(pathKey(task.cwd))).length),
+      activeByProvider,
+      readOnlyMode: readOnly.mode,
+      readOnlyReason: readOnly.reason,
     }
   }
 
@@ -547,6 +615,7 @@ export class TaskManager {
   }
 
   async delegate(request: DelegateRequest, context: RequestContext): Promise<DelegateResult> {
+    this.store.assertWritable?.()
     if (!Array.isArray(request.tasks) || request.tasks.length === 0) throw new Error("tasks 不能为空")
     if (request.tasks.length > MAX_TASKS_PER_DELEGATE) throw new Error(`单次最多 ${MAX_TASKS_PER_DELEGATE} 个任务`)
     const config = this.store.config
@@ -554,6 +623,12 @@ export class TaskManager {
     const runId = randomId("run")
     const taskIds = request.tasks.map(() => randomId("task"))
     const batchMode = normalizeExecutionMode(request.executionMode)
+    // 同一 run 内每个 provider 独立递增的实例编号，绝不复用画布 placement index。
+    const instanceCounters = new Map<string, number>()
+    for (const existing of allTasks) {
+      if (existing.runId !== runId || typeof existing.instanceNumber !== "number") continue
+      instanceCounters.set(existing.providerId, Math.max(instanceCounters.get(existing.providerId) ?? 0, existing.instanceNumber))
+    }
     // Dependencies are resolved and validated before anything is persisted, so a
     // cyclic request never leaves half-created tasks behind.
     const plan = this.planDependencies(request.tasks, taskIds, batchMode, allTasks)
@@ -630,6 +705,9 @@ export class TaskManager {
       const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
       const worktreeRequested = input.worktree !== false
       const taskId = taskIds[index]
+      const scopePaths = parseScopePaths(input.scopePaths)
+      const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
+      instanceCounters.set(provider.id, instanceNumber)
       const task: TeamTask = {
         id: taskId,
         runId,
@@ -669,6 +747,10 @@ export class TaskManager {
         order: index,
         executionMode: plan.modes[index],
         attempt: 1,
+        instanceNumber,
+        ownerPid: process.pid,
+        ownerStartTime: processStartTime(),
+        ...(scopePaths ? { scopePaths } : {}),
       }
       // Frozen at dispatch: later member edits or removal never rewrite history.
       // With `team.memberView` off no member facts are frozen at all: the task
@@ -677,6 +759,7 @@ export class TaskManager {
       prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
     }
 
+    this.warnScopeOverlaps(prepared.map((item) => item.task), allTasks)
     const runTitle = (request.title ?? "").trim() || (prepared.length === 1 ? prepared[0].task.title : `${prepared[0].task.title} 等 ${prepared.length} 个任务`)
     const run: TeamRun = {
       id: runId,
@@ -697,6 +780,35 @@ export class TaskManager {
     }
     setImmediate(() => this.pump())
     return { run, tasks: prepared.map((item) => item.task) }
+  }
+
+  /** 范围重叠只预警不阻断：Git worktree 仍隔离工作区。 */
+  private warnScopeOverlaps(batch: TeamTask[], existing: TeamTask[]): void {
+    const batchIds = new Set(batch.map((task) => task.id))
+    const runningEdits = existing.filter(
+      (task) => !batchIds.has(task.id) && task.mode === "edit" && (task.status === "running" || task.status === "waiting_approval"),
+    )
+    const overlaps = detectScopeOverlaps([...batch, ...runningEdits])
+    if (!overlaps.length) return
+    const byId = new Map<string, TeamTask>([...batch, ...runningEdits].map((task) => [task.id, task]))
+    for (const hit of overlaps) {
+      if (!batchIds.has(hit.taskAId) && !batchIds.has(hit.taskBId)) continue
+      for (const [id, peerId, peerTitle] of [
+        [hit.taskAId, hit.taskBId, hit.taskBTitle],
+        [hit.taskBId, hit.taskAId, hit.taskATitle],
+      ] as const) {
+        const text = `范围重叠预警：与 ${peerTitle || peerId} 的范围重叠 (${hit.overlappingPaths.join(", ")})`
+        const data = { kind: "scope_overlap", peers: [peerId], paths: hit.overlappingPaths }
+        if (batchIds.has(id)) {
+          const target = byId.get(id)
+          if (target) {
+            target.events.push({ seq: (target.events.at(-1)?.seq ?? 0) + 1, at: nowIso(), type: "status", role: "system", text, data })
+          }
+        } else {
+          this.store.appendEvent(id, { type: "status", role: "system", text, data })
+        }
+      }
+    }
   }
 
   async send(taskId: string, prompt: string, context: RequestContext): Promise<TeamTask> {
@@ -1580,6 +1692,22 @@ export class TaskManager {
     }
   }
 
+  /** 是否存在其他同 providerId 的并发活跃任务（同管理器或在跑的同 cwd 任务）。 */
+  private hasConcurrentSameProvider(task: TeamTask): boolean {
+    const cwdKey = pathKey(task.cwd)
+    for (const id of this.active) {
+      if (id === task.id) continue
+      const other = this.store.getTask(id)
+      if (other && other.providerId === task.providerId) return true
+    }
+    for (const other of this.store.listTasks()) {
+      if (other.id === task.id || other.providerId !== task.providerId) continue
+      if (other.status !== "running" && other.status !== "waiting_approval") continue
+      if (pathKey(other.cwd) === cwdKey) return true
+    }
+    return false
+  }
+
   private async execute(taskId: string): Promise<void> {
     const task = this.store.getTask(taskId)
     if (!task) return
@@ -1708,18 +1836,28 @@ export class TaskManager {
       let resumeMode: TeamTask["resumeMode"] = task.resumeMode
       let contextBlock = ""
       if (followUp) {
+        // 同 CLI 并发时绝不触发 `-c` / `--continue`，避免串会话。
+        const concurrent = this.hasConcurrentSameProvider(task)
         if (adapter.supportsResume && task.providerSessionId) {
           resumeSessionId = task.providerSessionId
           resumeMode = "native"
-        } else if (adapter.supportsContinue && task.providerSessionId !== undefined) {
+        } else if (!concurrent && adapter.supportsContinue && task.providerSessionId !== undefined) {
           preferContinue = true
           resumeMode = "native"
-        } else if (adapter.supportsContinue && task.events.length > 1) {
+        } else if (!concurrent && adapter.supportsContinue && task.events.length > 1) {
           preferContinue = true
           resumeMode = "native"
         } else {
           resumeMode = "context"
           contextBlock = this.buildContextBlock(task)
+          if (concurrent && adapter.supportsContinue) {
+            this.store.appendEvent(taskId, {
+              type: "status",
+              role: "system",
+              text: "同 CLI 存在并发活跃任务，已禁用 --continue，改为上下文续接",
+              data: { kind: "continue_disabled_concurrent", providerId: task.providerId },
+            })
+          }
         }
       }
 
@@ -2269,6 +2407,9 @@ export class TaskManager {
         cliError: state.cliError,
       })
     }
+    if (succeeded && task.mode === "edit" && task.worktreePath) {
+      await this.recordCrossModifiedFiles(task)
+    }
     this.store.recomputeRunStatus(task.runId)
     await this.store.flushTask(task.id)
 
@@ -2276,6 +2417,30 @@ export class TaskManager {
       void this.health.probeProvider(task.providerId, { force: false }).catch(() => undefined)
     }
     return { deferredRetry: false, failureText: failure }
+  }
+
+  /** 终态交叉修改文件预警：探测 worktree 变更并比对兄弟 edit 任务，只预警不阻断。 */
+  private async recordCrossModifiedFiles(task: TeamTask): Promise<void> {
+    if (!task.worktreePath) return
+    const files = await listWorktreeChangedFiles(task.worktreePath)
+    if (!files.length) return
+    const peers = this.store
+      .listTasks()
+      .filter((other) => other.mode === "edit" && (other.runId === task.runId || pathKey(other.cwd) === pathKey(task.cwd)))
+    const hits = detectCrossModifiedFiles(task.id, files, peers)
+    const overlap = [...new Set(hits.flatMap((hit) => hit.files))]
+    await this.store.updateTask(task.id, (current) => {
+      current.modifiedFiles = files
+      if (overlap.length) current.crossModifiedFiles = [...new Set([...(current.crossModifiedFiles ?? []), ...overlap])]
+    })
+    if (hits.length) {
+      this.store.appendEvent(task.id, {
+        type: "status",
+        role: "system",
+        text: `交叉修改文件预警：${overlap.slice(0, 10).join(", ")}`,
+        data: { kind: "cross_modified_files", files: overlap.slice(0, 100), peerTaskIds: hits.map((hit) => hit.peerTaskId) },
+      })
+    }
   }
 
   private async finalizeCancelled(

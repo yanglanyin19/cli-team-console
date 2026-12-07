@@ -32,13 +32,14 @@
 - `src/server/antigravity-policy.ts`：纯函数权限策略装配，包括沙箱能力探测、会话级 `--settings`、内置 Deny、额外放行规则校验、`unrestricted` 门禁与只读全局规则片段。
 - `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，处理握手、会话更新、实时审批、取消与进程树清理；失败时由任务层确定性回退 Phase 1。
 - `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应与事件截断、任务详情、Provider 模型发现、素材读取和 UI 资源清单。
-- `src/server/tasks.ts`：任务队列、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步。
+- `src/server/tasks.ts`：任务队列（全局 1–32、单 Provider 1–16 默认 2）、并发期间禁用 `preferContinue`、`scopePaths` 重叠与终态交叉修改预警、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步。
+- `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
 - `src/server/adapters.ts`：CLI 参数构建与输出解析；通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验，受 `avatar.customUpload` 门控。
 - `src/server/health.ts`：版本、认证、额度与更新探测；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析。
 - `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验与目录外 provider 过滤。
-- `src/server/store.ts`：配置、任务、Run 与健康快照持久化；revision 递增、按任务串行写队列、批量 flush，以及完整 `.jsonl` 日志按需懒加载。
+- `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁（`writer.lock.json`）与基于 `ownerPid`/`ownerStartTime` 的 fail-closed 中断恢复守卫（他进程仍存活的任务绝不误杀，第二进程自动降级为只读模式）；revision 递增、按任务串行写队列、批量 flush，以及 `.jsonl` 懒加载。
 - `src/server/assets.ts` / `src/server/ui.ts` / `src/server/skills.ts`：图片 DataURL、自包含 UI HTML 与可信技能目录缓存；素材通过 MCP resources 按需读取。
 - `src/server/process.ts`：Windows shim、Node 入口、进程树管理与流式命令执行；`which()` 使用进程内缓存和去重的 PATH 刷新。
 - `src/server/roots.ts`：记录客户端 roots 能力并消费 `roots/list` 响应，为宿主上下文解析提供支持。
@@ -76,7 +77,7 @@
    - 控制台用户单条（`team_approve`）与带摘要校验的批量审批（`team_approve_batch`）通过 `appOnlyMeta` 通道调用（服务端硬编码 `actor: "user"`）；所有审批均严格遵守「**先独立写盘 `<data>/audit/approvals.jsonl` 审计成功 → 再向 CLI stdin 或 ACP 发送响应**」，审计写失败绝不放行。
 7. 安装/更新任务立即返回 `ProviderInstallJob`，流式命令输出进入 `job.lines`，UI 通过快照刷新。
 8. 设置页先读取模型缓存与本地配置，再针对过期 Provider 分批后台补刷；更新检查由用户手动触发。
-9. `team_snapshot.scheduler` 暴露真实 maxParallel、运行/排队数、活跃 cwd 与同 cwd 锁等待数，UI 据此显示串行/并行状态。
+9. `team_snapshot.scheduler` 暴露真实 `maxParallel`（1–32）、`maxParallelPerProvider`（1–16，默认 2）、各 Provider 活跃数 `activeByProvider`、活跃 cwd、同 cwd 锁等待数及只读降级状态（`readOnlyMode`/`readOnlyReason`），任务对象携带独立实例号 `instanceNumber`、`ownerPid`/`ownerStartTime`、`scopePaths` 与终态 worktree 差异探测得到的 `modifiedFiles`/`crossModifiedFiles`，UI 据此渲染实例编号与冲突预警。
 
 ## 宿主主导的多轮讨论协议
 

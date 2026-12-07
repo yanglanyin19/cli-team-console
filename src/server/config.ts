@@ -23,6 +23,11 @@ import {
   resolveHome,
 } from "./util.js"
 
+/** 0.14.0 并发上限：全局由 8 提升到 32，单 provider 默认 2、上限 16。 */
+export const MAX_GLOBAL_PARALLEL = 32
+export const MAX_PER_PROVIDER_PARALLEL = 16
+export const DEFAULT_PER_PROVIDER_PARALLEL = 2
+
 function commands(input: {
   version?: string[]
   auth?: string[]
@@ -96,6 +101,7 @@ export function defaultConfig(): TeamConfig {
     version: 1,
     selectionMode: "auto",
     maxParallel: 3,
+    maxParallelPerProvider: DEFAULT_PER_PROVIDER_PARALLEL,
     defaultView: "flow",
     dialogLayout: "right",
     trustedSkillDirectories: [],
@@ -315,11 +321,20 @@ export function normalizeConfig(raw: unknown): TeamConfig {
   const accentColor = normalizeColor(appearance.accentColor)
   const backgroundColor = normalizeColor(appearance.backgroundColor)
   const surfaceColor = normalizeColor(appearance.surfaceColor)
-  const maxParallel = Math.min(8, Math.max(1, Math.round(asNumber(raw.maxParallel, defaults.maxParallel))))
+  const maxParallel = Math.min(
+    MAX_GLOBAL_PARALLEL,
+    Math.max(1, Math.round(asNumber(raw.maxParallel, defaults.maxParallel))),
+  )
+  // 兼容缺失该字段的旧配置文件：默认 2，限制在 1..16。
+  const maxParallelPerProvider = Math.min(
+    MAX_PER_PROVIDER_PARALLEL,
+    Math.max(1, Math.round(asNumber(raw.maxParallelPerProvider, DEFAULT_PER_PROVIDER_PARALLEL))),
+  )
   return {
     version: 1,
     selectionMode: raw.selectionMode === "manual" ? "manual" : "auto",
     maxParallel,
+    maxParallelPerProvider,
     defaultView: "flow",
     dialogLayout: raw.dialogLayout === "bottom" ? "bottom" : "right",
     trustedSkillDirectories: normalizeStringArray(raw.trustedSkillDirectories, 32, 1024)
@@ -379,6 +394,7 @@ export async function backupConfigFile(configFile: string, at = new Date()): Pro
 const configPatchKeys = new Set([
   "selectionMode",
   "maxParallel",
+  "maxParallelPerProvider",
   "defaultView",
   "dialogLayout",
   "trustedSkillDirectories",
@@ -406,7 +422,17 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   }
   if (patch.maxParallel !== undefined) {
     if (typeof patch.maxParallel !== "number" || !Number.isFinite(patch.maxParallel)) throw new Error("maxParallel 必须是数字")
-    next.maxParallel = Math.min(8, Math.max(1, Math.round(patch.maxParallel)))
+    next.maxParallel = Math.min(MAX_GLOBAL_PARALLEL, Math.max(1, Math.round(patch.maxParallel)))
+  }
+  if (patch.maxParallelPerProvider !== undefined) {
+    if (typeof patch.maxParallelPerProvider !== "number" || !Number.isFinite(patch.maxParallelPerProvider)) {
+      throw new Error("maxParallelPerProvider 必须是数字")
+    }
+    const value = Math.round(patch.maxParallelPerProvider)
+    if (value < 1 || value > MAX_PER_PROVIDER_PARALLEL) {
+      throw new Error(`maxParallelPerProvider 必须在 1..${MAX_PER_PROVIDER_PARALLEL} 之间`)
+    }
+    next.maxParallelPerProvider = value
   }
   if (patch.defaultView !== undefined) {
     if (patch.defaultView !== "flow") throw new Error("defaultView 只能是 flow")

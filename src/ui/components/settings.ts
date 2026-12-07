@@ -1740,6 +1740,68 @@ async function uploadImage(app: App, slot: UploadSlot, file: File): Promise<void
   app.render()
 }
 
+function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = document.createElement("section")
+  section.className = "settings-section concurrency-section"
+  section.appendChild(sectionHead("并发与调度", "单宿主进程单写入者内并发；非 Git 同目录写任务串行。", "branch"))
+
+  const row = document.createElement("div")
+  row.className = "provider-advanced"
+  const addField = (
+    id: string,
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    key: "maxParallel" | "maxParallelPerProvider",
+    toast: string,
+  ): void => {
+    const field = document.createElement("div")
+    field.className = "field"
+    const name = document.createElement("label")
+    name.className = "field-label"
+    name.htmlFor = id
+    name.textContent = label
+    const input = document.createElement("input")
+    input.type = "number"
+    input.className = "input input-compact"
+    input.id = id
+    input.min = String(min)
+    input.max = String(max)
+    input.step = "1"
+    input.value = String(value)
+    input.addEventListener("change", () => {
+      const parsed = Math.round(Number(input.value))
+      const next = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : value
+      input.value = String(next)
+      app.queueConfigPatch({ [key]: next }, toast)
+    })
+    field.append(name, input)
+    row.appendChild(field)
+  }
+
+  addField(
+    "setting-max-parallel",
+    "全局并发上限（1–32）",
+    snapshot.config.maxParallel,
+    1,
+    32,
+    "maxParallel",
+    "全局并发上限已保存",
+  )
+  addField(
+    "setting-max-parallel-per-provider",
+    "单 CLI 并发上限（1–16）",
+    snapshot.config.maxParallelPerProvider ?? 2,
+    1,
+    16,
+    "maxParallelPerProvider",
+    "单 CLI 并发上限已保存",
+  )
+  section.appendChild(row)
+  return section
+}
+
 function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const section = document.createElement("section")
   section.className = "settings-section appearance-section"
@@ -2556,6 +2618,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   const side = document.createElement("div")
   side.className = "settings-side"
+  side.appendChild(buildConcurrencySection(app, snapshot))
   side.appendChild(buildAppearance(app, snapshot))
   side.appendChild(buildCustomForm(app))
   layout.appendChild(side)

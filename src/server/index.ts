@@ -295,6 +295,11 @@ async function shutdown(reason: string): Promise<void> {
   } catch (error) {
     process.stderr.write(`cli-team-console: store flush failed: ${(error as Error).message}\n`)
   }
+  try {
+    await store.releaseWriterLock()
+  } catch (error) {
+    process.stderr.write(`cli-team-console: writer lock release failed: ${(error as Error).message}\n`)
+  }
   process.exit(0)
 }
 

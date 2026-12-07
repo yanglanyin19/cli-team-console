@@ -226,6 +226,12 @@ export function toolDefinitions(): ToolDefinition[] {
                   maxItems: 12,
                   description: "已存在的上游任务 ID。",
                 },
+                scopePaths: {
+                  type: "array",
+                  items: { type: "string" },
+                  maxItems: 32,
+                  description: "可选：预计改动的文件或目录前缀（用于并发 edit 范围重叠预警）。",
+                },
               },
               required: ["providerId", "title", "prompt"],
               additionalProperties: false,
@@ -773,6 +779,7 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
       "executionMode",
       "dependsOnIndexes",
       "dependsOnTaskIds",
+      "scopePaths",
     ],
     `tasks[${index}]`,
   )
@@ -804,6 +811,9 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
   for (const id of dependsOnTaskIds) {
     if (!isValidId(id)) throw new Error(`tasks[${index}].dependsOnTaskIds 含无效 id: ${id}`)
   }
+  const scopePaths = stringArray(raw.scopePaths, `tasks[${index}].scopePaths`, 32)
+    .map((item, pathIndex) => assertPlainText(item, `tasks[${index}].scopePaths[${pathIndex}]`, 512).trim())
+    .filter(Boolean)
   return {
     providerId,
     title: title.slice(0, 200),
@@ -818,6 +828,7 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
     dependsOnIndexes,
     dependsOnTaskIds,
     memberId,
+    ...(scopePaths.length ? { scopePaths } : {}),
   }
 }
 
@@ -1148,7 +1159,7 @@ export async function callTool(
         assertKeys(args, [], name)
         const config = deps.store.config
         const text = [
-          `配置：selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，defaultView=${config.defaultView}，dialogLayout=${config.dialogLayout}`,
+          `配置：selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，maxParallelPerProvider=${config.maxParallelPerProvider ?? 2}，defaultView=${config.defaultView}，dialogLayout=${config.dialogLayout}`,
           `providers: ${Object.values(config.providers).map((provider) => `${provider.id}(${provider.enabled ? "on" : "off"}, model=${provider.model || "CLI 默认"})`).join("; ")}`,
           `trustedSkillDirectories: ${config.trustedSkillDirectories.length}`,
         ].join("\n")
@@ -1163,7 +1174,7 @@ export async function callTool(
         const enabled = Object.values(config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
         void deps.health.probeMany(enabled, { force: true }).catch(() => undefined)
         return ok(
-          `配置已更新：selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，defaultView=${config.defaultView}。`,
+          `配置已更新：selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，maxParallelPerProvider=${config.maxParallelPerProvider ?? 2}，defaultView=${config.defaultView}。`,
           { config },
         )
       }

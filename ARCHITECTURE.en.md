@@ -32,13 +32,14 @@
 - `antigravity-policy.ts`: Pure permission policy assembly, including sandbox detection, temporary session `--settings`, built-in deny rules, extra allow-rule validation, the `unrestricted` gate, and read-only global rule snippets.
 - `acp-runner.ts`: NDJSON client for `agy acp --stdio`, including handshake, session updates, live permission requests, cancellation, and process-tree cleanup. The task layer falls back deterministically to Phase 1 on failure.
 - `tools.ts`: MCP tool definitions and validation, conditional compact snapshots, event limits, task details, model discovery, asset reads, and UI resource listings.
-- `tasks.ts`: Task queue, process startup, event streaming, approvals, DAG validation, member brief/context assembly, worktree management, and cross-process disk synchronization.
+- `tasks.ts`: Task queue (global `1–32`, per-provider `1–16` default `2`), concurrent `preferContinue` disabling, `scopePaths` overlap and post-run cross-modification alerts, process startup, event streaming, approvals, DAG validation, member brief/context assembly, worktree management, and cross-process disk synchronization.
+- `concurrency-guard.ts`: Pure helpers for process liveness checks, edit `scopePaths` overlap detection, and `modifiedFiles` cross-modification matching.
 - `adapters.ts`: CLI argument construction and output parsing. Generic text CLIs reuse catalog `promptArgs`; structured error parsing is gated by `adapter.structuredErrors`.
 - `avatars.ts`: Controlled custom-avatar storage and server-side safety validation, gated by `avatar.customUpload`.
 - `health.ts`: Version, authentication, quota, and update probes; install/update job state and streamed lines; broken-launcher detection; Python interpreter resolution.
 - `models.ts`: Read-only model discovery with an in-memory + disk SWR cache, `cachedOnly` fast path, and `force` rescan.
 - `config.ts`: Defaults, provider catalog mapping, patch validation, and filtering of providers outside the catalog.
-- `store.ts`: Config, task, run, and health persistence with revision increments, per-task serialized write queues, batched flushes, and lazy loading of complete `.jsonl` history.
+- `store.ts`: Config, task, run, and health persistence with startup single-writer lock (`writer.lock.json`), fail-closed recovery guard keyed by `ownerPid`/`ownerStartTime` (active peer tasks are never killed; a second live process enters read-only mode), revision increments, per-task serialized write queues, batched flushes, and lazy loading of `.jsonl` history.
 - `assets.ts` / `ui.ts` / `skills.ts`: Image DataURLs, self-contained UI HTML, trusted skill catalog caching, and on-demand MCP resource reads.
 - `process.ts`: Windows shims, Node entrypoints, process-tree management, and streaming command execution with cached `which()` and deduplicated PATH refresh.
 - `roots.ts`: Client roots capability tracking and `roots/list` response handling for host context.
@@ -76,7 +77,7 @@
    - Console single-item (`team_approve`) and digest-checked batch approval (`team_approve_batch`) are restricted to `appOnlyMeta` (`actor: "user"`), strictly enforcing **persist `<data>/audit/approvals.jsonl` first → then write to CLI stdin or ACP** (if audit persistence fails, approval never fires).
 7. Install/update jobs return immediately and stream output into `job.lines`; the UI refreshes through snapshots.
 8. Settings reads model cache and local configuration first, then refreshes stale providers in background batches; update checks are manual.
-9. `team_snapshot.scheduler` reports real maxParallel, running/queued counts, active cwds, and same-cwd lock waits for serial/parallel badges.
+9. `team_snapshot.scheduler` reports real `maxParallel` (`1–32`), `maxParallelPerProvider` (`1–16`, default `2`), `activeByProvider`, active cwds, same-cwd lock waits, and single-writer read-only fallback (`readOnlyMode`/`readOnlyReason`); tasks carry independent `instanceNumber`, `ownerPid`/`ownerStartTime`, optional `scopePaths`, and worktree `modifiedFiles`/`crossModifiedFiles` alerts from `listWorktreeChangedFiles()`.
 
 ## Host-Led Multi-Round Discussion Protocol
 

@@ -85,6 +85,7 @@ function snapshotForNode(app: App): TeamSnapshot {
 
 function buildExecutionIndicator(snapshot: TeamSnapshot, tasks: TeamTask[]): HTMLElement {
   const mode = executionMode(snapshot, tasks)
+  const scheduler = snapshot.scheduler
   const node = document.createElement("div")
   node.className = `flow-exec-mode is-${mode.tone}`
   node.dataset.execMode = mode.tone
@@ -96,6 +97,16 @@ function buildExecutionIndicator(snapshot: TeamSnapshot, tasks: TeamTask[]): HTM
   text.className = "flow-exec-text is-tabular"
   text.textContent = mode.text
   node.append(dot, text)
+  if (scheduler?.readOnlyMode) {
+    // 只读模式：调度器拒绝一切写入派发，这里给出常驻醒目标签。
+    const readonlyTag = document.createElement("span")
+    readonlyTag.className = "flow-chip is-readonly"
+    readonlyTag.dataset.readonlyMode = "true"
+    readonlyTag.setAttribute("role", "alert")
+    readonlyTag.textContent = "只读模式"
+    readonlyTag.title = scheduler.readOnlyReason ?? "只读模式下不派发写入任务"
+    node.appendChild(readonlyTag)
+  }
   return node
 }
 
@@ -133,29 +144,33 @@ function cwdSerialDetected(tasks: TeamTask[], max: number): boolean {
 }
 
 function executionMode(snapshot: TeamSnapshot, tasks: TeamTask[]): { text: string; tone: string } {
-  const max = Math.max(1, Math.min(8, snapshot.scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
-  const running = snapshot.scheduler?.runningCount ?? tasks.filter((task) => task.status === "running" || task.status === "waiting_approval").length
-  const queued = snapshot.scheduler?.queuedCount ?? tasks.filter((task) => task.status === "queued").length
+  const scheduler = snapshot.scheduler
+  const max = Math.max(1, Math.min(32, scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
+  const running = scheduler?.runningCount ?? tasks.filter((task) => task.status === "running" || task.status === "waiting_approval").length
+  const queued = scheduler?.queuedCount ?? tasks.filter((task) => task.status === "queued").length
+  const perMax = Math.max(1, Math.min(16, scheduler?.maxParallelPerProvider ?? 2))
+  const per = running > 0 ? ` · 单CLI ${perMax}` : ""
   if (running === 0 && queued === 0) {
     const finished = tasks.length > 0 && tasks.every((task) => task.status === "succeeded" || task.status === "failed" || task.status === "cancelled" || task.status === "interrupted")
     return { text: `${finished ? "已结束" : "空闲"} · 上限 ${max}`, tone: "idle" }
   }
-  if (max <= 1) return { text: `串行 · 上限 1${queued ? ` · ${queued} 个排队` : ""}`, tone: "serial" }
-  if ((snapshot.scheduler?.cwdBlockedQueued ?? 0) > 0 || cwdSerialDetected(tasks, max)) {
-    return { text: `实际串行（同目录互斥）${queued ? ` · ${queued} 个排队` : ""}`, tone: "cwd" }
+  if (max <= 1) return { text: `串行 · 上限 1${per}${queued ? ` · ${queued} 个排队` : ""}`, tone: "serial" }
+  if ((scheduler?.cwdBlockedQueued ?? 0) > 0 || cwdSerialDetected(tasks, max)) {
+    return { text: `实际串行（同目录互斥）${per}${queued ? ` · ${queued} 个排队` : ""}`, tone: "cwd" }
   }
   if (running === 0 && queued > 0) return { text: `等待执行 · ${queued} 个排队`, tone: "waiting" }
-  if (running <= 1 && queued > 0) return { text: `并行派发 · 当前 ${running} 个执行中 · ${queued} 个排队`, tone: "parallel" }
-  return { text: `并行 · 上限 ${max} · 当前 ${running} 个执行中`, tone: "parallel" }
+  if (running <= 1 && queued > 0) return { text: `并行派发 · 当前 ${running} 个执行中${per} · ${queued} 个排队`, tone: "parallel" }
+  return { text: `并行 · 上限 ${max} · 当前 ${running} 个执行中${per}`, tone: "parallel" }
 }
 
 function executionBadge(snapshot: TeamSnapshot, task: TeamTask): { text: string; tone: string } | null {
-  const max = Math.max(1, Math.min(8, snapshot.scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
+  const scheduler = snapshot.scheduler
+  const max = Math.max(1, Math.min(32, scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
   if (task.status === "running" || task.status === "waiting_approval") {
     return max > 1 ? { text: "并行中", tone: "parallel" } : { text: "串行执行", tone: "serial" }
   }
   if (task.status === "queued") {
-    const sameCwdRunning = (snapshot.scheduler?.activeCwds ?? []).some((cwd) => cwd.toLowerCase() === task.cwd.toLowerCase())
+    const sameCwdRunning = (scheduler?.activeCwds ?? []).some((cwd) => cwd.toLowerCase() === task.cwd.toLowerCase())
     return max <= 1 || sameCwdRunning ? { text: "排队（等待前序）", tone: "waiting" } : { text: "排队", tone: "waiting" }
   }
   return null
@@ -274,6 +289,17 @@ function taskSignal(task: TeamTask): string {
   return ""
 }
 
+function instanceNumberFor(app: App, task: TeamTask): number | null {
+  const own = task.instanceNumber
+  if (typeof own === "number" && Number.isInteger(own) && own > 0) return own
+  // 旧快照没有 instanceNumber：同 Provider 多实例时按创建时间派生，绝不复用画布位置。
+  const peers = snapshotForNode(app).tasks.filter((item) => item.providerId === task.providerId)
+  if (peers.length < 2) return null
+  const ordered = [...peers].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+  const index = ordered.findIndex((item) => item.id === task.id)
+  return index >= 0 ? index + 1 : null
+}
+
 function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefined, selected: boolean): HTMLElement {
   const meta = STATUS_META[task.status]
   const node = document.createElement("article")
@@ -304,6 +330,16 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   cli.textContent = task.providerId
   identity.append(name, cli)
   head.append(identity, statusPill(task))
+  // 独立实例号：同一 CLI 的并发实例各占一卡，编号来自任务字段而非画布位置。
+  const instanceNumber = instanceNumberFor(app, task)
+  if (instanceNumber) {
+    const tag = document.createElement("span")
+    tag.className = "flow-instance-tag is-tabular"
+    tag.dataset.instanceNumber = String(instanceNumber)
+    tag.textContent = `#${instanceNumber}`
+    tag.title = `instanceNumber: ${instanceNumber}`
+    head.insertBefore(tag, head.children[1] ?? null)
+  }
   const exec = executionBadge(snapshotForNode(app), task)
   if (exec) {
     const badge = document.createElement("span")
@@ -416,6 +452,19 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
     blocked.textContent = `blocked_by_upstream：${task.blockedByUpstream.join(", ")}`
     blocked.title = task.error ?? blocked.textContent
     node.appendChild(blocked)
+  }
+
+  // 交叉修改预警：其它实例已改动本任务作用域内的文件，派发前提示覆盖风险。
+  const crossModified = (task as { crossModifiedFiles?: string[] }).crossModifiedFiles
+  if (crossModified?.length) {
+    const names = crossModified.slice(0, 3).map((file) => file.split(/[\\/]/).pop() || file)
+    const warn = document.createElement("p")
+    warn.className = "flow-node-cross"
+    warn.dataset.crossModified = "true"
+    warn.setAttribute("role", "alert")
+    warn.textContent = `交叉修改 ${names.join("、")}${crossModified.length > 3 ? ` 等 ${crossModified.length} 个文件` : ""}`
+    warn.title = crossModified.join("\n")
+    node.appendChild(warn)
   }
 
   const approval = renderTaskApproval(app, task)

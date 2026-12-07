@@ -18,8 +18,10 @@ import {
   normalizeDependsOn,
   normalizeExecutionMode,
 } from "../shared/task-dag.js"
+import { isPidAlive } from "./concurrency-guard.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
+import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
   atomicWriteJson,
   formatError,
@@ -46,6 +48,13 @@ export const COMPACT_PROMPT_CHARS = 200
 export const COMPACT_RESULT_CHARS = 1000
 
 type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
+
+/** 写锁记录的磁盘形状。 */
+interface WriterLockRecord {
+  pid?: unknown
+  pidStartTime?: unknown
+  startedAt?: unknown
+}
 
 function sanitizeEventData(data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (!data) return undefined
@@ -91,7 +100,7 @@ function normalizeTask(raw: unknown): TeamTask | null {
   const phase = ["queued", "starting", "working", "reviewing", "finishing", "done"].includes(String(progress.phase))
     ? (progress.phase as TeamTask["progress"]["phase"])
     : "queued"
-  return {
+  const task: TeamTask = {
     id: raw.id,
     runId: raw.runId,
     sessionId: typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId.slice(0, 200) : undefined,
@@ -141,6 +150,19 @@ function normalizeTask(raw: unknown): TeamTask | null {
     // Frozen member facts of the dispatch; later member edits never rewrite them.
     memberSnapshot: normalizeMemberSnapshot(raw.memberSnapshot),
   }
+  // 0.14.0：兼容保留尚未进入共享类型的归属/作用域字段。
+  if (typeof raw.ownerPid === "number") task.ownerPid = raw.ownerPid
+  if (typeof raw.ownerStartTime === "string") task.ownerStartTime = raw.ownerStartTime
+  if (typeof raw.instanceNumber === "number") task.instanceNumber = raw.instanceNumber
+  const strings = (value: unknown): string[] | undefined =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined
+  const scopePaths = strings(raw.scopePaths)
+  const modifiedFiles = strings(raw.modifiedFiles)
+  const crossModifiedFiles = strings(raw.crossModifiedFiles)
+  if (scopePaths) task.scopePaths = scopePaths
+  if (modifiedFiles) task.modifiedFiles = modifiedFiles
+  if (crossModifiedFiles) task.crossModifiedFiles = crossModifiedFiles
+  return task
 }
 
 function normalizePermissionDenials(raw: unknown): PermissionDenial[] | undefined {
@@ -332,9 +354,64 @@ export class Store {
   private taskStamps = new Map<string, number>()
   private refreshInFlight: Promise<void> | null = null
   private lastRefreshAt = 0
+  /** 进程归属写锁：检测到另一活跃写入进程时降级为只读，绝不抢写。 */
+  private readOnlyMode = false
+  private readOnlyReason?: string
+  private holdsWriterLock = false
 
   constructor(paths: ServerPaths = serverPaths()) {
     this.paths = paths
+  }
+
+  /** 兼容缺省 writerLock 字段的旧 mock paths。 */
+  private writerLockFile(): string {
+    return this.paths.writerLock || path.join(this.paths.data, "writer.lock.json")
+  }
+
+  /**
+   * 启动时判定写锁归属：他进程仍活着则只读降级；否则原子写入自身锁。
+   * 必须在 recoverInterruptedTasks() 之前调用，避免误杀他进程在跑任务。
+   */
+  private async acquireWriterLock(): Promise<void> {
+    const lockFile = this.writerLockFile()
+    const lock = await readJsonFile<WriterLockRecord>(lockFile)
+    if (
+      lock &&
+      typeof lock.pid === "number" &&
+      typeof lock.pidStartTime === "string" &&
+      !isThisProcess(lock.pid, lock.pidStartTime) &&
+      isPidAlive(lock.pid)
+    ) {
+      this.readOnlyMode = true
+      this.readOnlyReason = `检测到另一活跃写入进程（PID=${lock.pid}），当前实例降级为只读模式，不抢写或误杀在跑任务`
+      return
+    }
+    await atomicWriteJson(lockFile, { pid: process.pid, pidStartTime: processStartTime(), startedAt: nowIso() })
+    this.holdsWriterLock = true
+    this.readOnlyMode = false
+  }
+
+  isReadOnly(): boolean {
+    return this.readOnlyMode
+  }
+
+  readOnlyReasonText(): string | undefined {
+    return this.readOnlyReason
+  }
+
+  assertWritable(): void {
+    if (this.readOnlyMode) throw new Error(this.readOnlyReason || "当前实例处于只读降级状态，禁止写入")
+  }
+
+  /** 仅释放自己持有且磁盘上仍属于自己的锁。 */
+  async releaseWriterLock(): Promise<void> {
+    if (!this.holdsWriterLock) return
+    const lockFile = this.writerLockFile()
+    const lock = await readJsonFile<WriterLockRecord>(lockFile)
+    if (lock && isThisProcess(lock.pid, lock.pidStartTime)) {
+      await unlink(lockFile).catch(() => undefined)
+    }
+    this.holdsWriterLock = false
   }
 
   async init(): Promise<void> {
@@ -353,6 +430,8 @@ export class Store {
       )
     }
     this.config = migration.config
+    // 配置加载完成后判定写锁归属，必须在恢复中断任务之前完成。
+    await this.acquireWriterLock()
     const [rawRuns, rawHealth] = await Promise.all([
       readJsonFile<unknown>(this.paths.runs),
       readJsonFile<unknown>(this.paths.health),
@@ -368,13 +447,14 @@ export class Store {
         healthPruned = true
       }
     }
-    if (healthPruned) {
+    if (healthPruned && !this.readOnlyMode) {
       await atomicWriteJson(this.paths.health, this.health)
     }
     await this.loadTasks()
-    await this.recoverInterruptedTasks()
-    await this.cleanupStaleAgySettings()
-    if (migration.migrated || !configExists) {
+    // 只读实例绝不回收任务，避免误杀另一进程正在执行的任务。
+    if (!this.readOnlyMode) await this.recoverInterruptedTasks()
+    if (!this.readOnlyMode) await this.cleanupStaleAgySettings()
+    if (!this.readOnlyMode && (migration.migrated || !configExists)) {
       await this.atomicPersistConfig()
     } else {
       this.configStamp = await mtimeOf(this.paths.config)
@@ -466,6 +546,15 @@ export class Store {
     let changed = false
     for (const task of this.tasks.values()) {
       if (task.status !== "running" && task.status !== "queued" && task.status !== "waiting_approval") continue
+      // 他进程仍存活的任务绝不回收：只能由持有它的实例收尾。
+      if (
+        typeof task.ownerPid === "number" &&
+        typeof task.ownerStartTime === "string" &&
+        !isThisProcess(task.ownerPid, task.ownerStartTime) &&
+        isPidAlive(task.ownerPid)
+      ) {
+        continue
+      }
       const at = nowIso()
       task.status = "interrupted"
       task.finishedAt = at

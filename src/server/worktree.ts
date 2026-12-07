@@ -71,3 +71,41 @@ export async function createTaskWorktree(
 export function worktreeDiagnostic(error: unknown): string {
   return formatError(error)
 }
+
+function normalizeChangedPath(raw: string): string {
+  let value = raw.trim()
+  if (!value) return ""
+  if (value.startsWith('"') && value.endsWith('"') && value.length > 1) {
+    value = value.slice(1, -1).replace(/\\(.)/g, "$1")
+  }
+  return value.replace(/\\/g, "/")
+}
+
+/**
+ * 列出 worktree 相对 HEAD 的变更文件（diff + status 双通道）。
+ * 出错或非 Git 目录时安全返回 []，绝不阻断任务终态。
+ */
+export async function listWorktreeChangedFiles(worktreePath: string): Promise<string[]> {
+  const options = { cwd: worktreePath, timeoutMs: 6000 }
+  const [diff, status] = await Promise.all([
+    runCommand("git", ["diff", "--name-only", "HEAD"], options).catch(() => null),
+    runCommand("git", ["status", "--porcelain"], options).catch(() => null),
+  ])
+  const files = new Set<string>()
+  if (diff && diff.code === 0) {
+    for (const line of diff.stdout.split(/\r?\n/)) {
+      const item = normalizeChangedPath(line)
+      if (item) files.add(item)
+    }
+  }
+  if (status && status.code === 0) {
+    for (const line of status.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      const rest = line.slice(3)
+      const target = rest.includes(" -> ") ? rest.split(" -> ").pop() ?? rest : rest
+      const item = normalizeChangedPath(target)
+      if (item) files.add(item)
+    }
+  }
+  return [...files].slice(0, 200)
+}

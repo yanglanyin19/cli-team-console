@@ -215,6 +215,7 @@ export interface TeamConfig {
   version: 1
   selectionMode: "auto" | "manual"
   maxParallel: number
+  maxParallelPerProvider?: number
   defaultView: TeamView
   dialogLayout: DialogLayout
   trustedSkillDirectories: string[]
@@ -356,6 +357,17 @@ export interface TeamTask {
   memberSnapshot?: MemberSnapshot
   /** Permission refusals captured from the CLI stream (read-only diagnostics). */
   permissionDenials?: PermissionDenial[]
+  /** Owning host process PID and start timestamp for writer lock fencing. */
+  ownerPid?: number
+  ownerStartTime?: string
+  /** Per-provider concurrent instance number assigned at dispatch. */
+  instanceNumber?: number
+  /** Optional relative paths / prefixes declared for scope overlap checks. */
+  scopePaths?: string[]
+  /** Worktree files changed by a completed edit task. */
+  modifiedFiles?: string[]
+  /** Changed files that overlapped with concurrent edit tasks. */
+  crossModifiedFiles?: string[]
 }
 
 export interface TeamRun {
@@ -515,12 +527,18 @@ export interface TeamSnapshot {
   /** Real scheduler state (max concurrency + cwd mutex) used by the flow view. */
   scheduler: {
     maxParallel: number
+    maxParallelPerProvider?: number
     runningCount: number
     queuedCount: number
     /** Distinct working directories of currently running tasks. */
     activeCwds: string[]
     /** Queued tasks currently waiting on the same-cwd execution lock. */
     cwdBlockedQueued: number
+    /** Running + queued counts keyed by providerId. */
+    activeByProvider?: Record<string, number>
+    /** True when another active host process holds the writer lock. */
+    readOnlyMode?: boolean
+    readOnlyReason?: string
   }
   skillCatalog: Array<{ id: string; name: string; description: string; source: "builtin" | "trusted" }>
   assets: {
@@ -555,6 +573,8 @@ export interface DelegateTaskInput {
   dependsOnIndexes?: number[]
   /** Upstream tasks that already exist, by task id. */
   dependsOnTaskIds?: string[]
+  /** Optional relative paths or prefixes modified/touched by this task. */
+  scopePaths?: string[]
 }
 
 export interface DelegateInput {
