@@ -35,7 +35,24 @@ export type TaskStatus =
  * - `standalone`: independent dispatch (legacy default), rendered in the `implicit_root` lane.
  */
 export type TaskExecutionMode = "serial" | "parallel" | "standalone"
-export type TeamView = "flow"
+export type TeamView = "flow" | "chat"
+export type SkillSource = "builtin" | "trusted" | "host" | "cli"
+
+export interface SkillCatalogEntry {
+  id: string
+  name: string
+  description: string
+  source: SkillSource
+  originLabel?: string
+  providerId?: string
+}
+
+export interface HostMcpServerSummary {
+  name: string
+  transport: "stdio" | "http" | "sse" | "unknown"
+  source: string
+  snippet: string
+}
 export type ThemePreset = "system" | "dark" | "light" | "midnight" | "forest" | "sand" | "sakura"
 export type ApprovalDecision = "allow" | "deny"
 export type ApprovalStatus = "pending" | "approved" | "denied"
@@ -368,6 +385,10 @@ export interface TeamTask {
   modifiedFiles?: string[]
   /** Changed files that overlapped with concurrent edit tasks. */
   crossModifiedFiles?: string[]
+  /** Origin channel (`delegate` or `chat`). */
+  origin?: "delegate" | "chat"
+  /** True when a single-session warm ACP process is alive for follow-up turns. */
+  acpWarmActive?: boolean
 }
 
 export interface TeamRun {
@@ -540,7 +561,9 @@ export interface TeamSnapshot {
     readOnlyMode?: boolean
     readOnlyReason?: string
   }
-  skillCatalog: Array<{ id: string; name: string; description: string; source: "builtin" | "trusted" }>
+  skillCatalog: SkillCatalogEntry[]
+  /** Deduplicated workspace root directories known to the host MCP server. */
+  workspaceRoots?: string[]
   assets: {
     office?: string
     cats: Record<string, string>
@@ -575,6 +598,12 @@ export interface DelegateTaskInput {
   dependsOnTaskIds?: string[]
   /** Optional relative paths or prefixes modified/touched by this task. */
   scopePaths?: string[]
+  /** Optional single-task reasoning effort override. */
+  reasoningEffort?: string
+  /** Optional single-task context window override. */
+  contextWindow?: string
+  /** Dispatch origin (`delegate` default, or `chat` tab). */
+  origin?: "delegate" | "chat"
 }
 
 export interface DelegateInput {

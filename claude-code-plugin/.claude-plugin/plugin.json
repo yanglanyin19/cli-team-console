@@ -1,7 +1,7 @@
 {
   "name": "cli-team-console",
-  "version": "0.14.0",
-  "description": "轻量多 CLI 团队编排插件：由主控 Agent 统一派发任务给本机多款编程 CLI（Codex、CodeBuddy、QwenCode、豆包 CLI、OpenCode、Antigravity、Qoder CLI 等），支持串行/并行 DAG、独立 Git worktree 隔离、分级审批与单写入者同 CLI 受控并发。",
+  "version": "0.15.0",
+  "description": "轻量多 CLI 团队编排插件：流程·对话·设置三段导航，支持单会话 ACP 热复用、技能双源 opt-in、串行/并行 DAG、独立 Git worktree 隔离、分级审批与单写入者同 CLI 受控并发。",
   "keywords": [
     "cli",
     "agents",

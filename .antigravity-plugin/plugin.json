@@ -1,8 +1,8 @@
 {
   "name": "cli-team-console",
   "displayName": "CLI 团队控制台",
-  "version": "0.14.0",
-  "description": "轻量单页 CLI 团队控制台：统一编排本机多款编程 CLI（Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Antigravity、Qoder CLI 等），支持实时任务流程、流式会话、内联审批与一键安装更新。",
+  "version": "0.15.0",
+  "description": "轻量多宿主 CLI 团队控制台：流程·对话·设置三段导航，统一编排本机多款编程 CLI（Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Antigravity、Qoder CLI 等），支持单会话 ACP 热复用、实时任务流程、内联审批与一键安装更新。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 CLI 团队控制台，查看本机可用 CLI 状态",

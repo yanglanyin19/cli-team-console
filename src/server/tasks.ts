@@ -28,6 +28,7 @@ import {
   suggestAllowRuleForCommand,
   type AcpPermissionOption,
   type AcpPermissionRequest,
+  type AcpSessionInfo,
 } from "./acp-runner.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
@@ -82,9 +83,24 @@ import {
 export interface RequestContext {
   cwd?: string
   additionalDirectories: string[]
+  /** Extra workspace roots that `validateCwd` may accept as a whitelist. */
+  workspaceRoots?: string[]
   sessionId?: string
   /** MCP notifications/cancelled 传入的中断信号。 */
   signal?: AbortSignal
+}
+
+/** Forward-compatible delegate fields awaiting the shared types update. */
+type LocalDelegateInput = DelegateTaskInput & {
+  reasoningEffort?: string
+  contextWindow?: string
+  origin?: "delegate" | "chat"
+}
+
+/** Forward-compatible task fields awaiting the shared types update. */
+type LocalTask = TeamTask & {
+  origin?: "delegate" | "chat"
+  acpWarmActive?: boolean
 }
 
 export interface DelegateRequest {
@@ -105,6 +121,8 @@ interface PendingApprovalEntry extends TaskApproval {
   denyInput?: string
   acpRequestId?: string | number
   acpOptions?: AcpPermissionOption[]
+  /** Generation of the turn that raised this request, for staleness checks. */
+  acpGeneration?: number
   classification: ApprovalClassification
   tool?: string
   target?: string
@@ -129,6 +147,18 @@ interface TaskRuntime {
     runner: AcpSessionRunner
     sessionId?: string
   }
+  /** Idle single-session hot-reuse slot shared by follow-up turns. */
+  warmAcp?: {
+    runner: AcpSessionRunner
+    sessionId: string
+    sessionInfo: AcpSessionInfo
+    baselineKey: string
+    generation: number
+    approvedCache: Set<string>
+    lastUsedAt: number
+  }
+  /** Detaches the idle/exit listeners bound to the current warm handle. */
+  warmAcpCleanup?: () => void
   skills?: SelectedSkill[]
   allowedRoots: string[]
   worktreeRequested: boolean
@@ -245,6 +275,8 @@ function taskSummary(task: TeamTask): Record<string, unknown> {
     blockedByUpstream: task.blockedByUpstream,
     permissionDenials: task.permissionDenials,
     memberSnapshot: task.memberSnapshot,
+    origin: task.origin,
+    acpWarmActive: task.acpWarmActive,
     eventCount: task.events.length,
     lastSeq: task.events.at(-1)?.seq ?? 0,
   }
@@ -264,10 +296,22 @@ async function realpathOrResolve(candidate: string): Promise<string> {
   }
 }
 
-async function validateCwd(cwd: string, context: RequestContext): Promise<string> {
+/**
+ * Validate a requested working directory.
+ *
+ * Rejects empty/NUL/overlong/nonexistent/non-directory paths, `..` traversal
+ * that resolves outside every whitelisted root, and symlink escapes (the
+ * realpath of the candidate must still sit inside a realpath'd root).
+ */
+export async function validateCwd(cwd: string, context: RequestContext): Promise<string> {
   if (!cwd.trim()) throw new Error("cwd 不能为空")
   if (cwd.includes("\u0000")) throw new Error("cwd 含非法字符")
   if (cwd.length > 1024) throw new Error("cwd 过长")
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(cwd)) {
+    // Relative traversal is always suspicious; an absolute path that escapes
+    // its root is caught below by the realpath containment check.
+    if (!path.isAbsolute(cwd)) throw new Error("cwd 不允许包含 .. 路径穿越")
+  }
   const absolute = path.resolve(cwd)
   let info
   try {
@@ -276,7 +320,8 @@ async function validateCwd(cwd: string, context: RequestContext): Promise<string
     throw new Error(`cwd 不存在: ${cwd}`)
   }
   if (!info.isDirectory()) throw new Error(`cwd 不是目录: ${cwd}`)
-  const roots = [context.cwd, ...context.additionalDirectories].filter((item): item is string => !!item?.trim())
+  const roots = [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]
+    .filter((item): item is string => !!item?.trim())
   if (roots.length) {
     const real = await realpathOrResolve(absolute)
     let allowed = false
@@ -287,9 +332,40 @@ async function validateCwd(cwd: string, context: RequestContext): Promise<string
         break
       }
     }
-    if (!allowed) throw new Error("cwd 超出当前请求 cwd / additionalDirectories 范围")
+    if (!allowed) throw new Error("cwd 超出当前请求 cwd / additionalDirectories / workspaceRoots 范围")
   }
   return absolute
+}
+
+/**
+ * Stable identity of an ACP session's launch baseline.
+ *
+ * Any change to cwd, permission profile, unrestricted gate, mode, model,
+ * reasoning effort, skills or extra directories must spawn a fresh process
+ * instead of reusing the warm one.
+ */
+export function buildAcpBaselineKey(input: {
+  cwd: string
+  profile: string
+  unrestricted: boolean
+  mode: TaskMode
+  model: string
+  reasoningEffort: string
+  skillIds: readonly string[]
+  addDirs: readonly string[]
+}): string {
+  const normalizeList = (values: readonly string[], keyOf: (value: string) => string): string[] =>
+    [...new Set(values.map((value) => value.trim()).filter(Boolean).map(keyOf))].sort()
+  return JSON.stringify({
+    cwd: pathKey(input.cwd),
+    profile: input.profile,
+    unrestricted: input.unrestricted,
+    mode: input.mode,
+    model: input.model.trim(),
+    reasoningEffort: input.reasoningEffort.trim(),
+    skillIds: normalizeList(input.skillIds, (value) => value),
+    addDirs: normalizeList(input.addDirs, (value) => pathKey(value)),
+  })
 }
 
 function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], mode: TaskMode): ProviderConfig | null {
@@ -642,7 +718,8 @@ export class TaskManager {
     const prepared: Prepared[] = []
     const modelCache = new Map<string, Awaited<ReturnType<typeof discoverProviderModels>>>()
 
-    for (const [index, input] of request.tasks.entries()) {
+    for (const [index, rawInput] of request.tasks.entries()) {
+      const input = rawInput as LocalDelegateInput
       if (!input || typeof input !== "object") throw new Error(`tasks[${index}] 必须是对象`)
       const rawPrompt = assertPlainText(input.prompt, `tasks[${index}].prompt`, MAX_PROMPT_BYTES).trim()
       if (!rawPrompt) throw new Error(`tasks[${index}].prompt 不能为空`)
@@ -708,7 +785,7 @@ export class TaskManager {
       const scopePaths = parseScopePaths(input.scopePaths)
       const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
       instanceCounters.set(provider.id, instanceNumber)
-      const task: TeamTask = {
+      const task: LocalTask = {
         id: taskId,
         runId,
         sessionId: context.sessionId,
@@ -718,8 +795,8 @@ export class TaskManager {
         prompt: rawPrompt,
         mode,
         model: model ?? "",
-        reasoningEffort: provider.reasoningEffort,
-        contextWindow: provider.contextWindow,
+        reasoningEffort: input.reasoningEffort?.trim() || provider.reasoningEffort,
+        contextWindow: input.contextWindow?.trim() || provider.contextWindow,
         status: "queued",
         createdAt: nowIso(),
         cwd,
@@ -751,6 +828,7 @@ export class TaskManager {
         ownerPid: process.pid,
         ownerStartTime: processStartTime(),
         ...(scopePaths ? { scopePaths } : {}),
+        origin: input.origin === "chat" ? "chat" : "delegate",
       }
       // Frozen at dispatch: later member edits or removal never rewrite history.
       // With `team.memberView` off no member facts are frozen at all: the task
@@ -811,7 +889,18 @@ export class TaskManager {
     }
   }
 
-  async send(taskId: string, prompt: string, context: RequestContext): Promise<TeamTask> {
+  async send(
+    taskId: string,
+    prompt: string,
+    context: RequestContext,
+    overrides: {
+      model?: string
+      reasoningEffort?: string
+      contextWindow?: string
+      skillIds?: string[]
+      mode?: TaskMode
+    } = {},
+  ): Promise<TeamTask> {
     const task = await this.store.ensureTaskLogLoaded(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
     if (task.status === "running" || task.status === "queued" || task.status === "waiting_approval") {
@@ -823,9 +912,36 @@ export class TaskManager {
     if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
     if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
     const runtime = this.runtimeFor(taskId)
+    const roots = [...skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories), task.cwd]
+    runtime.allowedRoots = roots.length ? roots : [task.cwd]
+
+    // Model overrides go through the same strict discovery as dispatch; an
+    // unknown id is a hard error and never silently falls back.
+    const nextModel = overrides.model === undefined
+      ? undefined
+      : assertPlainText(overrides.model, "model", 200).trim()
+    if (overrides.model !== undefined && !nextModel) throw new Error("model 不能为空")
+    if (nextModel && !provider.custom) {
+      const discovery = await discoverProviderModels(provider)
+      const known = discovery.models.filter((entry) => entry.origin !== "configured")
+      if (known.length > 0 && !known.some((entry) => entry.id === nextModel)) {
+        throw new Error(
+          `模型 "${nextModel}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认 CLI 支持的模型 ID；插件不会静默改用其他模型。`,
+        )
+      }
+    }
+    let nextSkills: SelectedSkill[] | undefined
+    if (overrides.skillIds !== undefined) {
+      const skillIds = overrides.skillIds
+        .filter((id): id is string => typeof id === "string")
+        .slice(0, 16)
+      for (const id of skillIds) {
+        if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
+      }
+      nextSkills = await resolveSelectedSkills({ skillIds }, this.store.config, runtime.allowedRoots)
+    }
+
     if (!runtime.skills) {
-      const roots = [...skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories), task.cwd]
-      runtime.allowedRoots = roots.length ? roots : [task.cwd]
       try {
         runtime.skills = task.skillIds.length
           ? await resolveSelectedSkills({ skillIds: task.skillIds }, this.store.config, runtime.allowedRoots)
@@ -839,6 +955,9 @@ export class TaskManager {
         })
       }
     }
+    if (nextSkills) runtime.skills = nextSkills
+    const nextMode: TaskMode | undefined =
+      overrides.mode === "edit" ? "edit" : overrides.mode === "read" ? "read" : undefined
     runtime.followUpPrompt = body
     runtime.cancelRequested = false
     runtime.cancelReason = undefined
@@ -857,9 +976,39 @@ export class TaskManager {
         current.pendingApprovals = undefined
         current.attempt = normalizeAttempt(current.attempt) + 1
         current.progress = { phase: "queued", label: "追加指令排队中" }
+        if (nextModel) current.model = nextModel
+        if (overrides.reasoningEffort !== undefined) {
+          current.reasoningEffort = overrides.reasoningEffort.trim() || undefined
+        }
+        if (overrides.contextWindow !== undefined) {
+          current.contextWindow = overrides.contextWindow.trim() || undefined
+        }
+        if (nextMode) current.mode = nextMode
+        if (nextSkills) current.skillIds = nextSkills.map((skill) => skill.id)
       },
       true,
     )
+    const overridden: string[] = []
+    if (nextModel) overridden.push(`model=${nextModel}`)
+    if (overrides.reasoningEffort !== undefined) overridden.push(`reasoningEffort=${overrides.reasoningEffort.trim() || "(清除)"}`)
+    if (overrides.contextWindow !== undefined) overridden.push(`contextWindow=${overrides.contextWindow.trim() || "(清除)"}`)
+    if (nextMode) overridden.push(`mode=${nextMode}`)
+    if (nextSkills) overridden.push(`skillIds=${nextSkills.map((skill) => skill.id).join(",") || "(空)"}`)
+    if (overridden.length) {
+      this.store.appendEvent(taskId, {
+        type: "status",
+        role: "system",
+        text: `本轮覆写参数：${overridden.join(", ")}`,
+        data: {
+          kind: "chat_param_override",
+          model: nextModel,
+          reasoningEffort: overrides.reasoningEffort,
+          contextWindow: overrides.contextWindow,
+          mode: nextMode,
+          skillIds: nextSkills?.map((skill) => skill.id),
+        },
+      })
+    }
     this.store.appendEvent(taskId, { type: "message", role: "user", text: truncateBytes(body, 8000) })
     this.store.recomputeRunStatus(task.runId)
     setImmediate(() => this.pump())
@@ -887,9 +1036,16 @@ export class TaskManager {
       this.store.appendEvent(taskId, { type: "status", role: "system", text: `任务已取消：${reason}` })
       this.store.recomputeRunStatus(task.runId)
       if (runtime.child) await killProcessTree(runtime.child, 6000)
-      if (runtime.acp) {
-        if (runtime.acp.sessionId) await runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined)
-        await runtime.acp.runner.close().catch(() => undefined)
+      const queuedAcp = runtime.acp
+      runtime.acp = undefined
+      if (queuedAcp) {
+        if (queuedAcp.sessionId) await queuedAcp.runner.cancel(queuedAcp.sessionId).catch(() => undefined)
+        await queuedAcp.runner.close().catch(() => undefined)
+      }
+      if (await this.closeWarmAcp(runtime)) {
+        await this.store.updateTask(taskId, (current) => {
+          ;(current as LocalTask).acpWarmActive = false
+        })
       }
       return this.store.getTask(taskId) as TeamTask
     }
@@ -897,12 +1053,50 @@ export class TaskManager {
     this.store.updateTask(taskId, (current) => {
       current.progress = { phase: "finishing", label: "取消中" }
     })
-    if (runtime.acp) {
-      if (runtime.acp.sessionId) await runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined)
-      await runtime.acp.runner.close().catch(() => undefined)
+    const runningAcp = runtime.acp
+    runtime.acp = undefined
+    if (runningAcp) {
+      if (runningAcp.sessionId) await runningAcp.runner.cancel(runningAcp.sessionId).catch(() => undefined)
+      await runningAcp.runner.close().catch(() => undefined)
+    }
+    if (await this.closeWarmAcp(runtime)) {
+      await this.store.updateTask(taskId, (current) => {
+        ;(current as LocalTask).acpWarmActive = false
+      })
     }
     if (runtime.child) await killProcessTree(runtime.child, 6000)
     return (this.store.getTask(taskId) ?? task) as TeamTask
+  }
+
+  /**
+   * Close the chat session (warm ACP handle or an active ACP turn) on demand.
+   * Never fails when there is nothing to close.
+   */
+  async closeChatSession(taskId: string): Promise<{ closed: boolean; task?: TeamTask }> {
+    const task = this.store.getTask(taskId)
+    if (!task) return { closed: false }
+    const runtime = this.runtimeFor(taskId)
+    let closed = false
+    const activeAcp = runtime.acp
+    runtime.acp = undefined
+    if (activeAcp) {
+      if (activeAcp.sessionId) await activeAcp.runner.cancel(activeAcp.sessionId).catch(() => undefined)
+      await activeAcp.runner.close().catch(() => undefined)
+      closed = true
+    }
+    if (await this.closeWarmAcp(runtime)) closed = true
+    if (closed) {
+      await this.store.updateTask(taskId, (current) => {
+        ;(current as LocalTask).acpWarmActive = false
+      })
+      this.store.appendEvent(taskId, {
+        type: "status",
+        role: "system",
+        text: "ACP 会话已关闭",
+        data: { kind: "acp_session_closed" },
+      })
+    }
+    return { closed, task: this.store.getTask(taskId) }
   }
 
   private toPublicApproval(entry: PendingApprovalEntry): TaskApproval {
@@ -1086,7 +1280,10 @@ export class TaskManager {
     await this.store.appendApprovalAudit(auditRecord as unknown as Record<string, unknown>)
 
     if (entry.channel === "acp" && runtime.acp && entry.acpRequestId !== undefined) {
-      runtime.acp.runner.respondPermission(entry.acpRequestId, decision, entry.acpOptions ?? [])
+      runtime.acp.runner.respondPermission(entry.acpRequestId, decision, entry.acpOptions ?? [], entry.acpGeneration)
+      if (decision === "allow" && effectiveCommand) {
+        runtime.warmAcp?.approvedCache.add(effectiveCommand)
+      }
     } else if (runtime.child?.stdin) {
       const edited = command?.trim()
       runtime.child.stdin.write(
@@ -1256,6 +1453,7 @@ export class TaskManager {
       denyInput?: string
       acpRequestId?: string | number
       acpOptions?: AcpPermissionOption[]
+      acpGeneration?: number
       suggestedAllowRule?: string
       acpEventData?: Record<string, unknown>
     },
@@ -1295,6 +1493,7 @@ export class TaskManager {
       denyInput: spec.denyInput,
       acpRequestId: spec.acpRequestId,
       acpOptions: spec.acpOptions,
+      acpGeneration: spec.acpGeneration,
       classification,
       riskLevel: classification.riskLevel,
       riskReasons: [...classification.reasons],
@@ -1395,21 +1594,18 @@ export class TaskManager {
       return "handled"
     }
     const unrestricted = profile === "unrestricted" && decision.allowed
-
-    const runner = AcpSessionRunner.create({
-      executable: provider.executable,
+    const nextBaselineKey = buildAcpBaselineKey({
       cwd: effectiveCwd,
-      addDirs,
-      sandboxAvailable,
-      mode: task.mode,
+      profile,
       unrestricted,
-      env: {
-        CLI_TEAM_TASK_ID: task.id,
-        CLI_TEAM_TASK_MODE: task.mode,
-        ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
-      },
+      mode: task.mode,
+      model: task.model || provider.model || "",
+      reasoningEffort: task.reasoningEffort || provider.reasoningEffort || "",
+      skillIds: task.skillIds,
+      addDirs,
     })
-    runtime.acp = { runner }
+    const idleRaw = Number(process.env.CLI_TEAM_ACP_IDLE_TIMEOUT_MS)
+    const idleTimeoutMs = Number.isFinite(idleRaw) && idleRaw > 0 ? Math.floor(idleRaw) : undefined
     const appendTaskEvent = (event: {
       type: "status" | "message" | "tool" | "result" | "error" | "raw"
       role?: "assistant" | "user" | "system" | "tool"
@@ -1422,48 +1618,103 @@ export class TaskManager {
       )
     }
 
-    let sessionId: string
-    let handshake
-    try {
-      handshake = await runner.start()
-      const sessionResult = resumeSessionId
-        ? await runner.loadSession(resumeSessionId).catch(() => runner.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs }))
-        : await runner.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
-      sessionId = sessionResult.sessionId
-      runtime.acp.sessionId = sessionId
+    let runner: AcpSessionRunner | null = null
+    let sessionId = ""
+    let handshake: Awaited<ReturnType<AcpSessionRunner["start"]>> | undefined
+    let sessionInfo: AcpSessionInfo | undefined
+    let hotReused = false
 
-      const prefResult = await runner.applySessionPreferences(sessionResult, {
-        mode: task.mode,
-        model: task.model || provider.model,
-        reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
-      })
-      if (prefResult.applied.length > 0 || prefResult.warnings.length > 0) {
-        const parts: string[] = []
-        if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
-        if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
-        appendTaskEvent({
-          type: "status",
-          role: "system",
-          text: parts.join(" | "),
-          data: { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings },
-        })
-      }
-    } catch (error) {
-      const reason = formatError(error)
-      const authError = error instanceof AcpAuthError
-      await runner.close().catch(() => undefined)
-      runtime.acp = undefined
-      if (runtime.cancelRequested || runtime.interruptReason || this.shuttingDown) {
-        throw error
-      }
+    const existing = runtime.warmAcp
+    if (existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey) {
+      // Same cwd / profile / mode / model / skills: reuse the live process.
+      runner = existing.runner
+      sessionId = existing.sessionId
+      sessionInfo = existing.sessionInfo
+      hotReused = true
+      runtime.acp = { runner, sessionId }
       this.store.appendEvent(task.id, {
         type: "status",
         role: "system",
-        text: `ACP 通道不可用，已回退到 Phase 1 headless：${reason}`,
-        data: { kind: "acp_fallback", reason, authError },
+        text: `复用 ACP 热会话（generation ${existing.generation}）`,
+        data: { kind: "acp_hot_reused", sessionId, generation: existing.generation },
       })
-      return "fallback"
+    } else if (existing) {
+      // Any baseline drift or a dead child forces a fresh process.
+      const reason = existing.runner.isAlive() ? "baseline_changed" : "runner_dead"
+      runtime.warmAcpCleanup?.()
+      runtime.warmAcpCleanup = undefined
+      existing.approvedCache.clear()
+      runtime.warmAcp = undefined
+      if (runtime.acp?.runner === existing.runner) runtime.acp = undefined
+      await existing.runner.close().catch(() => undefined)
+      this.store.appendEvent(task.id, {
+        type: "status",
+        role: "system",
+        text: `ACP 热会话不可复用（${reason}），已重建进程`,
+        data: { kind: "acp_rebuilt", reason, baselineKey: nextBaselineKey },
+      })
     }
+
+    if (!runner) {
+      const created = AcpSessionRunner.create({
+        executable: provider.executable,
+        cwd: effectiveCwd,
+        addDirs,
+        sandboxAvailable,
+        mode: task.mode,
+        unrestricted,
+        ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+        env: {
+          CLI_TEAM_TASK_ID: task.id,
+          CLI_TEAM_TASK_MODE: task.mode,
+          ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
+        },
+      })
+      runner = created
+      runtime.acp = { runner: created }
+      try {
+        handshake = await created.start()
+        const sessionResult = resumeSessionId
+          ? await created.loadSession(resumeSessionId).catch(() => created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs }))
+          : await created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
+        sessionId = sessionResult.sessionId
+        sessionInfo = sessionResult
+        runtime.acp.sessionId = sessionId
+
+        const prefResult = await created.applySessionPreferences(sessionResult, {
+          mode: task.mode,
+          model: task.model || provider.model,
+          reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+        })
+        if (prefResult.applied.length > 0 || prefResult.warnings.length > 0) {
+          const parts: string[] = []
+          if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
+          if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
+          appendTaskEvent({
+            type: "status",
+            role: "system",
+            text: parts.join(" | "),
+            data: { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings },
+          })
+        }
+      } catch (error) {
+        const reason = formatError(error)
+        const authError = error instanceof AcpAuthError
+        await created.close().catch(() => undefined)
+        runtime.acp = undefined
+        if (runtime.cancelRequested || runtime.interruptReason || this.shuttingDown) {
+          throw error
+        }
+        this.store.appendEvent(task.id, {
+          type: "status",
+          role: "system",
+          text: `ACP 通道不可用，已回退到 Phase 1 headless：${reason}`,
+          data: { kind: "acp_fallback", reason, authError },
+        })
+        return "fallback"
+      }
+    }
+    if (!sessionInfo) throw new Error("ACP 会话未返回有效会话信息")
 
     const promptedToolCalls = new Set<string>()
     let assistantText = ""
@@ -1471,7 +1722,18 @@ export class TaskManager {
     let latestUsage: Record<string, unknown> | undefined
     const seenToolCalls = new Set<string>()
 
-    runner.on("stderr", (chunk: string) => {
+    const turnGen = runner.beginTurn()
+    const approvedCache = hotReused && existing ? existing.approvedCache : new Set<string>()
+    const isCurrentTurn = (gen?: number): boolean =>
+      gen === turnGen && !runtime.cancelRequested && !runtime.interruptReason
+    const setWarmActive = async (active: boolean): Promise<void> => {
+      await this.store.updateTask(task.id, (current) => {
+        ;(current as LocalTask).acpWarmActive = active
+      })
+    }
+
+    const onStderr = (chunk: string): void => {
+      if (!isCurrentTurn(turnGen)) return
       const text = String(chunk ?? "").trim()
       if (!text) return
       appendTaskEvent({
@@ -1480,9 +1742,10 @@ export class TaskManager {
         text: truncateBytes(text, 16 * 1024),
         data: { stream: "stderr", transport: "acp" },
       })
-    })
+    }
 
-    runner.on("permission", (req: AcpPermissionRequest) => {
+    const onPermission = (req: AcpPermissionRequest): void => {
+      if (!isCurrentTurn(req.generation)) return
       if (req.toolCallId) promptedToolCalls.add(req.toolCallId)
       if (!runtime.acp) return
       const suggestedAllowRule = suggestAllowRuleForCommand(req.command, process.platform)
@@ -1494,6 +1757,7 @@ export class TaskManager {
         target: req.command,
         acpRequestId: req.requestId,
         acpOptions: req.options,
+        acpGeneration: req.generation,
         suggestedAllowRule,
         acpEventData: {
           kind: "acp_permission",
@@ -1501,9 +1765,10 @@ export class TaskManager {
           ...(suggestedAllowRule ? { suggestedAllowRule } : {}),
         },
       })
-    })
+    }
 
-    runner.on("update", (params: unknown) => {
+    const onUpdate = (params: unknown, gen?: number): void => {
+      if (!isCurrentTurn(gen)) return
       const mapped = mapAcpSessionUpdate(params)
       if (mapped.assistantDelta) {
         assistantText = truncateBytes(assistantText + mapped.assistantDelta, 64 * 1024)
@@ -1526,24 +1791,30 @@ export class TaskManager {
           })
         }
       }
-    })
+    }
 
+    runner.on("stderr", onStderr)
+    runner.on("permission", onPermission)
+    runner.on("update", onUpdate)
+
+    let keepWarm = false
     try {
       await this.store.updateTask(task.id, (current) => {
         current.providerSessionId = sessionId
         current.resumeMode = "native"
         current.progress = { phase: "working", label: "执行中（ACP）" }
       })
+      const agentVersion = handshake?.agentInfo?.version ?? "v1"
       appendTaskEvent({
         type: "status",
         role: "system",
-        text: `已启动 ${provider.name}（ACP ${handshake.agentInfo?.version ?? "v1"}）`,
+        text: `已启动 ${provider.name}（ACP ${agentVersion}）`,
         data: {
           kind: "acp_session_init",
           transport: "acp",
           sessionId,
-          agentName: handshake.agentInfo?.name,
-          agentVersion: handshake.agentInfo?.version,
+          ...(handshake?.agentInfo?.name ? { agentName: handshake.agentInfo.name } : {}),
+          ...(handshake?.agentInfo?.version ? { agentVersion: handshake.agentInfo.version } : {}),
         },
       })
       if (unrestricted) {
@@ -1615,8 +1886,19 @@ export class TaskManager {
       }
       this.store.recomputeRunStatus(task.runId)
       await this.store.flushTask(task.id)
+      keepWarm =
+        !failedByRule &&
+        !runtime.cancelRequested &&
+        !runtime.interruptReason &&
+        !this.shuttingDown &&
+        !unrestricted &&
+        runner.isAlive()
       return "handled"
     } finally {
+      runner.endTurn(turnGen)
+      runner.off("stderr", onStderr)
+      runner.off("permission", onPermission)
+      runner.off("update", onUpdate)
       if (unrestricted) {
         this.store.appendEvent(task.id, {
           type: "status",
@@ -1625,9 +1907,63 @@ export class TaskManager {
           data: { kind: "unrestricted_finished", unrestricted: true },
         })
       }
-      await runner.close().catch(() => undefined)
       runtime.acp = undefined
+      if (keepWarm && sessionInfo) {
+        const handle = {
+          runner,
+          sessionId,
+          sessionInfo,
+          baselineKey: nextBaselineKey,
+          generation: runner.getGeneration(),
+          approvedCache,
+          lastUsedAt: Date.now(),
+        }
+        runtime.warmAcpCleanup?.()
+        runtime.warmAcp = handle
+        const releaseWarm = (reason: "idle" | "exit"): void => {
+          if (runtime.warmAcp !== handle) return
+          runtime.warmAcpCleanup?.()
+          runtime.warmAcpCleanup = undefined
+          runtime.warmAcp = undefined
+          approvedCache.clear()
+          this.store.appendEvent(task.id, {
+            type: "status",
+            role: "system",
+            text: reason === "idle" ? "ACP 热会话空闲超时，已自动关闭" : "ACP 热会话进程已退出",
+            data: { kind: "acp_warm_closed", reason, sessionId },
+          })
+          void setWarmActive(false).catch(() => undefined)
+        }
+        const onIdle = (): void => releaseWarm("idle")
+        const onExit = (): void => releaseWarm("exit")
+        runner.once("idleTimeout", onIdle)
+        runner.once("exit", onExit)
+        runtime.warmAcpCleanup = () => {
+          runner.off("idleTimeout", onIdle)
+          runner.off("exit", onExit)
+        }
+        await setWarmActive(true)
+      } else {
+        runtime.warmAcpCleanup?.()
+        runtime.warmAcpCleanup = undefined
+        runtime.warmAcp = undefined
+        approvedCache.clear()
+        await runner.close().catch(() => undefined)
+        await setWarmActive(false).catch(() => undefined)
+      }
     }
+  }
+
+  /** Detach and close a warm ACP handle, clearing its approved-command cache. */
+  private async closeWarmAcp(runtime: TaskRuntime): Promise<boolean> {
+    runtime.warmAcpCleanup?.()
+    runtime.warmAcpCleanup = undefined
+    const warm = runtime.warmAcp
+    runtime.warmAcp = undefined
+    if (!warm) return false
+    warm.approvedCache.clear()
+    await warm.runner.close().catch(() => undefined)
+    return true
   }
 
   /**
@@ -2578,6 +2914,22 @@ export class TaskManager {
         }
         acpCloses.push(runtime.acp.runner.close().catch(() => undefined))
       }
+    }
+    // Idle warm handles belong to terminal tasks too, so sweep every runtime.
+    for (const runtime of this.runtimes.values()) {
+      runtime.warmAcpCleanup?.()
+      runtime.warmAcpCleanup = undefined
+      const warm = runtime.warmAcp
+      runtime.warmAcp = undefined
+      if (!warm) continue
+      warm.approvedCache.clear()
+      acpCloses.push(warm.runner.close().catch(() => undefined))
+    }
+    for (const runtime of this.runtimes.values()) {
+      const acp = runtime.acp
+      runtime.acp = undefined
+      if (!acp) continue
+      acpCloses.push(acp.runner.close().catch(() => undefined))
     }
     await Promise.all([
       ...pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)),

@@ -40,6 +40,8 @@ export interface AcpPermissionRequest {
   command?: string
   question: string
   options: AcpPermissionOption[]
+  /** Turn generation this request belongs to; stale requests are dropped. */
+  generation?: number
 }
 
 export interface AcpHandshake {
@@ -431,6 +433,11 @@ export class AcpSessionRunner extends EventEmitter {
   private closed = false
   private idleTimer: NodeJS.Timeout | null = null
   private stderrTail = ""
+  private generation = 0
+  private activeTurnGeneration: number | null = null
+  private turnClosed = false
+  private staleDroppedCount = 0
+  private readonly promptPendingKeys = new Set<string>()
 
   private constructor(opts: AcpRunnerOptions) {
     super()
@@ -447,6 +454,44 @@ export class AcpSessionRunner extends EventEmitter {
 
   getStderrTail(): string {
     return this.stderrTail
+  }
+
+  /** Current turn generation; every `beginTurn`/`endTurn` advances it. */
+  getGeneration(): number {
+    return this.generation
+  }
+
+  /** Count of late frames dropped because their turn had already closed. */
+  getStaleDroppedCount(): number {
+    return this.staleDroppedCount
+  }
+
+  /** True while the child process is spawned and still running. */
+  isAlive(): boolean {
+    return (
+      !this.closed &&
+      this.child !== null &&
+      this.child.exitCode === null &&
+      this.child.signalCode === null
+    )
+  }
+
+  /** Open a new turn generation; late frames from earlier turns become stale. */
+  beginTurn(): number {
+    this.generation += 1
+    this.activeTurnGeneration = this.generation
+    this.turnClosed = false
+    return this.generation
+  }
+
+  /** Close the given (or active) turn so any later frame is stale. */
+  endTurn(gen?: number): number {
+    if (gen === undefined || gen === this.activeTurnGeneration) {
+      this.activeTurnGeneration = null
+      this.turnClosed = true
+      this.generation += 1
+    }
+    return this.generation
   }
 
   private bumpIdleTimer(): void {
@@ -504,6 +549,7 @@ export class AcpSessionRunner extends EventEmitter {
   }
 
   private handleLine(line: string): void {
+    if (this.closed) return
     if (!line.trim()) return
     this.bumpIdleTimer()
     let parsed: unknown
@@ -518,7 +564,23 @@ export class AcpSessionRunner extends EventEmitter {
     if (typeof parsed.method === "string" && parsed.id !== undefined && parsed.id !== null) {
       const reqId = parsed.id as string | number
       if (parsed.method === "session/request_permission") {
+        if (this.activeTurnGeneration === null) {
+          this.staleDroppedCount += 1
+          this.emit("stale", { method: "session/request_permission", generation: this.generation })
+          // Answer immediately so the child never hangs waiting on a dead turn.
+          try {
+            this.writeFrame({
+              jsonrpc: "2.0",
+              id: reqId,
+              result: buildAcpPermissionResult([], "deny"),
+            })
+          } catch {
+            // Ignore if the process is already gone.
+          }
+          return
+        }
         const request = parseAcpPermissionRequest(reqId, parsed.params)
+        request.generation = this.generation
         this.emit("permission", request)
         return
       }
@@ -538,7 +600,12 @@ export class AcpSessionRunner extends EventEmitter {
     // Server -> Client notification.
     if (typeof parsed.method === "string") {
       if (parsed.method === "session/update") {
-        this.emit("update", parsed.params)
+        if (this.turnClosed && this.activeTurnGeneration === null) {
+          this.staleDroppedCount += 1
+          this.emit("stale", { method: "session/update", generation: this.generation })
+          return
+        }
+        this.emit("update", parsed.params, this.generation)
       }
       return
     }
@@ -627,7 +694,7 @@ export class AcpSessionRunner extends EventEmitter {
       },
       clientInfo: {
         name: "cli-team-console",
-        version: this.opts.clientVersion ?? "0.12.1",
+        version: this.opts.clientVersion ?? "0.15.0",
       },
     })
     if (!isRecord(raw) || raw.protocolVersion !== 1) {
@@ -868,12 +935,24 @@ export class AcpSessionRunner extends EventEmitter {
     if (this.closed) throw new Error("ACP 会话已关闭")
     const id = ++this.nextId
     const key = String(id)
+    this.promptPendingKeys.add(key)
     const result = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key)
+        this.promptPendingKeys.delete(key)
         reject(new Error("ACP session/prompt 超时"))
       }, promptTimeoutMs)
-      this.pending.set(key, { resolve, reject, timer })
+      this.pending.set(key, {
+        resolve: (value) => {
+          this.promptPendingKeys.delete(key)
+          resolve(value)
+        },
+        reject: (reason) => {
+          this.promptPendingKeys.delete(key)
+          reject(reason)
+        },
+        timer,
+      })
       try {
         this.writeFrame({
           jsonrpc: "2.0",
@@ -884,6 +963,7 @@ export class AcpSessionRunner extends EventEmitter {
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(key)
+        this.promptPendingKeys.delete(key)
         reject(error instanceof Error ? error : new Error(formatError(error)))
       }
     })
@@ -895,14 +975,29 @@ export class AcpSessionRunner extends EventEmitter {
   }
 
   async cancel(sessionId: string): Promise<void> {
+    // Close the turn before notifying: any frame that arrives afterwards is stale.
+    this.endTurn()
     this.sendNotification("session/cancel", { sessionId })
+    // Reject the in-flight prompt immediately so callers never hang on cancel.
+    for (const key of [...this.promptPendingKeys]) {
+      this.promptPendingKeys.delete(key)
+      const entry = this.pending.get(key)
+      if (!entry) continue
+      this.pending.delete(key)
+      clearTimeout(entry.timer)
+      entry.reject(new Error("ACP 会话已取消"))
+    }
   }
 
   respondPermission(
     requestId: string | number,
     decision: "allow" | "deny",
     options: readonly AcpPermissionOption[] = [],
+    expectedGeneration?: number,
   ): void {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      throw new Error("ACP 授权请求已过期（generation 不匹配）")
+    }
     this.writeFrame({
       jsonrpc: "2.0",
       id: requestId,

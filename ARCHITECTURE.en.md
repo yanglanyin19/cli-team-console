@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.14.0`)
+# Architecture Overview (`0.15.0`)
 
 ## Goals
 
@@ -30,8 +30,8 @@
 - `process-identity.ts`: Server process identity and the latest request session ID for diagnostics and logs.
 - `features.ts`: Environment-backed switch reads; effective values are exposed through `team_snapshot.features`.
 - `antigravity-policy.ts`: Pure permission policy assembly, including sandbox detection, temporary session `--settings`, built-in deny rules, extra allow-rule validation, the `unrestricted` gate, and read-only global rule snippets.
-- `acp-runner.ts`: NDJSON client for `agy acp --stdio`, including handshake, session updates, live permission requests, cancellation, and process-tree cleanup. The task layer falls back deterministically to Phase 1 on failure.
-- `tools.ts`: MCP tool definitions and validation, conditional compact snapshots, event limits, task details, model discovery, asset reads, and UI resource listings.
+- `acp-runner.ts`: NDJSON client for `agy acp --stdio` with a generation-aware, per-session hot-reuse state machine, handshake, session updates, live permissions, cancellation, baseline-change rebuilds, and process-tree cleanup. The task layer falls back deterministically to Phase 1 on failure.
+- `tools.ts`: MCP tool definitions and validation, conditional compact snapshots, event limits, task details, model discovery, asset reads, UI resource listings, and the `team_chat_resources` / `team_chat_close` session-resource tools.
 - `tasks.ts`: Task queue (global `1–32`, per-provider `1–16` default `2`), concurrent `preferContinue` disabling, `scopePaths` overlap and post-run cross-modification alerts, process startup, event streaming, approvals, DAG validation, member brief/context assembly, worktree management, and cross-process disk synchronization.
 - `concurrency-guard.ts`: Pure helpers for process liveness checks, edit `scopePaths` overlap detection, and `modifiedFiles` cross-modification matching.
 - `adapters.ts`: CLI argument construction and output parsing. Generic text CLIs reuse catalog `promptArgs`; structured error parsing is gated by `adapter.structuredErrors`.
@@ -40,15 +40,18 @@
 - `models.ts`: Read-only model discovery with an in-memory + disk SWR cache, `cachedOnly` fast path, and `force` rescan.
 - `config.ts`: Defaults, provider catalog mapping, patch validation, and filtering of providers outside the catalog.
 - `store.ts`: Config, task, run, and health persistence with startup single-writer lock (`writer.lock.json`), fail-closed recovery guard keyed by `ownerPid`/`ownerStartTime` (active peer tasks are never killed; a second live process enters read-only mode), revision increments, per-task serialized write queues, batched flushes, and lazy loading of `.jsonl` history.
-- `assets.ts` / `ui.ts` / `skills.ts`: Image DataURLs, self-contained UI HTML, trusted skill catalog caching, and on-demand MCP resource reads.
+- `assets.ts` / `ui.ts`: Image DataURLs, self-contained UI HTML, and on-demand MCP resource reads.
+- `skills.ts`: Builtin and trusted skill catalogs remain compatible. The dual-source catalog adds host and target-or-enabled CLI global skills under the strict `skills/*/SKILL.md` boundary, with subdirectory, file, realpath, and symlink checks.
+- `mcp-discovery.ts`: Pure read-only MCP discovery from allowlisted configs. It emits safe source labels and credential-free JSON snippets, with no writes or subprocesses.
 - `process.ts`: Windows shims, Node entrypoints, process-tree management, and streaming command execution with cached `which()` and deduplicated PATH refresh.
 - `roots.ts`: Client roots capability tracking and `roots/list` response handling for host context.
 
 ### `src/ui/` — Single-Page MCP App
 
 - `bridge.ts`: MCP Apps postMessage JSON-RPC bridge.
-- `app.ts`: Application state, debounced refresh, `sinceRevision` polling with `eventLimit=20`, task-detail lazy loading, model cache handling, approvals, and theme application.
+- `app.ts`: Application state, **Flow · Chat · Settings** primary navigation, debounced refresh, `sinceRevision` polling with `eventLimit=20`, task-detail lazy loading, model cache handling, approvals, and theme application.
 - `components/flow.ts`: Lead node, task cards, provider status, DAG/legacy read projections, and zoomable/pannable canvas. Numeric indicators use `is-tabular`, and running indicators remain static.
+- `components/chat.ts`: Incremental controller for the standalone Chat tab. It submits per-turn overrides, surfaces resume/hot-reuse state, reuses sticky approvals and the sole task dispatch channel, and preserves composer focus across polls.
 - `components/task-session.ts`: Compact session, full-session dialog, inline approvals, scroll preservation, and permission warnings. ACP rule-denial warnings deep-link to the read-only rules area in Settings.
 - `components/shared.ts`: Shared status pills, avatar fallback, phase rail, and common UI primitives. Status pills do not use pulse animations.
 - `components/settings.ts`: Providers, install/update logs, models, themes, assets, custom CLIs, team members, and the Antigravity permission editor. Regular fields share debounced auto-save; provider cards and advanced permission areas expand on demand.
@@ -78,6 +81,26 @@
 7. Install/update jobs return immediately and stream output into `job.lines`; the UI refreshes through snapshots.
 8. Settings reads model cache and local configuration first, then refreshes stale providers in background batches; update checks are manual.
 9. `team_snapshot.scheduler` reports real `maxParallel` (`1–32`), `maxParallelPerProvider` (`1–16`, default `2`), `activeByProvider`, active cwds, same-cwd lock waits, and single-writer read-only fallback (`readOnlyMode`/`readOnlyReason`); tasks carry independent `instanceNumber`, `ownerPid`/`ownerStartTime`, optional `scopePaths`, and worktree `modifiedFiles`/`crossModifiedFiles` alerts from `listWorktreeChangedFiles()`.
+10. Chat Tab messages pass through incremental validation and override normalization in `chat.ts`, then enter the same underlying dispatch path as `team_delegate` / `team_send`. Approvals still use the same audit queue and remain pinned in the UI.
+11. The ACP runner tracks generation and baseline state per session. It hot-reuses an unchanged session, rebuilds after baseline changes, and releases resources through `team_chat_close`.
+12. Dual-source skill discovery and MCP discovery are read-only: skills scan only strict global subdirectories, while MCP returns sanitized summaries from allowlisted configs.
+
+## CLI Chat Tab and Per-Session ACP Reuse
+
+- **Incremental control**: `chat.ts` owns conversation state, per-turn override validation, summary-continuation labels, and resource lifecycle. Task creation, cancellation, approvals, and persistence remain in existing modules.
+- **One underlying channel**: Graphical chat does not assemble a second CLI launch path or write approval results directly. It reuses unified dispatch and approval channels so Flow and Chat stay consistent.
+- **Per-turn overrides**: `model`, `reasoningEffort`, `contextWindow`, `skillIds`, and `mode` apply only to the current turn. Models and skills still use existing catalog and path-boundary validation.
+- **Transparent continuation**: Native resume and summary continuation are recorded and displayed separately. Summary continuation is labeled explicitly and never fabricates a native session identifier.
+- **ACP state machine**: `generation` identifies the reusable session incarnation. Handshake, active, awaiting-approval, closed, and rebuild states are explicit. A baseline change invalidates the old generation, and the next message is accepted only after a successful rebuild.
+- **Approvals and resources**: The approval bar stays pinned without changing the approval flow. `team_chat_resources` exposes the session-resource view, and `team_chat_close` closes and releases per-session ACP resources.
+
+## Dual-Source Skill and Read-Only MCP Discovery Boundaries
+
+- **Compatible skill catalogs**: `builtinSkillCatalog`, `trustedSkillCatalog`, `fullSkillCatalog`, and `skillCatalogEntries` retain their builtin/trusted semantics. Only `dualSourceSkillCatalog` adds host/CLI global sources.
+- **Strict global skill paths**: Only `<real-skills-root>/<single-subdir>/SKILL.md` is accepted. The relative path must contain exactly two segments with an exact-case `SKILL.md` filename. Nested paths, sibling files, symlinks, and realpath escapes are rejected.
+- **CLI targeting**: An explicit `providerId` selects one CLI; otherwise enabled CLIs are combined. Host roots always scan only the fixed `skills` subdirectory, never the parent config directory.
+- **MCP allowlist**: Only Antigravity, Qoder, Qoder CN, Claude Code top-level `mcpServers`, and deduplicated workspace `.mcp.json` files are read. Config paths containing symlinks are skipped.
+- **Credential-free MCP snippets**: Environment variables and headers retain keys only; URLs lose userinfo, query strings, and fragments; commands retain only the basename; sensitive flags, `KEY=VALUE`, token prefixes, and long high-entropy arguments are redacted. Unknown sensitive fields are dropped.
 
 ## Host-Led Multi-Round Discussion Protocol
 

@@ -24,13 +24,14 @@ import {
   taskDetailFromToolResult,
 } from "./model.js"
 import { renderFlow, type FlowCanvasController } from "./components/flow.js"
+import { renderChat, type ChatHost, type ChatMcpItem, type ChatResources, type ChatSkillItem, type ChatViewController } from "./components/chat.js"
 import { renderSettings } from "./components/settings.js"
 import { renderTaskSession } from "./components/task-session.js"
 import { confirmAction } from "./components/confirm.js"
 import { applyTheme } from "./theme.js"
 
 type ToastTone = "success" | "warn" | "error" | "info"
-type AppView = "flow"
+type AppView = "flow" | "chat"
 type AutoSaveState = "idle" | "dirty" | "saving" | "saved" | "error"
 
 const AUTOSAVE_SCOPE_HINT = "仅对新派发任务生效，不追溯运行中任务"
@@ -71,12 +72,17 @@ const POLL_ACTIVE_INTERVAL_MS = 1000
 const POLL_IDLE_INTERVAL_MS = 4000
 const SNAPSHOT_POLL_EVENT_LIMIT = 20
 
-export class App {
+export class App implements ChatHost {
   readonly root: HTMLElement
   readonly bridge: HostBridge
   snapshot: TeamSnapshot | null = null
   settingsOpen = false
   view: AppView = "flow"
+  private viewSelectedByUser = false
+  chatResources: ChatResources | null = null
+  activeChatTaskId: string | null = null
+  chatController: ChatViewController | null = null
+  private chatResourcesLoading = false
   selectedTaskId: string | null = null
   fullTaskId: string | null = null
   /**
@@ -254,10 +260,6 @@ export class App {
     }
     controlbar.appendChild(summary)
 
-    const flowBadge = el("span", "controlbar-badge")
-    flowBadge.appendChild(icon("branch", 12))
-    flowBadge.appendChild(document.createTextNode("单页任务流"))
-    controlbar.appendChild(flowBadge)
     this.viewTabsEl = el("div", "view-tabs")
     this.viewTabsEl.setAttribute("role", "tablist")
     this.viewTabsEl.setAttribute("aria-label", "主视图切换")
@@ -431,6 +433,9 @@ export class App {
         }
       }
       const previous = this.snapshot
+      if (!previous && !this.viewSelectedByUser && snapshot.config.defaultView === "chat") {
+        this.view = "chat"
+      }
       const fingerprint = this.taskFingerprint(snapshot)
       const changed = !previous || previous.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
       this.snapshot = snapshot
@@ -440,7 +445,13 @@ export class App {
       this.loading = false
       const defer = this.shouldDeferRender(reason)
       this.renderNotice()
-      if (changed || forceRender) {
+      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
+        if (changed || forceRender) {
+          this.chatController.patch(snapshot)
+          this.renderHeader()
+        }
+        this.renderStatusbar()
+      } else if (changed || forceRender) {
         if (!defer) {
           this.render()
         } else {
@@ -449,6 +460,10 @@ export class App {
         }
       } else {
         this.renderStatusbar()
+      }
+      if (this.view === "chat" && !this.settingsOpen && (!this.chatResources || !previous)) {
+        void this.loadChatResources()
+        if (!previous) void this.loadProviderModels()
       }
       if (activeDetailNeedsRefresh && this.fullTaskId) {
         void this.loadTaskDetail(this.fullTaskId)
@@ -640,10 +655,155 @@ export class App {
 
   switchView(view: AppView): void {
     if (this.disposed) return
+    this.viewSelectedByUser = true
     this.view = view
     this.settingsOpen = false
+    if (view !== "chat") this.chatController = null
     this.render()
-    this.announce("已切换到任务流程")
+    if (view === "chat") {
+      void this.loadProviderModels()
+      void this.loadChatResources()
+    }
+    this.announce(view === "chat" ? "已切换到 CLI 对话" : "已切换到任务流程")
+  }
+
+  setActiveChatTask(taskId: string | null): void {
+    this.activeChatTaskId = taskId
+  }
+
+  async loadChatResources(providerId?: string): Promise<void> {
+    if (this.disposed || this.chatResourcesLoading) return
+    this.chatResourcesLoading = true
+    try {
+      const args = providerId ? { providerId } : {}
+      const result = await this.tool<unknown>("team_chat_resources", args, "read")
+      if (this.disposed) return
+      const structured = unwrapStructured(result)
+      if (!isRecord(structured)) return
+      const skills: ChatSkillItem[] = Array.isArray(structured.skills)
+        ? structured.skills
+            .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.id === "string")
+            .map((item) => ({
+              id: asString(item.id),
+              name: asString(item.name, asString(item.id)),
+              description: asString(item.description),
+              source: asString(item.source, "builtin"),
+              originLabel: asString(item.originLabel) || undefined,
+              providerId: asString(item.providerId) || undefined,
+            }))
+        : []
+      const mcpServers: ChatMcpItem[] = Array.isArray(structured.mcpServers)
+        ? structured.mcpServers
+            .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.name === "string")
+            .map((item) => ({
+              name: asString(item.name),
+              transport: asString(item.transport, "unknown"),
+              source: asString(item.source),
+              snippet: asString(item.snippet),
+            }))
+        : []
+      const workspaceRoots = Array.isArray(structured.workspaceRoots)
+        ? structured.workspaceRoots.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : []
+      this.chatResources = { skills, mcpServers, workspaceRoots }
+      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.snapshot) {
+        this.chatController.patch(this.snapshot)
+      }
+    } catch {
+      /* 降级：保留已有或空清单，由 chat.ts 展示温和提示 */
+    } finally {
+      this.chatResourcesLoading = false
+    }
+  }
+
+  async startChatTurn(input: {
+    providerId: string
+    cwd: string
+    mode: "read" | "edit"
+    model?: string
+    reasoningEffort?: string
+    contextWindow?: string
+    skillIds: string[]
+    prompt: string
+  }): Promise<void> {
+    if (this.disposed) return
+    const cleanTitle = input.prompt.replace(/\s+/g, " ").trim().slice(0, 60) || "CLI 对话"
+    const taskArgs: Record<string, unknown> = {
+      providerId: input.providerId,
+      title: cleanTitle,
+      prompt: input.prompt,
+      mode: input.mode,
+      cwd: input.cwd || undefined,
+      worktree: input.mode === "edit",
+      skillIds: input.skillIds,
+      origin: "chat",
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(input.contextWindow ? { contextWindow: input.contextWindow } : {}),
+    }
+    const result = await this.tool<unknown>(
+      "team_delegate",
+      {
+        title: cleanTitle,
+        executionMode: "standalone",
+        tasks: [taskArgs],
+      },
+      "write",
+    )
+    const structured = unwrapStructured(result)
+    const firstRaw =
+      isRecord(structured) && Array.isArray(structured.tasks) && structured.tasks.length > 0
+        ? structured.tasks[0]
+        : isRecord(structured) && isRecord(structured.task)
+          ? structured.task
+          : undefined
+    if (isRecord(firstRaw) && typeof firstRaw.id === "string" && firstRaw.id) {
+      this.activeChatTaskId = firstRaw.id
+    }
+    await this.refreshNow(true)
+  }
+
+  async sendChatTurn(
+    taskId: string,
+    prompt: string,
+    overrides?: {
+      model?: string
+      reasoningEffort?: string
+      contextWindow?: string
+      skillIds?: string[]
+      mode?: "read" | "edit"
+    },
+  ): Promise<void> {
+    if (this.disposed) return
+    const result = await this.tool<unknown>(
+      "team_send",
+      {
+        taskId,
+        prompt,
+        ...(overrides?.model ? { model: overrides.model } : {}),
+        ...(overrides?.reasoningEffort !== undefined && overrides.reasoningEffort !== ""
+          ? { reasoningEffort: overrides.reasoningEffort }
+          : {}),
+        ...(overrides?.contextWindow !== undefined && overrides.contextWindow !== ""
+          ? { contextWindow: overrides.contextWindow }
+          : {}),
+        ...(overrides?.skillIds !== undefined ? { skillIds: overrides.skillIds } : {}),
+        ...(overrides?.mode ? { mode: overrides.mode } : {}),
+      },
+      "write",
+    )
+    const updated = taskDetailFromToolResult(result, this.snapshot?.tasks.find((item) => item.id === taskId))
+    if (updated) this.mergeTaskIntoSnapshot(updated)
+    await this.refreshNow(true)
+  }
+
+  async closeChatSession(taskId: string): Promise<void> {
+    if (this.disposed) return
+    const result = await this.tool<unknown>("team_chat_close", { taskId }, "write")
+    const updated = taskDetailFromToolResult(result, this.snapshot?.tasks.find((item) => item.id === taskId))
+    if (updated) this.mergeTaskIntoSnapshot(updated)
+    this.notify("已关闭当前 ACP 热会话", "info")
+    await this.refreshNow(true)
   }
 
   getSessionScroll(taskId: string): { top: number; atBottom: boolean } | undefined {
@@ -657,6 +817,7 @@ export class App {
   openSettings(): void {
     if (this.disposed) return
     this.settingsOpen = true
+    this.chatController = null
     this.render()
     void this.loadProviderModels()
     this.announce("已打开团队设置")
@@ -1120,6 +1281,12 @@ export class App {
     this.renderStatusbar()
     this.renderNotice()
     this.renderViewTabs()
+    if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected) {
+      this.chatController.patch(this.snapshot)
+      this.renderFullTaskDialog()
+      return
+    }
+    this.chatController = null
     const focusKey =
       document.activeElement instanceof HTMLElement && this.mainEl.contains(document.activeElement)
         ? document.activeElement.closest<HTMLElement>("[data-focus-key]")?.dataset.focusKey
@@ -1135,6 +1302,9 @@ export class App {
     } else if (!this.snapshot) {
       this.mainEl.setAttribute("aria-label", "连接错误")
       this.mainEl.appendChild(this.renderFatal())
+    } else if (this.view === "chat") {
+      this.mainEl.setAttribute("aria-label", "CLI 对话")
+      this.chatController = renderChat(this, this.snapshot, this.mainEl)
     } else {
       this.mainEl.setAttribute("aria-label", "任务流程")
       renderFlow(this, this.snapshot, this.mainEl)
@@ -1248,22 +1418,29 @@ export class App {
 
   private renderViewTabs(): void {
     this.viewTabsEl.replaceChildren()
-    if (this.settingsOpen) {
-      this.viewTabsEl.hidden = true
-      return
-    }
     this.viewTabsEl.hidden = false
-    const tabs: Array<{ view: AppView; label: string; icon: IconName }> = [
-      { view: "flow", label: "任务流程", icon: "branch" },
+    const tabs: Array<{ key: "flow" | "chat" | "settings"; label: string; icon: IconName }> = [
+      { key: "flow", label: "流程", icon: "branch" },
+      { key: "chat", label: "对话", icon: "dialogs" },
+      { key: "settings", label: "设置", icon: "settings" },
     ]
     for (const tab of tabs) {
-      const button = el("button", `view-tab${this.view === tab.view ? " is-active" : ""}`)
+      const active = tab.key === "settings" ? this.settingsOpen : !this.settingsOpen && this.view === tab.key
+      const button = el("button", `view-tab${active ? " is-active" : ""}`)
       button.type = "button"
+      button.dataset.viewTab = tab.key
       button.setAttribute("role", "tab")
-      button.setAttribute("aria-selected", String(this.view === tab.view))
+      button.setAttribute("aria-selected", String(active))
+      if (tab.key !== "flow" && !this.snapshot) button.disabled = true
       button.appendChild(icon(tab.icon, 13))
       button.appendChild(document.createTextNode(tab.label))
-      button.addEventListener("click", () => this.switchView(tab.view))
+      button.addEventListener("click", () => {
+        if (tab.key === "settings") {
+          if (this.snapshot) this.openSettings()
+        } else {
+          this.switchView(tab.key)
+        }
+      })
       this.viewTabsEl.appendChild(button)
     }
   }
@@ -1431,6 +1608,10 @@ export class App {
         const snapshot = snapshotFromToolResult(candidate)
         if (!snapshot) continue
         if (this.snapshot && snapshot.revision < this.snapshot.revision) return
+        const previous = this.snapshot
+        if (!previous && !this.viewSelectedByUser && snapshot.config.defaultView === "chat") {
+          this.view = "chat"
+        }
         const fingerprint = this.taskFingerprint(snapshot)
         const changed = !this.snapshot || this.snapshot.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
         this.snapshot = snapshot
@@ -1439,7 +1620,19 @@ export class App {
         this.snapshotError = ""
         this.loading = false
         this.initialized = true
-        if (changed && !this.shouldDeferRender("poll")) this.render()
+        if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
+          if (changed) {
+            this.chatController.patch(snapshot)
+            this.renderHeader()
+          }
+          this.renderStatusbar()
+        } else if (changed && !this.shouldDeferRender("poll")) {
+          this.render()
+        }
+        if (this.view === "chat" && !this.settingsOpen && (!this.chatResources || !previous)) {
+          void this.loadChatResources()
+          if (!previous) void this.loadProviderModels()
+        }
         this.startPolling()
         return
       } catch {

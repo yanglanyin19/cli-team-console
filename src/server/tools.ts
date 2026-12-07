@@ -36,7 +36,8 @@ import { discoverProviderModels } from "./models.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
 import { providerCatalogEntry } from "../shared/providers.js"
-import { invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
+import { dualSourceSkillCatalog, invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
+import { discoverHostMcpServers } from "./mcp-discovery.js"
 import { publicTask, type Store } from "./store.js"
 import type { RequestContext, TaskManager, DelegateResult } from "./tasks.js"
 import { taskSummary } from "./tasks.js"
@@ -232,6 +233,9 @@ export function toolDefinitions(): ToolDefinition[] {
                   maxItems: 32,
                   description: "可选：预计改动的文件或目录前缀（用于并发 edit 范围重叠预警）。",
                 },
+                reasoningEffort: { type: "string", description: "可选：单次任务的思考强度覆盖。" },
+                contextWindow: { type: "string", description: "可选：单次任务的上下文窗口覆盖。" },
+                origin: { type: "string", enum: ["delegate", "chat"], description: "派发来源（delegate 或 chat）。" },
               },
               required: ["providerId", "title", "prompt"],
               additionalProperties: false,
@@ -247,12 +251,17 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_send",
       title: "追加指令",
-      description: "向已完成或失败的任务追加指令，继续同一逻辑会话。优先使用 CLI 原生 resume，否则用上下文续接并如实标记。",
+      description: "向已完成或失败的任务追加指令，继续同一逻辑会话。支持单轮覆写 model/reasoningEffort/contextWindow/skillIds/mode。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
           prompt: { type: "string" },
+          model: { type: "string", description: "可选：本轮临时模型。" },
+          reasoningEffort: { type: "string", description: "可选：本轮思考强度。" },
+          contextWindow: { type: "string", description: "可选：本轮上下文窗口。" },
+          skillIds: { type: "array", items: { type: "string" }, maxItems: 16, description: "可选：本轮注入技能 id（空数组清空）。" },
+          mode: { type: "string", enum: ["read", "edit"], description: "可选：本轮模式。" },
         },
         required: ["taskId", "prompt"],
         additionalProperties: false,
@@ -485,6 +494,35 @@ export function toolDefinitions(): ToolDefinition[] {
       _meta: {},
     },
     {
+      name: "team_chat_resources",
+      title: "对话技能与 MCP 清单",
+      description: "只读读取双源 opt-in 技能目录（仅严格 skills/*/SKILL.md 子路径）、白名单宿主脱敏 MCP 清单与可用工作目录列表。仅 App 页面使用。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          providerId: { type: "string", description: "可选：当前选中的 CLI id，用于汇总其自有全局技能。" },
+        },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_chat_close",
+      title: "关闭对话 ACP 热会话",
+      description: "按需关闭指定对话任务持有的单会话热复用 ACP 进程并清空已批准缓存。仅 App 页面使用。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+        },
+        required: ["taskId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      _meta: appOnlyMeta,
+    },
+    {
       name: "team_asset_upload",
       title: "上传素材",
       description: "上传 PNG/WebP（magic bytes 校验，≤2MB）作为 provider 动物素材，保存到插件数据目录并更新 appearance。App 页面使用。",
@@ -662,11 +700,32 @@ function taskStatusSummary(task: TeamTask): string {
   return `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${result}${error}`
 }
 
+function workspaceRootsFromContext(context?: RequestContext): string[] {
+  const candidates = [
+    context?.cwd,
+    ...(context?.additionalDirectories ?? []),
+    ...(context?.workspaceRoots ?? []),
+  ]
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string" || !candidate.trim()) continue
+    const resolved = path.resolve(candidate)
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(resolved)
+  }
+  if (!result.length) result.push(path.resolve(process.cwd()))
+  return result
+}
+
 async function buildSnapshot(
   deps: ToolDependencies,
   eventLimit = 80,
   currentSessionId?: string,
   refreshMs = 0,
+  workspaceRoots?: string[],
 ): Promise<TeamSnapshot> {
   const started = performance.now()
   const recentTasks = deps.store.listTasks().slice(-100)
@@ -728,6 +787,7 @@ async function buildSnapshot(
     ),
     scheduler: deps.tasks.schedulerInfo(),
     skillCatalog,
+    ...(workspaceRoots?.length ? { workspaceRoots } : {}),
     assets: {
       ...snapshotAssets,
       avatars: buildSnapshotAvatars(deps.store.config),
@@ -757,7 +817,7 @@ function snapshotText(snapshot: TeamSnapshot): string {
 }
 
 async function openSnapshot(deps: ToolDependencies, label: string, context?: RequestContext): Promise<ToolCallResult> {
-  const snapshot = await buildSnapshot(deps, 80, context?.sessionId)
+  const snapshot = await buildSnapshot(deps, 80, context?.sessionId, 0, workspaceRootsFromContext(context))
   return ok(`${label}。${snapshotText(snapshot)}`, { ...snapshot, view: label })
 }
 
@@ -780,6 +840,9 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
       "dependsOnIndexes",
       "dependsOnTaskIds",
       "scopePaths",
+      "reasoningEffort",
+      "contextWindow",
+      "origin",
     ],
     `tasks[${index}]`,
   )
@@ -814,6 +877,12 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
   const scopePaths = stringArray(raw.scopePaths, `tasks[${index}].scopePaths`, 32)
     .map((item, pathIndex) => assertPlainText(item, `tasks[${index}].scopePaths[${pathIndex}]`, 512).trim())
     .filter(Boolean)
+  const reasoningEffort = optionalString(raw.reasoningEffort, `tasks[${index}].reasoningEffort`, 64)?.trim() || undefined
+  const contextWindow = optionalString(raw.contextWindow, `tasks[${index}].contextWindow`, 64)?.trim() || undefined
+  const origin = raw.origin
+  if (origin !== undefined && origin !== "delegate" && origin !== "chat") {
+    throw new Error(`tasks[${index}].origin 只能是 delegate 或 chat`)
+  }
   return {
     providerId,
     title: title.slice(0, 200),
@@ -829,6 +898,9 @@ function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
     dependsOnTaskIds,
     memberId,
     ...(scopePaths.length ? { scopePaths } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(origin ? { origin } : {}),
   }
 }
 
@@ -907,7 +979,13 @@ export async function callTool(
           const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
           await deps.health.probeMany(enabled, { checkUpdate: false, signal: context.signal })
         }
-        const snapshot = await buildSnapshot(deps, eventLimit, requestedSession || context.sessionId, refreshMs)
+        const snapshot = await buildSnapshot(
+          deps,
+          eventLimit,
+          requestedSession || context.sessionId,
+          refreshMs,
+          workspaceRootsFromContext(context),
+        )
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
@@ -970,10 +1048,27 @@ export async function callTool(
         })
       }
       case "team_send": {
-        assertKeys(args, ["taskId", "prompt"], name)
+        assertKeys(args, ["taskId", "prompt", "model", "reasoningEffort", "contextWindow", "skillIds", "mode"], name)
         const taskId = assertId(args.taskId, "taskId")
         const prompt = assertPlainText(args.prompt, "prompt", 200 * 1024)
-        const task = await deps.tasks.send(taskId, prompt, context)
+        const model = optionalString(args.model, "model", 200)
+        const reasoningEffort = optionalString(args.reasoningEffort, "reasoningEffort", 64)
+        const contextWindow = optionalString(args.contextWindow, "contextWindow", 64)
+        const skillIds = args.skillIds === undefined ? undefined : stringArray(args.skillIds, "skillIds", 16)
+        if (skillIds) {
+          for (const id of skillIds) {
+            if (!isValidId(id)) throw new Error(`skillIds 含无效 id: ${id}`)
+          }
+        }
+        const mode = args.mode
+        if (mode !== undefined && mode !== "read" && mode !== "edit") throw new Error("mode 只能是 read 或 edit")
+        const task = await deps.tasks.send(taskId, prompt, context, {
+          ...(model !== undefined ? { model } : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(skillIds !== undefined ? { skillIds } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+        })
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_approve": {
@@ -1185,6 +1280,39 @@ export async function callTool(
           ? catalog.map((skill) => `- ${skill.id} [${skill.source}] ${skill.name}: ${skill.description}`).join("\n")
           : "没有可用技能。"
         return ok(text, { skills: catalog })
+      }
+      case "team_chat_resources": {
+        assertKeys(args, ["providerId"], name)
+        const providerId = args.providerId === undefined ? undefined : assertId(args.providerId, "providerId")
+        const workspaceRoots = workspaceRootsFromContext(context)
+        const [rawSkills, mcpServers] = await Promise.all([
+          dualSourceSkillCatalog(deps.store.config, { providerId }),
+          discoverHostMcpServers({ workspaceDirs: workspaceRoots }),
+        ])
+        const skills = rawSkills.map(({ id, name: skillName, description, source, originLabel, providerId: pid }) => ({
+          id,
+          name: skillName,
+          description,
+          source,
+          ...(originLabel ? { originLabel } : {}),
+          ...(pid ? { providerId: pid } : {}),
+        }))
+        return ok(
+          `已发现 ${skills.length} 个 opt-in 技能、${mcpServers.length} 个脱敏 MCP 清单、${workspaceRoots.length} 个工作目录。`,
+          { providerId, skills, mcpServers, workspaceRoots },
+        )
+      }
+      case "team_chat_close": {
+        assertKeys(args, ["taskId"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const result = await deps.tasks.closeChatSession(taskId)
+        return ok(
+          result.closed ? `已关闭会话 ${taskId} 的 ACP 热连接` : `会话 ${taskId} 当前无活跃 ACP 热连接`,
+          {
+            closed: result.closed,
+            ...(result.task ? { task: publicTask(result.task, 80) } : {}),
+          },
+        )
       }
       case "team_asset_upload": {
         assertKeys(args, ["kind", "providerId", "dataBase64", "fileName"], name)

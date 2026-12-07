@@ -2,6 +2,13 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.15.0] - 2026-12-08
+
+### 新增
+- **单会话 ACP 热复用与 `generation` 隔离**：`AcpSessionRunner` 引入 `generation` 世代号与活跃回合绑定，取消/超时后的迟到 `session/update` 与 `session/request_permission` 一律丢弃并快速拒答，防止跨轮串线或残留授权状态；同会话内（`cwd` / `profile` / `mode` / `model` / `reasoningEffort` / `skillIds` / `addDirs` 基线不变）复用既有 ACP 子进程，任意基线变更即强制销毁旧进程、清空已批准缓存并重建，空闲超时、`team_chat_close` 或服务端退出自动清扫子进程。
+- **独立「对话（Chat）」Tab 与 3-Tab 主导航**：侧栏升级为「流程 · 对话 · 设置」三段式导航。对话 Tab 直接复用 `TaskManager` + `adapters.ts` + `cli-env.ts` 唯一底层通道（支持 `validateCwd` 白名单校验、`send()` 单轮覆写模型/思考强度/上下文/技能/模式、非法模型硬拒绝、摘要续接透明标注、切换 `cwd` 显式新开会话与可选带入摘要），复用置顶吸顶审批条并通过增量 `patch()` 保持打字聚焦不被轮询打断。
+- **技能双源 opt-in 与 MCP 只读发现**：`skills.ts` 扩展支持内置、受信目录、宿主 Agent 与目标 CLI 全局技能汇总，默认全不勾选（显式 opt-in），读取全局目录严格限定 `<skills-root>/<single-subdir>/SKILL.md` 子路径（拒绝 symlink 逃逸与同级配置/凭证文件）；新增 `mcp-discovery.ts` 与 `team_chat_resources` / `team_chat_close` 工具，仅读取白名单 MCP 配置并输出去用户名路径与脱敏（`<REDACTED>` / 剥离 query 与密码）JSON 参考片段。
+
 ## [0.14.0] - 2026-12-07
 
 ### 新增
@@ -48,6 +55,7 @@
 - 新增 Antigravity Phase 1 会话级 `--settings` 权限策略装配、权限拒绝事件采集，以及 Phase 2 `agy acp --stdio` 实时审批通道与只读全局规则诊断片段生成。
 - 补齐中英双语文档（`README.md` / `README.en.md`、`ARCHITECTURE.md` / `ARCHITECTURE.en.md`）。
 
+[0.15.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.0...v0.12.1

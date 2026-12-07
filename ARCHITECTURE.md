@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.14.0）
+# 架构说明（0.15.0）
 
 ## 目标
 
@@ -30,8 +30,8 @@
 - `src/server/process-identity.ts`：当前 Server 进程身份与最近请求的会话 ID，用于诊断与日志。
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
 - `src/server/antigravity-policy.ts`：纯函数权限策略装配，包括沙箱能力探测、会话级 `--settings`、内置 Deny、额外放行规则校验、`unrestricted` 门禁与只读全局规则片段。
-- `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，处理握手、会话更新、实时审批、取消与进程树清理；失败时由任务层确定性回退 Phase 1。
-- `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应与事件截断、任务详情、Provider 模型发现、素材读取和 UI 资源清单。
+- `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，维护 generation 与单会话热复用状态机，处理握手、会话更新、实时审批、取消、基线变更重建与进程树清理；失败时由任务层确定性回退 Phase 1。
+- `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应与事件截断、任务详情、Provider 模型发现、素材读取、UI 资源清单，以及 `team_chat_resources` / `team_chat_close` 会话资源工具。
 - `src/server/tasks.ts`：任务队列（全局 1–32、单 Provider 1–16 默认 2）、并发期间禁用 `preferContinue`、`scopePaths` 重叠与终态交叉修改预警、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
 - `src/server/adapters.ts`：CLI 参数构建与输出解析；通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
@@ -40,15 +40,18 @@
 - `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验与目录外 provider 过滤。
 - `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁（`writer.lock.json`）与基于 `ownerPid`/`ownerStartTime` 的 fail-closed 中断恢复守卫（他进程仍存活的任务绝不误杀，第二进程自动降级为只读模式）；revision 递增、按任务串行写队列、批量 flush，以及 `.jsonl` 懒加载。
-- `src/server/assets.ts` / `src/server/ui.ts` / `src/server/skills.ts`：图片 DataURL、自包含 UI HTML 与可信技能目录缓存；素材通过 MCP resources 按需读取。
+- `src/server/assets.ts` / `src/server/ui.ts`：图片 DataURL、自包含 UI HTML 与按需 MCP 资源读取。
+- `src/server/skills.ts`：内置与可信技能目录保持兼容；双源目录汇总宿主与目标或已启用 CLI 的全局技能，只接受严格 `skills/*/SKILL.md` 边界，并对子目录、文件、realpath 与符号链接做复核。
+- `src/server/mcp-discovery.ts`：纯只读 MCP 发现模块，只读取白名单配置，输出安全来源名与零凭证脱敏 JSON 摘要；不写入、不启动子进程。
 - `src/server/process.ts`：Windows shim、Node 入口、进程树管理与流式命令执行；`which()` 使用进程内缓存和去重的 PATH 刷新。
 - `src/server/roots.ts`：记录客户端 roots 能力并消费 `roots/list` 响应，为宿主上下文解析提供支持。
 
 ### ui
 
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
-- `src/ui/app.ts`：单页应用状态、防抖刷新、`sinceRevision` 条件轮询、`eventLimit=20`、任务详情懒加载、设置页模型缓存、审批动作与主题应用。
+- `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、防抖刷新、`sinceRevision` 条件轮询、`eventLimit=20`、任务详情懒加载、设置页模型缓存、审批动作与主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态。
+- `src/ui/components/chat.ts`：独立对话 Tab 的增量控制层，校验并提交单轮覆写、标注会话续接状态、复用置顶审批条与唯一底层任务通道，并在轮询刷新时保持输入区焦点稳定。
 - `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
 - `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、团队成员与 Antigravity 权限编辑器；常规字段统一防抖自动保存，Provider 卡片与高级权限区域按需展开。
@@ -78,6 +81,26 @@
 7. 安装/更新任务立即返回 `ProviderInstallJob`，流式命令输出进入 `job.lines`，UI 通过快照刷新。
 8. 设置页先读取模型缓存与本地配置，再针对过期 Provider 分批后台补刷；更新检查由用户手动触发。
 9. `team_snapshot.scheduler` 暴露真实 `maxParallel`（1–32）、`maxParallelPerProvider`（1–16，默认 2）、各 Provider 活跃数 `activeByProvider`、活跃 cwd、同 cwd 锁等待数及只读降级状态（`readOnlyMode`/`readOnlyReason`），任务对象携带独立实例号 `instanceNumber`、`ownerPid`/`ownerStartTime`、`scopePaths` 与终态 worktree 差异探测得到的 `modifiedFiles`/`crossModifiedFiles`，UI 据此渲染实例编号与冲突预警。
+10. 对话 Tab 的单轮消息经 `chat.ts` 做增量校验与覆写归一化，再进入与 `team_delegate` / `team_send` 相同的底层派发通道；审批仍写入同一审计队列并置顶展示。
+11. ACP 运行器按会话维护 generation 与基线；基线未变时热复用，基线变化时先重建会话再继续，`team_chat_close` 释放对应资源。
+12. 技能双源目录与 MCP 发现都是只读路径：技能仅扫描严格全局子目录，MCP 仅输出白名单配置的脱敏摘要。
+
+## CLI 对话 Tab 与 ACP 单会话复用
+
+- **增量控制**：`chat.ts` 只负责对话状态、单轮覆写校验、摘要续接标注与资源生命周期；任务创建、取消、审批和结果持久化仍由既有模块负责。
+- **唯一底层通道**：图形化对话不直接拼接第二套 CLI 启动参数，也不直接写审批结果，而是复用统一派发与审批通道，保证流程页与对话页状态一致。
+- **单轮覆写**：`model`、`reasoningEffort`、`contextWindow`、`skillIds`、`mode` 仅作用于当前轮；模型与技能仍按既有目录和路径边界校验。
+- **透明续接**：原生 resume 与摘要续接分开记录并展示；摘要续接明确标注，不伪造原生会话标识。
+- **ACP 状态机**：generation 标识当前可复用会话代次；握手、活跃、等待审批、关闭与重建状态均显式记录。会话基线变化使旧代次失效，重建成功后才接受下一条对话消息。
+- **审批与资源**：审批条置顶但流程不变；`team_chat_resources` 返回会话资源视图，`team_chat_close` 关闭并释放单会话 ACP 资源。
+
+## 技能双源与 MCP 只读发现边界
+
+- **技能目录兼容层**：`builtinSkillCatalog`、`trustedSkillCatalog`、`fullSkillCatalog` 与 `skillCatalogEntries` 保持原有内置/可信目录语义；`dualSourceSkillCatalog` 才额外汇总 host/cli 全局来源。
+- **严格全局技能路径**：只接受 `<real-skills-root>/<single-subdir>/SKILL.md`，相对路径必须恰好两段且文件名大小写精确匹配；嵌套路径、同级文件、符号链接与 realpath 逃逸均拒绝。
+- **CLI 目标选择**：显式 `providerId` 只汇总目标 CLI；未指定时汇总已启用 CLI。宿主目录始终只从固定 `skills` 子目录发现，不扫描父级配置。
+- **MCP 白名单**：仅读取 Antigravity、Qoder、Qoder CN、Claude Code 顶层 `mcpServers` 与去重后的工作区 `.mcp.json`；配置路径含符号链接时跳过。
+- **MCP 零凭证摘要**：环境变量与请求头只保留键名，URL 移除用户信息、查询串和片段，命令仅保留 basename，敏感 flag、`KEY=VALUE`、token 前缀与长高熵参数统一脱敏，未知敏感字段丢弃。
 
 ## 宿主主导的多轮讨论协议
 

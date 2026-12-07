@@ -14,6 +14,8 @@ import type {
   ProviderModelOption,
   SandboxCapability,
   ServerIdentity,
+  SkillCatalogEntry,
+  SkillSource,
   TaskApproval,
   TaskEvent,
   TaskMode,
@@ -57,6 +59,8 @@ type UiTask = TeamTask & {
   scopePaths?: string[]
   modifiedFiles?: string[]
   crossModifiedFiles?: string[]
+  origin?: "delegate" | "chat"
+  acpWarmActive?: boolean
 }
 
 const TASK_STATUSES: TaskStatus[] = ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"]
@@ -248,7 +252,7 @@ function normalizeConfig(value: unknown): UiConfig {
     const text = asString(input)
     return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(text) ? text : ""
   }
-  const defaultView: TeamView = "flow"
+  const defaultView: TeamView = value.defaultView === "chat" ? "chat" : "flow"
   const dialogLayout: DialogLayout = value.dialogLayout === "right" ? "right" : "bottom"
   const providerIds = Object.keys(providers)
   const members: Record<string, TeamMember> = {}
@@ -415,6 +419,8 @@ function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
     ...(scopePaths.length ? { scopePaths } : {}),
     ...(modifiedFiles.length ? { modifiedFiles } : {}),
     ...(crossModifiedFiles.length ? { crossModifiedFiles } : {}),
+    ...(value.origin === "chat" || value.origin === "delegate" ? { origin: value.origin } : fallback?.origin ? { origin: fallback.origin } : {}),
+    ...(typeof value.acpWarmActive === "boolean" ? { acpWarmActive: value.acpWarmActive } : typeof (fallback as { acpWarmActive?: unknown } | undefined)?.acpWarmActive === "boolean" ? { acpWarmActive: (fallback as { acpWarmActive?: boolean }).acpWarmActive } : {}),
   }
 }
 
@@ -627,14 +633,25 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
   const installJobs = asArray(value.installJobs)
     .map(normalizeInstallJob)
     .filter((job): job is ProviderInstallJob => job !== null)
-  const skillCatalog = asArray(value.skillCatalog)
+  const skillCatalog: SkillCatalogEntry[] = asArray(value.skillCatalog)
     .filter((entry): entry is Record<string, unknown> => isRecord(entry) && typeof entry.id === "string")
-    .map((entry) => ({
-      id: asString(entry.id),
-      name: asString(entry.name, asString(entry.id)),
-      description: asString(entry.description),
-      source: entry.source === "trusted" ? ("trusted" as const) : ("builtin" as const),
-    }))
+    .map((entry) => {
+      const source: SkillSource =
+        entry.source === "trusted" || entry.source === "host" || entry.source === "cli"
+          ? entry.source
+          : "builtin"
+      const originLabel = asString(entry.originLabel) || undefined
+      const providerId = asString(entry.providerId) || undefined
+      return {
+        id: asString(entry.id),
+        name: asString(entry.name, asString(entry.id)),
+        description: asString(entry.description),
+        source,
+        ...(originLabel ? { originLabel } : {}),
+        ...(providerId ? { providerId } : {}),
+      }
+    })
+  const workspaceRoots = stringArray(value.workspaceRoots)
   const assetsRecord = isRecord(value.assets) ? value.assets : {}
   const cats: Record<string, string> = {}
   if (isRecord(assetsRecord.cats)) {
@@ -660,6 +677,7 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
     scheduler: normalizeScheduler(value.scheduler, config.maxParallel),
     _perf: normalizeSnapshotPerf(value._perf),
     skillCatalog,
+    ...(workspaceRoots.length ? { workspaceRoots } : {}),
     assets: {
       office: asString(assetsRecord.office) || undefined,
       cats,

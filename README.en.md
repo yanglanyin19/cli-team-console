@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.14.0`. This document describes the current version only.
+Current version: `0.15.0`. This document describes the current version only.
 
 ## Features
 
@@ -15,6 +15,10 @@ Current version: `0.14.0`. This document describes the current version only.
 - **Structured CLI Errors**: `CliInvocationError` extracts allowlisted fields and derives `retryAt`. HTTP 429 and free-limit failures map to `quota_exhausted` with no automatic retry and no silent model switching.
 - **Host-Led Multi-Round Discussion**: Multiple CLIs can analyze a topic through parallel read-only tasks and cross-review through `team_send`; the host synthesizes consensus, disagreements, risks, and recommendations. See [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md).
 - **7 Orthogonal Fallback Switches**: `adapter.structuredErrors`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `antigravity.scopedHeadless`, and `antigravity.acpTransport`. All are enabled by default except `antigravity.acpTransport`.
+- **Flow · Chat · Settings Navigation**: Three primary destinations separate task orchestration, CLI conversation, and configuration. The Chat tab and Flow page read the same task facts.
+- **Graphical CLI Chat Tab**: Reuses the unified dispatch channel and supports per-turn overrides for model, reasoning effort, context window, skills, and mode. Summary continuation is labeled explicitly, and approvals stay pinned at the top.
+- **Per-Session ACP Hot Reuse**: A generation state machine reuses ACP connections for the same session, deterministically rebuilds after baseline changes, and releases resources when the chat closes.
+- **Dual-Source Skills & Read-Only MCP Discovery**: Opt-in host and CLI global skill sources accept only strict `skills/*/SKILL.md` paths. MCP discovery reads allowlisted configs and returns sanitized summaries only.
 
 ## Supported CLIs (17)
 
@@ -75,6 +79,22 @@ Built-in provider commands and links come from the catalog. User model, reasonin
 - **Full session**: a dialog with all events and approvals; close with Esc, backdrop click, or the close button.
 - **Execution mode and same-CLI concurrency**: Supports concurrent instances of the same CLI within a single host process and single writer. Global concurrency (`maxParallel`) ranges from `1–32` and per-provider concurrency (`maxParallelPerProvider`) ranges from `1–16` (default `2`), both configurable in Settings. If another live host process holds `writer.lock.json`, secondary instances fail closed into read-only mode (`scheduler.readOnlyMode`) and reject dispatches without overwriting or killing active tasks.
 - **Session isolation and conflict warnings**: When multiple tasks for the same provider run concurrently, `-c / --continue` (`preferContinue`) is disabled so instances stay on exact `resumeSessionId` or context continuation. Optional `scopePaths` on `team_delegate` warn on overlapping edit scopes before execution, completed worktree edit tasks scan changed files for `crossModifiedFiles` overlap alerts (non-blocking), and flow cards display independent `#N` `instanceNumber` badges alongside real scheduler limits and same-cwd mutex state.
+
+## Graphical CLI Chat
+
+- **One entry point**: The sidebar uses **Flow · Chat · Settings** as its primary navigation. The Chat tab does not create a second execution path; dispatch, cancellation, approvals, and results continue through the existing task channel.
+- **Per-turn overrides**: The current turn may temporarily override `model`, `reasoningEffort`, `contextWindow`, `skillIds`, and `mode`. Omitted fields retain task or settings defaults. Models must still come from `team_provider_models`, and skills from the visible catalog.
+- **Transparent continuation**: When native session resume is unavailable, summary continuation may be used. The UI labels it “Summary continuation” rather than presenting it as native resume.
+- **Pinned approvals**: Pending approvals remain fixed at the top of the conversation and use the same approval queue, audit write, and user confirmation flow.
+- **ACP hot reuse**: Each session tracks generation and baseline state and prefers an established ACP session. Baseline changes trigger a deterministic rebuild before continuing; `team_chat_close` releases session resources.
+- **Safe defaults**: Chat is read-only by default, never reads or displays API keys, OAuth tokens, or login caches, and does not bypass CLI approval.
+
+## Read-Only Skill and MCP Discovery
+
+- **Opt-in dual-source skills**: Builtin and trusted skill directories retain their existing behavior. Host-global and target-or-enabled CLI global skill directories are combined only when the dual-source catalog is explicitly used.
+- **Strict skill boundary**: Global skills accept only `<skills-root>/<single-subdir>/SKILL.md`. Parent config directories are never scanned. Symlinked subdirectories or `SKILL.md` files, nested escapes, and sibling files such as `settings.json`, `credentials*`, or `.env` are rejected.
+- **Allowlisted MCP discovery**: Only the designated Antigravity, Qoder, Qoder CN, Claude Code, and workspace `.mcp.json` configs are read. Output contains safe source labels and sanitized JSON snippets.
+- **Credential-free snippets**: MCP environment variables and headers retain keys only; URLs lose userinfo, query strings, and fragments; commands retain only the basename; token, password, authorization, and high-entropy argument values are redacted. Unknown sensitive fields are dropped.
 
 ## Settings and Accessibility
 
@@ -181,15 +201,15 @@ The plugin does not bundle vendor CLI binaries and never reads or displays crede
 
 1. Ask the lead agent to use a local CLI, or invoke `/cli-team`.
 2. The lead agent reads `team_snapshot` and selects CLIs, tasks, and skills.
-3. Open the console to view the task flow and task sessions.
-4. Select a task title or open its full session to switch context.
-5. Sessions stream user messages, CLI messages, tool calls, status, results, and errors.
-6. Approval requests appear above the session; approve or deny writes the decision back to CLI stdin.
-7. Settings manages installation, updates, models, reasoning effort, context window, themes, colors, and enabled CLIs.
+3. Open the console and use the **Flow · Chat · Settings** primary navigation.
+4. Use **Flow** for task relationships and execution status; use **Chat** for graphical multi-turn CLI interaction.
+5. Chat streams user messages, CLI messages, tool calls, status, results, and errors.
+6. Approval requests stay in the pinned bar at the top of Chat; approve or deny writes the decision back to CLI stdin.
+7. **Settings** manages installation, updates, models, reasoning effort, context window, themes, colors, and enabled CLIs.
 
-### Sessions and Snapshot Synchronization
+### Chat Tab and Snapshot Synchronization
 
-- The session area is approximately four times the normal event-area height and preserves scroll position across polling.
+- The Chat tab and Flow page share task snapshots. The conversation area is approximately four times the normal event-area height and preserves scroll position across polling.
 - `team_snapshot` keeps the latest 80 events per task by default; UI polling uses `eventLimit=20`.
 - Full sessions load on demand through `team_task_detail`, with up to 2000 bounded events.
 - UI HTML and built-in icons are served through MCP `resources/list` / `resources/read`; avatars and animal assets are read on demand rather than inlined into every snapshot.

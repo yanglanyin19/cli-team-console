@@ -1,4 +1,6 @@
-import { mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
+import { lstatSync, readdirSync, realpathSync } from "node:fs"
+import { lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import type { TeamConfig } from "../shared/types.js"
 import { builtinSkillBundlesDir } from "./paths.js"
@@ -6,6 +8,7 @@ import {
   formatError,
   isPathInside,
   parseFrontmatter,
+  pathKey,
   truncateBytes,
 } from "./util.js"
 
@@ -28,12 +31,16 @@ const FORBIDDEN_FRONTMATTER_KEYS = new Set([
   "env",
 ])
 
+export type SkillSource = "builtin" | "trusted" | "host" | "cli"
+
 export interface SkillDefinition {
   id: string
   name: string
   description: string
-  source: "builtin" | "trusted"
+  source: SkillSource
   filePath: string
+  originLabel?: string
+  providerId?: string
 }
 
 export interface SelectedSkill extends SkillDefinition {
@@ -44,7 +51,9 @@ export interface SkillCatalogEntry {
   id: string
   name: string
   description: string
-  source: "builtin" | "trusted"
+  source: SkillSource
+  originLabel?: string
+  providerId?: string
 }
 
 export type SkillInjectionMode = "project" | "bundle" | "inline" | "none"
@@ -86,7 +95,12 @@ export function sanitizeSkillMarkdown(raw: string, fallbackName: string): { cont
   return { content: `${header}${cleanBody}\n`, name, description }
 }
 
-async function definitionFromFile(filePath: string, source: "builtin" | "trusted"): Promise<SkillDefinition | null> {
+async function definitionFromFile(
+  filePath: string,
+  source: SkillSource,
+  originLabel?: string,
+  providerId?: string,
+): Promise<SkillDefinition | null> {
   try {
     const info = await stat(filePath)
     if (!info.isFile() || info.size > MAX_SKILL_BYTES) return null
@@ -95,9 +109,145 @@ async function definitionFromFile(filePath: string, source: "builtin" | "trusted
     const fallbackName = path.basename(path.dirname(filePath))
     const id = normalizeSkillId(fields.name || fallbackName, fallbackName)
     const description = (fields.description || body.split(/\r?\n/).find((line) => line.trim()) || "").trim().slice(0, 1024)
-    return { id, name: fields.name || fallbackName, description, source, filePath }
+    return {
+      id,
+      name: fields.name || fallbackName,
+      description,
+      source,
+      filePath,
+      ...(originLabel ? { originLabel } : {}),
+      ...(providerId ? { providerId } : {}),
+    }
   } catch {
     return null
+  }
+}
+
+interface SkillRootSpec {
+  segments: string[]
+  originLabel: string
+  providerId?: string
+}
+
+interface ResolvedSkillRootSpec extends SkillRootSpec {
+  dir: string
+  source: "host" | "cli"
+}
+
+const HOST_SKILL_ROOT_SPECS: SkillRootSpec[] = [
+  { segments: [".gemini", "antigravity", "skills"], originLabel: "Antigravity" },
+  { segments: [".qoder", "skills"], originLabel: "Qoder" },
+  { segments: [".qoder-cn", "skills"], originLabel: "Qoder CN" },
+  { segments: [".claude", "skills"], originLabel: "Claude Code" },
+  { segments: [".agents", "skills"], originLabel: "Agents" },
+]
+
+const CLI_SKILL_ROOT_SPECS: Record<string, SkillRootSpec[]> = {
+  antigravity: [{ segments: [".gemini", "antigravity-cli", "skills"], originLabel: "Antigravity CLI", providerId: "antigravity" }],
+  claude: [{ segments: [".claude", "skills"], originLabel: "Claude Code", providerId: "claude" }],
+  codex: [{ segments: [".codex", "skills"], originLabel: "Codex", providerId: "codex" }],
+  codebuddy: [{ segments: [".codebuddy", "skills"], originLabel: "CodeBuddy", providerId: "codebuddy" }],
+  qwen: [{ segments: [".qwen", "skills"], originLabel: "QwenCode", providerId: "qwen" }],
+  qoder: [
+    { segments: [".qoder", "skills"], originLabel: "Qoder", providerId: "qoder" },
+    { segments: [".qoder-cn", "skills"], originLabel: "Qoder CN", providerId: "qoder" },
+  ],
+  opencode: [
+    { segments: [".opencode", "skills"], originLabel: "OpenCode", providerId: "opencode" },
+    { segments: [".config", "opencode", "skills"], originLabel: "OpenCode", providerId: "opencode" },
+  ],
+  doubao: [{ segments: [".doubao", "skills"], originLabel: "Doubao CLI", providerId: "doubao" }],
+}
+
+function resolveSkillRootSpecs(homeDir: string, source: "host" | "cli", specs: SkillRootSpec[]): ResolvedSkillRootSpec[] {
+  const home = path.resolve(homeDir)
+  return specs.map((spec) => ({ ...spec, dir: path.join(home, ...spec.segments), source }))
+}
+
+function allGlobalSkillRoots(homeDir: string): ResolvedSkillRootSpec[] {
+  return [
+    ...resolveSkillRootSpecs(homeDir, "host", HOST_SKILL_ROOT_SPECS),
+    ...Object.values(CLI_SKILL_ROOT_SPECS).flatMap((specs) => resolveSkillRootSpecs(homeDir, "cli", specs)),
+  ]
+}
+
+async function matchingGlobalSkillRoot(filePath: string, homeDir: string): Promise<ResolvedSkillRootSpec | null> {
+  const absolute = path.resolve(filePath)
+  let absoluteReal = absolute
+  try {
+    absoluteReal = await realpath(absolute)
+  } catch {
+    // Callers that resolve existing skills will still match lexically below.
+  }
+  for (const root of allGlobalSkillRoots(homeDir)) {
+    if (isPathInside(root.dir, absolute)) return root
+    try {
+      const realRoot = await realpath(root.dir)
+      if (isPathInside(realRoot, absoluteReal)) return { ...root, dir: realRoot }
+    } catch {
+      // Missing global roots cannot contain an existing skill file.
+    }
+  }
+  return null
+}
+
+/**
+ * Only `<realSkillsRoot>/<one-subdir>/SKILL.md` is a global skill file.
+ * The check is synchronous so callers can use it immediately before reads.
+ */
+export function isStrictGlobalSkillFile(realFilePath: string, realSkillsRoot: string): boolean {
+  try {
+    const rootInput = path.resolve(realSkillsRoot)
+    const fileInput = path.resolve(realFilePath)
+    if (path.basename(fileInput) !== "SKILL.md") return false
+    const rootReal = realpathSync(rootInput)
+    const fileReal = realpathSync(fileInput)
+    const relative = path.relative(rootReal, fileReal)
+    if (path.isAbsolute(relative)) return false
+    const parts = relative.split(path.sep)
+    if (parts.length !== 2 || !parts[0] || parts[1] !== "SKILL.md") return false
+
+    const dir = path.dirname(fileInput)
+    if (!readdirSync(dir).includes("SKILL.md")) return false
+    const dirReal = realpathSync(dir)
+    const expectedDir = path.join(rootReal, parts[0])
+    const expectedFile = path.join(expectedDir, "SKILL.md")
+    if (pathKey(realpathSync(expectedFile)) !== pathKey(fileReal)) return false
+    if (pathKey(realpathSync(expectedDir)) !== pathKey(dirReal)) return false
+
+    const rootInfo = lstatSync(rootInput)
+    const dirInfo = lstatSync(dir)
+    const fileInfo = lstatSync(fileInput)
+    if (rootInfo.isSymbolicLink() || dirInfo.isSymbolicLink() || fileInfo.isSymbolicLink()) return false
+    return rootInfo.isDirectory() && dirInfo.isDirectory() && fileInfo.isFile()
+  } catch {
+    return false
+  }
+}
+
+async function scanStrictSkillsSubdir(
+  skillsDir: string,
+  source: "host" | "cli",
+  originLabel: string,
+  providerId?: string,
+): Promise<SkillDefinition[]> {
+  try {
+    const rootInfo = await lstat(skillsDir)
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return []
+    const rootReal = await realpath(skillsDir)
+    const entries = await readdir(rootReal, { withFileTypes: true })
+    const catalog: SkillDefinition[] = []
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+      const dir = path.join(rootReal, entry.name)
+      const file = path.join(dir, "SKILL.md")
+      if (!isStrictGlobalSkillFile(file, rootReal)) continue
+      const definition = await definitionFromFile(file, source, originLabel, providerId)
+      if (definition) catalog.push(definition)
+    }
+    return catalog
+  } catch {
+    return []
   }
 }
 
@@ -183,9 +333,59 @@ export async function fullSkillCatalog(config: TeamConfig): Promise<SkillDefinit
   return [...byId.values()]
 }
 
-export async function skillCatalogEntries(config: TeamConfig): Promise<SkillCatalogEntry[]> {
+/**
+ * Read-only opt-in catalog for builtin, trusted, host-global, and CLI-global
+ * skills. Global roots are always scanned one strict subdirectory deep.
+ */
+export async function dualSourceSkillCatalog(
+  config: TeamConfig,
+  options?: { providerId?: string; homeDir?: string },
+): Promise<SkillDefinition[]> {
+  const homeDir = options?.homeDir ?? os.homedir()
+  const base = await fullSkillCatalog(config)
+  const byId = new Map(base.map((skill) => [skill.id, skill]))
+  const seenFiles = new Set(base.map((skill) => pathKey(skill.filePath)))
+  const roots = new Map<string, ResolvedSkillRootSpec>()
+
+  for (const root of resolveSkillRootSpecs(homeDir, "host", HOST_SKILL_ROOT_SPECS)) {
+    const key = pathKey(root.dir)
+    if (!roots.has(key)) roots.set(key, root)
+  }
+
+  const providerIds = options?.providerId
+    ? [options.providerId]
+    : Object.values(config.providers ?? {})
+        .filter((provider) => provider.enabled)
+        .map((provider) => provider.id)
+  for (const providerId of [...new Set(providerIds)]) {
+    for (const spec of CLI_SKILL_ROOT_SPECS[providerId] ?? []) {
+      const root = resolveSkillRootSpecs(homeDir, "cli", [spec])[0]
+      roots.set(pathKey(root.dir), root)
+    }
+  }
+
+  for (const root of roots.values()) {
+    const discovered = await scanStrictSkillsSubdir(root.dir, root.source, root.originLabel, root.providerId)
+    for (const skill of discovered) {
+      const fileKey = pathKey(skill.filePath)
+      if (seenFiles.has(fileKey) || byId.has(skill.id)) continue
+      seenFiles.add(fileKey)
+      byId.set(skill.id, skill)
+    }
+  }
+  return [...byId.values()]
+}
+
+export async function skillCatalogEntries(
+  config: TeamConfig,
+): Promise<Array<Omit<SkillCatalogEntry, "source"> & { source: "builtin" | "trusted" }>> {
   const catalog = await fullSkillCatalog(config)
-  return catalog.map(({ id, name, description, source }) => ({ id, name, description, source }))
+  return catalog.map(({ id, name, description, source }) => ({
+    id,
+    name,
+    description,
+    source: source as "builtin" | "trusted",
+  }))
 }
 
 function allowedSkillRoots(config: TeamConfig, requestCwd: string | undefined, additionalDirectories: string[]): string[] {
@@ -202,10 +402,11 @@ async function realpathIfExists(candidate: string): Promise<string | null> {
   }
 }
 
-async function resolveSkillPath(candidate: string, roots: string[]): Promise<string> {
+async function resolveSkillPath(candidate: string, roots: string[], homeDir: string): Promise<string> {
   if (!candidate.trim()) throw new Error("技能路径不能为空")
   if (candidate.includes("\u0000")) throw new Error("技能路径包含非法字符")
   const absolute = path.resolve(candidate)
+  const lexicalGlobalRoot = await matchingGlobalSkillRoot(absolute, homeDir)
   const real = await realpathIfExists(absolute)
   if (!real) throw new Error(`技能路径不存在: ${candidate}`)
   let allowed = false
@@ -220,12 +421,21 @@ async function resolveSkillPath(candidate: string, roots: string[]): Promise<str
   const info = await stat(real)
   if (info.isFile()) {
     if (path.basename(real).toLowerCase() !== "skill.md") throw new Error("技能文件必须名为 SKILL.md")
+    const globalRoot = lexicalGlobalRoot ?? (await matchingGlobalSkillRoot(real, homeDir))
+    if (globalRoot && (!isStrictGlobalSkillFile(absolute, globalRoot.dir) || !isStrictGlobalSkillFile(real, globalRoot.dir))) {
+      throw new Error("全局技能必须严格位于 <skills>/<single-subdir>/SKILL.md，且不得经过符号链接")
+    }
     return real
   }
   if (info.isDirectory()) {
+    const lexicalFile = path.join(absolute, "SKILL.md")
     const file = path.join(real, "SKILL.md")
     const fileReal = await realpathIfExists(file)
     if (!fileReal || !isPathInside(real, fileReal)) throw new Error("技能目录内缺少 SKILL.md")
+    const globalRoot = lexicalGlobalRoot ?? (await matchingGlobalSkillRoot(real, homeDir)) ?? (await matchingGlobalSkillRoot(fileReal, homeDir))
+    if (globalRoot && (!isStrictGlobalSkillFile(lexicalFile, globalRoot.dir) || !isStrictGlobalSkillFile(fileReal, globalRoot.dir))) {
+      throw new Error("全局技能必须严格位于 <skills>/<single-subdir>/SKILL.md，且不得经过符号链接")
+    }
     return fileReal
   }
   throw new Error("技能路径必须是 SKILL.md 或包含 SKILL.md 的目录")
@@ -235,22 +445,36 @@ export async function resolveSelectedSkills(
   input: { skillIds?: string[]; skillPaths?: string[] },
   config: TeamConfig,
   roots: string[],
+  options?: { homeDir?: string },
 ): Promise<SelectedSkill[]> {
+  const homeDir = options?.homeDir ?? os.homedir()
   const catalog = await fullSkillCatalog(config)
   const byId = new Map(catalog.map((skill) => [skill.id, skill]))
+  let dualCatalog: SkillDefinition[] | null = null
   const selected: SelectedSkill[] = []
   const seen = new Set<string>()
   for (const id of (input.skillIds ?? []).slice(0, 16)) {
-    const definition = byId.get(id)
+    let definition = byId.get(id)
+    if (!definition) {
+      dualCatalog ??= await dualSourceSkillCatalog(config, { homeDir })
+      definition = dualCatalog.find((skill) => skill.id === id)
+    }
     if (!definition) throw new Error(`未知技能 id: ${id}`)
     if (seen.has(definition.id)) continue
+    if (definition.source === "host" || definition.source === "cli") {
+      const globalRoot = await matchingGlobalSkillRoot(definition.filePath, homeDir)
+      if (!globalRoot) throw new Error(`全局技能路径未找到对应技能根: ${id}`)
+      if (!isStrictGlobalSkillFile(definition.filePath, globalRoot.dir)) {
+        throw new Error(`全局技能路径未通过严格边界复核: ${id}`)
+      }
+    }
     const raw = await readFile(definition.filePath, "utf8")
     const sanitized = sanitizeSkillMarkdown(raw, definition.id)
     selected.push({ ...definition, name: sanitized.name, description: sanitized.description, content: sanitized.content })
     seen.add(definition.id)
   }
   for (const candidate of (input.skillPaths ?? []).slice(0, 16)) {
-    const file = await resolveSkillPath(candidate, roots)
+    const file = await resolveSkillPath(candidate, roots, homeDir)
     const raw = await readFile(file, "utf8")
     const fallback = path.basename(path.dirname(file))
     const sanitized = sanitizeSkillMarkdown(raw, fallback)

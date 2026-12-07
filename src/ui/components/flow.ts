@@ -1255,7 +1255,7 @@ function buildCanvasRun(app: App, run: FlowRun): HTMLElement {
 }
 
 /** 置顶审批条里单条待审请求的最小视图（含 0.14 新增的风险研判字段）。 */
-interface StickyApprovalItem {
+export interface StickyApprovalItem {
   task: TeamTask
   id: string
   question: string
@@ -1275,7 +1275,7 @@ function readApprovalString(source: Record<string, unknown>, key: string): strin
  * 汇总当前会话内所有 `waiting_approval` 任务的待审请求：
  * 优先读取多槽 `pendingApprovals`，缺失时回退到单槽 `approval`。
  */
-function collectPendingApprovals(tasks: TeamTask[]): StickyApprovalItem[] {
+export function collectStickyApprovalItems(tasks: TeamTask[]): StickyApprovalItem[] {
   const items: StickyApprovalItem[] = []
   for (const task of tasks) {
     if (task.status !== "waiting_approval") continue
@@ -1339,7 +1339,7 @@ function approvalActionButton(
 }
 
 /** 置顶吸顶审批条：汇总整个会话的待审请求，单条可决策，多条可二次确认后批量决策。 */
-function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): HTMLElement {
+export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): HTMLElement {
   const bar = el("section", "sticky-approval-bar")
   bar.dataset.stickyApproval = ""
   bar.setAttribute("aria-label", `待审授权请求，共 ${items.length} 项`)
@@ -1526,7 +1526,7 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   container.appendChild(head)
 
   // 置顶吸顶审批条：head 之后、flow-board 之前，保证授权请求永远在视野顶端。
-  const pendingApprovals = collectPendingApprovals(scope.tasks)
+  const pendingApprovals = collectStickyApprovalItems(scope.tasks)
   if (pendingApprovals.length > 0) {
     container.appendChild(buildStickyApprovalBar(app, pendingApprovals))
   }

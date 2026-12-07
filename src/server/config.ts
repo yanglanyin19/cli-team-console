@@ -435,8 +435,10 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
     next.maxParallelPerProvider = value
   }
   if (patch.defaultView !== undefined) {
-    if (patch.defaultView !== "flow") throw new Error("defaultView 只能是 flow")
-    next.defaultView = "flow"
+    if (patch.defaultView !== "flow" && patch.defaultView !== "chat") {
+      throw new Error("defaultView 只能是 flow 或 chat")
+    }
+    next.defaultView = patch.defaultView
   }
   if (patch.dialogLayout !== undefined) {
     if (patch.dialogLayout !== "right" && patch.dialogLayout !== "bottom") throw new Error("dialogLayout 只能是 right 或 bottom")

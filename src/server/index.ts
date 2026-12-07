@@ -26,7 +26,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.14.0"
+  return "0.15.0"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -41,6 +41,27 @@ const tasks = new TaskManager(store, health)
 const roots = new RootsRequester((message) => writeMessage(message))
 let closing = false
 let readyPromise: Promise<void> | null = null
+let cachedWorkspaceRoots: string[] = []
+let rootsFetchPromise: Promise<string[]> | null = null
+
+function refreshWorkspaceRoots(): Promise<string[]> {
+  if (!roots.isSupported) return Promise.resolve(cachedWorkspaceRoots)
+  if (rootsFetchPromise) return rootsFetchPromise
+  rootsFetchPromise = roots
+    .list(1500)
+    .then((items) => {
+      const resolved = items
+        .map((item) => item.path)
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      if (resolved.length) cachedWorkspaceRoots = [...new Set(resolved)]
+      return cachedWorkspaceRoots
+    })
+    .catch(() => cachedWorkspaceRoots)
+    .finally(() => {
+      rootsFetchPromise = null
+    })
+  return rootsFetchPromise
+}
 
 async function ensureReady(): Promise<void> {
   if (readyPromise) await readyPromise
@@ -102,7 +123,12 @@ function toolContext(params: Record<string, unknown>, signal?: AbortSignal): Req
         : undefined
   // Process identity reports the most recent request-level sessionId.
   recordSessionId(sessionId)
-  const existing: RequestContext = { cwd, additionalDirectories, sessionId }
+  const existing: RequestContext = {
+    cwd,
+    additionalDirectories,
+    sessionId,
+    workspaceRoots: cachedWorkspaceRoots.length ? [...cachedWorkspaceRoots] : undefined,
+  }
   // 透传取消信号：整合阶段由 tasks.wait / health.probeMany 消费 context.signal，
   // 本阶段只完成基建与编译契约，不改动 tasks.ts / tools.ts。
   return { ...existing, ...(signal ? { signal } : {}) } as RequestContext & { signal?: AbortSignal }
@@ -135,6 +161,9 @@ async function handleRequest(request: unknown): Promise<void> {
     return
   }
   if (request.id === undefined) {
+    if (request.method === "notifications/initialized" && roots.isSupported) {
+      void refreshWorkspaceRoots()
+    }
     // 通知类消息无需回复；notifications/cancelled 用于取消进行中的 tools/call。
     if (request.method === "notifications/cancelled" && isRecord(request.params)) {
       const rawId = request.params.requestId
@@ -219,6 +248,9 @@ async function handleRequest(request: unknown): Promise<void> {
         inFlightRequests.set(String(id), controller)
         try {
           await ensureReady()
+          if (roots.isSupported && cachedWorkspaceRoots.length === 0) {
+            await refreshWorkspaceRoots()
+          }
           // 取消可能发生在等待就绪或工具执行期间，回复前统一检查，避免回写已取消请求。
           if (controller.signal.aborted) {
             replyError(id, -32800, "请求已取消")

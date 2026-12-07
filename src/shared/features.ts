@@ -67,7 +67,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     name: "antigravityAcpTransport",
     env: "CLI_TEAM_AGY_ACP_TRANSPORT",
     label: "Antigravity ACP 通道",
-    description: "关闭时任务全部走 Phase 1 headless；开启为 Phase 2 灰度预留，当前不发生作用。",
+    description: "关闭时走 Phase 1 headless；开启后启用 Phase 2 ACP 实时审批与单会话热复用。",
     defaultEnabled: false,
   },
 ]
