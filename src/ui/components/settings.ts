@@ -79,6 +79,60 @@ function statusLine(parent: HTMLElement, text: string, tone: "info" | "error" | 
   return node
 }
 
+type ConfigAutoSaveState = "idle" | "dirty" | "saving" | "saved" | "error"
+
+const AUTOSAVE_TEXT: Record<ConfigAutoSaveState, string> = {
+  idle: "自动保存已就绪",
+  dirty: "待保存…",
+  saving: "保存中…",
+  saved: "已保存",
+  error: "保存失败",
+}
+
+function autosavePill(app: App): HTMLElement {
+  const pill = document.createElement("span")
+  pill.className = "autosave-pill"
+  pill.dataset.autosaveState = app.configAutoSaveState
+  pill.setAttribute("role", "status")
+  pill.textContent = app.configAutoSaveText || AUTOSAVE_TEXT[app.configAutoSaveState]
+  startAutosaveSync(app)
+  return pill
+}
+
+function scopeNote(): HTMLParagraphElement {
+  const note = document.createElement("p")
+  note.className = "settings-scope-note"
+  const strong = document.createElement("strong")
+  strong.textContent = "仅对新派发任务生效"
+  note.append(strong, document.createTextNode("，不追溯运行中任务"))
+  return note
+}
+
+let autosaveTimer: number | null = null
+
+/**
+ * App updates the auto-save state outside this module, so mounted pills are
+ * polled instead of rebuilt. The timer stops itself once settings unmounts.
+ */
+function startAutosaveSync(app: App): void {
+  if (autosaveTimer !== null) return
+  const timer = window.setInterval(() => {
+    const pills = document.querySelectorAll<HTMLElement>(".autosave-pill[data-autosave-state]")
+    if (pills.length === 0) {
+      window.clearInterval(timer)
+      autosaveTimer = null
+      return
+    }
+    for (const pill of Array.from(pills)) {
+      const state = app.configAutoSaveState
+      const text = app.configAutoSaveText || AUTOSAVE_TEXT[state]
+      if (pill.dataset.autosaveState !== state) pill.dataset.autosaveState = state
+      if (pill.textContent !== text) pill.textContent = text
+    }
+  }, 500)
+  autosaveTimer = timer
+}
+
 function authLabel(health: ProviderHealth | undefined): string {
   if (!health) return "未检测"
   if (health.auth === "logged_in") return "已登录"
@@ -483,10 +537,10 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
   return section
 }
 
-const AGY_PROFILE_LABEL: Record<AntigravityPermissionProfile, string> = {
-  strict: "strict（严格：不自动放行）",
-  scoped: "scoped（受控：仅编辑白名单）",
-  unrestricted: "unrestricted（高权限：跳过全部权限检查）",
+const AGY_PROFILE_HINT: Record<AntigravityPermissionProfile, string> = {
+  strict: "严格：不自动放行",
+  scoped: "受控：仅编辑白名单",
+  unrestricted: "高权限：跳过全部权限检查",
 }
 
 /** 服务端校验原因 → 设置页定稿文案（行号按用户原文行计算）。 */
@@ -504,9 +558,11 @@ function agyRejectText(reason: string, line: number, rule: string): string {
 }
 
 /**
- * Antigravity-only permission editor: profile gate, extra allow rules with the
- * same validator the server uses, read-only builtin Deny and sandbox status.
- * It only edits TeamConfig data; the server turns it into session `--settings`.
+ * Antigravity-only permission editor: a 3-tier profile selector with a sandbox
+ * badge and an explicit save, plus one collapsed drawer holding extra allow
+ * rules (validated exactly like the server), read-only builtin Deny rules and
+ * the read-only ACP snippet. It never auto-saves this policy; the server turns
+ * saved data into session `--settings`.
  */
 function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLElement {
   const policy = provider.permissionPolicy
@@ -518,32 +574,64 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   head.textContent = "权限策略（Antigravity）"
   section.appendChild(head)
 
-  const profileField = document.createElement("div")
-  profileField.className = "field"
-  const profileLabel = document.createElement("label")
-  profileLabel.className = "field-label"
-  profileLabel.htmlFor = "agy-profile"
-  profileLabel.textContent = "权限配置（profile）"
-  const profileSelect = document.createElement("select")
-  profileSelect.className = "input input-compact"
-  profileSelect.id = "agy-profile"
-  profileSelect.dataset.agyProfile = ""
-  for (const value of ["strict", "scoped", "unrestricted"] as AntigravityPermissionProfile[]) {
-    const option = document.createElement("option")
-    option.value = value
-    option.textContent = AGY_PROFILE_LABEL[value]
-    profileSelect.appendChild(option)
-  }
-  profileSelect.value = policy?.profile ?? "scoped"
+  let pendingProfile: AntigravityPermissionProfile = policy?.profile ?? "scoped"
+  let confirmedAt = policy?.unrestrictedConfirmedAt
 
-  const highPermission = document.createElement("span")
-  highPermission.dataset.agyHighPermission = ""
-  highPermission.textContent = "高权限"
-  highPermission.style.color = "#e5484d"
-  highPermission.style.fontWeight = "600"
-  highPermission.hidden = true
-  profileField.append(profileLabel, profileSelect, highPermission)
-  section.appendChild(profileField)
+  const segmented = document.createElement("div")
+  segmented.className = "agy-profile-segmented"
+  segmented.setAttribute("role", "radiogroup")
+  segmented.dataset.agyProfile = ""
+  segmented.setAttribute("aria-label", "权限配置（profile）")
+
+  const warning = document.createElement("p")
+  warning.className = "settings-status tone-error"
+  warning.dataset.agyHighPermission = ""
+  warning.setAttribute("role", "alert")
+  warning.textContent = "unrestricted 会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务。"
+  warning.hidden = pendingProfile !== "unrestricted"
+
+  const profileButtons: HTMLButtonElement[] = []
+  const syncSelection = (): void => {
+    for (const button of profileButtons) {
+      const active = button.dataset.agyProfileOption === pendingProfile
+      button.setAttribute("aria-checked", String(active))
+    }
+    warning.hidden = pendingProfile !== "unrestricted"
+  }
+  for (const value of ["strict", "scoped", "unrestricted"] as AntigravityPermissionProfile[]) {
+    const button = document.createElement("button")
+    button.type = "button"
+    button.className = "agy-profile-option"
+    button.setAttribute("role", "radio")
+    button.dataset.agyProfileOption = value
+    button.textContent = value
+    button.title = AGY_PROFILE_HINT[value]
+    button.setAttribute("aria-label", `${value}（${AGY_PROFILE_HINT[value]}）`)
+    button.classList.toggle("is-danger", value === "unrestricted")
+    button.addEventListener("click", () => {
+      if (value === "unrestricted") {
+        const noSandboxNote = sandbox?.available === false ? "（本机无沙箱，风险更高）" : ""
+        const confirmed = window.confirm(
+          `我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务${noSandboxNote}`,
+        )
+        if (!confirmed) {
+          // Cancelling high permission always falls back to the scoped profile.
+          pendingProfile = "scoped"
+          confirmedAt = undefined
+          syncSelection()
+          return
+        }
+        confirmedAt = new Date().toISOString()
+      } else {
+        confirmedAt = undefined
+      }
+      pendingProfile = value
+      syncSelection()
+    })
+    profileButtons.push(button)
+    segmented.appendChild(button)
+  }
+  section.append(segmented, warning)
 
   // Prefer the probed health capability. Fall back to the last Antigravity task
   // event that recorded `sandboxAvailable` instead of guessing silently.
@@ -565,28 +653,21 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     }
   }
 
-  let confirmedAt = policy?.unrestrictedConfirmedAt
-  const syncHighPermission = (): void => {
-    highPermission.hidden = profileSelect.value !== "unrestricted"
-  }
-  profileSelect.addEventListener("change", () => {
-    if (profileSelect.value === "unrestricted") {
-      const noSandboxNote = sandbox?.available === false ? "（本机无沙箱，风险更高）" : ""
-      const confirmed = window.confirm(
-        `我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务${noSandboxNote}`,
-      )
-      if (confirmed) {
-        confirmedAt = new Date().toISOString()
-      } else {
-        profileSelect.value = "scoped"
-        confirmedAt = undefined
-      }
-    } else {
-      confirmedAt = undefined
-    }
-    syncHighPermission()
-  })
-  syncHighPermission()
+  syncSelection()
+
+  // Everything secondary (extra rules, builtin deny, ACP snippet) lives in one
+  // drawer so the main view stays a single decision plus one explicit save.
+  const advanced = document.createElement("details")
+  advanced.className = "agy-advanced-drawer"
+  advanced.dataset.agyAdvanced = ""
+  const advancedSummary = document.createElement("summary")
+  advancedSummary.textContent = "高级权限与 ACP"
+  const advancedBody = document.createElement("div")
+  advancedBody.className = "agy-advanced-body"
+  advanced.append(advancedSummary, advancedBody)
+  const openAcpSnippet = app.settingsOpenAgySnippet
+  if (app.features.antigravityAcpTransport || openAcpSnippet) advanced.open = true
+  if (openAcpSnippet) app.settingsOpenAgySnippet = false
 
   const extraField = document.createElement("div")
   extraField.className = "field"
@@ -602,12 +683,12 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   extraArea.dataset.agyExtraCommands = ""
   extraArea.value = (policy?.extraAllowCommands ?? []).join("\n")
   extraField.append(extraLabel, extraArea)
-  section.appendChild(extraField)
+  advancedBody.appendChild(extraField)
 
   const rejectedList = document.createElement("ul")
   rejectedList.className = "agy-rejected"
   rejectedList.dataset.agyRejected = ""
-  section.appendChild(rejectedList)
+  advancedBody.appendChild(rejectedList)
 
   const parseRules = (): Array<{ line: number; rule: string }> =>
     extraArea.value
@@ -654,27 +735,28 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   denyNote.className = "settings-note"
   denyNote.textContent = "内置 Deny 不可移除；规则冲突时 Deny 优先"
   denyDetails.append(denySummary, denyBody, denyNote)
-  section.appendChild(denyDetails)
+  advancedBody.appendChild(denyDetails)
 
-  const sandboxLine = document.createElement("p")
-  sandboxLine.dataset.agySandbox = ""
-  sandboxLine.setAttribute("role", "status")
+  const sandboxBadge = document.createElement("span")
+  sandboxBadge.className = "settings-status"
+  sandboxBadge.dataset.agySandbox = ""
+  sandboxBadge.setAttribute("role", "status")
   if (sandbox?.available === true) {
-    sandboxLine.className = "settings-status tone-success"
-    sandboxLine.textContent = "沙箱可用"
+    sandboxBadge.classList.add("tone-success")
+    sandboxBadge.textContent = "沙箱可用"
   } else if (sandbox?.available === false) {
-    sandboxLine.className = "settings-status tone-warn"
-    sandboxLine.textContent = `沙箱不可用（${sandbox.reason || "未提供原因"}）`
+    sandboxBadge.classList.add("tone-warn")
+    sandboxBadge.textContent = `沙箱不可用（${sandbox.reason || "未提供原因"}）`
   } else {
-    sandboxLine.className = "settings-status tone-info"
-    sandboxLine.textContent = "沙箱能力待探测"
+    sandboxBadge.classList.add("tone-info")
+    sandboxBadge.textContent = "沙箱能力待探测"
   }
-  section.appendChild(sandboxLine)
+  section.insertBefore(sandboxBadge, warning.nextSibling)
 
   const status = document.createElement("p")
   status.className = "settings-status"
   status.setAttribute("role", "status")
-  status.hidden = true
+  status.textContent = "此页不会自动保存，修改后需点击「保存权限策略」。"
   const save = document.createElement("button")
   save.type = "button"
   save.className = "btn btn-primary btn-small"
@@ -695,7 +777,7 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
           providers: {
             antigravity: {
               permissionPolicy: {
-                profile: profileSelect.value as AntigravityPermissionProfile,
+                profile: pendingProfile,
                 extraAllowCommands: acceptedRules,
                 unrestrictedConfirmedAt: confirmedAt,
               },
@@ -705,25 +787,26 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
         "已保存，将在下一个任务生效",
       )
       .then((ok) => {
-        if (ok) return
         save.disabled = false
         save.textContent = "保存权限策略"
         status.hidden = false
+        if (ok) {
+          status.className = "settings-status tone-success"
+          status.textContent = "已保存，将在下一个任务生效"
+          return
+        }
         status.className = "settings-status tone-error"
         status.textContent = "保存失败：服务端返回错误，原文见右上角提示"
       })
   })
-  section.append(save, status)
+  section.append(save, status, advanced)
 
   // §7.10 Phase 2 (ACP) first-time configuration: read-only snippet + copy button only.
   // Never provides an auto-write/apply button or writes global settings.json.
   const acpSnippetDetails = document.createElement("details")
   acpSnippetDetails.className = "agy-acp-snippet"
   acpSnippetDetails.dataset.agyAcpSnippet = ""
-  if (app.settingsOpenAgySnippet) {
-    acpSnippetDetails.open = true
-    app.settingsOpenAgySnippet = false
-  }
+  if (openAcpSnippet) acpSnippetDetails.open = true
   const acpSnippetSummary = document.createElement("summary")
   acpSnippetSummary.textContent = "Phase 2（ACP）首次配置（只读规则片段）"
   const acpSnippetIntro = document.createElement("p")
@@ -803,7 +886,7 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     copySnippetBtn,
     copySnippetStatus,
   )
-  section.appendChild(acpSnippetDetails)
+  advancedBody.appendChild(acpSnippetDetails)
   return section
 }
 
@@ -900,15 +983,10 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   head.appendChild(toggleLabel)
   enableToggle.addEventListener("change", () => {
     const next = enableToggle.checked
-    enableToggle.disabled = true
-    void app
-      .saveConfig({ providers: { [provider.id]: { enabled: next } } }, `已${next ? "启用" : "停用"} ${provider.name}`)
-      .then((ok) => {
-        if (!ok) {
-          enableToggle.checked = !next
-          enableToggle.disabled = false
-        }
-      })
+    app.queueConfigPatch(
+      { providers: { [provider.id]: { enabled: next } } },
+      `已${next ? "启用" : "停用"} ${provider.name}`,
+    )
   })
 
   const body = document.createElement("div")
@@ -1042,26 +1120,36 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   modelWarning.setAttribute("role", "status")
   modelWarning.hidden = true
 
-  const save = document.createElement("button")
-  save.type = "submit"
-  save.className = "btn btn-quiet btn-small"
-  save.textContent = "保存"
-  save.disabled = true
-  const syncSave = (): void => {
+  const queueModelPatch = (): void => {
+    app.queueConfigPatch(
+      {
+        providers: {
+          [provider.id]: {
+            model: modelInput.value.trim(),
+            reasoningEffort: effortSelect.value,
+            contextWindow: contextSelect.value,
+          },
+        },
+      },
+      `${provider.name} 模型设置已保存`,
+    )
+  }
+  const syncModelWarning = (): void => {
     const candidate = modelInput.value.trim()
     const unknown = Boolean(candidate) && models.length > 0 && !models.some((model) => model.id === candidate)
     modelWarning.hidden = !unknown
     modelWarning.textContent = unknown
-      ? `警告：${candidate} 不在本机发现的模型列表中。保存后派发会明确失败并提示，不会静默改用其他模型。`
+      ? `警告：${candidate} 不在本机发现的模型列表中。自动保存后派发会明确失败并提示，不会静默改用其他模型。`
       : ""
-    save.disabled =
-      (candidate === provider.model.trim() &&
-        effortSelect.value === (provider.reasoningEffort || "") &&
-        contextSelect.value === (provider.contextWindow || "")) ||
-      app.configBusy
   }
-  effortSelect.addEventListener("change", syncSave)
-  contextSelect.addEventListener("change", syncSave)
+  effortSelect.addEventListener("change", () => {
+    syncModelWarning()
+    queueModelPatch()
+  })
+  contextSelect.addEventListener("change", () => {
+    syncModelWarning()
+    queueModelPatch()
+  })
 
   let visibleModels: ProviderModelOption[] = []
   let activeIndex = -1
@@ -1146,7 +1234,8 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   const selectModel = (model: ProviderModelOption): void => {
     modelInput.value = model.id
     filterActive = false
-    syncSave()
+    syncModelWarning()
+    queueModelPatch()
     setMenuOpen(false)
     modelInput.focus()
   }
@@ -1159,8 +1248,13 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   modelInput.addEventListener("click", openAllModels)
   modelInput.addEventListener("input", () => {
     filterActive = true
-    syncSave()
+    syncModelWarning()
     setMenuOpen(true)
+  })
+  // Commit the typed value on blur; typing itself only filters the menu.
+  modelInput.addEventListener("change", () => {
+    syncModelWarning()
+    queueModelPatch()
   })
   modelInput.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1216,36 +1310,26 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   })
   modelForm.addEventListener("submit", (event) => {
     event.preventDefault()
-    save.disabled = true
-    save.textContent = "保存中…"
-    void app
-      .saveConfig(
-        {
-          providers: {
-            [provider.id]: {
-              model: modelInput.value.trim(),
-              reasoningEffort: effortSelect.value,
-              contextWindow: contextSelect.value,
-            },
-          },
-        },
-        `${provider.name} 模型设置已保存`,
-      )
-      .then((ok) => {
-        if (!ok) {
-          save.disabled = false
-          save.textContent = "保存"
-        }
-      })
+    syncModelWarning()
+    queueModelPatch()
+    void app.flushPendingConfig()
   })
   const policy = document.createElement("p")
   policy.className = "settings-note model-policy"
   policy.textContent = "设置页模型优先：主控任务参数里的旧 model 不会覆盖这里保存的值。"
-  modelForm.append(modelLabel, combobox, modelHint, reloadModels, save, advancedRow, modelWarning, policy)
-  syncSave()
+  const autosaveMeta = document.createElement("div")
+  autosaveMeta.className = "model-autosave"
+  autosaveMeta.append(autosavePill(app), scopeNote())
+  modelForm.append(modelLabel, autosaveMeta, combobox, modelHint, reloadModels, advancedRow, modelWarning, policy)
+  syncModelWarning()
   body.appendChild(modelForm)
   if (provider.id === "antigravity") body.appendChild(antigravityPermissionEditor(app, provider))
-  body.appendChild(avatarEditor(app, provider))
+  const avatarFold = document.createElement("details")
+  avatarFold.className = "avatar-fold"
+  const avatarSummary = document.createElement("summary")
+  avatarSummary.textContent = "自定义头像与形象"
+  avatarFold.append(avatarSummary, avatarEditor(app, provider))
+  body.appendChild(avatarFold)
 
   const healthGrid = document.createElement("dl")
   healthGrid.className = "health-grid"
@@ -1309,15 +1393,10 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     status.textContent = text
   }
 
-  const detect = document.createElement("button")
-  detect.type = "button"
-  detect.className = "btn btn-quiet btn-small"
-  detect.appendChild(icon("search", 12))
-  detect.appendChild(document.createTextNode("检测"))
-  detect.addEventListener("click", async () => {
-    if (detect.disabled) return
-    detect.disabled = true
-    detect.setAttribute("aria-busy", "true")
+  const runDetect = async (trigger: HTMLButtonElement): Promise<void> => {
+    if (trigger.disabled) return
+    trigger.disabled = true
+    trigger.setAttribute("aria-busy", "true")
     setStatus("正在检测版本、登录与额度…")
     try {
       const result = await app.tool<unknown>("team_provider_probe", { providerId: provider.id, checkUpdate: false }, "read")
@@ -1327,23 +1406,17 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       app.notify(`${provider.name} 检测完成`, "success")
       app.render()
     } catch (error) {
-      detect.disabled = false
-      detect.removeAttribute("aria-busy")
+      trigger.disabled = false
+      trigger.removeAttribute("aria-busy")
       setStatus(errorText(error), errorIsTimeout(error) ? "warn" : "error")
       app.notify(`${provider.name} 检测失败：${errorText(error)}`, errorIsTimeout(error) ? "warn" : "error")
     }
-  })
-  actions.appendChild(detect)
+  }
 
-  const check = document.createElement("button")
-  check.type = "button"
-  check.className = "btn btn-quiet btn-small"
-  check.appendChild(icon("refresh", 12))
-  check.appendChild(document.createTextNode("检查更新"))
-  check.addEventListener("click", async () => {
-    if (check.disabled) return
-    check.disabled = true
-    check.setAttribute("aria-busy", "true")
+  const runUpdateCheck = async (trigger: HTMLButtonElement): Promise<void> => {
+    if (trigger.disabled) return
+    trigger.disabled = true
+    trigger.setAttribute("aria-busy", "true")
     setStatus("正在执行只读的更新检查…")
     try {
       const result = await app.tool<unknown>("team_provider_probe", { providerId: provider.id, checkUpdate: true }, "read")
@@ -1352,130 +1425,177 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       setStatus(updateLabel(nextHealth ?? health), "success")
       app.render()
     } catch (error) {
-      check.disabled = false
-      check.removeAttribute("aria-busy")
+      trigger.disabled = false
+      trigger.removeAttribute("aria-busy")
       setStatus(errorText(error), errorIsTimeout(error) ? "warn" : "error")
       app.notify(`${provider.name} 更新检查失败：${errorText(error)}`, errorIsTimeout(error) ? "warn" : "error")
     }
-  })
-  actions.appendChild(check)
+  }
+
+  const runInstall = async (kind: "install" | "update", trigger: HTMLButtonElement): Promise<void> => {
+    if (trigger.disabled) return
+    trigger.disabled = true
+    trigger.setAttribute("aria-busy", "true")
+    const actionLabel = kind === "install" ? "安装" : "更新"
+    setStatus(`已启动${actionLabel}命令，流式输出会显示在下方；不自动重试。`)
+    try {
+      const result = await app.tool<unknown>(
+        kind === "install" ? "team_provider_install" : "team_provider_update",
+        { providerId: provider.id },
+        "write",
+      )
+      const toolError = extractCallToolError(result)
+      if (toolError) throw new Error(toolError)
+      setStatus(`${actionLabel}命令已启动，正在等待 CLI 输出…`, "success")
+      app.notify(`${provider.name} ${actionLabel}命令已启动`, "success")
+      await app.refreshNow(true)
+    } catch (error) {
+      trigger.removeAttribute("aria-busy")
+      trigger.disabled = false
+      const message = errorText(error)
+      const hostBlocked = /permission|denied|blocked|rejected|forbidden|not allowed|授权|批准|拦截|MCP Apps/i.test(message)
+      setStatus(
+        hostBlocked
+          ? `${message}。这可能是宿主对 MCP App 写操作的授权拦截；插件不能绕过。请允许该操作，或复制下方命令在终端执行。`
+          : message,
+        "error",
+      )
+      app.notify(`${provider.name} ${actionLabel}启动失败：${message}`, "error")
+    }
+  }
 
   const installCommand = formatArgv(provider.commands.install ?? [])
   const updateCommand = formatArgv(provider.commands.update)
   const broken = health?.installState === "broken" || health?.repairable === true
-  const actionKind = broken ? "install" : health?.installed ? "update" : "install"
-  const actionCommand = actionKind === "install" ? installCommand : updateCommand
-  if (actionCommand) {
-    const running = job?.status === "running"
-    const action = document.createElement("button")
-    action.type = "button"
-    action.className = "btn btn-primary btn-small"
-    action.appendChild(icon("download", 12))
-    action.appendChild(
-      document.createTextNode(
-        running
-          ? actionKind === "install"
-            ? "安装中…"
-            : "更新中…"
-          : broken
+  const running = job?.status === "running"
+  const updateAvailable = health?.update?.status === "available"
+  const primaryKind: "install" | "update" | "detect" = broken
+    ? installCommand
+      ? "install"
+      : "detect"
+    : updateAvailable
+      ? updateCommand
+        ? "update"
+        : "detect"
+      : health?.installed
+        ? "detect"
+        : installCommand
+          ? "install"
+          : "detect"
+
+  const primary = document.createElement("button")
+  primary.type = "button"
+  primary.className = "btn btn-primary btn-small provider-primary-action"
+  primary.appendChild(icon(primaryKind === "detect" ? "search" : "download", 12))
+  primary.appendChild(
+    document.createTextNode(
+      running
+        ? primaryKind === "install"
+          ? "安装中…"
+          : primaryKind === "update"
+            ? "更新中…"
+            : "检测中…"
+        : primaryKind === "install"
+          ? broken
             ? "一键修复安装"
             : job?.status === "failed"
-              ? actionKind === "install"
-                ? "重试安装"
-                : "重试更新"
-              : actionKind === "install"
-                ? "一键安装"
-                : "一键更新",
-      ),
-    )
-    action.title = `单击直接执行：${actionCommand}`
-    action.disabled = running || app.configBusy
-    action.addEventListener("click", async () => {
-      if (action.disabled) return
-      action.disabled = true
-      action.setAttribute("aria-busy", "true")
-      const actionLabel = actionKind === "install" ? "安装" : "更新"
-      setStatus(`已启动${actionLabel}命令，流式输出会显示在下方；不自动重试。`)
-      try {
-        const result = await app.tool<unknown>(
-          actionKind === "install" ? "team_provider_install" : "team_provider_update",
-          { providerId: provider.id },
-          "write",
-        )
-        const toolError = extractCallToolError(result)
-        if (toolError) throw new Error(toolError)
-        setStatus(`${actionLabel}命令已启动，正在等待 CLI 输出…`, "success")
-        app.notify(`${provider.name} ${actionLabel}命令已启动`, "success")
-        await app.refreshNow(true)
-      } catch (error) {
-        action.removeAttribute("aria-busy")
-        action.disabled = false
-        const message = errorText(error)
-        const hostBlocked = /permission|denied|blocked|rejected|forbidden|not allowed|授权|批准|拦截|MCP Apps/i.test(message)
-        setStatus(
-          hostBlocked
-            ? `${message}。这可能是宿主对 MCP App 写操作的授权拦截；插件不能绕过。请允许该操作，或复制下方命令在终端执行。`
-            : message,
-          "error",
-        )
-        app.notify(`${provider.name} ${actionLabel}启动失败：${message}`, "error")
-      }
-    })
-    actions.appendChild(action)
-    actions.appendChild(copyButton(`${actionKind === "install" ? "安装" : "更新"}命令`, actionCommand, app, "icon-btn tiny"))
+              ? "重试安装"
+              : "一键安装"
+          : primaryKind === "update"
+            ? job?.status === "failed"
+              ? "重试更新"
+              : "一键更新"
+            : "检测",
+    ),
+  )
+  primary.title = primaryKind === "detect"
+    ? "以只读方式检测版本、登录与额度"
+    : `单击直接执行：${primaryKind === "install" ? installCommand : updateCommand}`
+  primary.disabled = running || app.configBusy
+  primary.addEventListener("click", () => {
+    if (primaryKind === "detect") void runDetect(primary)
+    else void runInstall(primaryKind, primary)
+  })
+
+  const more = document.createElement("details")
+  more.className = "provider-more-menu"
+  const moreSummary = document.createElement("summary")
+  moreSummary.className = "btn btn-quiet btn-small"
+  moreSummary.textContent = "…"
+  moreSummary.setAttribute("aria-label", "更多操作")
+  moreSummary.title = "更多操作"
+  const moreList = document.createElement("div")
+  moreList.className = "provider-more-list"
+  more.append(moreSummary, moreList)
+
+  const menuItem = (
+    iconName: IconName,
+    text: string,
+    onClick: (button: HTMLButtonElement) => void,
+    className = "",
+  ): HTMLButtonElement => {
+    const item = document.createElement("button")
+    item.type = "button"
+    if (className) item.className = className
+    item.append(icon(iconName, 12), document.createTextNode(text))
+    item.addEventListener("click", () => onClick(item))
+    return item
   }
 
-  const linkRow = document.createElement("div")
-  linkRow.className = "provider-links"
+  moreList.appendChild(menuItem("search", "检测", (item) => void runDetect(item)))
+  moreList.appendChild(menuItem("refresh", "检查更新", (item) => void runUpdateCheck(item)))
+  if (installCommand) {
+    moreList.appendChild(menuItem("copy", "复制安装命令", () => void app.copyText(installCommand, "安装命令")))
+  }
+  if (updateCommand) {
+    moreList.appendChild(menuItem("copy", "复制更新命令", () => void app.copyText(updateCommand, "更新命令")))
+  }
   const installDocUrl = provider.installUrl || entry?.installUrl || ""
   const homepageUrl = provider.homepageUrl || entry?.homepageUrl || ""
   if (installDocUrl) {
-    const installDoc = document.createElement("button")
-    installDoc.type = "button"
-    installDoc.className = "btn btn-quiet btn-small provider-link-install"
-    installDoc.appendChild(icon("book", 12))
-    installDoc.appendChild(document.createTextNode("安装文档"))
-    installDoc.title = `官方安装/部署文档：${installDocUrl}`
-    installDoc.addEventListener("click", () => void app.openExternal(installDocUrl, `${provider.name} 安装文档`))
-    linkRow.appendChild(installDoc)
+    moreList.appendChild(
+      menuItem("book", "安装文档", () => void app.openExternal(installDocUrl, `${provider.name} 安装文档`)),
+    )
   }
   if (homepageUrl) {
-    const homepage = document.createElement("button")
-    homepage.type = "button"
-    homepage.className = "btn btn-quiet btn-small provider-link-home"
-    homepage.appendChild(icon("external", 12))
-    homepage.appendChild(document.createTextNode("官网"))
-    homepage.title = `官方主页：${homepageUrl}`
-    homepage.addEventListener("click", () => void app.openExternal(homepageUrl, `${provider.name} 官网`))
-    linkRow.appendChild(homepage)
+    moreList.appendChild(menuItem("external", "官网", () => void app.openExternal(homepageUrl, `${provider.name} 官网`)))
   }
-  if (linkRow.childElementCount > 0) actions.appendChild(linkRow)
-
   if (provider.commands.auth.length > 0) {
-    const auth = document.createElement("button")
-    auth.type = "button"
-    auth.className = "btn btn-quiet btn-small"
-    auth.appendChild(icon("key", 12))
-    auth.appendChild(document.createTextNode("复制登录命令"))
-    auth.title = provider.commands.auth.join(" && ")
-    auth.addEventListener("click", () => void app.copyText(provider.commands.auth.join("\n"), "登录命令"))
-    actions.appendChild(auth)
+    moreList.appendChild(
+      menuItem("key", "复制登录命令", () => void app.copyText(provider.commands.auth.join("\n"), "登录命令")),
+    )
+  }
+  if (removable) {
+    const remove = menuItem(
+      "close",
+      "移除可选 CLI",
+      (item) => {
+        item.disabled = true
+        void app.removeOptionalProvider(provider.id, provider.name).then((ok) => {
+          if (!ok) item.disabled = false
+        })
+      },
+      "is-danger",
+    )
+    moreList.appendChild(remove)
   }
 
-  if (removable) {
-    const remove = document.createElement("button")
-    remove.type = "button"
-    remove.className = "btn btn-danger-quiet btn-small"
-    remove.appendChild(icon("close", 11))
-    remove.appendChild(document.createTextNode("移除工具"))
-    remove.addEventListener("click", () => {
-      remove.disabled = true
-      void app.removeOptionalProvider(provider.id, provider.name).then((ok) => {
-        if (!ok) remove.disabled = false
-      })
-    })
-    actions.appendChild(remove)
+  moreList.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) more.open = false
+  })
+  const onDocPointerDown = (event: PointerEvent): void => {
+    if (!more.isConnected) {
+      document.removeEventListener("pointerdown", onDocPointerDown)
+      return
+    }
+    if (!more.contains(event.target as Node)) more.open = false
   }
+  more.addEventListener("toggle", () => {
+    document.removeEventListener("pointerdown", onDocPointerDown)
+    if (more.open) document.addEventListener("pointerdown", onDocPointerDown)
+  })
+
+  actions.append(primary, more)
 
   body.append(actions, status)
   const panel = installPanel(app, job)
@@ -1589,22 +1709,21 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
     option.selected = snapshot.config.appearance.theme === theme.id
     themeSelect.appendChild(option)
   }
-  themeSelect.disabled = app.configBusy
   themeSelect.addEventListener("change", () => {
-    themeSelect.disabled = true
-    void app.saveConfig({ appearance: { theme: themeSelect.value } }, "主题已保存").then((ok) => {
-      if (!ok) {
-        themeSelect.disabled = false
-        themeSelect.value = snapshot.config.appearance.theme
-      }
-    })
+    app.queueConfigPatch({ appearance: { theme: themeSelect.value } }, "主题已保存")
   })
   themeField.append(themeLabel, themeSelect)
   section.appendChild(themeField)
 
   const colors = document.createElement("div")
   colors.className = "theme-colors"
-  const makeColor = (key: "accentColor" | "backgroundColor" | "surfaceColor", label: string, fallback: string): string => {
+  type ThemeColorKey = "accentColor" | "backgroundColor" | "surfaceColor"
+  const colorRefs: Array<{ key: ThemeColorKey; picker: HTMLInputElement; text: HTMLInputElement; fallback: string }> = []
+  const queueColors = (): void => {
+    const values = Object.fromEntries(colorRefs.map((ref) => [ref.key, ref.text.value.trim()]))
+    app.queueConfigPatch({ appearance: values }, "自定义配色已保存")
+  }
+  const makeColor = (key: ThemeColorKey, label: string, fallback: string): void => {
     const value = snapshot.config.appearance[key]
     const field = document.createElement("div")
     field.className = "field"
@@ -1626,46 +1745,37 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
     picker.addEventListener("input", () => {
       text.value = picker.value
     })
+    picker.addEventListener("change", () => {
+      text.value = picker.value
+      queueColors()
+    })
     text.addEventListener("input", () => {
       if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(text.value.trim())) picker.value = text.value.trim()
     })
+    text.addEventListener("change", queueColors)
     row.append(picker, text)
     field.append(name, row)
     colors.appendChild(field)
-    return text.value
+    colorRefs.push({ key, picker, text, fallback })
   }
   makeColor("accentColor", "主色", "#5fd6ae")
   makeColor("backgroundColor", "背景色", "#141517")
   makeColor("surfaceColor", "面板色", "#1e2023")
   const colorActions = document.createElement("div")
   colorActions.className = "theme-color-actions"
-  const applyColors = document.createElement("button")
-  applyColors.type = "button"
-  applyColors.className = "btn btn-quiet btn-small"
-  applyColors.textContent = "应用配色"
-  applyColors.disabled = app.configBusy
-  applyColors.addEventListener("click", () => {
-    const inputs = Array.from(colors.querySelectorAll<HTMLInputElement>("[data-theme-color]"))
-    const values = Object.fromEntries(inputs.map((input) => [input.dataset.themeColor, input.value.trim()])) as Record<string, string>
-    applyColors.disabled = true
-    void app.saveConfig({ appearance: values }, "自定义配色已保存").then((ok) => {
-      if (!ok) applyColors.disabled = false
-    })
-  })
   const resetColors = document.createElement("button")
   resetColors.type = "button"
   resetColors.className = "btn btn-quiet btn-small"
   resetColors.textContent = "恢复预设配色"
   resetColors.disabled = app.configBusy
   resetColors.addEventListener("click", () => {
-    resetColors.disabled = true
-    void app
-      .saveConfig({ appearance: { accentColor: "", backgroundColor: "", surfaceColor: "" } }, "已恢复预设配色")
-      .then((ok) => {
-        if (!ok) resetColors.disabled = false
-      })
+    for (const ref of colorRefs) {
+      ref.text.value = ""
+      ref.picker.value = ref.fallback
+    }
+    queueColors()
   })
-  colorActions.append(applyColors, resetColors)
+  colorActions.append(resetColors)
   colors.appendChild(colorActions)
   section.appendChild(colors)
 
@@ -2292,9 +2402,12 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const h1 = document.createElement("h1")
   h1.textContent = "团队设置"
   const sub = document.createElement("p")
-  sub.textContent = "管理 CLI 健康、会话布局与素材信任边界。所有写入都由你手动触发。"
+  sub.textContent = "管理 CLI 健康、会话布局与素材信任边界。常规设置自动保存；权限策略等高风险改动仍需显式确认。"
   titleBlock.append(eyebrow, h1, sub)
-  header.append(back, titleBlock)
+  const headerMeta = document.createElement("div")
+  headerMeta.className = "settings-autosave"
+  headerMeta.append(autosavePill(app), scopeNote())
+  header.append(back, titleBlock, headerMeta)
   view.appendChild(header)
 
   const layout = document.createElement("div")

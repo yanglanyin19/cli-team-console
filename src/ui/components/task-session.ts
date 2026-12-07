@@ -34,6 +34,7 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   const title = document.createElement("strong")
   title.textContent = "CLI 请求授权"
   const time = document.createElement("span")
+  time.className = "is-tabular"
   time.textContent = fmtTime(approval.requestedAt)
   head.append(title, time)
   const question = document.createElement("p")
@@ -132,9 +133,12 @@ export function renderTaskSession(
   title.textContent = "会话流"
   const state = document.createElement("span")
   state.className = `task-session-state tone-${STATUS_META[task.status].tone}`
+  state.style.animation = "none"
   state.textContent = STATUS_META[task.status].label
   const live = document.createElement("i")
   live.className = `session-live${task.status === "running" ? " is-live" : ""}`
+  live.style.animation = "none"
+  live.setAttribute("aria-hidden", "true")
   left.append(title, state, live)
   if (unrestrictedEvent) {
     // Persistent, non-collapsible reminder that this run bypasses approvals.
@@ -146,7 +150,7 @@ export function renderTaskSession(
     left.appendChild(badge)
   }
   const meta = document.createElement("span")
-  meta.className = "task-session-meta"
+  meta.className = "task-session-meta is-tabular"
   meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
   head.append(left)
   if (sessionInit) {
@@ -208,6 +212,7 @@ export function renderTaskSession(
     box.style.margin = "8px 0"
     const details = document.createElement("details")
     const summary = document.createElement("summary")
+    summary.className = "is-tabular"
     summary.textContent = `本次执行有 ${denials.length} 项工具操作因权限限制被跳过（查看详情/建议规则）`
     details.appendChild(summary)
     const list = document.createElement("ul")
@@ -285,6 +290,7 @@ export function renderTaskSession(
   promptRole.className = "session-row-role"
   promptRole.textContent = "用户"
   const promptTime = document.createElement("span")
+  promptTime.className = "is-tabular"
   promptTime.textContent = fmtTime(task.createdAt)
   promptHead.append(promptRole, promptTime)
   const promptText = document.createElement("p")
@@ -310,6 +316,7 @@ export function renderTaskSession(
     role.className = "session-row-role"
     role.textContent = roleLabel(event.role)
     const time = document.createElement("span")
+    time.className = "is-tabular"
     time.textContent = fmtTime(event.at)
     rowHead.append(type, role, time)
     const text = document.createElement("p")

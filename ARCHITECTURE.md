@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.12.1）
+# 架构说明（0.13.0）
 
 ## 目标
 
@@ -47,11 +47,21 @@
 
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
 - `src/ui/app.ts`：单页应用状态、防抖刷新、`sinceRevision` 条件轮询、`eventLimit=20`、任务详情懒加载、设置页模型缓存、审批动作与主题应用。
-- `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布。
-- `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、滚动保持与权限告警。
-- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、团队成员与 Antigravity 权限编辑器。
+- `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态。
+- `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
+- `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
+- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、团队成员与 Antigravity 权限编辑器；常规字段统一防抖自动保存，Provider 卡片与高级权限区域按需展开。
 - `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务归一化、结构化错误与开关归一化。
 - `src/ui/theme.ts` / `src/ui/assets.ts`：主题预设、自定义颜色、内置动物头像与安全素材解析。
+
+## 设置保存与 UI 可访问性
+
+- **常规字段保存**：设置页将模型、思考强度、上下文窗口、主题与配色等常规字段合并到统一防抖保存队列；保存结果只改变后续派发使用的配置，不回写运行中或已完成任务的冻结快照。
+- **Provider 卡片层级**：卡片主操作区最多一个主按钮，其余操作进入 `…` 菜单；头像编辑器默认折叠，减少流式任务旁的视觉噪声。
+- **Antigravity 权限层级**：「高级权限与 ACP」默认折叠，内部使用 `strict` / `scoped` / `unrestricted` 分段选择器。`unrestricted` 需明确确认，额外放行规则与 ACP 全局规则片段保留手动保存或手动合并，不进入常规自动保存队列。
+- **ACP 拒绝深链**：`task-session.ts` 在收到 `acp_rule_denied` 时渲染静态告警；用户点击「复制规则片段」后调用 `app.openAntigravityAcpSnippet()`，由后者设置 `settingsOpenAgySnippet = true` 并打开 Antigravity Provider 设置，设置组件随后展开只读 ACP 规则区域。
+- **流式可读性**：`flow.ts` 与 `task-session.ts` 对耗时、百分比、事件数、Token 估算、轮次、尝试次数和缩放比例添加 `is-tabular`；`shared.ts` 的状态胶囊、会话状态点与主控运行标记使用静态颜色和形状，不持续脉冲。
+- **无障碍与响应式**：文字对比度目标不低于 WCAG AA 的 4.5:1；容器宽度小于 360px 时，工具栏、卡片和操作区换行或堆叠，状态图标作为装饰性内容对辅助技术隐藏，由文字标签表达状态。
 
 ## 数据流
 

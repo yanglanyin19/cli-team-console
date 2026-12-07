@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.12.1`)
+# Architecture Overview (`0.13.0`)
 
 ## Goals
 
@@ -47,11 +47,21 @@
 
 - `bridge.ts`: MCP Apps postMessage JSON-RPC bridge.
 - `app.ts`: Application state, debounced refresh, `sinceRevision` polling with `eventLimit=20`, task-detail lazy loading, model cache handling, approvals, and theme application.
-- `components/flow.ts`: Lead node, task cards, provider status, DAG/legacy read projections, and zoomable/pannable canvas.
-- `components/task-session.ts`: Compact session, full-session dialog, inline approvals, scroll preservation, and permission warnings.
-- `components/settings.ts`: Providers, install/update logs, models, themes, assets, custom CLIs, team members, and the Antigravity permission editor.
+- `components/flow.ts`: Lead node, task cards, provider status, DAG/legacy read projections, and zoomable/pannable canvas. Numeric indicators use `is-tabular`, and running indicators remain static.
+- `components/task-session.ts`: Compact session, full-session dialog, inline approvals, scroll preservation, and permission warnings. ACP rule-denial warnings deep-link to the read-only rules area in Settings.
+- `components/shared.ts`: Shared status pills, avatar fallback, phase rail, and common UI primitives. Status pills do not use pulse animations.
+- `components/settings.ts`: Providers, install/update logs, models, themes, assets, custom CLIs, team members, and the Antigravity permission editor. Regular fields share debounced auto-save; provider cards and advanced permission areas expand on demand.
 - `model.ts`: Snapshot normalization, session scope, provider ordering, install-job normalization, structured errors, and switch normalization.
 - `theme.ts` / `assets.ts`: Theme presets, custom colors, built-in animal avatars, and safe asset resolution.
+
+## Settings Persistence and UI Accessibility
+
+- **Regular-field persistence**: model, reasoning effort, context window, theme, and color fields share a debounced save queue. Saved values affect later dispatches only and never rewrite frozen snapshots on running or completed tasks.
+- **Provider-card hierarchy**: each card has at most one primary action; secondary actions move into the `…` menu. The avatar editor is collapsed by default to reduce visual noise beside streaming tasks.
+- **Antigravity permission hierarchy**: **Advanced Permissions & ACP** is collapsed by default and contains a `strict` / `scoped` / `unrestricted` segmented selector. `unrestricted` requires explicit confirmation. Extra allow rules and ACP global rule snippets retain manual saving or merging and do not enter the regular auto-save queue.
+- **ACP denial deep link**: `task-session.ts` renders a static warning for `acp_rule_denied`. Its copy action calls `app.openAntigravityAcpSnippet()`, which sets `settingsOpenAgySnippet = true` and opens Antigravity provider settings; the settings component then expands the read-only ACP rules area.
+- **Streaming readability**: `flow.ts` and `task-session.ts` add `is-tabular` to durations, percentages, event counts, token estimates, rounds, attempts, and zoom scale. Status pills in `shared.ts`, session status dots, and lead running markers use static colors and shapes rather than continuous pulses.
+- **Accessibility and responsiveness**: text targets at least the WCAG AA 4.5:1 contrast ratio. Below 360px container width, toolbars, cards, and actions wrap or stack. Decorative status icons are hidden from assistive technology, while text labels convey status.
 
 ## Data Flow
 

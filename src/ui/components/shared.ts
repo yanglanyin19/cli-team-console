@@ -20,7 +20,10 @@ export function statusPill(task: TeamTask): HTMLSpanElement {
   const meta = STATUS_META[task.status]
   const pill = document.createElement("span")
   pill.className = `status-pill tone-${meta.tone}`
-  pill.appendChild(icon(STATUS_ICONS[task.status], 12))
+  pill.style.animation = "none"
+  const statusIcon = icon(STATUS_ICONS[task.status], 12)
+  statusIcon.setAttribute("aria-hidden", "true")
+  pill.appendChild(statusIcon)
   pill.appendChild(document.createTextNode(meta.label))
   return pill
 }

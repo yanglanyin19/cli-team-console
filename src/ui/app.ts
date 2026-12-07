@@ -31,6 +31,36 @@ import { applyTheme } from "./theme.js"
 
 type ToastTone = "success" | "warn" | "error" | "info"
 type AppView = "flow"
+type AutoSaveState = "idle" | "dirty" | "saving" | "saved" | "error"
+
+const AUTOSAVE_SCOPE_HINT = "仅对新派发任务生效，不追溯运行中任务"
+const AUTOSAVE_DEBOUNCE_MS = 450
+
+function mergeConfigPatch(
+  base: Record<string, unknown> | null,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = base ? { ...base } : {}
+  for (const [key, value] of Object.entries(incoming)) {
+    if (key === "providers" && isRecord(value)) {
+      const existingProviders = isRecord(next.providers) ? { ...(next.providers as Record<string, unknown>) } : {}
+      for (const [pid, pval] of Object.entries(value)) {
+        if (isRecord(pval) && isRecord(existingProviders[pid])) {
+          existingProviders[pid] = { ...(existingProviders[pid] as Record<string, unknown>), ...pval }
+        } else {
+          existingProviders[pid] = isRecord(pval) ? { ...pval } : pval
+        }
+      }
+      next.providers = existingProviders
+    } else if (key === "appearance" && isRecord(value)) {
+      const existingAppearance = isRecord(next.appearance) ? (next.appearance as Record<string, unknown>) : {}
+      next.appearance = { ...existingAppearance, ...value }
+    } else {
+      next[key] = value
+    }
+  }
+  return next
+}
 
 interface StatRef {
   node: HTMLElement
@@ -152,6 +182,12 @@ export class App {
   private lastSyncAt: Date | null = null
   private hostTheme: "light" | "dark" | null = null
   private configBusyFlag = false
+  configAutoSaveState: AutoSaveState = "idle"
+  configAutoSaveText = `常规修改自动保存 · ${AUTOSAVE_SCOPE_HINT}`
+  private pendingConfigPatch: Record<string, unknown> | null = null
+  private pendingConfigLabel = "设置已自动保存"
+  private autoSaveTimer: number | null = null
+  private autoSavePromise: Promise<boolean> | null = null
   private modelsAllLoading = false
   private readonly modelsLoadingProviders = new Set<string>()
   private readonly taskDetailLoading = new Set<string>()
@@ -288,7 +324,7 @@ export class App {
 
   private buildStat(parent: HTMLElement, label: string, tone: string): StatRef {
     const node = el("div", `stat stat-${tone}`)
-    const value = el("span", "stat-value")
+    const value = el("span", "stat-value is-tabular")
     value.textContent = "0"
     const text = el("span", "stat-label")
     text.textContent = label
@@ -450,11 +486,14 @@ export class App {
     // A drag or pinch in progress owns the DOM: rebuilding it would drop the
     // pointer capture and the viewport the user is steering.
     if (this.flowCanvasInteracting) return true
-    if (!this.settingsOpen) return false
     const active = document.activeElement
     return (
+      active instanceof HTMLElement &&
       this.mainEl.contains(active) &&
-      (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement)
+      (active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement ||
+        active.isContentEditable)
     )
   }
 
@@ -643,7 +682,10 @@ export class App {
     return (
       active instanceof HTMLElement &&
       this.mainEl.contains(active) &&
-      (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement)
+      (active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement ||
+        active.isContentEditable)
     )
   }
 
@@ -719,6 +761,7 @@ export class App {
 
   closeSettings(): void {
     if (this.disposed) return
+    if (this.pendingConfigPatch) void this.flushPendingConfig()
     this.settingsOpen = false
     this.render()
     this.announce("已返回团队视图")
@@ -822,8 +865,78 @@ export class App {
     }
   }
 
+  private setAutoSaveStatus(state: AutoSaveState, text: string): void {
+    this.configAutoSaveState = state
+    this.configAutoSaveText = text
+    this.root.querySelectorAll<HTMLElement>(".autosave-pill").forEach((pill) => {
+      pill.dataset.autosaveState = state
+      pill.textContent = text
+    })
+  }
+
+  queueConfigPatch(patch: Record<string, unknown>, label = "设置已自动保存"): void {
+    if (this.disposed) return
+    this.pendingConfigPatch = mergeConfigPatch(this.pendingConfigPatch, patch)
+    this.pendingConfigLabel = label
+    this.setAutoSaveStatus("dirty", `待自动保存 · ${AUTOSAVE_SCOPE_HINT}`)
+    if (this.autoSaveTimer !== null) {
+      window.clearTimeout(this.autoSaveTimer)
+    }
+    this.autoSaveTimer = window.setTimeout(() => {
+      this.autoSaveTimer = null
+      void this.flushPendingConfig()
+    }, AUTOSAVE_DEBOUNCE_MS)
+  }
+
+  async flushPendingConfig(): Promise<boolean> {
+    if (this.autoSaveTimer !== null) {
+      window.clearTimeout(this.autoSaveTimer)
+      this.autoSaveTimer = null
+    }
+    if (this.autoSavePromise) return this.autoSavePromise
+    const run = async (): Promise<boolean> => {
+      let ok = true
+      while (this.pendingConfigPatch && !this.disposed) {
+        if (this.configBusyFlag) {
+          await new Promise((resolve) => window.setTimeout(resolve, 60))
+          continue
+        }
+        const patch = this.pendingConfigPatch
+        const label = this.pendingConfigLabel
+        this.pendingConfigPatch = null
+        this.setAutoSaveStatus("saving", `正在自动保存… · ${AUTOSAVE_SCOPE_HINT}`)
+        this.configBusyFlag = true
+        try {
+          const result = await this.tool<unknown>("team_config_set", { patch }, "write")
+          this.configBusyFlag = false
+          this.applyConfigResult(result)
+          if (!this.pendingConfigPatch) {
+            this.setAutoSaveStatus("saved", `${label} · ${AUTOSAVE_SCOPE_HINT}`)
+          }
+          if (!this.shouldDeferSettingsRender()) this.render()
+        } catch (error) {
+          this.configBusyFlag = false
+          ok = false
+          const msg = `${label}失败：${errorText(error)}`
+          this.setAutoSaveStatus("error", msg)
+          this.notify(msg, errorIsTimeout(error) ? "warn" : "error")
+          break
+        }
+      }
+      if (ok && !this.disposed) {
+        await this.refreshNow(false)
+      }
+      return ok
+    }
+    this.autoSavePromise = run().finally(() => {
+      this.autoSavePromise = null
+    })
+    return this.autoSavePromise
+  }
+
   async saveConfig(patch: Record<string, unknown>, label: string): Promise<boolean> {
     if (this.disposed || this.configBusyFlag) return false
+    if (this.pendingConfigPatch) await this.flushPendingConfig()
     this.configBusyFlag = true
     try {
       const result = await this.tool<unknown>("team_config_set", { patch }, "write")
@@ -1280,7 +1393,7 @@ export class App {
         this.snapshotError = ""
         this.loading = false
         this.initialized = true
-        if (changed && !this.flowCanvasInteracting) this.render()
+        if (changed && !this.shouldDeferRender("poll")) this.render()
         this.startPolling()
         return
       } catch {
@@ -1305,6 +1418,10 @@ export class App {
     this.themeQuery?.removeEventListener?.("change", this.onThemeChange)
     for (const timer of this.toastTimers) window.clearTimeout(timer)
     this.toastTimers.clear()
+    if (this.autoSaveTimer !== null) {
+      window.clearTimeout(this.autoSaveTimer)
+      this.autoSaveTimer = null
+    }
     if (this.announceTimer !== null) {
       window.clearTimeout(this.announceTimer)
       this.announceTimer = null

@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.12.1`. This document describes the current version only.
+Current version: `0.13.0`. This document describes the current version only.
 
 ## Features
 
@@ -53,7 +53,7 @@ All tools use unified animal SVG icons and support enable, configure, and remove
 | --- | --- | --- | --- |
 | doubao | Doubao CLI | Official install/homepage/update metadata; live models from `doubao model list` | Individual users can register directly |
 | antigravity | Antigravity | Official PowerShell installer + `agy update`; live models from `agy models` with labeled snapshot fallback; no public version endpoint | Mainland China unsupported; HK/Macau/Taiwan supported; headless tool use allowed, resale or credential sharing prohibited |
-| qoder | Qoder CLI | Official installer, `qodercli update`, npm version lookup, and `qodercli --list-models`; non-interactive `-p` with `-o text/json/stream-json` | Uses native `qodercli`; sign-in not tested on this machine |
+| qoder | Qoder CLI | Official installer, `qodercli update`, npm version lookup, and `qodercli --list-models`; non-interactive `-o stream-json` + `--permission-mode` + `-p` | Uses native `qodercli`; `stream-json` non-interactive invocation verified locally |
 
 ### Not in the Built-In Catalog
 
@@ -74,6 +74,14 @@ Built-in provider commands and links come from the catalog. User model, reasonin
 - **Compact session**: approximately four lines with internal scrolling and the latest eight events; the approval panel remains fully visible above it.
 - **Full session**: a dialog with all events and approvals; close with Esc, backdrop click, or the close button.
 - **Execution mode**: derived from real `snapshot.scheduler` values and task timing; badges distinguish parallel, queued, and serial execution.
+
+## Settings and Accessibility
+
+- **Unified debounced auto-save**: regular fields such as model, reasoning effort, context window, theme, and colors share a short debounce and save automatically. Auto-save applies **only to newly dispatched tasks**; running and completed tasks retain the configuration frozen at dispatch.
+- **Compact provider cards**: each card shows one primary action matching its current state. Secondary actions such as install, update, and detection live in the `…` menu, and the avatar editor is collapsed by default.
+- **Three Antigravity profiles**: `strict` / `scoped` / `unrestricted` use a segmented selector inside the collapsed **Advanced Permissions & ACP** area. `unrestricted` requires explicit confirmation and, like extra allow rules, retains manual saving. ACP rule snippets still require manual merging; the plugin never writes global configuration.
+- **Stable status and numeric layout**: streaming sessions and task cards use static colors, icons, and text instead of continuous pulse animations. Durations, percentages, event counts, token estimates, rounds, and attempts use tabular numerals.
+- **Contrast and narrow containers**: body, status, and interactive text meet the WCAG AA **4.5:1** contrast requirement. Below **360px** container width, cards, toolbars, and actions wrap or stack without hiding operable content.
 
 ## Host-Led Multi-Round Discussion
 
@@ -123,11 +131,11 @@ All switches are independent. Disabling one only degrades its read or assembly p
 
 ## Antigravity Permissions and Sandbox
 
-- **Default `scoped`**: Settings supports `strict` / `scoped` / `unrestricted`; missing or legacy configuration uses `scoped`. `strict` allows nothing automatically.
+- **Default `scoped`**: **Advanced Permissions & ACP** provides a three-way `strict` / `scoped` / `unrestricted` segmented selector. Missing or legacy configuration uses `scoped`; `strict` allows nothing automatically.
 - **Temporary `--settings` only**: Session permissions are written to a per-task temporary file and cleaned up on exit. The plugin never writes `~/.gemini/antigravity-cli/settings.json`.
-- **`unrestricted` off by default**: Requires the isolation switch and secondary confirmation, valid for 24 hours, and is restricted to `edit` tasks inside an isolated worktree.
+- **`unrestricted` off by default**: Requires the isolation switch and explicit secondary confirmation, remains valid for 24 hours, and is restricted to `edit` tasks inside an isolated worktree. This profile and extra allow rules require manual saving and do not use regular-field auto-save.
 - **Observable soft denials**: `denied_actions` and tool errors become `permissionDenials` session warnings; they never trigger automatic approval or retry.
-- **Phase 2 ACP**: Disabled by default. `agy acp --stdio` does not support `--settings`; users manually merge the read-only rules snippet into global configuration. The plugin never writes global configuration.
+- **Phase 2 ACP**: Disabled by default. `agy acp --stdio` does not support `--settings`; users manually merge the read-only rules snippet into global configuration, and the plugin never writes global configuration. Runtime `session/request_permission` maps to `waiting_approval` / `team_approve`. When a command is denied directly by global rules, the session warning’s copy action opens Antigravity settings at the read-only ACP rules area.
 
 ## Installation and Updates
 

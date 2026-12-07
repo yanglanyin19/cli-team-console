@@ -246,12 +246,12 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     executable: "aider",
     color: "#22c55e",
     group: "optional",
-    description: "Aider pair programmer。headless 使用 --message --yes（纯文本输出）；更新检测走 PyPI JSON。",
+    description: "Aider pair programmer。headless 使用 --yes --message（纯文本输出）；更新检测走 PyPI JSON。",
     installUrl: "https://aider.chat/docs/install.html",
     homepageUrl: "https://aider.chat/",
     updateUrl: "https://aider.chat/docs/install.html",
     integration: "documented",
-    promptArgs: ["--message", "--yes"],
+    promptArgs: ["--yes", "--message"],
     headless: true,
     commands: commands({
       install: [POWERSHELL, ...PS_FLAGS, "irm https://aider.chat/install.ps1 | iex"],
@@ -327,7 +327,7 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     homepageUrl: "https://cline.bot/",
     updateUrl: "https://docs.cline.bot/getting-started/installing-cline",
     integration: "documented",
-    promptArgs: [],
+    promptArgs: ["--json"],
     headless: true,
     commands: commands({
       install: ["npm", "install", "-g", "cline"],

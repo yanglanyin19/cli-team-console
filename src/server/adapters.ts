@@ -223,10 +223,13 @@ function handleCommonResult(value: Record<string, unknown>, state: ParseState, p
     // With `adapter.structuredErrors` off only the basic text extraction runs;
     // the failure is still terminal (no retry, no silent model switch).
     const cliError = featureEnabled("adapterStructuredErrors") ? parseCliInvocationError(value) : undefined
+    const errorsArrayText = Array.isArray(value.errors) ? value.errors.map(text).filter(Boolean).join("; ") : ""
     const message =
       (cliError ? describeCliError(cliError) : "") ||
+      errorsArrayText ||
       extractText(value) ||
       text(value.result) ||
+      (isRecord(value.result) ? extractText(value.result) : "") ||
       text(value.error) ||
       (isRecord(value.error) ? extractText(value.error) : "") ||
       text(value.message) ||
@@ -240,7 +243,13 @@ function handleCommonResult(value: Record<string, unknown>, state: ParseState, p
   return null
 }
 
-function claudeParse(line: string, state: ParseState): ParsedEvent[] {
+const CLAUDE_COMPAT_LABELS: Record<string, string> = {
+  claude: "Claude",
+  qoder: "Qoder",
+  doubao: "豆包",
+}
+
+function claudeCompatibleParse(line: string, state: ParseState, providerId: string): ParsedEvent[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(line)
@@ -250,11 +259,15 @@ function claudeParse(line: string, state: ParseState): ParsedEvent[] {
   }
   if (!isRecord(parsed)) return [{ type: "raw", role: "system", text: truncateBytes(line, MAX_PARSED_TEXT) }]
   recordSession(parsed, state)
-  const common = handleCommonResult(parsed, state, "claude")
+  const common = handleCommonResult(parsed, state, providerId)
   if (common) return common
+  const labelPrefix = CLAUDE_COMPAT_LABELS[providerId] ?? providerId
   const type = typeof parsed.type === "string" ? parsed.type : ""
   if (type === "system") {
-    const label = typeof parsed.subtype === "string" && parsed.subtype === "init" ? "Claude 会话已初始化" : "Claude 系统事件"
+    const label =
+      typeof parsed.subtype === "string" && parsed.subtype === "init"
+        ? `${labelPrefix} 会话已初始化`
+        : `${labelPrefix} 系统事件`
     return [{ type: "status", role: "system", text: label, data: { rawType: type, subtype: parsed.subtype } }]
   }
   if (type === "assistant" && isRecord(parsed.message)) {
@@ -296,12 +309,27 @@ function claudeParse(line: string, state: ParseState): ParsedEvent[] {
   }
   if (type === "result") {
     state.sawResult = true
-    const body = text(parsed.result) || extractText(parsed)
+    const body =
+      text(parsed.result) ||
+      (isRecord(parsed.result) ? extractText(parsed.result) : "") ||
+      extractText(parsed)
     if (body) state.resultText = truncateBytes(body, MAX_PARSED_TEXT)
     if (isRecord(parsed.usage)) state.usage = parsed.usage
-    return body
-      ? [{ type: "result", role: "assistant", text: state.resultText ?? body, data: { subtype: parsed.subtype, usage: parsed.usage } }]
-      : [{ type: "status", role: "system", text: "Claude 回合结束", data: { subtype: parsed.subtype } }]
+    const events: ParsedEvent[] = []
+    if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
+      events.push({
+        type: "status",
+        role: "system",
+        text: `${labelPrefix} 权限限制：${parsed.permission_denials.length} 次工具调用被拒绝`,
+        data: { kind: "permission_denied", source: "result", denials: parsed.permission_denials },
+      })
+    }
+    events.push(
+      body
+        ? { type: "result", role: "assistant", text: state.resultText ?? body, data: { subtype: parsed.subtype, usage: parsed.usage } }
+        : { type: "status", role: "system", text: `${labelPrefix} 回合结束`, data: { subtype: parsed.subtype } },
+    )
+    return events
   }
   if (type === "stream_event" && isRecord(parsed.event)) {
     const inner = parsed.event
@@ -312,7 +340,11 @@ function claudeParse(line: string, state: ParseState): ParsedEvent[] {
     return []
   }
   const message = messageEvent(parsed)
-  return message ? [message] : [rawEvent(parsed, "claude")]
+  return message ? [message] : [rawEvent(parsed, providerId)]
+}
+
+function claudeParse(line: string, state: ParseState): ParsedEvent[] {
+  return claudeCompatibleParse(line, state, "claude")
 }
 
 function codexParse(line: string, state: ParseState): ParsedEvent[] {
@@ -792,22 +824,64 @@ function buildCodeBuddy(input: InvocationInput): Invocation {
   }
 }
 
+const PROMPT_VALUE_FLAGS = new Set(["-p", "-t", "--message"])
+
 function buildPromptCli(input: InvocationInput, promptArgs: string[] = ["-p"]): Invocation {
-  const args = [...promptArgs]
-  if (input.model) args.push("--model", input.model)
-  args.push(input.prompt)
+  // 若 promptArgs 末尾是接收提示词文本的选项（如 -p / -t / --message），必须在其之前插入 --model，
+  // 否则后续的 --model <model> 会被提示词选项吞成文本，导致真实 prompt 变成孤立位置参数或报错。
+  const lastArg = promptArgs[promptArgs.length - 1]
+  const args: string[] = []
+  if (lastArg && PROMPT_VALUE_FLAGS.has(lastArg)) {
+    args.push(...promptArgs.slice(0, -1))
+    if (input.model) args.push("--model", input.model)
+    args.push(lastArg, input.prompt)
+  } else {
+    args.push(...promptArgs)
+    if (input.model) args.push("--model", input.model)
+    args.push(input.prompt)
+  }
   return { command: input.provider.executable, args, resumeMode: "none" }
+}
+
+function buildQoder(input: InvocationInput): Invocation {
+  // 使用 -o stream-json 避免 -p 纯文本模式下全程缓冲无进度事件；
+  // read 用 dont_ask 只读防挂起，edit 在非交互下用 auto，且所有参数置于 -p <prompt> 之前。
+  const args = [
+    "-o",
+    "stream-json",
+    "--permission-mode",
+    input.mode === "read" ? "dont_ask" : "auto",
+  ]
+  if (input.model) args.push("--model", input.model)
+  if (input.reasoningEffort) args.push("--reasoning-effort", input.reasoningEffort)
+  if (input.contextWindow) args.push("--context-window", input.contextWindow)
+  for (const dir of input.pluginDirs) args.push("--plugin-dir", dir)
+  for (const dir of input.addDirs) args.push("--add-dir", dir)
+  if (input.resumeSessionId) args.push("-r", input.resumeSessionId)
+  else if (input.preferContinue) args.push("-c")
+  args.push("-p", input.prompt)
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
 }
 
 function buildDoubao(input: InvocationInput): Invocation {
   // Doubao requires native options to be front-loaded; -p consumes its prompt.
-  // ask_always keeps read-only calls from auto-running tools, while edit mode
-  // must be non-interactive to make forward progress.
-  const args: string[] = []
+  // stream-json avoids full-turn stdout buffering; ask_always keeps read-only calls safe.
+  const args: string[] = ["--output-format", "stream-json"]
   if (input.model) args.push("--model", input.model)
+  if (input.reasoningEffort) args.push("--effort", input.reasoningEffort)
   args.push("--permission-mode", input.mode === "read" ? "ask_always" : "always_allow")
+  if (input.resumeSessionId) args.push("--resume", input.resumeSessionId)
+  else if (input.preferContinue) args.push("-c")
   args.push("-p", input.prompt)
-  return { command: input.provider.executable, args, resumeMode: "none" }
+  return {
+    command: input.provider.executable,
+    args,
+    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  }
 }
 
 function buildCustom(input: InvocationInput): Invocation {
@@ -881,6 +955,24 @@ const codeBuddyAdapter: ProviderAdapter = {
   parseLine: (line, state) => genericParse(line, state, "codebuddy"),
 }
 
+const qoderAdapter: ProviderAdapter = {
+  id: "qoder",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildQoder,
+  parseLine: (line, state) => claudeCompatibleParse(line, state, "qoder"),
+}
+
+const doubaoAdapter: ProviderAdapter = {
+  id: "doubao",
+  supportsResume: true,
+  supportsContinue: true,
+  outputFormat: "ndjson",
+  build: buildDoubao,
+  parseLine: (line, state) => claudeCompatibleParse(line, state, "doubao"),
+}
+
 function textCliAdapter(id: string, promptArgs: string[] = ["-p"]): ProviderAdapter {
   return {
     id,
@@ -896,6 +988,17 @@ function catalogTextAdapter(id: string): ProviderAdapter {
   return textCliAdapter(id, providerCatalogEntry(id)?.promptArgs ?? ["-p"])
 }
 
+function catalogJsonAdapter(id: string): ProviderAdapter {
+  return {
+    id,
+    supportsResume: false,
+    supportsContinue: false,
+    outputFormat: "ndjson",
+    build: (input) => buildPromptCli(input, providerCatalogEntry(id)?.promptArgs ?? ["--json"]),
+    parseLine: (line, state) => genericParse(line, state, id),
+  }
+}
+
 const adapters: Record<string, ProviderAdapter> = {
   claude: claudeAdapter,
   codex: codexAdapter,
@@ -903,24 +1006,17 @@ const adapters: Record<string, ProviderAdapter> = {
   qwen: qwenAdapter,
   opencode: openCodeAdapter,
   antigravity: antigravityAdapter,
-  doubao: {
-    id: "doubao",
-    supportsResume: false,
-    supportsContinue: false,
-    outputFormat: "text",
-    build: buildDoubao,
-    parseLine: (line, state) => textParse(line, state),
-  },
+  doubao: doubaoAdapter,
+  qoder: qoderAdapter,
   kimi: catalogTextAdapter("kimi"),
   stepcode: catalogTextAdapter("stepcode"),
   minimax: catalogTextAdapter("minimax"),
-  mimo: catalogTextAdapter("mimo"),
+  mimo: catalogJsonAdapter("mimo"),
   aider: catalogTextAdapter("aider"),
   copilot: catalogTextAdapter("copilot"),
   goose: catalogTextAdapter("goose"),
-  droid: catalogTextAdapter("droid"),
-  cline: catalogTextAdapter("cline"),
-  qoder: catalogTextAdapter("qoder"),
+  droid: catalogJsonAdapter("droid"),
+  cline: catalogJsonAdapter("cline"),
 }
 
 export function adapterFor(provider: ProviderConfig): ProviderAdapter {

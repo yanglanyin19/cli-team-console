@@ -93,7 +93,7 @@ function buildExecutionIndicator(snapshot: TeamSnapshot, tasks: TeamTask[]): HTM
   const dot = document.createElement("i")
   dot.className = "flow-exec-dot"
   const text = document.createElement("span")
-  text.className = "flow-exec-text"
+  text.className = "flow-exec-text is-tabular"
   text.textContent = mode.text
   node.append(dot, text)
   return node
@@ -239,6 +239,7 @@ function buildRoot(run: FlowRun, active: number, waiting: number): HTMLElement {
   root.className = `flow-root${active > 0 ? " is-live" : ""}`
   const mark = document.createElement("span")
   mark.className = "flow-root-mark"
+  mark.style.animation = "none"
   mark.appendChild(icon("sparkle", 18))
   const copy = document.createElement("div")
   copy.className = "flow-root-copy"
@@ -249,6 +250,7 @@ function buildRoot(run: FlowRun, active: number, waiting: number): HTMLElement {
   title.textContent = run.title
   title.title = run.title
   const meta = document.createElement("p")
+  meta.className = "is-tabular"
   const providers = new Set(run.tasks.map((task) => task.providerId)).size
   meta.textContent = `主控 → ${providers} 个 CLI · ${run.tasks.length} 个任务${active ? ` · ${active} 个子任务运行中` : ""}${waiting ? ` · ${waiting} 个等待授权` : ""}`
   copy.append(eyebrow, title, meta)
@@ -286,6 +288,8 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   avatar.appendChild(providerAvatar(app, provider, 42))
   const live = document.createElement("i")
   live.className = "flow-node-live"
+  live.style.animation = "none"
+  live.setAttribute("aria-hidden", "true")
   avatar.appendChild(live)
   node.appendChild(avatar)
 
@@ -320,7 +324,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   mode.className = "flow-chip"
   mode.textContent = modeLabel(task)
   const time = document.createElement("span")
-  time.className = "flow-chip"
+  time.className = "flow-chip is-tabular"
   time.dataset.flowElapsed = "true"
   time.appendChild(icon("clock", 10))
   time.appendChild(document.createTextNode(elapsed(task)))
@@ -333,7 +337,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   chips.appendChild(execMode)
 
   const attempt = document.createElement("span")
-  attempt.className = "flow-chip"
+  attempt.className = "flow-chip is-tabular"
   attempt.textContent = `第 ${task.attempt} 次尝试`
   attempt.title = `attempt: ${task.attempt}`
   chips.appendChild(attempt)
@@ -350,7 +354,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
 
   if (task.dependsOn.length) {
     const deps = document.createElement("span")
-    deps.className = "flow-chip"
+    deps.className = "flow-chip is-tabular"
     deps.appendChild(icon("branch", 10))
     deps.appendChild(document.createTextNode(`依赖 ${task.dependsOn.length}`))
     deps.title = `dependsOn: ${task.dependsOn.join(", ")}`
@@ -389,6 +393,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   fill.style.width = `${percent}%`
   track.appendChild(fill)
   const percentLabel = document.createElement("strong")
+  percentLabel.className = "is-tabular"
   percentLabel.textContent = `${percent}%`
   progress.append(track, percentLabel)
   node.appendChild(progress)
@@ -595,7 +600,7 @@ function createFlowCanvas(app: App): FlowCanvasController {
   const toolbar = el("div", "flow-canvas-toolbar")
   toolbar.setAttribute("role", "toolbar")
   toolbar.setAttribute("aria-label", "画布视图控制")
-  const scaleLabel = el("span", "flow-canvas-scale")
+  const scaleLabel = el("span", "flow-canvas-scale is-tabular")
   scaleLabel.dataset.canvasScale = "true"
   scaleLabel.setAttribute("role", "status")
   const hint = el("span", "flow-canvas-hint")
@@ -1210,6 +1215,7 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   const title = document.createElement("h1")
   title.textContent = "任务流程"
   const sub = document.createElement("p")
+  sub.className = "is-tabular"
   const scope = sessionScope(snapshot)
   const runId = scope.latestRunTasks[0]?.runId
   const run = snapshot.runs.find((item) => item.id === runId)

@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.12.1`。本文只描述当前版本的功能与用法。
+当前版本：`0.13.0`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -53,7 +53,7 @@
 | --- | --- | --- | --- |
 | doubao | 豆包 CLI | 按官方文档核验 installDocUrl/homepageUrl/install(npm+registry)/update/checkUpdate；模型走 `doubao model list` 实时列表 | 个人用户可直接注册使用 |
 | antigravity | Antigravity | 官方 PowerShell 安装脚本 + `agy update`；模型走 `agy models` 实时列表，失败时回退内置快照并标注；无公开版本检测端点 | 中国大陆不支持；香港/澳门/台湾可用；官方条款允许 CLI headless 作为工具/子代理调用，禁止转售或共享权益 |
-| qoder | Qoder CLI | 官方 PowerShell 安装脚本、`qodercli update`、`npm view @qoder-ai/qodercli version`；模型走 `qodercli --list-models` 实时列表；非交互 `-p` 支持 `-o text/json/stream-json` | 探测与调用统一使用原生 `qodercli`；未在本机实测登录 |
+| qoder | Qoder CLI | 官方 PowerShell 安装脚本、`qodercli update`、`npm view @qoder-ai/qodercli version`；模型走 `qodercli --list-models` 实时列表；非交互默认 `-o stream-json` + `--permission-mode`（`dont_ask`/`auto`）+ `-p` | 探测与调用统一使用原生 `qodercli`；`stream-json` 非交互调用已在本机实测 |
 
 ### 不纳入内置目录（6）
 
@@ -78,6 +78,14 @@
 - **紧凑会话窗口**：固定约 4 行高度、内部滚动，仅显示最近 8 条事件，文本最多 2 行省略；审批面板仍在窗口上方完整可见。
 - **完整会话**：「打开会话」按钮打开弹窗，显示全部事件与审批；Esc、点击遮罩或关闭按钮退出。
 - **执行方式**：工具栏指示由 `snapshot.scheduler` 的真实 maxParallel、运行/排队数和同 cwd 锁等待数与任务时间区间共同推导；节点徽标区分并行、排队与串行。
+
+## 设置页与可访问性
+
+- **统一防抖自动保存**：模型、思考强度、上下文窗口、主题、配色等常规字段共用短防抖自动保存，无需逐项点击保存。自动保存只影响**新派发任务**；运行中或已完成任务继续使用派发时冻结的配置。
+- **紧凑 Provider 卡片**：每张卡片只显示一个与当前状态匹配的主按钮，安装、更新、检测等次要操作收进 `…` 菜单；头像编辑器默认折叠，需要时展开。
+- **Antigravity 三档选择**：`strict` / `scoped` / `unrestricted` 使用分段选择器，位于默认折叠的「高级权限与 ACP」区域。`unrestricted` 必须明确确认，且与额外放行规则一样保留手动保存；ACP 规则片段仍需用户手动合并，插件不会代写全局配置。
+- **稳定状态与数字排版**：流式会话和任务卡使用静态颜色、图标与文字表达运行状态，不使用持续脉冲动画；耗时、百分比、事件数、Token 估算、轮次与尝试次数统一使用等宽数字（`tabular-nums`）。
+- **对比度与窄容器**：正文、状态与交互文字的对比度不低于 WCAG AA 要求的 **4.5:1**；容器宽度小于 **360px** 时，卡片、工具栏和操作区自动换行或堆叠，保留完整可操作内容。
 
 ## 宿主主导的多轮讨论
 
@@ -132,11 +140,11 @@
 
 ## Antigravity 权限与沙箱
 
-- **默认 `scoped`**：设置页可选 `strict` / `scoped` / `unrestricted`，缺省与旧配置都按 `scoped` 处理；`strict` 不自动放行任何规则。
+- **默认 `scoped`**：设置页的「高级权限与 ACP」提供 `strict` / `scoped` / `unrestricted` 三档分段选择器，缺省与旧配置都按 `scoped` 处理；`strict` 不自动放行任何规则。
+- **`unrestricted` 默认关闭**：仅在隔离开关与明确二次确认后启用，确认有效期 24 小时；只允许隔离 worktree 内的 edit 任务，永不用于只读任务。该档位与额外放行规则均需手动保存，不参与常规字段的自动保存。
 - **`--settings` 只写临时文件**：会话级权限写入本次任务自己的临时 settings 文件，任务结束即清理；永不写全局 `~/.gemini/antigravity-cli/settings.json`。
-- **`unrestricted` 默认关闭**：仅在隔离开关与二次确认后启用，确认有效期 24 小时；只允许隔离 worktree 内的 edit 任务，永不用于只读任务。
 - **soft-deny 可观测**：CLI 结果中的 `denied_actions` 与工具错误解析为 `permissionDenials` 会话告警，只用于展示与诊断，不会自动放行或重试。
-- **Phase 2 ACP 实时审批**：`antigravity.acpTransport` 默认 `false`；`agy acp --stdio` 不支持 `--settings`，规则需用户在设置页复制后手动合并到全局配置，插件永不写全局配置；运行时将 `session/request_permission` 接入 `waiting_approval` / `team_approve`。
+- **Phase 2 ACP 实时审批**：`antigravity.acpTransport` 默认 `false`；`agy acp --stdio` 不支持 `--settings`，规则需用户在设置页复制后手动合并到全局配置，插件永不写全局配置；运行时将 `session/request_permission` 接入 `waiting_approval` / `team_approve`。会话提示命令被全局规则直接拒绝时，「复制规则片段」会打开 Antigravity 设置并定位到 ACP 只读规则区域。
 
 ## 一键安装与更新
 
@@ -271,7 +279,7 @@ npm run package
 - 内置 CLI 的安装、更新、检测命令与文档链接以目录为准；需要完全自定义请使用「自定义 CLI」。
 - qwen 如提示 `No auth type is selected`，需用户执行 `qwen --auth-type qwen-oauth` 或配置 API 凭据。
 - 不纳入目录的工具产生的历史任务记录会保留并显示，这是有意行为；这些工具不在目录中，也不能再派发。
-- 豆包个人可直接注册；Antigravity 在中国大陆不在官方支持清单，香港/澳门/台湾可用；Qoder CLI 命令与链接取自官方文档，未在本机实测安装或登录。
+- 豆包个人可直接注册；Antigravity 在中国大陆不在官方支持清单，香港/澳门/台湾可用；Qoder CLI 非交互 `-o stream-json`、`--permission-mode` 与 `--list-models` 已在本机核验，安装渠道以官方文档为准。
 - Antigravity 可能在父进程退出后延迟留下后台进程；插件会按本次派生的 PID 与延迟子进程做短窗口补查清理，不触碰用户自行启动的其他进程。
 - 豆包 CLI 首次在插件沙箱或任务模式运行时，可能自动初始化内置连接器，首次等待时间较长；部分连接器需要额外授权。插件不会代用户授权或修改连接器配置。
 
