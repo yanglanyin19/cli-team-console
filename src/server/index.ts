@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import { HealthService } from "./health.js"
-import { MeetingManager } from "./meetings.js"
 import { RootsRequester } from "./roots.js"
 import { distDir, freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
 import { recordSessionId, serverIdentity } from "./process-identity.js"
@@ -9,6 +8,7 @@ import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
 import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions } from "./tools.js"
 import { UI_RESOURCE_URI } from "./ui.js"
+import { CAT_ASSET_RESOURCE_PREFIX } from "./assets.js"
 import { AVATAR_RESOURCE_PREFIX } from "../shared/avatars.js"
 import { isRecord, nowIso } from "./util.js"
 
@@ -27,27 +27,21 @@ function readServerVersion(): string {
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
-// path below (Store, HealthService, TaskManager, MeetingManager) and every later
-// reader (serverIdentity, leaseFile) must see the same directory for the whole
-// lifetime of this process, even if `~/.qoder-cn` appears while it runs.
+// path below (Store, HealthService, TaskManager) and every later reader
+// (serverIdentity) must see the same directory for the whole lifetime of this
+// process, even if `~/.qoder-cn` appears while it runs.
 freezeDataDirInfo()
 const paths = serverPaths()
 const store = new Store(paths)
 const health = new HealthService(store)
 const tasks = new TaskManager(store, health)
-const meetings = new MeetingManager(store, health, paths.meetings)
 const roots = new RootsRequester((message) => writeMessage(message))
-meetings.setRootsProvider(() => roots.list())
 let closing = false
 let readyPromise: Promise<void> | null = null
 
 async function ensureReady(): Promise<void> {
   if (readyPromise) await readyPromise
 }
-
-// Meetings and install/update share the same CLIs; refuse to install/update a
-// CLI that is currently taking part in a running meeting.
-health.setExternalGuard((providerId) => meetings.installGuard(providerId))
 
 const serverVersion = readServerVersion()
 
@@ -152,7 +146,6 @@ async function handleRequest(request: unknown): Promise<void> {
   try {
     switch (method) {
       case "initialize":
-        await ensureReady()
         reply(id, initialize(params))
         return
       case "ping":
@@ -177,16 +170,21 @@ async function handleRequest(request: unknown): Promise<void> {
           return
         }
         const isAvatar = params.uri.startsWith(AVATAR_RESOURCE_PREFIX)
-        if (params.uri !== UI_RESOURCE_URI && !isAvatar) {
+        const isCatAsset = params.uri.startsWith(CAT_ASSET_RESOURCE_PREFIX)
+        if (params.uri !== UI_RESOURCE_URI && !isAvatar && !isCatAsset) {
           replyError(id, -32602, `Resource not found: ${params.uri}`)
           return
         }
-        if (isAvatar) await ensureReady()
+        if (isAvatar || isCatAsset) await ensureReady()
         try {
-          reply(id, await resourcesReadResult(params.uri, paths))
+          reply(id, await resourcesReadResult(params.uri, paths, store))
         } catch (error) {
           process.stderr.write(`cli-team-console: resources/read failed: ${(error as Error).message}\n`)
-          replyError(id, isAvatar ? -32602 : -32603, isAvatar ? (error as Error).message : "Failed to read UI resource")
+          replyError(
+            id,
+            isAvatar || isCatAsset ? -32602 : -32603,
+            isAvatar || isCatAsset ? (error as Error).message : "Failed to read UI resource",
+          )
         }
         return
       }
@@ -200,7 +198,7 @@ async function handleRequest(request: unknown): Promise<void> {
           return
         }
         await ensureReady()
-        const result = await callTool(params.name, params.arguments, toolContext(params), { store, tasks, health, meetings })
+        const result = await callTool(params.name, params.arguments, toolContext(params), { store, tasks, health })
         reply(id, result as unknown as Record<string, unknown>)
         return
       }
@@ -255,11 +253,6 @@ async function shutdown(reason: string): Promise<void> {
     process.stderr.write(`cli-team-console: task shutdown failed: ${(error as Error).message}\n`)
   }
   try {
-    await meetings.shutdown()
-  } catch (error) {
-    process.stderr.write(`cli-team-console: meeting shutdown failed: ${(error as Error).message}\n`)
-  }
-  try {
     await store.flushAll()
   } catch (error) {
     process.stderr.write(`cli-team-console: store flush failed: ${(error as Error).message}\n`)
@@ -275,11 +268,6 @@ async function bootstrap(): Promise<void> {
     await store.init()
   } catch (error) {
     process.stderr.write(`cli-team-console: store init failed: ${(error as Error).message}\n`)
-  }
-  try {
-    await meetings.init()
-  } catch (error) {
-    process.stderr.write(`cli-team-console: meeting init failed: ${(error as Error).message}\n`)
   }
   process.stderr.write(
     `cli-team-console ${serverVersion} started; root=${pluginRoot()} data=${paths.data} protocol=${LATEST_PROTOCOL_VERSION}\n`,
@@ -311,7 +299,7 @@ async function bootstrap(): Promise<void> {
 
 async function main(): Promise<void> {
   // Attach stdin listeners immediately so MCP initialize/tools/list/resources/list
-  // respond with zero disk-init blocking while store & meetings load concurrently.
+  // respond with zero disk-init blocking while store loads concurrently.
   let buffer = ""
   let discardedLongLine = false
   process.stdin.setEncoding("utf8")

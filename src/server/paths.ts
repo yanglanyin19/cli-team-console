@@ -54,8 +54,8 @@ function resolveDataDirInfo(): { dir: string; source: DataDirSource } {
  *
  * The very first resolution wins for the whole lifetime of this process: if
  * `~/.qoder-cn` appears (or disappears) while the Server is running, the
- * directory reported by `serverIdentity()` and the lease file must stay the one
- * the Store / MeetingManager were constructed with.
+ * directory reported by `serverIdentity()` must stay the one the Store was
+ * constructed with.
  */
 let frozenDataDirInfo: { dir: string; source: DataDirSource } | null = null
 
@@ -102,7 +102,6 @@ export interface ServerPaths {
   /** Controlled directory for validated custom avatars. */
   avatars: string
   tmp: string
-  meetings: string
 }
 
 export function serverPaths(): ServerPaths {
@@ -121,7 +120,6 @@ export function serverPaths(): ServerPaths {
     assets: path.join(data, "assets"),
     avatars: path.join(data, "avatars"),
     tmp: path.join(data, "tmp"),
-    meetings: path.join(data, "meetings"),
   }
 }
 
@@ -135,7 +133,6 @@ export async function ensureServerDirs(paths: ServerPaths): Promise<void> {
     ensureDir(paths.assets),
     ensureDir(paths.avatars),
     ensureDir(paths.tmp),
-    ensureDir(paths.meetings),
   ])
 }
 

@@ -2,21 +2,19 @@
 
 # CLI Team Console
 
-Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, multi-CLI meetings, install/update logs, and CLI health in a lightweight single-page console.
+Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.12.1`. This document describes the features and usage of the current version only.
+Current version: `0.12.1`. This document describes the current version only.
 
 ## Features
 
-- **Meeting Order Snapshot**: Checking a CLI appends it to the order list; unchecking removes it (unchecked = not participating). The order freezes into `orderSnapshot` at meeting creation and locks during the meeting. Supports move-up/down buttons and keyboard reordering, with zero task-ownership fields.
-- **Chair Governance & Quorum**: Optional chair opening → frozen-order speaker rounds → Final (quorum verification + chair adjudication + minutes). By default (`meetingAdjudicationParsing` enabled), `decisionStatus` is determined solely by chair outcome + quorum, while summary degradation is recorded separately in `summaryStatus` (`requiresHumanApproval` stays `true`, fail-closed). Chair failure always records `decisionStatus='unavailable'` and **never silently swaps in another CLI**.
-- **Human Review & ADR Export**: After a meeting ends, humans can approve (`approved`) or override (`override`) the adjudication (writes only to the meeting record). One-click read-only ADR Markdown export (clipboard copy + in-panel preview), without writing any files.
-- **Task DAG & Serial/Parallel Execution**: Incremental fields `dependsOn` / `order` / `executionMode` / `attempt` with server-side DAG cycle detection (cyclic dependencies rejected at dispatch). Distinguishes own failure (`failed`) from upstream cascade (`blocked_by_upstream`). Single source-of-truth write path with dual read projections (DAG topology vs. legacy status) and shadow-compare diagnostics.
-- **Zoomable & Pannable Flow Canvas**: Externalized viewport state supporting zoom, pan, fit, reset, and keyboard navigation with incremental SVG/DOM patching. Disabling `flow.canvas` falls back to static layered lanes without affecting `flow.dataSource`.
-- **Team Members & Read-Only Shared Context**: Members act as a read-only projection and role configuration layer frozen into `memberSnapshot` at dispatch without altering `team_delegate` contracts or expanding permissions. Read-only shared context supports `none` / `current_session` / `upstream_summary` with field allowlisting, redaction, truncation, and non-instructional `<team-readonly-context>` wrapping.
-- **Per-CLI Custom Avatars (Animal Defaults)**: Built-in animal avatars serve as defaults; each CLI can switch built-ins or upload a custom avatar (server-side format/size/magic-byte validation, SVG script/external-link blocking, controlled directory, atomic write).
-- **Structured CLI Errors (429 / Quota)**: `CliInvocationError` extracts allowlisted fields (`message` / `type` / `status` / `retryAfterMs` / `retryAt`). HTTP 429 and free-limit errors map to `quota_exhausted` (`retryable=false`) with **zero auto-retries and zero silent model switching**.
-- **11 Orthogonal Fallback Feature Flags**: `adapter.structuredErrors`, `meeting.order`, `meeting.chairGovernance`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `meeting.crossProcess`, `meeting.adjudicationParsing`, `antigravity.scopedHeadless`, and `antigravity.acpTransport` (off by default; all others on by default). Disabling any flag only degrades its read/assembly path and never opens a second write path.
+- **Task DAG & Serial/Parallel Execution**: Incremental `dependsOn` / `order` / `executionMode` / `attempt` fields with server-side cycle detection. Cyclic dependencies are rejected at dispatch; own failure (`failed`) is distinct from upstream cascade (`blocked_by_upstream`).
+- **Zoomable & Pannable Flow Canvas**: Externalized viewport state with zoom, pan, fit, reset, keyboard navigation, and incremental SVG/DOM patching. Disabling `flow.canvas` falls back to static layered lanes without affecting `flow.dataSource`.
+- **Team Members & Read-Only Context**: Members are a read-only projection and role layer frozen into `memberSnapshot` at dispatch. `team_delegate` contracts remain unchanged; `memberId` resolves only to `providerId`. Shared context supports `none` / `current_session` / `upstream_summary` with allowlisting, redaction, budget truncation, and non-instructional wrapping.
+- **Per-CLI Custom Avatars**: Built-in animal avatars are defaults. Each CLI can select a built-in or upload a custom avatar with server-side format, size, magic-byte, and SVG safety validation, controlled naming, atomic writes, and old-file cleanup.
+- **Structured CLI Errors**: `CliInvocationError` extracts allowlisted fields and derives `retryAt`. HTTP 429 and free-limit failures map to `quota_exhausted` with no automatic retry and no silent model switching.
+- **Host-Led Multi-Round Discussion**: Multiple CLIs can analyze a topic through parallel read-only tasks and cross-review through `team_send`; the host synthesizes consensus, disagreements, risks, and recommendations. See [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md).
+- **7 Orthogonal Fallback Switches**: `adapter.structuredErrors`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `antigravity.scopedHeadless`, and `antigravity.acpTransport`. All are enabled by default except `antigravity.acpTransport`.
 
 ## Supported CLIs (17)
 
@@ -47,41 +45,177 @@ Current version: `0.12.1`. This document describes the features and usage of the
 | `droid` | Factory Droid | `droid` | Official PowerShell installer | Yes |
 | `cline` | Cline CLI | `cline` | npm | Yes |
 
-## Installation & Multi-Host Integration
+All tools use unified animal SVG icons and support enable, configure, and remove actions. Settings shows individual-availability notices for restricted tools.
 
-This repository uses a **single core codebase (`src/` → `dist/server.mjs`) + thin host-specific manifest folders**. Host-specific overrides are only placed in a host folder if a platform requires changes incompatible with the core.
+### Data Sources and Availability for Key Tools
+
+| ID | Tool | Data Source | Required Notice |
+| --- | --- | --- | --- |
+| doubao | Doubao CLI | Official install/homepage/update metadata; live models from `doubao model list` | Individual users can register directly |
+| antigravity | Antigravity | Official PowerShell installer + `agy update`; live models from `agy models` with labeled snapshot fallback; no public version endpoint | Mainland China unsupported; HK/Macau/Taiwan supported; headless tool use allowed, resale or credential sharing prohibited |
+| qoder | Qoder CLI | Official installer, `qodercli update`, npm version lookup, and `qodercli --list-models`; non-interactive `-p` with `-o text/json/stream-json` | Uses native `qodercli`; sign-in not tested on this machine |
+
+### Not in the Built-In Catalog
+
+| ID | Tool | Reason |
+| --- | --- | --- |
+| iflow | IFlow CLI | Service discontinued |
+| crush | Crush | No single-turn non-interactive entrypoint |
+| amp | Sourcegraph Amp | macOS/Linux/WSL only; no native Windows |
+| cursor | Cursor CLI | Not offered as a standalone built-in CLI |
+| continue | Continue CLI | Not offered as a standalone built-in CLI |
+| trae | TRAE CLI | Reported unusable |
+
+Built-in provider commands and links come from the catalog. User model, reasoning, context, theme, and avatar preferences are preserved. Custom providers remain available even when their IDs match built-in IDs.
+
+## Task Flow and Execution
+
+- **Task summary bar**: title, phase, progress, event count, elapsed time, and status in one line.
+- **Compact session**: approximately four lines with internal scrolling and the latest eight events; the approval panel remains fully visible above it.
+- **Full session**: a dialog with all events and approvals; close with Esc, backdrop click, or the close button.
+- **Execution mode**: derived from real `snapshot.scheduler` values and task timing; badges distinguish parallel, queued, and serial execution.
+
+## Host-Led Multi-Round Discussion
+
+1. The host splits the topic into clear questions and delegates parallel read-only analysis tasks with `team_delegate`.
+2. Each CLI returns conclusions, evidence, assumptions, risks, and open questions without modifying files.
+3. The host synthesizes first-round consensus, disagreements, and evidence gaps.
+4. The host uses `team_send` for second- and third-round cross-review, asking CLIs to respond, revise, or maintain their positions with reasons.
+5. The host outputs a structured final summary: topic, consensus, unresolved disagreements and dissents, risks and unknowns, recommendations, and next steps.
+
+An existing user-local `meetings/` directory is preserved. It is not deleted or migrated, and the protocol does not depend on or rewrite its historical records.
+
+## Task Dependencies and Read Projections
+
+- Tasks record dependencies through `dependsOn`, optional `order`, `executionMode`, and `attempt`.
+- Server writes and reads perform DAG cycle detection; the UI only displays diagnostics.
+- The flow page reads a DAG topology projection and a legacy status projection; the latter is for diagnostic comparison only.
+- Historical tasks without explicit dependencies and independently dispatched tasks use the `implicit_root` lane labeled “no explicit dependency”.
+- Both projections read the same task facts. Differences are shadow-compare diagnostics, never a second write path.
+
+## Team Members and Avatars
+
+- Member records include `memberId`, `providerId`, display name, role, capabilities, read-only prompt template, recommended skills, and `contextScope`; dispatch freezes an immutable `memberSnapshot`.
+- Optional `memberId` resolves only to `providerId`; member configuration cannot expand tool approval, sandbox, or permission scope.
+- Read-only context uses allowlists, secondary redaction, budget truncation, and `<team-readonly-context readonly="true" non-instructional="true">` wrapping.
+- Avatar fallback order is custom avatar → provider animal avatar → global animal avatar → text badge, always rendered with `<img>`.
+
+## Structured CLI Errors
+
+- `CliInvocationError` includes `errorType`/`code`, `message`, `httpStatus`, `retryAfterMs`, `retryAt`, `retryable`, `category`, and `rawSummary`.
+- Only allowlisted fields are extracted and truncated to 500 characters. Headers, credentials, and raw response bodies are never forwarded.
+- Invalid `response.body` values degrade to readable text without throwing.
+- HTTP 429, `provider.free-limit`, and `FreeUsageLimitError` are not immediately retryable; adapters never retry automatically or silently switch the configured model.
+
+## Orthogonal Fallback Switches
+
+All switches are independent. Disabling one only degrades its read or assembly path and never opens a second write path. `team_snapshot.features` exposes the effective values.
+
+| Switch | Snapshot Field | Off Environment Variable | Deterministic Fallback |
+| --- | --- | --- | --- |
+| `adapter.structuredErrors` | `features.adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS=0` | Basic error text only; no retries or silent model switching |
+| `flow.dataSource` | `features.flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE=0` | Legacy status read projection; task facts and incremental fields unchanged |
+| `flow.canvas` | `features.flowCanvas` | `CLI_TEAM_FLOW_CANVAS=0` | Static layered lanes; zoom, pan, keyboard navigation, and incremental rendering disabled; `flow.dataSource` unchanged |
+| `team.memberView` | `features.memberView` | `CLI_TEAM_MEMBER_VIEW=0` | Provider-only UI; no member snapshot, brief, or collaboration context |
+| `avatar.customUpload` | `features.avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD=0` | Built-in animal avatars only; saved custom configuration remains read-only |
+| `antigravity.scopedHeadless` | `features.antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS=0` | No session `--settings`; `--mode`/`--effort`/`--add-dir` and soft-deny diagnostics remain |
+| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=1` (default `false`) | Phase 1 headless by default; ACP failures deterministically fall back to Phase 1 with `acp_fallback` |
+
+## Antigravity Permissions and Sandbox
+
+- **Default `scoped`**: Settings supports `strict` / `scoped` / `unrestricted`; missing or legacy configuration uses `scoped`. `strict` allows nothing automatically.
+- **Temporary `--settings` only**: Session permissions are written to a per-task temporary file and cleaned up on exit. The plugin never writes `~/.gemini/antigravity-cli/settings.json`.
+- **`unrestricted` off by default**: Requires the isolation switch and secondary confirmation, valid for 24 hours, and is restricted to `edit` tasks inside an isolated worktree.
+- **Observable soft denials**: `denied_actions` and tool errors become `permissionDenials` session warnings; they never trigger automatic approval or retry.
+- **Phase 2 ACP**: Disabled by default. `agy acp --stdio` does not support `--settings`; users manually merge the read-only rules snippet into global configuration. The plugin never writes global configuration.
+
+## Installation and Updates
+
+Each built-in CLI declares an official install command in the catalog. Expand its settings card and select one-click install.
+
+- npm: Codex, CodeBuddy, QwenCode, Doubao CLI with explicit registry, OpenCode, Cline.
+- Official PowerShell installers: Claude Code, Kimi Code, Step Code, Antigravity, Qoder CLI, MiniMax Code, Xiaomi MiMo Code, Aider, Factory Droid.
+- winget: GitHub Copilot CLI, Goose.
+
+Install jobs run in the background and stream output to `team_snapshot.installJobs`. Failures show a readable error, exit code, and complete manual command.
+
+Detection rules:
+
+- A `which` hit must pass a version command with exit code 0 and a parseable version.
+- A same-name shim that fails its version command is treated as missing with an explanation.
+- An npm package with a missing launcher is shown as “broken · repairable”; one-click install reruns the official command.
+
+Update behavior:
+
+- Opening the panel prefers persisted health snapshots and does not trigger a full network update check.
+- The server probes missing or stale (>5 minutes) enabled CLI health in the background at low priority.
+- Settings provides “Check all updates” and per-CLI update checks.
+- Sources include npm registry, GitHub Releases, PyPI JSON, official version endpoints, and versions embedded in official installers.
+- Offline or registry failures show a degraded state without blocking task dispatch.
+- Python commands resolve an interpreter in this order: `py -3` → `python` → `python3` → `uv run python`.
+
+## Multi-Host Integration
+
+The repository uses one core codebase (`src/` → `dist/server.mjs`) plus thin host-specific manifest folders.
 
 | Host / Agent | Host Folder | Quick Integration |
 | --- | --- | --- |
 | **Qoder** | `.qoder-plugin/` + `.mcp.json` | Import `cli-team-console.zip` via **Extensions → Plugins → Add Plugins → Import plugin** |
-| **Antigravity** | `.antigravity-plugin/` | Run `npm run build && npm run sync:antigravity` to sync to `~/.gemini/config/plugins/cli-team-console/` (includes sidebar & side-pane `+` entrypoints) |
-| **Claude Code** | `claude-code-plugin/` | After `npm run build`, run `claude plugin validate ./claude-code-plugin` and `claude --plugin-dir ./claude-code-plugin` |
-| **Codex CLI** | `codex-plugin/` | After `npm run build`, merge `codex-plugin/config.toml.example` into `~/.codex/config.toml` |
-| **Any Other MCP Client** | `dist/server.mjs` | Launch via stdio: `node <REPO_ROOT>/dist/server.mjs` (Node `>=22`) with `CLI_TEAM_PLUGIN_ROOT=<REPO_ROOT>` |
+| **Antigravity** | `.antigravity-plugin/` | Run `npm run build && npm run sync:antigravity` |
+| **Claude Code** | `claude-code-plugin/` | Build, then run `claude plugin validate ./claude-code-plugin` and `claude --plugin-dir ./claude-code-plugin` |
+| **Codex CLI** | `codex-plugin/` | Merge `codex-plugin/config.toml.example` into `~/.codex/config.toml` |
+| **Any MCP Client** | `dist/server.mjs` | Run `node <REPO_ROOT>/dist/server.mjs` with Node `>=22` and `CLI_TEAM_PLUGIN_ROOT=<REPO_ROOT>` |
 
-The plugin does not bundle any vendor CLI binaries; one-click install runs only the declared official command and never reads or displays credentials.
+The plugin does not bundle vendor CLI binaries and never reads or displays credentials.
 
 ## Usage
 
-1. Ask the lead agent to delegate work to local CLIs, or invoke the `/cli-team` skill.
-2. The lead agent calls `team_snapshot` to inspect enabled CLIs, health, configured models, concurrency limits, and skills.
-3. Open the console panel to monitor the **Task Flow** (master → CLI nodes, serial/parallel badges, compact & full streaming sessions, inline approval) and **Meetings** (live discussion, governance adjudication, minutes export, history).
-4. Use **Settings** to install/update CLIs, select discovered models (`qodercli --list-models`, `agy models`, `doubao model list`, `codebuddy --help`, `opencode models`, and local user configs) backed by an in-memory + disk SWR cache (`models-cache.json`, 10m TTL, 5s per-CLI timeout, 3m failure cooldown) with manual force-refresh, adjust reasoning effort/context window, and customize themes or avatars.
-5. **Startup & Polling Performance**: MCP handshake responds immediately without waiting for historical `.jsonl` logs (lazy-loaded on `team_task_detail`). The UI polls with `sinceRevision` conditional responses and `eventLimit=20` (1s while active, 4s while idle, paused when hidden).
+1. Ask the lead agent to use a local CLI, or invoke `/cli-team`.
+2. The lead agent reads `team_snapshot` and selects CLIs, tasks, and skills.
+3. Open the console to view the task flow and task sessions.
+4. Select a task title or open its full session to switch context.
+5. Sessions stream user messages, CLI messages, tool calls, status, results, and errors.
+6. Approval requests appear above the session; approve or deny writes the decision back to CLI stdin.
+7. Settings manages installation, updates, models, reasoning effort, context window, themes, colors, and enabled CLIs.
 
-## Antigravity Permissions & Sandbox
+### Sessions and Snapshot Synchronization
 
-- **Default `scoped`**: Options are `strict` / `scoped` / `unrestricted`. Session-level `--settings` are written only to a per-task temporary file and cleaned up on exit; **the plugin never writes to `~/.gemini/antigravity-cli/settings.json`**.
-- **`unrestricted` off by default**: Requires explicit toggle + 24-hour secondary confirmation, restricted strictly to isolated worktree `edit` tasks, and never allowed for read-only tasks or meetings.
-- **Meetings are always read-only**: Fixed `--mode plan` with write/command tools denied.
-- **Phase 2 ACP (`antigravity.acpTransport`, default `false`)**: Enable via `CLI_TEAM_AGY_ACP_TRANSPORT=1`. Copies a read-only rules snippet for manual user paste into global `settings.json`; falls back deterministically to Phase 1 on handshake/auth failure.
+- The session area is approximately four times the normal event-area height and preserves scroll position across polling.
+- `team_snapshot` keeps the latest 80 events per task by default; UI polling uses `eventLimit=20`.
+- Full sessions load on demand through `team_task_detail`, with up to 2000 bounded events.
+- UI HTML and built-in icons are served through MCP `resources/list` / `resources/read`; avatars and animal assets are read on demand rather than inlined into every snapshot.
+- Startup listens on stdin immediately. `initialize`, `tools/list`, and `resources/list` do not wait for historical task logs; store initialization runs concurrently.
+- Repeated refreshes are debounced. Polling uses `sinceRevision`, runs every 1 second while active and 4 seconds while idle, pauses when hidden, and returns `{ unchanged: true, revision }` when nothing changed.
+- Task state and `.jsonl` logs use per-task queues and batched flushes; terminal states and shutdown wait for in-flight writes.
 
-## Security & Privacy
+### Approval
+
+- Detects CLI output containing `permission/approval/allow/authorize` together with `?` or `y/n`.
+- Extracts an editable command when `Bash(...)` or `command:` is present.
+- Writes `y`, a newline, or the edited command for approval; writes `n` for denial.
+- If writeback fails, the UI directs the user back to the original CLI terminal and does not fabricate success.
+
+## Models and Advanced Parameters
+
+An explicit `model` passed to `team_delegate` overrides the saved provider model. Otherwise the settings model is used. The model must be present in the local `team_provider_models` result or dispatch fails explicitly.
+
+- Model sources include live CLI lists, user configuration, current custom values, and built-in fallback snapshots, labeled by origin.
+- Discovery uses an in-memory + disk SWR cache (`models-cache.json`, 10-minute TTL), a 5-second per-CLI timeout, and a 3-minute failure cooldown.
+- Settings returns cached and configured models first, then refreshes stale enabled and installed CLIs in the background.
+- Successful live results replace old snapshots; failures fall back to configuration or cache with a visible reason.
+- CodeBuddy maps reasoning effort to `--effort` and context window to `--autocompact`; Codex maps reasoning effort to `model_reasoning_effort`.
+
+## Themes
+
+Presets: follow system, graphite, warm white, deep sea blue, forest green, dune, and sakura. Custom primary, background, and panel colors are stored in `TeamConfig.appearance`.
+
+## Security and Privacy
 
 - Never reads, logs, or displays API keys, OAuth tokens, or login caches.
-- Never enables YOLO / skip-permissions / unattended writes by default.
-- Edit tasks run in isolated Git worktrees by default; never auto-commits, pushes, or merges.
-- External CLI output is treated as untrusted data, never executed as instructions.
+- Never enables YOLO, skip-permissions, or unattended writes by default.
+- Edit tasks use isolated Git worktrees by default; never auto-commits, pushes, or merges.
+- External CLI output is untrusted data and is never executed as instructions.
+- Existing user-local `meetings/` directories are preserved.
 
 ## Development
 
@@ -90,20 +224,26 @@ npm install
 npm run check
 npm run ui:check
 npm run screenshot
-npm run sync:antigravity
+npm run bench 10 artifacts/metrics.json
 npm run package
 ```
 
-- Zero third-party runtime Node dependencies (`esbuild`, `fflate`, `typescript` are dev-only).
-- Requires Node `>=22`.
+The runtime has no third-party Node dependencies. `esbuild`, `fflate`, and `typescript` are development-only.
+
+## Uninstall
+
+Uninstall through **Extensions → Installed → CLI Team Console → … → Delete**. Vendor CLI installations and sign-ins are not removed. Task logs, existing local `meetings/` directories, and custom assets remain unless the user clears them separately.
 
 ## Known Limitations
 
-- Single active meeting across processes is enforced via a file lease (`.lease.json`, 15s TTL, 5s heartbeat, serialized takeover lock). Cross-process stop control is not supported; stopping a meeting owned by another server process is disabled.
-- `winget` installs may fail in restricted network environments; manual commands are always displayed.
-- Antigravity CLI regional availability follows Google's official supported-region list (HK/Macau/Taiwan supported; Mainland China not listed).
-- `qwen` requires user authentication (`qwen --auth-type qwen-oauth` or API credentials) before first use.
+- OpenCode documentation states that Windows package managers are unsupported, but its npm package includes a win32 binary; the npm channel has been verified locally.
+- Install/update status may become `succeeded` before refreshed health attaches the new version after PATH propagation; the UI converges automatically.
+- Built-in install, update, and detection commands come from the catalog. Use a custom provider for full command customization.
+- If qwen reports `No auth type is selected`, run `qwen --auth-type qwen-oauth` or configure API credentials.
+- Historical task records from tools outside the catalog remain visible and cannot be dispatched again.
+- Antigravity may leave delayed background processes after its parent exits; the plugin performs a short, scoped cleanup without touching unrelated user processes.
+- Doubao CLI may initialize built-in connectors on first use in sandbox or task mode, causing a longer initial wait. The plugin does not authorize connectors or modify their configuration.
 
 ## License
 
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for full terms. Third-party CLI names, binaries, and trademarks belong to their respective owners (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE). Third-party CLI names, binaries, and trademarks belong to their respective owners (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

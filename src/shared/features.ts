@@ -3,7 +3,7 @@
  *
  * Every switch is independent: disabling one only degrades the read or
  * assembly path it owns. None of them ever opens a second write path, and the
- * single task/meeting write path stays the only writer.
+ * single task write path stays the only writer.
  */
 import type { FeatureFlags } from "./types.js"
 
@@ -36,20 +36,6 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     defaultEnabled: true,
   },
   {
-    name: "meetingOrder",
-    env: "CLI_TEAM_MEETING_ORDER",
-    label: "会议顺序表",
-    description: "关闭后前端隐藏重排控件，服务端回退确定性 providerId 目录序；历史会议读取与权责隔离守卫不变。",
-    defaultEnabled: true,
-  },
-  {
-    name: "chairGovernance",
-    env: "CLI_TEAM_MEETING_CHAIR_GOVERNANCE",
-    label: "主席治理",
-    description: "关闭后跳过主席开场与最终裁决，退化为普通顺序讨论；历史治理字段只读展示。",
-    defaultEnabled: true,
-  },
-  {
     name: "flowDataSource",
     env: "CLI_TEAM_FLOW_DATA_SOURCE",
     label: "流程 DAG 读投影",
@@ -68,20 +54,6 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     env: "CLI_TEAM_MEMBER_VIEW",
     label: "团队成员视图",
     description: "关闭后 UI 回退 Provider 基础视图，任务派发不装配成员 brief 与协作上下文。",
-    defaultEnabled: true,
-  },
-  {
-    name: "meetingCrossProcess",
-    env: "CLI_TEAM_MEETING_CROSS_PROCESS",
-    label: "跨进程会议一致性",
-    description: "关闭后回退单进程会议锁与现有磁盘刷新；只读诊断（进程身份、来源、会议诊断）不受影响。",
-    defaultEnabled: true,
-  },
-  {
-    name: "meetingAdjudicationParsing",
-    env: "CLI_TEAM_MEETING_ADJUDICATION_PARSING",
-    label: "主席终裁解析",
-    description: "关闭后保留当前严格降级策略，仅展示主席原始正文，不写结构化裁决。",
     defaultEnabled: true,
   },
   {

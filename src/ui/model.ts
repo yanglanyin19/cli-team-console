@@ -4,19 +4,6 @@ import type {
   CustomProviderConfig,
   DataDirSource,
   DialogLayout,
-  Meeting,
-  MeetingChairDecisionStatus,
-  MeetingDecisionStatus,
-  MeetingDissentRecord,
-  MeetingFinalDecision,
-  MeetingHumanReview,
-  MeetingOrderSnapshot,
-  MeetingOrigin,
-  MeetingSlotState,
-  MeetingStatus,
-  MeetingSummary,
-  MeetingSummaryStatus,
-  MeetingUtterance,
   MemberSnapshot,
   PermissionDenial,
   ProviderCommands,
@@ -348,6 +335,8 @@ function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
     approval: normalizeApproval(value.approval) ?? fallback?.approval,
     result: asString(value.result) || undefined,
     error: asString(value.error) || undefined,
+    promptTruncated: value.promptTruncated === true ? true : fallback?.promptTruncated,
+    resultTruncated: value.resultTruncated === true ? true : fallback?.resultTruncated,
     exitCode: typeof value.exitCode === "number" ? value.exitCode : undefined,
     progress: {
       phase,
@@ -491,142 +480,13 @@ function normalizeInstallJob(value: unknown): ProviderInstallJob | null {
   }
 }
 
-function normalizeMeetingUtterance(value: unknown, meetingId: string): MeetingUtterance | null {
-  if (!isRecord(value)) return null
-  const providerId = asString(value.providerId)
-  if (!providerId) return null
-  const status =
-    value.status === "speaking" || value.status === "done" || value.status === "failed" || value.status === "skipped"
-      ? value.status
-      : "waiting"
-  return {
-    id: asString(value.id, `${meetingId}-${asNumber(value.seq)}`),
-    meetingId,
-    round: asNumber(value.round, 1),
-    providerId,
-    providerName: asString(value.providerName, providerId),
-    status,
-    phase: value.phase === "chair_opening" || value.phase === "round" || value.phase === "final" ? value.phase : undefined,
-    startedAt: asString(value.startedAt) || undefined,
-    finishedAt: asString(value.finishedAt) || undefined,
-    text: asString(value.text),
-    error: asString(value.error) || undefined,
-    cliError: normalizeCliInvocationError(value.cliError),
-    exitCode: typeof value.exitCode === "number" ? value.exitCode : value.exitCode === null ? null : undefined,
-    seq: asNumber(value.seq),
-  }
-}
-
-function normalizeMeetingSummary(value: unknown): MeetingSummary | undefined {
-  if (!isRecord(value) || typeof value.text !== "string") return undefined
-  return {
-    text: value.text,
-    byCli: value.byCli === true,
-    providerId: asString(value.providerId) || undefined,
-    providerName: asString(value.providerName) || undefined,
-    createdAt: asString(value.createdAt),
-    error: asString(value.error) || undefined,
-    filePath: asString(value.filePath) || undefined,
-    fileError: asString(value.fileError) || undefined,
-  }
-}
-
-const SLOT_STATES: MeetingSlotState[] = ["pending", "speaking", "done", "failed", "timeout", "cancelled"]
-const DECISION_STATUSES: MeetingDecisionStatus[] = [
-  "decided",
-  "partial_quorum",
-  "insufficient_quorum",
-  "unavailable",
-  "human_override",
-]
-const SUMMARY_STATUSES: MeetingSummaryStatus[] = ["ok", "degraded", "failed", "skipped"]
-const CHAIR_DECISION_STATUSES: MeetingChairDecisionStatus[] = ["ok", "failed", "skipped", "not_configured"]
-
-function normalizeFinalDecision(value: unknown): MeetingFinalDecision | undefined {
-  if (!isRecord(value)) return undefined
-  const rejectedDissents = asArray(value.rejectedDissents)
-    .filter((item): item is Record<string, unknown> => isRecord(item))
-    .flatMap((item): MeetingFinalDecision["rejectedDissents"] => {
-      const point = asString(item.point)
-      const reason = asString(item.reason)
-      if (!point.trim() || !reason.trim()) return []
-      const providerId = asString(item.providerId) || undefined
-      return [providerId ? { providerId, point, reason } : { point, reason }]
-    })
-  return {
-    adoptedPoints: stringArray(value.adoptedPoints),
-    rejectedDissents,
-    openRisks: stringArray(value.openRisks),
-    requiresHumanApproval: value.requiresHumanApproval !== false,
-  }
-}
-
-function normalizeDissentRecords(value: unknown): MeetingDissentRecord[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const records = value
-    .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.providerId === "string")
-    .map((item) => ({
-      providerId: asString(item.providerId),
-      providerName: asString(item.providerName) || undefined,
-      reason: asString(item.reason, "未产生有效发言"),
-      cliError: normalizeCliInvocationError(item.cliError),
-    }))
-  return records.length ? records : undefined
-}
-
-function normalizeHumanReview(value: unknown): MeetingHumanReview | undefined {
-  if (!isRecord(value)) return undefined
-  if (value.action !== "approved" && value.action !== "override") return undefined
-  const at = asString(value.at)
-  if (!at) return undefined
-  return {
-    action: value.action,
-    note: asString(value.note) || undefined,
-    at,
-  }
-}
-
-function normalizeOrderSnapshot(value: unknown): MeetingOrderSnapshot | undefined {
-  if (!isRecord(value)) return undefined
-  const ordered = stringArray(value.orderedParticipantIds)
-  if (!ordered.length) return undefined
-  const slotStates: Record<string, MeetingSlotState> = {}
-  if (isRecord(value.slotStates)) {
-    for (const [id, state] of Object.entries(value.slotStates)) {
-      if (SLOT_STATES.includes(state as MeetingSlotState)) slotStates[id] = state as MeetingSlotState
-    }
-  }
-  return {
-    orderVersion: Math.max(1, Math.trunc(asNumber(value.orderVersion, 1))),
-    orderedParticipantIds: ordered,
-    frozenAt: asString(value.frozenAt),
-    slotStates,
-  }
-}
-
 const DATA_DIR_SOURCES: readonly DataDirSource[] = ["env_cli_team", "env_qoder", "qoder_home", "xdg"]
-
-function normalizeMeetingOrigin(value: unknown): MeetingOrigin | undefined {
-  if (!isRecord(value)) return undefined
-  if (typeof value.pid !== "number" || !Number.isFinite(value.pid)) return undefined
-  if (typeof value.dataDir !== "string" || !value.dataDir) return undefined
-  if (typeof value.pluginRoot !== "string" || !value.pluginRoot) return undefined
-  if (value.createdBy !== "server") return undefined
-  return {
-    pid: value.pid,
-    pidStartTime: asString(value.pidStartTime),
-    dataDir: value.dataDir,
-    pluginRoot: value.pluginRoot,
-    createdBy: "server",
-  }
-}
 
 function normalizeServerIdentity(value: unknown): ServerIdentity | undefined {
   if (!isRecord(value)) return undefined
   if (typeof value.pid !== "number" || !Number.isFinite(value.pid)) return undefined
   if (typeof value.dataDir !== "string" || !value.dataDir) return undefined
   if (typeof value.pluginRoot !== "string" || !value.pluginRoot) return undefined
-  if (typeof value.meetingsDir !== "string" || !value.meetingsDir) return undefined
   if (!DATA_DIR_SOURCES.includes(value.dataDirSource as DataDirSource)) return undefined
   return {
     pid: value.pid,
@@ -635,97 +495,22 @@ function normalizeServerIdentity(value: unknown): ServerIdentity | undefined {
     pluginRoot: value.pluginRoot,
     dataDir: value.dataDir,
     dataDirSource: value.dataDirSource as DataDirSource,
-    meetingsDir: value.meetingsDir,
     sessionId: asString(value.sessionId) || undefined,
   }
 }
 
-function normalizeMeeting(value: unknown): Meeting | null {
-  if (!isRecord(value)) return null
-  const id = asString(value.id)
-  const topic = asString(value.topic)
-  if (!id || !topic) return null
-  const statuses: MeetingStatus[] = ["created", "running", "stopping", "stopped", "finished", "failed"]
-  const status = statuses.includes(value.status as MeetingStatus) ? (value.status as MeetingStatus) : "stopped"
-  const participants = asArray(value.participants)
-    .filter((item): item is Record<string, unknown> => isRecord(item) && typeof item.providerId === "string")
-    .map((item) => ({
-      providerId: asString(item.providerId),
-      providerName: asString(item.providerName, asString(item.providerId)),
-      color: asString(item.color) || undefined,
-      isSummarizer: item.isSummarizer === true,
-    }))
-  const utterances = asArray(value.utterances)
-    .map((item) => normalizeMeetingUtterance(item, id))
-    .filter((item): item is MeetingUtterance => item !== null)
-    .sort((a, b) => a.seq - b.seq)
-  const summary = normalizeMeetingSummary(value.summary)
-  // Mirror the server: a missing/invalid stage status is derived so legacy
-  // records never surface `undefined`.
-  const summaryStatus: MeetingSummaryStatus = SUMMARY_STATUSES.includes(value.summaryStatus as MeetingSummaryStatus)
-    ? (value.summaryStatus as MeetingSummaryStatus)
-    : !summary
-      ? "skipped"
-      : summary.byCli
-        ? "ok"
-        : "degraded"
-  const chairDecisionStatus: MeetingChairDecisionStatus = CHAIR_DECISION_STATUSES.includes(value.chairDecisionStatus as MeetingChairDecisionStatus)
-    ? (value.chairDecisionStatus as MeetingChairDecisionStatus)
-    : utterances.some((utterance) => utterance.phase === "final" && utterance.status === "done")
-      ? "ok"
-      : "skipped"
-  const chairFinalText = asString(value.chairFinalText) || undefined
-  const parseWarnings = Array.isArray(value.parseWarnings)
-    ? value.parseWarnings.filter((item): item is string => typeof item === "string")
-    : undefined
+function normalizeSnapshotPerf(value: unknown): TeamSnapshot["_perf"] {
+  if (!isRecord(value)) return undefined
+  const refreshMs = asNumber(value.refreshMs, NaN)
+  const snapshotMs = asNumber(value.snapshotMs, NaN)
+  const totalMs = asNumber(value.totalMs, NaN)
+  const taskCount = asNumber(value.taskCount, NaN)
+  if (!Number.isFinite(totalMs)) return undefined
   return {
-    id,
-    topic,
-    participants,
-    summarizerProviderId: asString(value.summarizerProviderId, participants[0]?.providerId ?? ""),
-    rounds: Math.max(1, asNumber(value.rounds, 2)),
-    status,
-    createdAt: asString(value.createdAt),
-    startedAt: asString(value.startedAt) || undefined,
-    finishedAt: asString(value.finishedAt) || undefined,
-    currentRound: typeof value.currentRound === "number" ? value.currentRound : undefined,
-    currentProviderId: asString(value.currentProviderId) || undefined,
-    utterances,
-    summary,
-    error: asString(value.error) || undefined,
-    sessionId: asString(value.sessionId) || undefined,
-    workspaceDir: asString(value.workspaceDir) || undefined,
-    workspaceSource: value.workspaceSource === "explicit" || value.workspaceSource === "roots" || value.workspaceSource === "data" ? value.workspaceSource : undefined,
-    notes: stringArray(value.notes),
-    orderSnapshot: normalizeOrderSnapshot(value.orderSnapshot),
-    chairProviderId: asString(value.chairProviderId) || undefined,
-    quorumConfig: isRecord(value.quorumConfig)
-      ? {
-          minValidSpeakers: Math.max(1, Math.trunc(asNumber(value.quorumConfig.minValidSpeakers, 1))),
-          minRatio: asNumber(value.quorumConfig.minRatio, 0.5),
-        }
-      : undefined,
-    decisionStatus: DECISION_STATUSES.includes(value.decisionStatus as MeetingDecisionStatus)
-      ? (value.decisionStatus as MeetingDecisionStatus)
-      : undefined,
-    finalDecision: normalizeFinalDecision(value.finalDecision),
-    dissentRecords: normalizeDissentRecords(value.dissentRecords),
-    humanReview: normalizeHumanReview(value.humanReview),
-    origin: normalizeMeetingOrigin(value.origin),
-    summaryStatus,
-    chairDecisionStatus,
-    chairFinalText,
-    parseWarnings: parseWarnings && parseWarnings.length ? parseWarnings : undefined,
-    minutesFile: isRecord(value.minutesFile)
-      ? {
-          path: asString(value.minutesFile.path) || undefined,
-          error: asString(value.minutesFile.error) || undefined,
-          status: ["created", "running", "stopping", "stopped", "finished", "failed"].includes(String(value.minutesFile.status))
-            ? (value.minutesFile.status as MeetingStatus)
-            : undefined,
-        }
-      : undefined,
-    revision: Math.max(0, asNumber(value.revision)),
+    refreshMs: Number.isFinite(refreshMs) ? refreshMs : 0,
+    snapshotMs: Number.isFinite(snapshotMs) ? snapshotMs : 0,
+    totalMs,
+    taskCount: Number.isFinite(taskCount) ? taskCount : 0,
   }
 }
 
@@ -756,9 +541,6 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
   const installJobs = asArray(value.installJobs)
     .map(normalizeInstallJob)
     .filter((job): job is ProviderInstallJob => job !== null)
-  const meetings = asArray(value.meetings)
-    .map(normalizeMeeting)
-    .filter((meeting): meeting is Meeting => meeting !== null)
   const skillCatalog = asArray(value.skillCatalog)
     .filter((entry): entry is Record<string, unknown> => isRecord(entry) && typeof entry.id === "string")
     .map((entry) => ({
@@ -789,9 +571,8 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
     tasks,
     health,
     installJobs,
-    meetings,
-    activeMeetingId: asString(value.activeMeetingId) || undefined,
     scheduler: normalizeScheduler(value.scheduler, config.maxParallel),
+    _perf: normalizeSnapshotPerf(value._perf),
     skillCatalog,
     assets: {
       office: asString(assetsRecord.office) || undefined,

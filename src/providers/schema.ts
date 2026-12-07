@@ -18,7 +18,7 @@ export interface ProviderCatalogEntry {
   integration: ProviderIntegration
   /** Arguments placed before the prompt for generic text CLIs. Defaults to ["-p"]. */
   promptArgs?: string[]
-  /** Whether this CLI supports a non-interactive single-turn run usable by meetings. */
+  /** Whether this CLI supports a non-interactive single-turn run. */
   headless?: boolean
   /** Individual-developer availability: yes | conditional | no (from the 0.10.0 audit). */
   individualUse?: "yes" | "conditional" | "no"
@@ -42,7 +42,6 @@ export function commands(input: Partial<ProviderCommands>): ProviderCommands {
     checkUpdate: input.checkUpdate ?? [],
     quota: input.quota ?? [],
     models: input.models ?? [],
-    meetingArgs: input.meetingArgs ?? [],
   }
 }
 

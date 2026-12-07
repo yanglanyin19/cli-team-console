@@ -121,7 +121,7 @@ function delay(ms: number): Promise<void> {
  * On Windows `rename` over an existing file can transiently fail (EPERM/EACCES/
  * EEXIST/EBUSY) while a reader or scanner holds it. Retry with bounded backoff
  * first. Removing the target is only the last resort, because that opens a
- * window where the meeting file does not exist at all — a concurrent refresh
+ * window where the persisted file does not exist at all — a concurrent refresh
  * must never observe such a window unless every retry already failed.
  */
 async function replaceFile(tmp: string, target: string): Promise<void> {

@@ -305,14 +305,6 @@ export function buildSessionSettings(input: SessionSettingsInput): SessionSettin
   }
 }
 
-const MEETING_SETTINGS =
-  '{"agentMode":"plan","toolPermission":"request-review","permissions":{"allow":[],"deny":["command(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}'
-
-/** Fixed read-only settings for meeting utterances. */
-export function buildMeetingSessionSettings(): string {
-  return MEETING_SETTINGS
-}
-
 // ---- unrestricted gate ----
 
 export interface UnrestrictedInput {

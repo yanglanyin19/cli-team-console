@@ -572,6 +572,10 @@ export interface FlowCanvasController {
   paths: Map<string, SVGPathElement>
   laneLabels: Map<string, HTMLElement>
   layout: FlowCanvasLayout | null
+  /** Measured node sizes keyed by taskId, invalidated by the node signature. */
+  nodeSizes: Map<string, { signature: string; width: number; height: number }>
+  /** Layout key of the most recent relayout; skips redundant work when unchanged. */
+  lastLayoutKey: string
 }
 
 function canvasButton(label: string, text: string, action: string): HTMLButtonElement {
@@ -636,6 +640,8 @@ function createFlowCanvas(app: App): FlowCanvasController {
     paths: new Map(),
     laneLabels: new Map(),
     layout: null,
+    nodeSizes: new Map(),
+    lastLayoutKey: "",
   }
   attachCanvasEvents(app, canvas)
   return canvas
@@ -1102,14 +1108,21 @@ function syncCanvas(
     if (seen.has(taskId)) continue
     node.remove()
     canvas.nodes.delete(taskId)
+    canvas.nodeSizes.delete(taskId)
   }
 
   const sizes = new Map<string, { width: number; height: number }>()
   for (const [taskId, node] of canvas.nodes) {
-    sizes.set(taskId, {
-      width: node.offsetWidth || FLOW_CANVAS_NODE_WIDTH,
-      height: node.offsetHeight || FLOW_CANVAS_DEFAULT_NODE_HEIGHT,
-    })
+    const signature = node.dataset.signature ?? ""
+    const cached = canvas.nodeSizes.get(taskId)
+    if (!cached || cached.signature !== signature) {
+      const width = node.offsetWidth || FLOW_CANVAS_NODE_WIDTH
+      const height = node.offsetHeight || FLOW_CANVAS_DEFAULT_NODE_HEIGHT
+      canvas.nodeSizes.set(taskId, { signature, width, height })
+      sizes.set(taskId, { width, height })
+    } else {
+      sizes.set(taskId, { width: cached.width, height: cached.height })
+    }
   }
 
   const lanes: FlowCanvasLaneInput[] = run.lanes.map((lane) => ({
@@ -1118,19 +1131,47 @@ function syncCanvas(
     hint: lane.hint,
     taskIds: lane.tasks.map((task) => task.id),
   }))
-  const layout = layoutFlowCanvas(lanes, sizes)
-  canvas.layout = layout
 
-  for (const placement of layout.placements) {
-    const node = canvas.nodes.get(placement.taskId)
-    if (!node) continue
-    node.style.left = `${placement.x}px`
-    node.style.top = `${placement.y}px`
-    node.style.width = `${placement.width}px`
-    node.dataset.lane = placement.lane
-    node.dataset.canvasIndex = String(placement.index)
+  // Layout key: lane structure + each task's measured size. An unchanged key
+  // means the geometry is still valid, so relayout and geometry writes can be
+  // skipped on this poll; edges are always refreshed because they are cheap.
+  const layoutKey = run.lanes
+    .map((lane) => {
+      const parts = lane.tasks
+        .map((task) => {
+          const size = sizes.get(task.id)
+          const width = size?.width ?? FLOW_CANVAS_NODE_WIDTH
+          const height = size?.height ?? FLOW_CANVAS_DEFAULT_NODE_HEIGHT
+          return `${task.id}:${width}x${height}`
+        })
+        .join(",")
+      return `${lane.id}[${parts}]`
+    })
+    .join("|")
+
+  const canReuseLayout =
+    canvas.layout !== null &&
+    canvas.lastLayoutKey === layoutKey &&
+    canvas.layout.placements.every((placement) => canvas.nodes.has(placement.taskId))
+
+  let layout: FlowCanvasLayout
+  if (canReuseLayout && canvas.layout) {
+    layout = canvas.layout
+  } else {
+    layout = layoutFlowCanvas(lanes, sizes)
+    canvas.layout = layout
+    canvas.lastLayoutKey = layoutKey
+    for (const placement of layout.placements) {
+      const node = canvas.nodes.get(placement.taskId)
+      if (!node) continue
+      node.style.left = `${placement.x}px`
+      node.style.top = `${placement.y}px`
+      node.style.width = `${placement.width}px`
+      node.dataset.lane = placement.lane
+      node.dataset.canvasIndex = String(placement.index)
+    }
+    syncLaneLabels(canvas, layout)
   }
-  syncLaneLabels(canvas, layout)
   syncEdges(canvas, projection, layout, tasksById)
 
   canvas.stage.style.width = `${layout.width}px`

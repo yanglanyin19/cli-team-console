@@ -1263,6 +1263,22 @@ export class TaskManager {
 
       let effectiveCwd = task.cwd
       let worktreePath = task.worktreePath
+      const needsWorktree = task.mode === "edit" && !worktreePath && !!runtime.worktreeRequested
+      // Side-effect-free prep that does not depend on the worktree: probe the
+      // repo and resolve skills concurrently while the worktree is created.
+      const gitRepoPromise = needsWorktree ? isGitRepository(task.cwd) : Promise.resolve(false)
+      const skillsPromise: Promise<SelectedSkill[]> = runtime.skills
+        ? Promise.resolve(runtime.skills)
+        : task.skillIds.length
+          ? resolveSelectedSkills(
+              { skillIds: task.skillIds },
+              this.store.config,
+              runtime.allowedRoots.length ? runtime.allowedRoots : [task.cwd],
+            )
+          : Promise.resolve([])
+      // Mark rejections as handled so a failure before the await below never
+      // surfaces as an unhandled rejection.
+      skillsPromise.catch(() => undefined)
       if (task.mode === "edit" && worktreePath) {
         try {
           const info = await stat(worktreePath)
@@ -1271,8 +1287,8 @@ export class TaskManager {
           throw new Error(`任务 worktree 已不存在: ${worktreePath}`)
         }
         effectiveCwd = runtime.effectiveCwd ?? worktreePath
-      } else if (task.mode === "edit" && runtime.worktreeRequested) {
-        const git = await isGitRepository(task.cwd)
+      } else if (needsWorktree) {
+        const git = await gitRepoPromise
         this.throwIfCancelled(runtime)
         this.throwIfStopping(runtime)
         if (git) {
@@ -1282,14 +1298,12 @@ export class TaskManager {
           worktreePath = created.worktreePath
           effectiveCwd = created.cwd
           runtime.effectiveCwd = created.cwd
-          await this.store.updateTask(
-            taskId,
-            (current) => {
-              current.worktreePath = created.worktreePath
-              current.branch = created.branch
-            },
-            true,
-          )
+          // Non-immediate: one debounced snapshot is flushed before spawn
+          // instead of writing this intermediate state to disk immediately.
+          await this.store.updateTask(taskId, (current) => {
+            current.worktreePath = created.worktreePath
+            current.branch = created.branch
+          })
           this.store.appendEvent(taskId, {
             type: "status",
             role: "system",
@@ -1310,11 +1324,11 @@ export class TaskManager {
 
       let skills = runtime.skills
       if (!skills) {
-        skills = task.skillIds.length
-          ? await resolveSelectedSkills({ skillIds: task.skillIds }, this.store.config, runtime.allowedRoots.length ? runtime.allowedRoots : [task.cwd])
-          : []
+        skills = await skillsPromise
         runtime.skills = skills
       }
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
       const plan = await prepareSkillPlan({
         taskId: task.id,
         providerId: task.providerId,
@@ -1327,6 +1341,8 @@ export class TaskManager {
       await this.store.updateTask(taskId, (current) => {
         current.injectedSkills = plan.injectedIds
       })
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
       if (plan.records.length) {
         this.store.appendEvent(taskId, {
           type: "status",
@@ -1369,7 +1385,9 @@ export class TaskManager {
       if (!task.model && effectiveModel) {
         await this.store.updateTask(taskId, (current) => {
           current.model = effectiveModel
-        }, true)
+        })
+        this.throwIfCancelled(runtime)
+        this.throwIfStopping(runtime)
       }
       if (task.providerId === "antigravity" && featureEnabled("antigravityAcpTransport")) {
         const acpOutcome = await this.tryRunAntigravityAcp({
@@ -1388,10 +1406,12 @@ export class TaskManager {
       const agy = task.providerId === "antigravity"
         ? await this.buildAntigravitySession(task, provider, effectiveCwd)
         : undefined
-      // A rejected unrestricted gate already failed the task; stop before spawning.
-      if (task.providerId === "antigravity" && !agy) return
       agySettingsPath = agy?.sessionSettingsPath
       agyUnrestricted = agy?.unrestricted === true
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
+      // A rejected unrestricted gate already failed the task; stop before spawning.
+      if (task.providerId === "antigravity" && !agy) return
       const appendStartupEvent = (event: { type: "status" | "message" | "tool" | "result" | "error" | "raw"; role?: "assistant" | "user" | "system" | "tool"; text: string; data?: Record<string, unknown> }): void => {
         this.store.appendEvent(
           taskId,
@@ -1417,13 +1437,19 @@ export class TaskManager {
       await this.store.updateTask(taskId, (current) => {
         current.resumeMode = resumeMode
       })
-
-      const spec = await buildSpawnSpec(invocation.command, invocation.args)
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
-      await this.store.updateTask(taskId, (current) => {
-        current.progress = { phase: "working", label: "执行中" }
-      })
+
+      // Both steps are independent: resolving the spawn spec touches only the
+      // filesystem, the progress write only memory, so run them together.
+      const [spec] = await Promise.all([
+        buildSpawnSpec(invocation.command, invocation.args),
+        this.store.updateTask(taskId, (current) => {
+          current.progress = { phase: "working", label: "执行中" }
+        }),
+      ])
+      this.throwIfCancelled(runtime)
+      this.throwIfStopping(runtime)
       appendStartupEvent({
         type: "status",
         role: "system",

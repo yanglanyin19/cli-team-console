@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile } from "node:fs/promises"
+import { readFile, realpath, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import type { TeamConfig } from "../shared/types.js"
 import { distDir, type ServerPaths } from "./paths.js"
@@ -14,6 +14,29 @@ import {
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024
 const MAX_ASSET_BYTES = 4 * 1024 * 1024
+
+/** MCP resource URI for a provider cat asset: `cli-team://asset/cat/<providerId>`. */
+export const CAT_ASSET_RESOURCE_PREFIX = "cli-team://asset/cat/"
+
+const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/
+
+export function catAssetResourceUri(providerId: string): string {
+  return `${CAT_ASSET_RESOURCE_PREFIX}${encodeURIComponent(providerId)}`
+}
+
+export function parseCatAssetResourceUri(uri: string): string | null {
+  if (typeof uri !== "string" || !uri.startsWith(CAT_ASSET_RESOURCE_PREFIX)) return null
+  const raw = uri.slice(CAT_ASSET_RESOURCE_PREFIX.length)
+  if (!raw || /[/\\?#]/.test(raw)) return null
+  let providerId: string
+  try {
+    providerId = decodeURIComponent(raw)
+  } catch {
+    return null
+  }
+  return PROVIDER_ID_PATTERN.test(providerId) ? providerId : null
+}
+
 export interface SnapshotAssets {
   cats: Record<string, string>
 }
@@ -107,8 +130,65 @@ function resolveAssetRef(ref: string, paths: ServerPaths): string | null {
   return null
 }
 
-export async function buildSnapshotAssets(store: Store): Promise<SnapshotAssets> {
+/** Resolve the data root once per directory (symlinked data dirs are supported). */
+const dataRootCache = new Map<string, string>()
+
+async function realDataRoot(dataDir: string): Promise<string> {
+  const cached = dataRootCache.get(dataDir)
+  if (cached) return cached
+  const resolved = await realpath(dataDir).catch(() => dataDir)
+  dataRootCache.set(dataDir, resolved)
+  return resolved
+}
+
+export interface CatAssetResource {
+  bytes: Buffer
+  mime: string
+  dataUrl: string
+}
+
+const catAssetCache = new Map<string, { stamp: string; resource: CatAssetResource }>()
+
+/**
+ * Read a provider cat asset from disk for the `cli-team://asset/cat/` resource.
+ * Enforces the `paths.data` boundary (including symlinks) and caches bytes by
+ * mtime:size so repeated snapshot/resource reads do no file I/O.
+ */
+export async function readCatAssetResource(store: Store, providerId: string): Promise<CatAssetResource | null> {
+  if (!PROVIDER_ID_PATTERN.test(providerId)) return null
+  const ref = store.config.appearance.catAssets[providerId]
+  if (!ref) return null
+  const resolved = resolveAssetRef(ref, store.paths)
+  if (!resolved) return null
+  try {
+    const [root, real] = await Promise.all([realDataRoot(store.paths.data), realpath(resolved)])
+    if (!isPathInside(root, real)) return null
+    const mime = extensionMime(path.extname(resolved))
+    if (!mime) return null
+    const info = await stat(real)
+    if (!info.isFile() || !info.size || info.size > MAX_ASSET_BYTES) return null
+    const stamp = `${info.mtimeMs}:${info.size}`
+    const cached = catAssetCache.get(real)
+    if (cached && cached.stamp === stamp) return cached.resource
+    const bytes = await readFile(real)
+    if (!bytes.length || bytes.length > MAX_ASSET_BYTES) return null
+    const resource: CatAssetResource = { bytes, mime, dataUrl: toBase64DataUrl(mime, bytes) }
+    if (catAssetCache.size > 128) catAssetCache.clear()
+    catAssetCache.set(real, { stamp, resource })
+    return resource
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Snapshot cat assets. Inline data URLs are opt-in (`inlineData=true`); the
+ * default returns an empty map so snapshots stay small and clients load each
+ * cat lazily through its `cli-team://asset/cat/` resource URI.
+ */
+export async function buildSnapshotAssets(store: Store, inlineData = false): Promise<SnapshotAssets> {
   const assets: SnapshotAssets = { cats: {} }
+  if (!inlineData) return assets
   const entries = Object.entries(store.config.appearance.catAssets)
   if (!entries.length) return assets
   const resolvedList = await Promise.all(

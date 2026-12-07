@@ -75,7 +75,6 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
       update: ["codebuddy", "update"],
       checkUpdate: ["npm", "view", "@tencent-ai/codebuddy-code", "version"],
       models: ["--help"],
-      meetingArgs: ["--tools", ""],
     }),
   },
   {
@@ -175,7 +174,6 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
       update: ["opencode", "upgrade"],
       checkUpdate: ["npm", "view", "@opencode/cli", "version"],
       models: ["models"],
-      meetingArgs: ["--agent", "plan"],
     }),
   },
   {
@@ -202,7 +200,6 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
       checkUpdate: [],
       quota: ["usage", "--output-format", "json"],
       models: ["models"],
-      meetingArgs: ["--mode", "plan"],
     }),
   },
   {

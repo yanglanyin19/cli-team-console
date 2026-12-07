@@ -6,7 +6,7 @@
  * it never touches disk, never mutates state and never reads credentials.
  */
 import type { ServerIdentity } from "../shared/types.js"
-import { freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
+import { freezeDataDirInfo, pluginRoot } from "./paths.js"
 
 /**
  * Rounded once at module load, so every reader in this process sees the same
@@ -16,8 +16,8 @@ const STARTED_AT = new Date().toISOString()
 
 /**
  * Process start time derived from the uptime, rounded once. A bare PID is not
- * enough: Windows and Linux both recycle PIDs, so a lease or a meeting origin
- * must be able to tell "same process" from "same number, new process".
+ * enough: Windows and Linux both recycle PIDs, so callers comparing server
+ * identities must be able to tell "same process" from "same number, new process".
  */
 const PID_START_TIME = new Date(Date.now() - process.uptime() * 1000).toISOString()
 
@@ -40,7 +40,6 @@ export function serverIdentity(): ServerIdentity {
     pluginRoot: pluginRoot(),
     dataDir: info.dir,
     dataDirSource: info.source,
-    meetingsDir: serverPaths().meetings,
   }
   if (lastSessionId) identity.sessionId = lastSessionId
   return identity

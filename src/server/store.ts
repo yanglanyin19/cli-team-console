@@ -34,6 +34,16 @@ const MAX_TASK_RESULT_BYTES = 64 * 1024
 const LOG_ROTATE_BYTES = 16 * 1024 * 1024
 const MAX_LOG_ROTATIONS = 4
 
+/** Repeated snapshot polls within this window reuse the last disk scan. */
+const REFRESH_DEBOUNCE_MS = 250
+/** Log appends are coalesced into one write per task on any of these limits. */
+const LOG_FLUSH_INTERVAL_MS = 80
+const LOG_FLUSH_MAX_ITEMS = 32
+const LOG_FLUSH_MAX_BYTES = 64 * 1024
+/** Compact projection bounds for snapshot payloads. */
+export const COMPACT_PROMPT_CHARS = 200
+export const COMPACT_RESULT_CHARS = 1000
+
 type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
 
 function sanitizeEventData(data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
@@ -188,12 +198,41 @@ export function isTerminalStatus(status: TeamTask["status"]): boolean {
   )
 }
 
-export function publicTask(task: TeamTask, eventLimit = 80): TeamTask {
-  return {
-    ...task,
-    result: task.result ? truncateBytes(task.result, MAX_TASK_RESULT_BYTES) : task.result,
-    events: task.events.slice(-Math.max(0, eventLimit)),
+export type PublicTask = TeamTask
+
+/** Third argument of `publicTask`: a bare boolean or `{ compact?: boolean }`. */
+export type PublicTaskOptions = boolean | { compact?: boolean }
+
+function resolveCompact(options?: PublicTaskOptions): boolean {
+  if (typeof options === "boolean") return options
+  return options?.compact === true
+}
+
+/**
+ * Outbound task projection. `compact` bounds the prompt/result to snapshot
+ * budgets and marks the truncated fields; the default keeps the full prompt
+ * and the usual 64KB result bound.
+ */
+export function publicTask(task: TeamTask, eventLimit = 80, options?: PublicTaskOptions): PublicTask {
+  const compact = resolveCompact(options)
+  const events = task.events.slice(-Math.max(0, eventLimit))
+  if (!compact) {
+    return {
+      ...task,
+      result: task.result ? truncateBytes(task.result, MAX_TASK_RESULT_BYTES) : task.result,
+      events,
+    }
   }
+  const projected: PublicTask = { ...task, events }
+  if (task.prompt.length > COMPACT_PROMPT_CHARS) {
+    projected.prompt = task.prompt.slice(0, COMPACT_PROMPT_CHARS)
+    projected.promptTruncated = true
+  }
+  if (task.result && task.result.length > COMPACT_RESULT_CHARS) {
+    projected.result = task.result.slice(0, COMPACT_RESULT_CHARS)
+    projected.resultTruncated = true
+  }
+  return projected
 }
 
 async function mtimeOf(file: string): Promise<number> {
@@ -250,11 +289,14 @@ export class Store {
   private persistQueues = new Map<string, Promise<void>>()
   private logQueues = new Map<string, Promise<void>>()
   private logSizes = new Map<string, number>()
+  private logBuffers = new Map<string, { lines: string[]; bytes: number; timer?: NodeJS.Timeout }>()
+  private listCache: TeamTask[] | null = null
   private configWriteQueue: Promise<void> = Promise.resolve()
   private configStamp = 0
   private runsStamp = 0
   private taskStamps = new Map<string, number>()
   private refreshInFlight: Promise<void> | null = null
+  private lastRefreshAt = 0
 
   constructor(paths: ServerPaths = serverPaths()) {
     this.paths = paths
@@ -334,6 +376,7 @@ export class Store {
     } catch {
       return
     }
+    this.listCache = null
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
     // Startup loads task metadata and the persisted tail events concurrently in
     // small batches; full `.jsonl` logs are lazy-loaded in `ensureTaskLogLoaded()`.
@@ -355,6 +398,7 @@ export class Store {
         this.tasks.set(task.id, task)
       }
     }
+    this.listCache = null
   }
 
   /** Lazy-load full `.jsonl` tail events for a task when detailed history is needed. */
@@ -414,10 +458,16 @@ export class Store {
     }
   }
 
-  async refreshFromDisk(): Promise<void> {
+  /** Accepts `refreshFromDisk(true)` or `refreshFromDisk({ force: true })`. */
+  async refreshFromDisk(options?: boolean | { force?: boolean }): Promise<void> {
     if (!this.loaded) return
     if (this.refreshInFlight) return this.refreshInFlight
+    const force = typeof options === "boolean" ? options : options?.force === true
+    // Snapshot polling is frequent: coalesce repeated scans inside the debounce
+    // window unless a caller explicitly asks for a forced refresh.
+    if (!force && Date.now() - this.lastRefreshAt < REFRESH_DEBOUNCE_MS) return
     this.refreshInFlight = this.doRefreshFromDisk().finally(() => {
+      this.lastRefreshAt = Date.now()
       this.refreshInFlight = null
     })
     return this.refreshInFlight
@@ -503,7 +553,10 @@ export class Store {
       }
     }
 
-    if (changed) this.revision += 1
+    if (changed) {
+      this.listCache = null
+      this.revision += 1
+    }
   }
 
   getConfig(): TeamConfig {
@@ -538,7 +591,10 @@ export class Store {
   }
 
   listTasks(): TeamTask[] {
-    return [...this.tasks.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    if (!this.listCache) {
+      this.listCache = [...this.tasks.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    }
+    return this.listCache
   }
 
   getTask(id: string): TeamTask | undefined {
@@ -548,6 +604,7 @@ export class Store {
   addTask(task: TeamTask): void {
     this.loadedLogs.add(task.id)
     this.tasks.set(task.id, task)
+    this.listCache = null
     this.revision += 1
     this.schedulePersist(task.id)
     if (task.events.length) {
@@ -559,6 +616,7 @@ export class Store {
     const task = this.tasks.get(id)
     if (!task) return undefined
     mutator(task)
+    this.listCache = null
     this.revision += 1
     this.schedulePersist(id, immediate)
     if (immediate) await this.flushTask(id)
@@ -631,27 +689,67 @@ export class Store {
     this.taskStamps.set(`${id}.json`, await mtimeOf(file))
   }
 
-  private async appendLog(id: string, event: TaskEvent): Promise<void> {
+  private appendLog(id: string, event: TaskEvent): Promise<void> {
+    return this.enqueueLogLine(id, `${JSON.stringify(event)}\n`)
+  }
+
+  /**
+   * Coalesce append-only log lines per task. Flushes on the first of: 80ms
+   * (timer), 32 items, or 64KB. Buffered lines keep their order because every
+   * flush is chained onto the same per-task queue.
+   */
+  private enqueueLogLine(id: string, line: string): Promise<void> {
+    const bytes = Buffer.byteLength(line, "utf8")
+    let buffer = this.logBuffers.get(id)
+    if (!buffer) {
+      buffer = { lines: [], bytes: 0 }
+      this.logBuffers.set(id, buffer)
+    }
+    buffer.lines.push(line)
+    buffer.bytes += bytes
+    if (buffer.lines.length >= LOG_FLUSH_MAX_ITEMS || buffer.bytes >= LOG_FLUSH_MAX_BYTES) {
+      return this.flushLogBuffer(id)
+    }
+    if (!buffer.timer) {
+      buffer.timer = setTimeout(() => {
+        if (buffer) buffer.timer = undefined
+        void this.flushLogBuffer(id)
+      }, LOG_FLUSH_INTERVAL_MS)
+      buffer.timer.unref()
+    }
+    return Promise.resolve()
+  }
+
+  private flushLogBuffer(id: string): Promise<void> {
+    const buffer = this.logBuffers.get(id)
+    if (!buffer || !buffer.lines.length) {
+      return this.logQueues.get(id)?.catch(() => undefined) ?? Promise.resolve()
+    }
+    if (buffer.timer) {
+      clearTimeout(buffer.timer)
+      buffer.timer = undefined
+    }
+    this.logBuffers.delete(id)
+    const payload = buffer.lines.join("")
+    const bytes = buffer.bytes
     const previous = this.logQueues.get(id) ?? Promise.resolve()
     const next = previous
       .catch(() => undefined)
       .then(async () => {
         const file = path.join(this.paths.logs, `${id}.jsonl`)
-        const line = `${JSON.stringify(event)}\n`
-        const lineBytes = Buffer.byteLength(line, "utf8")
         let size = this.logSizes.get(id) ?? 0
-        if (size + lineBytes > LOG_ROTATE_BYTES) {
+        if (size + bytes > LOG_ROTATE_BYTES) {
           await this.rotateLog(id)
           size = 0
         }
-        await appendFile(file, line, { encoding: "utf8", mode: 0o600 })
-        this.logSizes.set(id, size + lineBytes)
+        await appendFile(file, payload, { encoding: "utf8", mode: 0o600 })
+        this.logSizes.set(id, size + bytes)
       })
       .catch((error) => {
         process.stderr.write(`cli-team-console: cannot append log for ${id}: ${formatError(error)}\n`)
       })
     this.logQueues.set(id, next)
-    await next
+    return next
   }
 
   private async rotateLog(id: string): Promise<void> {
@@ -665,6 +763,7 @@ export class Store {
 
   async flushTask(id: string): Promise<void> {
     await this.persistQueues.get(id)?.catch(() => undefined)
+    await this.flushLogBuffer(id).catch(() => undefined)
     await this.logQueues.get(id)?.catch(() => undefined)
   }
 
@@ -675,6 +774,7 @@ export class Store {
       this.persistTimers.delete(id)
       await this.persistNow(id)
     }
+    await Promise.all([...this.logBuffers.keys()].map((id) => this.flushLogBuffer(id).catch(() => undefined)))
     await Promise.all([...this.persistQueues.values()].map((promise) => promise.catch(() => undefined)))
     await Promise.all([...this.logQueues.values()].map((promise) => promise.catch(() => undefined)))
   }

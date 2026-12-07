@@ -25,13 +25,12 @@ import {
 } from "./model.js"
 import { renderFlow, type FlowCanvasController } from "./components/flow.js"
 import { renderSettings } from "./components/settings.js"
-import { renderMeetings } from "./components/meetings.js"
 import { renderTaskSession } from "./components/task-session.js"
 import { confirmAction } from "./components/confirm.js"
 import { applyTheme } from "./theme.js"
 
 type ToastTone = "success" | "warn" | "error" | "info"
-type AppView = "flow" | "meetings"
+type AppView = "flow"
 
 interface StatRef {
   node: HTMLElement
@@ -66,7 +65,6 @@ export class App {
   private dialogSignature = ""
   private dialogOpener: HTMLElement | null = null
   private dialogScrollTop = 0
-  selectedMeetingId: string | null = null
   settingsFocusProviderId: string | null = null
   settingsOpenAgySnippet = false
   providerModels: Record<string, ProviderModels> = {}
@@ -117,19 +115,9 @@ export class App {
       this.avatarLoading.delete(key)
     }
   }
-  /** Expanded meeting utterances, keyed `${meetingId}:${utteranceId}`. */
-  readonly expandedUtterances = new Set<string>()
-  readonly expandedMeetingSummaries = new Set<string>()
-  /** Last exported ADR Markdown per meeting (read-only preview). */
-  private readonly meetingAdrs = new Map<string, string>()
-
   /** Runtime switches; every flag falls back to its documented default. */
   get features(): FeatureFlags {
     return this.snapshot?.features ?? DEFAULT_FEATURE_FLAGS
-  }
-
-  meetingAdr(meetingId: string): string | undefined {
-    return this.meetingAdrs.get(meetingId)
   }
 
   private readonly mainEl: HTMLElement
@@ -174,7 +162,6 @@ export class App {
   private readonly cancelPending = new Set<string>()
   private readonly approvalPending = new Set<string>()
   private readonly sessionScrollStates = new Map<string, { top: number; atBottom: boolean }>()
-  private readonly meetingScrollStates = new Map<string, { top: number; atBottom: boolean }>()
   private lastTaskFingerprint = ""
   private announceTimer: number | null = null
 
@@ -478,10 +465,6 @@ export class App {
       (task) => task.status === "queued" || task.status === "running" || task.status === "waiting_approval",
     )
     if (hasActiveTask) return POLL_ACTIVE_INTERVAL_MS
-    const hasActiveMeeting =
-      Boolean(snap.activeMeetingId) ||
-      snap.meetings.some((meeting) => meeting.status === "running" || meeting.status === "stopping")
-    if (hasActiveMeeting) return POLL_ACTIVE_INTERVAL_MS
     const hasActiveInstall = snap.installJobs.some((job) => job.status === "running")
     return hasActiveInstall ? POLL_ACTIVE_INTERVAL_MS : POLL_IDLE_INTERVAL_MS
   }
@@ -618,15 +601,7 @@ export class App {
     this.view = view
     this.settingsOpen = false
     this.render()
-    this.announce(view === "meetings" ? "已切换到会议" : "已切换到任务流程")
-  }
-
-  openMeeting(meetingId: string): void {
-    if (this.disposed) return
-    this.selectedMeetingId = meetingId
-    this.view = "meetings"
-    this.settingsOpen = false
-    this.render()
+    this.announce("已切换到任务流程")
   }
 
   getSessionScroll(taskId: string): { top: number; atBottom: boolean } | undefined {
@@ -637,124 +612,12 @@ export class App {
     this.sessionScrollStates.set(taskId, state)
   }
 
-  getMeetingScroll(meetingId: string): { top: number; atBottom: boolean } | undefined {
-    return this.meetingScrollStates.get(meetingId)
-  }
-
-  setMeetingScroll(meetingId: string, state: { top: number; atBottom: boolean }): void {
-    this.meetingScrollStates.set(meetingId, state)
-  }
-
-  toggleUtterance(meetingId: string, utteranceId: string): void {
-    const key = `${meetingId}:${utteranceId}`
-    if (this.expandedUtterances.has(key)) this.expandedUtterances.delete(key)
-    else this.expandedUtterances.add(key)
-    this.render()
-  }
-
-  isUtteranceExpanded(meetingId: string, utteranceId: string): boolean {
-    return this.expandedUtterances.has(`${meetingId}:${utteranceId}`)
-  }
-  toggleMeetingSummary(meetingId: string): void {
-    if (this.expandedMeetingSummaries.has(meetingId)) this.expandedMeetingSummaries.delete(meetingId)
-    else this.expandedMeetingSummaries.add(meetingId)
-    this.render()
-  }
-  isMeetingSummaryExpanded(meetingId: string): boolean {
-    return this.expandedMeetingSummaries.has(meetingId)
-  }
-
   openSettings(): void {
     if (this.disposed) return
     this.settingsOpen = true
     this.render()
     void this.loadProviderModels()
     this.announce("已打开团队设置")
-  }
-
-  async createMeeting(input: { topic: string; participantIds: string[]; rounds: number; summarizerProviderId?: string; chairProviderId?: string; orderVersion?: number; cwd?: string }): Promise<boolean> {
-    if (this.disposed) return false
-    try {
-      const result = await this.tool<unknown>("team_meeting_create", input, "write")
-      this.notify("会议已创建，CLI 开始轮流发言", "success")
-      await this.refreshNow(true)
-      return true
-    } catch (error) {
-      this.notify(`创建会议失败：${errorText(error)}`, "error")
-      return false
-    }
-  }
-
-  /**
-   * Human confirmation / override of a meeting adjudication.
-   * Meeting-only write: the tool refuses task/config/ownership fields.
-   */
-  async reviewMeeting(
-    meetingId: string,
-    input: {
-      action: "approved" | "override"
-      note?: string
-      adoptedPoints?: string[]
-      rejectedDissents?: Array<{ providerId?: string; point: string; reason: string }>
-      openRisks?: string[]
-    },
-  ): Promise<boolean> {
-    if (this.disposed) return false
-    try {
-      await this.tool<unknown>("team_meeting_human_decision", { meetingId, ...input }, "write")
-      this.notify(input.action === "approved" ? "已确认会议裁决" : "已人工覆写会议裁决", "success")
-      await this.refreshNow(true)
-      return true
-    } catch (error) {
-      this.notify(`${input.action === "approved" ? "确认" : "覆写"}裁决失败：${errorText(error)}`, "error")
-      return false
-    }
-  }
-
-  /** Read-only ADR export: copies the Markdown and keeps a preview for the UI. */
-  async exportMeetingAdr(meetingId: string, opener?: HTMLButtonElement): Promise<boolean> {
-    if (this.disposed) return false
-    if (opener) opener.disabled = true
-    try {
-      const result = await this.tool<unknown>("team_meeting_adr", { meetingId }, "read")
-      const structured = unwrapStructured(result)
-      const adr = isRecord(structured) && isRecord(structured.adr) ? structured.adr : {}
-      const markdown = asString(adr.markdown)
-      if (!markdown) throw new Error("ADR 响应为空")
-      if (this.disposed) return false
-      this.meetingAdrs.set(meetingId, markdown)
-      await this.copyText(markdown, "ADR Markdown ")
-      this.render()
-      return true
-    } catch (error) {
-      this.notify(`导出 ADR 失败：${errorText(error)}`, "error")
-      return false
-    } finally {
-      if (opener?.isConnected) opener.disabled = false
-    }
-  }
-
-  async stopMeeting(meetingId: string, opener?: HTMLButtonElement): Promise<boolean> {
-    if (this.disposed) return false
-    const confirmed = await confirmAction({
-      title: "停止这场会议？",
-      message: "将立即终止当前发言的 CLI 子进程，会议状态置为已停止；已产生的发言与纪要保持可回看。",
-      confirmLabel: "停止会议",
-      danger: true,
-    })
-    if (!confirmed || this.disposed) return false
-    if (opener) opener.disabled = true
-    try {
-      await this.tool<unknown>("team_meeting_stop", { meetingId, reason: "控制台用户停止会议" }, "write")
-      this.notify("已发送停止请求", "success")
-      await this.refreshNow(true)
-      return true
-    } catch (error) {
-      this.notify(`停止会议失败：${errorText(error)}`, "error")
-      return false
-    } finally {
-      if (opener?.isConnected) opener.disabled = false
-    }
   }
 
   openProviderSettings(providerId: string): void {
@@ -1113,9 +976,6 @@ export class App {
     } else if (!this.snapshot) {
       this.mainEl.setAttribute("aria-label", "连接错误")
       this.mainEl.appendChild(this.renderFatal())
-    } else if (this.view === "meetings") {
-      this.mainEl.setAttribute("aria-label", "会议")
-      renderMeetings(this, this.snapshot, this.mainEl)
     } else {
       this.mainEl.setAttribute("aria-label", "任务流程")
       renderFlow(this, this.snapshot, this.mainEl)
@@ -1234,10 +1094,8 @@ export class App {
       return
     }
     this.viewTabsEl.hidden = false
-    const activeMeeting = this.snapshot?.activeMeetingId
-    const tabs: Array<{ view: AppView; label: string; icon: IconName; dot?: boolean }> = [
+    const tabs: Array<{ view: AppView; label: string; icon: IconName }> = [
       { view: "flow", label: "任务流程", icon: "branch" },
-      { view: "meetings", label: "会议", icon: "users", dot: !!activeMeeting },
     ]
     for (const tab of tabs) {
       const button = el("button", `view-tab${this.view === tab.view ? " is-active" : ""}`)
@@ -1246,11 +1104,6 @@ export class App {
       button.setAttribute("aria-selected", String(this.view === tab.view))
       button.appendChild(icon(tab.icon, 13))
       button.appendChild(document.createTextNode(tab.label))
-      if (tab.dot) {
-        const dot = el("i", "view-tab-dot")
-        dot.setAttribute("aria-label", "有会议进行中")
-        button.appendChild(dot)
-      }
       button.addEventListener("click", () => this.switchView(tab.view))
       this.viewTabsEl.appendChild(button)
     }

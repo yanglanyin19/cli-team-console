@@ -112,8 +112,6 @@ export interface ProviderCommands {
   quota?: string[]
   /** Read-only command that lists models from the CLI (e.g. doubao / agy). */
   models?: string[]
-  /** Extra flags appended to meeting/summary invocations (read-only/no-tool). */
-  meetingArgs?: string[]
 }
 
 export type AntigravityPermissionProfile = "strict" | "scoped" | "unrestricted"
@@ -178,7 +176,7 @@ export interface ProviderConfig {
   individualUseNotice?: string
   /** Explanation shown when the provider has no public update endpoint. */
   updateCheckNote?: string
-  /** Enable late-orphan process sweeping after each meeting utterance. */
+  /** Enable late-orphan process sweeping after CLI invocations. */
   orphanSweep?: boolean
   /** Image names swept by name in addition to direct children. */
   orphanImages?: string[]
@@ -283,6 +281,7 @@ export interface TeamTask {
   providerName: string
   title: string
   prompt: string
+  promptTruncated?: boolean
   mode: TaskMode
   model: string
   reasoningEffort?: string
@@ -301,6 +300,7 @@ export interface TeamTask {
   events: TaskEvent[]
   approval?: TaskApproval
   result?: string
+  resultTruncated?: boolean
   error?: string
   exitCode?: number
   progress: {
@@ -421,133 +421,10 @@ export interface ProviderModels {
   cachedAt?: string
 }
 
-export type MeetingStatus = "created" | "running" | "stopping" | "stopped" | "finished" | "failed"
-export type MeetingUtteranceStatus = "waiting" | "speaking" | "done" | "failed" | "skipped"
-/** Phase machine: chair opening → ordinary rounds → final adjudication. */
-export type MeetingPhase = "chair_opening" | "round" | "final"
-/** Per-slot lifecycle of the frozen speaking order. */
-export type MeetingSlotState = "pending" | "speaking" | "done" | "failed" | "timeout" | "cancelled"
-
-/**
- * Frozen speaking order of a meeting. Presentation only: it decides who speaks
- * when and never carries task ownership or write-back fields.
- */
-export interface MeetingOrderSnapshot {
-  /** Optimistic-lock version of the order the caller submitted. */
-  orderVersion: number
-  orderedParticipantIds: ProviderId[]
-  frozenAt: string
-  slotStates: Record<string, MeetingSlotState>
-}
-
-export type MeetingDecisionStatus =
-  | "decided"
-  | "partial_quorum"
-  | "insufficient_quorum"
-  | "unavailable"
-  | "human_override"
-
-/** 总结阶段结果状态。 */
-export type MeetingSummaryStatus = "ok" | "degraded" | "failed" | "skipped"
-
-/** 主席终裁阶段结果状态。 */
-export type MeetingChairDecisionStatus = "ok" | "failed" | "skipped" | "not_configured"
-
-export interface MeetingQuorumConfig {
-  /** Minimum number of participants with at least one valid ordinary utterance. */
-  minValidSpeakers: number
-  /** Ratio the minimum is derived from (0..1). */
-  minRatio: number
-}
-
-export interface MeetingRejectedDissent {
-  /** Absent when the rejection came from the chair without a named author. */
-  providerId?: ProviderId
-  point: string
-  /** Mandatory: why this dissent was not adopted. */
-  reason: string
-}
-
-/** Read-only governance outcome; never triggers code, config or task writes. */
-export interface MeetingFinalDecision {
-  adoptedPoints: string[]
-  rejectedDissents: MeetingRejectedDissent[]
-  openRisks: string[]
-  requiresHumanApproval: boolean
-}
-
-export interface MeetingDissentRecord {
-  providerId: ProviderId
-  providerName?: string
-  reason: string
-  /** Structured CLI failure for an absent/failed participant. */
-  cliError?: CliInvocationError
-}
-
-/**
- * Human sign-off on a governance outcome. `approved` confirms the recorded
- * adjudication; `override` replaces the final decision with human content.
- * Both are meeting-only records: no task, config or ownership write.
- */
-export interface MeetingHumanReview {
-  action: "approved" | "override"
-  note?: string
-  at: string
-}
-
-export interface MeetingParticipant {
-  providerId: ProviderId
-  providerName: string
-  color?: string
-  isSummarizer?: boolean
-}
-
-export interface MeetingUtterance {
-  id: string
-  meetingId: string
-  round: number
-  providerId: ProviderId
-  providerName: string
-  status: MeetingUtteranceStatus
-  /** Which phase produced this utterance (absent on legacy records). */
-  phase?: MeetingPhase
-  startedAt?: string
-  finishedAt?: string
-  /** Streaming text chunks are merged into `text` for display. */
-  text: string
-  error?: string
-  /** Structured CLI failure for a failed utterance (absent for legacy records). */
-  cliError?: CliInvocationError
-  exitCode?: number | null
-  seq: number
-}
-
-/** Minutes Markdown written to disk, independent of whether a summary exists. */
-export interface MeetingMinutesFile {
-  path?: string
-  error?: string
-  /** Final status at the time the file was written. */
-  status?: MeetingStatus
-}
-
-export interface MeetingSummary {
-  text: string
-  /** True when produced by the summarizer CLI; false when using the structured fallback. */
-  byCli: boolean
-  providerId?: ProviderId
-  providerName?: string
-  createdAt: string
-  error?: string
-  /** Absolute path of the Markdown minutes written into the current workspace. */
-  filePath?: string
-  /** Human-readable reason when writing the minutes file failed. */
-  fileError?: string
-}
-
 /** Which resolution layer produced the data directory. */
 export type DataDirSource = "env_cli_team" | "env_qoder" | "qoder_home" | "xdg"
 
-/** Identity of the Server process that owns a meeting or produced a snapshot. */
+/** Identity of the Server process that produced a snapshot. */
 export interface ServerIdentity {
   pid: number
   /** Process start time; distinguishes PID reuse. Must not be PID alone. */
@@ -557,78 +434,8 @@ export interface ServerIdentity {
   pluginRoot: string
   dataDir: string
   dataDirSource: DataDirSource
-  meetingsDir: string
   /** Most recent request-level sessionId seen by this process, when any. */
   sessionId?: string
-}
-
-/** Which Server process created a meeting (persisted with the meeting JSON). */
-export interface MeetingOrigin {
-  pid: number
-  pidStartTime: string
-  dataDir: string
-  pluginRoot: string
-  createdBy: "server"
-}
-
-export interface Meeting {
-  id: string
-  topic: string
-  participants: MeetingParticipant[]
-  summarizerProviderId: ProviderId
-  rounds: number
-  status: MeetingStatus
-  createdAt: string
-  startedAt?: string
-  finishedAt?: string
-  currentRound?: number
-  currentProviderId?: ProviderId
-  utterances: MeetingUtterance[]
-  summary?: MeetingSummary
-  error?: string
-  sessionId?: string
-  /** Workspace directory used to persist the minutes Markdown (resolved at creation). */
-  workspaceDir?: string
-  /** Which resolution layer produced workspaceDir. */
-  workspaceSource?: "explicit" | "roots" | "data"
-  /** Minutes file written at the end of the meeting (any ending). */
-  minutesFile?: MeetingMinutesFile
-  /** Audit notes (e.g. orphan process cleanup) persisted with the meeting. */
-  notes?: string[]
-  /** Frozen speaking order (absent on meetings created before order snapshots). */
-  orderSnapshot?: MeetingOrderSnapshot
-  /** Optional chair; must be one of the participants. */
-  chairProviderId?: ProviderId
-  quorumConfig?: MeetingQuorumConfig
-  decisionStatus?: MeetingDecisionStatus
-  finalDecision?: MeetingFinalDecision
-  dissentRecords?: MeetingDissentRecord[]
-  /** Human confirmation / override of the governance outcome (read-only history). */
-  humanReview?: MeetingHumanReview
-  /** Which Server process created this meeting (absent on older records). */
-  origin?: MeetingOrigin
-  /** Summary stage outcome; absent on legacy records. */
-  summaryStatus?: MeetingSummaryStatus
-  /** Chair final-decision stage outcome; absent on legacy records. */
-  chairDecisionStatus?: MeetingChairDecisionStatus
-  /** Raw chair final text (independent 32KB cap, never truncated by capMeetingText). */
-  chairFinalText?: string
-  /** Human-readable parse warnings for the adjudication parser. */
-  parseWarnings?: string[]
-  /** Revision bumped on every change; UI merges by this value. */
-  revision: number
-}
-
-export interface MeetingHistoryEntry {
-  id: string
-  topic: string
-  status: MeetingStatus
-  createdAt: string
-  finishedAt?: string
-  rounds: number
-  participantCount: number
-  utteranceCount: number
-  hasSummary: boolean
 }
 
 /**
@@ -640,24 +447,23 @@ export interface FeatureFlags {
   avatarCustomUpload: boolean
   /** Structured CLI error parsing (falls back to plain text extraction). */
   adapterStructuredErrors: boolean
-  /** Explicit meeting speaking order submitted by the caller. */
-  meetingOrder: boolean
-  /** Chair opening + final adjudication + quorum governance. */
-  chairGovernance: boolean
   /** DAG flow read projection (falls back to the legacy status projection). */
   flowDataSource: boolean
   /** Zoomable/pannable flow canvas (falls back to the static lane view). */
   flowCanvas: boolean
   /** Team member view + member brief/context assembly. */
   memberView: boolean
-  /** Cross-process meeting lease + disk refresh (write path only). */
-  meetingCrossProcess: boolean
-  /** Chair final-decision parser (write path only). */
-  meetingAdjudicationParsing: boolean
   /** Antigravity 受控 headless：关闭后不生成会话级 --settings（仍保留 --mode/--effort/--add-dir）。 */
   antigravityScopedHeadless: boolean
   /** Antigravity ACP 通道：Phase 2 灰度预留，当前不发生作用。 */
   antigravityAcpTransport: boolean
+}
+
+export interface SnapshotPerf {
+  refreshMs: number
+  snapshotMs: number
+  totalMs: number
+  taskCount: number
 }
 
 export interface TeamSnapshot {
@@ -668,8 +474,6 @@ export interface TeamSnapshot {
   tasks: TeamTask[]
   health: Record<string, ProviderHealth>
   installJobs: ProviderInstallJob[]
-  meetings: Meeting[]
-  activeMeetingId?: string
   /** Read-only shadow compare of the legacy status projection and the DAG projection. */
   flowDiagnostics?: FlowDiagnostics
   /** Real scheduler state (max concurrency + cwd mutex) used by the flow view. */
@@ -693,6 +497,8 @@ export interface TeamSnapshot {
   features?: FeatureFlags
   /** Identity of the Server process that produced this snapshot. */
   serverIdentity?: ServerIdentity
+  /** Lightweight timing diagnostics for snapshot building. */
+  _perf?: SnapshotPerf
 }
 
 export interface DelegateTaskInput {

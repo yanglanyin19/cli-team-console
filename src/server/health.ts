@@ -219,8 +219,12 @@ export class HealthService {
     this.store = store
   }
 
-  listInstallJobs(): ProviderInstallJob[] {
-    return [...this.installJobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 30)
+  listInstallJobs(tailLines = 40): ProviderInstallJob[] {
+    const limit = Math.max(1, tailLines)
+    return [...this.installJobs.values()]
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+      .slice(0, 30)
+      .map((job) => (job.lines.length > limit ? { ...job, lines: job.lines.slice(-limit) } : job))
   }
 
   /**
@@ -623,10 +627,6 @@ export class HealthService {
     const provider = this.store.config.providers[providerId]
     if (!provider) throw new Error(`未知 provider: ${providerId}`)
     if (this.installInflight.has(providerId)) throw new Error(`${provider.name} 已有安装或更新任务在运行`)
-    if (this.externalGuard) {
-      const reason = this.externalGuard(providerId)
-      if (reason) throw new Error(reason)
-    }
     const configured = kind === "install" ? provider.commands.install ?? [] : provider.commands.update
     const argv = commandArgv(provider, configured)
     if (!argv) throw new Error(kind === "install" ? "该 provider 未配置一键安装命令，请使用官方安装页" : "该 provider 未配置更新命令，请在官方页面手动更新")
@@ -645,17 +645,6 @@ export class HealthService {
     void this.runInstallJob(providerId, kind, argv, job)
     return job
   }
-
-  /**
-   * Guard consulted before starting an install/update. Returns a human-readable
-   * reason when the operation must be refused (for example, a meeting that
-   * includes the provider is running). Wired by the server bootstrap.
-   */
-  setExternalGuard(guard: ((providerId: string) => string | null) | null): void {
-    this.externalGuard = guard
-  }
-
-  private externalGuard: ((providerId: string) => string | null) | null = null
 
   /** True when an install/update job is running for the provider. */
   isInstalling(providerId: string): boolean {

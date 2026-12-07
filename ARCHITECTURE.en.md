@@ -2,61 +2,194 @@
 
 # Architecture Overview (`0.12.1`)
 
-## Design Goals
+## Goals
 
-- Keep a lightweight **MCP Server + MCP Apps UI** architecture with zero third-party runtime dependencies.
-- Share one contract across task state, CLI subprocesses, install/update jobs, meetings, and UI rendering.
-- Isolate host-specific concerns into thin manifest/adapter points so the core easily runs across Qoder, Antigravity, Claude Code, Codex, and generic MCP hosts.
+- Keep a lightweight MCP Server + MCP Apps UI architecture with no third-party runtime Node dependencies.
+- Share one contract across task state, CLI subprocesses, install/update jobs, and UI rendering.
+- Isolate host-specific concerns in a small number of adapter points.
+- Keep multi-CLI discussion host-led: the plugin dispatches tasks, supervises progress, and returns results.
 
 ## Module Boundaries
 
-### `src/shared/` (Pure Contracts & Projections)
+### `src/shared/` — Pure Contracts and Projections
 
-- `types.ts`: Shared contracts for config, tasks, events, approvals, install jobs, meetings, governance/adjudication fields, team members, avatars, and `FeatureFlags`.
-- `features.ts`: Single registry (`FEATURE_SWITCHES`) for all 11 orthogonal fallback switches, `switchEnabled()`, `normalizeFeatureFlags()`, and `DEFAULT_FEATURE_FLAGS`.
-- `cli-error.ts`: Allowlisted `parseCliInvocationError()`, category-derived `retryable` normalization, and human-readable error formatting.
-- `meeting-order.ts`: Deterministic participant ordering, move/dedupe helpers, and `findOwnershipWriteFields()` isolation guard.
-- `meeting-governance.ts` & `meeting-adjudication.ts`: Pure read-only governance view, quorum calculation, chair adjudication text parser, and read-only ADR Markdown generator (`buildMeetingAdr()`).
-- `task-dag.ts`, `flow-projection.ts`, `flow-canvas.ts`: Deterministic DAG layering, cycle detection, dual read projections (DAG vs. legacy status) with shadow-compare diagnostics, and pure viewport/layout math for the SVG/DOM canvas.
-- `team-members.ts`, `team-context.ts`, `avatars.ts`: Member allowlist normalization, frozen `memberSnapshot`, read-only context builder (redaction + budget truncation + non-instructional wrapping), and avatar filename/path validation.
-- `providers.ts`: Single source of truth for the 17 built-in CLIs (`10 core + 7 optional`), referencing provider-specific modules under `src/providers/<id>/`.
+- `types.ts`: Shared config, task, event, approval, install-job, theme, member, and avatar contracts, including `CliInvocationError` and `FeatureFlags`.
+- `features.ts`: The single registry of seven orthogonal fallback switches, plus `switchEnabled()`, `normalizeFeatureFlags()`, and `DEFAULT_FEATURE_FLAGS`.
+- `cli-error.ts`: Allowlisted parsing and truncation, normalization, headlines, descriptions, and retry-after formatting.
+- `task-dag.ts`: Deterministic DAG layering, cycle detection, `IMPLICIT_ROOT_LANE`, and `CYCLIC_LANE`.
+- `flow-projection.ts`: DAG and legacy read projections, switch-aware selection, shadow comparison, and legacy status ranking.
+- `flow-canvas.ts`: Viewport state, normalization, anchored zoom, pan, fit, keyboard navigation, and deterministic layout.
+- `team-members.ts` / `team-context.ts`: Member normalization, permission guards, frozen member snapshots, briefs, and read-only context export with redaction, budget truncation, and non-instructional wrapping.
+- `avatars.ts`: Avatar normalization, built-in ID resolution, and path/filename validation.
+- `providers.ts`: The single catalog for 17 built-in CLIs, including executables, install/update/detection commands, model discovery, colors, groups, headless arguments, and individual-availability notices.
 
-### `src/server/` (MCP Server & Execution Runtime)
+### `src/server/` — MCP Server and Execution Runtime
 
-- `index.ts`: MCP stdio transport, immediate `stdin` readiness (`initialize` / `tools/list` / `resources/list` respond without waiting for store/meeting disk init), early `freezeDataDirInfo()`, and lightweight startup health probing only for missing/stale (>5m) enabled providers.
-- `paths.ts`: Plugin root resolution (`CLI_TEAM_PLUGIN_ROOT`, `QODER_PLUGIN_ROOT`, or upward manifest probe for `dist/app.html` / `plugin.json` / `mcp_config.json` / `.mcp.json`) and process-wide frozen data directory resolution (`CLI_TEAM_DATA_DIR` → `QODER_PLUGIN_DATA` → `~/.qoder-cn` → XDG), including `models-cache.json`.
-- `process-identity.ts` & `meeting-lease.ts`: Process identity (PID, start time, frozen data dir) and cross-process file lease (`.lease.json`, 15s TTL, 5s heartbeat, `wx` takeover lock, `.reclaim` mutex) for single-active-meeting coordination.
-- `antigravity-policy.ts` & `acp-runner.ts`: Pure Antigravity permission policy builder (`strict` / `scoped` / `unrestricted`, temporary `--settings`, read-only global rules snippet) and Phase 2 `agy acp --stdio` NDJSON client with live `session/request_permission` bridging and deterministic Phase 1 fallback.
-- `tools.ts`: MCP tool definitions (cached entry icons), validation, and dual host UI entrypoints (`qoder/ui` and `com.google.antigravity/ui` coexisting compatibly); `team_snapshot` conditional `sinceRevision` + `eventLimit`, and SWR-aware `team_provider_models` (`cachedOnly` / `force`).
-- `tasks.ts`: Task queue, isolated Git worktree management, DAG cycle validation, streaming event logs, interactive approval writeback, lazy `.jsonl` loading on `detail()`/`send()`, and cross-process disk sync.
-- `meetings.ts`: Multi-CLI meeting orchestrator (cross-process lease, frozen order, chair Phase 0 / rounds / Final adjudication, quorum, batched disk sync, serialized immutable-snapshot persistence, minutes file export, human review, read-only ADR export).
-- `adapters.ts`, `models.ts`, `health.ts`, `process.ts`, `avatars.ts`, `config.ts`, `store.ts`, `skills.ts`, `roots.ts`, `ui.ts`: CLI invocation/parsing adapters, parallel SWR model discovery (`models-cache.json`, 10m TTL, 5s per-CLI timeout, 3m cooldown, skipping disabled/uninstalled CLIs during bulk refresh), cached version/asset/skill/UI assembly, Windows `which()` 60s cache + single-PowerShell deduplicated PATH refresh, and batched task loading without pre-reading `.jsonl` logs.
+- `index.ts`: MCP stdio transport, request dispatch, host-context resolution, and non-blocking startup. The data directory is frozen early and stdin is listened on immediately, so `initialize`, `tools/list`, and `resources/list` do not wait for Store initialization.
+- `paths.ts`: Plugin-root and data-directory resolution. `freezeDataDirInfo()` resolves once at startup for Store, process identity, and model cache.
+- `process-identity.ts`: Server process identity and the latest request session ID for diagnostics and logs.
+- `features.ts`: Environment-backed switch reads; effective values are exposed through `team_snapshot.features`.
+- `antigravity-policy.ts`: Pure permission policy assembly, including sandbox detection, temporary session `--settings`, built-in deny rules, extra allow-rule validation, the `unrestricted` gate, and read-only global rule snippets.
+- `acp-runner.ts`: NDJSON client for `agy acp --stdio`, including handshake, session updates, live permission requests, cancellation, and process-tree cleanup. The task layer falls back deterministically to Phase 1 on failure.
+- `tools.ts`: MCP tool definitions and validation, conditional compact snapshots, event limits, task details, model discovery, asset reads, and UI resource listings.
+- `tasks.ts`: Task queue, process startup, event streaming, approvals, DAG validation, member brief/context assembly, worktree management, and cross-process disk synchronization.
+- `adapters.ts`: CLI argument construction and output parsing. Generic text CLIs reuse catalog `promptArgs`; structured error parsing is gated by `adapter.structuredErrors`.
+- `avatars.ts`: Controlled custom-avatar storage and server-side safety validation, gated by `avatar.customUpload`.
+- `health.ts`: Version, authentication, quota, and update probes; install/update job state and streamed lines; broken-launcher detection; Python interpreter resolution.
+- `models.ts`: Read-only model discovery with an in-memory + disk SWR cache, `cachedOnly` fast path, and `force` rescan.
+- `config.ts`: Defaults, provider catalog mapping, patch validation, and filtering of providers outside the catalog.
+- `store.ts`: Config, task, run, and health persistence with revision increments, per-task serialized write queues, batched flushes, and lazy loading of complete `.jsonl` history.
+- `assets.ts` / `ui.ts` / `skills.ts`: Image DataURLs, self-contained UI HTML, trusted skill catalog caching, and on-demand MCP resource reads.
+- `process.ts`: Windows shims, Node entrypoints, process-tree management, and streaming command execution with cached `which()` and deduplicated PATH refresh.
+- `roots.ts`: Client roots capability tracking and `roots/list` response handling for host context.
 
-### `src/ui/` (Single-Page MCP App)
+### `src/ui/` — Single-Page MCP App
 
-- `bridge.ts`: Standard MCP Apps `postMessage` JSON-RPC bridge (`ui/initialize`, `tools/call`, 25s read timeout, 45s write timeout).
-- `app.ts`: Application state, adaptive `sinceRevision` snapshot polling (`eventLimit=20`, 1s active / 4s idle / paused when hidden), on-demand `team_task_detail` modal lazy loading, SWR model loading (`cachedOnly` first + batched background refresh of stale providers), manual-only update checks, session scoping, approval handling, theme/appearance switching.
-- `components/flow.ts`, `meetings.ts`, `task-session.ts`, `settings.ts`: Zoomable DAG flow canvas, meeting discussion/governance/ADR UI, compact & modal streaming task session with inline approvals, and settings/installer/model/avatar panel.
+- `bridge.ts`: MCP Apps postMessage JSON-RPC bridge.
+- `app.ts`: Application state, debounced refresh, `sinceRevision` polling with `eventLimit=20`, task-detail lazy loading, model cache handling, approvals, and theme application.
+- `components/flow.ts`: Lead node, task cards, provider status, DAG/legacy read projections, and zoomable/pannable canvas.
+- `components/task-session.ts`: Compact session, full-session dialog, inline approvals, scroll preservation, and permission warnings.
+- `components/settings.ts`: Providers, install/update logs, models, themes, assets, custom CLIs, team members, and the Antigravity permission editor.
+- `model.ts`: Snapshot normalization, session scope, provider ordering, install-job normalization, structured errors, and switch normalization.
+- `theme.ts` / `assets.ts`: Theme presets, custom colors, built-in animal avatars, and safe asset resolution.
 
 ## Data Flow
 
-1. The lead agent calls `team_snapshot` to inspect configuration, providers, tasks, health, install jobs, meetings, and skills.
-2. `team_delegate` creates a run and tasks (with optional `executionMode`: `serial` / `parallel` / `standalone`, `dependsOnIndexes`, `dependsOnTaskIds`, `worktree`).
-3. `TaskManager` spawns each CLI with `shell: false`, parses structured/text streams into bounded event logs, and persists snapshots to disk.
-4. The MCP App UI polls `team_snapshot` with `sinceRevision` and `eventLimit=20` (1s while active, 4s while idle); `Store.refreshFromDisk()` and `Meetings.refreshFromDisk()` check files concurrently in batches and return `{ unchanged: true, revision }` when nothing changed. Opening a full task session lazy-loads up to 400 historical events via `team_task_detail`.
-5. Approval prompts transition tasks to `waiting_approval`; `team_approve` writes back to CLI stdin (or resolves ACP `session/request_permission`).
-6. Meetings run sequentially per round via `MeetingManager`, write minutes to `<workspace>/meetings/` (resolved via explicit `cwd` → MCP `roots/list` → plugin data dir fallback; never server `process.cwd()`), and expose cross-process readback via `team_meeting_list` / `team_meeting_detail`.
+1. The lead agent calls `team_snapshot` for configuration, providers, tasks, health, install jobs, and skills.
+2. `team_delegate` creates a run and tasks with session ID, model, reasoning effort, context window, dependencies, and an optional member snapshot.
+3. `TaskManager` starts each CLI with `shell: false`, parses stdout/stderr, and writes bounded events to task and log queues.
+4. The UI polls with `sinceRevision` and `eventLimit=20`; the server compares disk changes in batches and returns `{ unchanged: true, revision }` when nothing changed.
+5. Opening a full session renders the snapshot tail first, then calls `team_task_detail` on demand for complete history.
+6. Approval prompts update task `approval`; `team_approve` writes the decision back to CLI stdin or the ACP permission request.
+7. Install/update jobs return immediately and stream output into `job.lines`; the UI refreshes through snapshots.
+8. Settings reads model cache and local configuration first, then refreshes stale providers in background batches; update checks are manual.
+9. `team_snapshot.scheduler` reports real maxParallel, running/queued counts, active cwds, and same-cwd lock waits for serial/parallel badges.
+
+## Host-Led Multi-Round Discussion Protocol
+
+The protocol is orchestrated by the host agent.
+
+1. **Parallel read-only first round**: the host splits the topic into clear questions and delegates read-only tasks with `team_delegate`; each CLI returns conclusions, evidence, assumptions, risks, and open questions.
+2. **Host synthesis**: the host extracts consensus, disagreements, and evidence gaps into cross-review material.
+3. **Second and third rounds**: the host uses `team_send` to ask relevant CLIs to respond, revise, or maintain their positions with reasons.
+4. **Final host summary**: the host reports the topic, consensus, unresolved disagreements and dissents, risks and unknowns, recommendations, and next steps. Open dissent and risks are preserved.
+
+An existing user-local `meetings/` directory remains in place. It is not deleted or migrated, and the protocol does not depend on or rewrite its historical records.
+
+## Task Dependencies and Flow Projections
+
+- Incremental fields: `dependsOn: string[]`, optional `order`, `executionMode: 'serial' | 'parallel' | 'standalone'`, and `attempt`.
+- Own failure (`failed`) is distinct from upstream cascade (`blocked_by_upstream`).
+- Writes and reads perform DAG cycle detection; dispatch rejects cycles and the UI shows a `cyclic` diagnostic lane.
+- Task facts have one write path. DAG and legacy projections both read those facts; differences are shadow-compare diagnostics only.
+- Historical tasks without dependencies and independently dispatched tasks use `implicit_root`, without fabricating status-based causality.
+- Disabling `flow.dataSource` selects `legacyStatusProjection()` without changing writes or incremental fields.
+
+## Flow Canvas
+
+- Viewport state is externalized as `FlowViewport` (`x`, `y`, `scale`, `userAdjusted`) and calculated by pure functions.
+- Interactions include wheel/pinch anchored zoom, pointer pan, fit, reset, directional keyboard navigation, and node focus.
+- Rendering uses incremental native SVG/DOM patches; stable layouts keep existing nodes in place and suppress full-page redraws during interaction.
+- Disabling `flow.canvas` falls back to static layered lanes without changing `flow.dataSource` or task writes.
+
+## Team Members and Read-Only Context
+
+- `TeamMember` is a read-only projection and role layer; dispatch freezes an immutable `MemberSnapshot`.
+- `team_delegate` inputs, session management, `providerId` ownership, and status writeback remain unchanged; `memberId` resolves only to `providerId`.
+- Context Builder supports `none` / `current_session` / `upstream_summary` with allowlisting, secondary redaction, character/token budgets, and non-instructional wrapping.
+- Disabling `team.memberView` omits member snapshots, briefs, and context, and returns the UI to provider-only view.
+
+## Custom Avatars
+
+- Each CLI can select a built-in avatar or upload a custom one using `avatar: { source, builtinId?, customFile?, contentHash?, updatedAt? }`.
+- Server validation covers format allowlists, magic bytes, MIME, extension, size, and pixel limits; SVG scripts, event attributes, dangerous protocols, external links, and embedded documents are rejected.
+- Writes use a controlled directory, server-forced naming, atomic replacement, and old-file cleanup.
+- The UI always uses `<img>` with fallback order custom → provider animal → global animal → text badge.
+- Disabling `avatar.customUpload` rejects uploads and keeps saved custom configuration read-only.
+
+## Structured CLI Errors
+
+- Parsing priority is `error.message` → safely parsed `error.response.body` → `extractText` → readable fallback.
+- It extracts `error.type`, `error.status`, and `error.retryAfterMs`, and derives `retryAt`.
+- HTTP 429, `provider.free-limit`, and `FreeUsageLimitError` map to `quota_exhausted` with `retryable=false`; adapters never retry automatically or silently switch models.
+- Only allowlisted fields enter `CliInvocationError`, truncated to 500 characters; headers, credentials, and raw response bodies are never forwarded.
+- Disabling `adapter.structuredErrors` keeps basic error text while preserving zero-retry and no-silent-model-switch guarantees.
+
+## Orthogonal Fallback Switches
+
+Seven switches are declared in `src/shared/features.ts`. The server reads environment values on each call and exposes effective values through `team_snapshot.features`. Disabling a switch only degrades its read or assembly path and never opens a second write path.
+
+| Switch | Snapshot Field | Environment Variable | Fallback |
+| --- | --- | --- | --- |
+| `adapter.structuredErrors` | `adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS` | Basic error text; no retries or silent model switching |
+| `flow.dataSource` | `flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE` | Legacy status read projection; writes and incremental fields unchanged |
+| `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | Static layered lanes; interactive rendering disabled; `flow.dataSource` unchanged |
+| `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | Provider-only view; no member snapshot, brief, or context |
+| `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | Built-in animal avatars only |
+| `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | No session `--settings`; keep `--mode`/`--effort`/`--add-dir` and soft-deny diagnostics |
+| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | Off by default; Phase 1 headless, or ACP with deterministic Phase 1 fallback |
+
+## Startup, Snapshots, and Log Performance
+
+- **Non-blocking initialization**: stdin is attached at startup; `initialize`, `tools/list`, and `resources/list` do not wait for Store disk initialization. Tool calls wait for background readiness.
+- **Compact snapshots**: `team_snapshot` returns 80 tail events per task by default and the UI requests 20; full history is loaded on demand through `team_task_detail`, up to 2000 events.
+- **On-demand resources**: UI HTML, icons, avatars, and animal assets are read through MCP resources instead of being inlined into every snapshot.
+- **Debounced refresh**: repeated refreshes are coalesced and polling uses `sinceRevision`; active interval is 1 second, idle is 4 seconds, hidden pages pause, and unchanged state returns unchanged.
+- **Batched log flush**: task JSON and `.jsonl` writes use per-task serialized queues; short-lived state changes are coalesced, and terminal states/shutdown wait for in-flight writes.
+
+## Installation and Update Model
+
+`ProviderInstallJob` contains `providerId`, `kind = install | update`, a readable full argv, `status = running | succeeded | failed`, sequenced timestamped `lines[]`, start/end times, exit code, error, and post-job health.
+
+Constraints:
+
+- One install/update job per provider at a time.
+- At most 500 output lines, each truncated to 4 KB.
+- Only fixed catalog commands are accepted; user-supplied shell strings are not.
+- `shell: true` is never used; PowerShell installers run through `powershell -Command` with fixed arguments.
+- Timeout is 10 minutes, followed by process-tree termination.
+- Failures retain a readable error and complete manual command.
+
+### Detection and Refresh
+
+- A `which` hit must pass a version command with exit code 0 and a parseable version.
+- Windows App Execution Alias reparse points are identified and spawned directly.
+- Failed version checks become missing with a `detectionNote`.
+- An npm package with a missing launcher becomes broken and repairable.
+- After install/update, Windows PATH is refreshed and the provider is forcibly re-probed.
+- PowerShell installer output is decoded as UTF-8.
+
+### Configuration and Model Sources
+
+- Built-in provider commands, executables, and links come from the catalog; user model, reasoning, context, enabled state, color, and avatar preferences are preserved.
+- Custom providers are not overwritten by the catalog.
+- Model discovery combines live CLI lists, user configuration, and built-in snapshots; successful live results replace old snapshots, while failures fall back with source labels.
+- Windows `which()` checks PATHEXT matches across PATH before extensionless files, avoiding Git Bash shim precedence.
 
 ## Host Integration Points
 
-1. **Manifests & Launchers**:
+1. **Manifests and launchers**
    - Qoder: `.qoder-plugin/plugin.json` + `.mcp.json`
-   - Antigravity: `.antigravity-plugin/` (`plugin.json`, `mcp_config.json`, `assets/logo.svg`) synced via `npm run sync:antigravity`
-   - Claude Code: `claude-code-plugin/` (`.claude-plugin/plugin.json`, `.mcp.json`, `skills/cli-team/`)
+   - Antigravity: `.antigravity-plugin/`
+   - Claude Code: `claude-code-plugin/`
    - Codex CLI: `codex-plugin/config.toml.example`
-   - Generic MCP host: `node <REPO_ROOT>/dist/server.mjs` (or `package.json` `bin` `cli-team-console`)
-2. **UI Metadata**: `ui://cli-team-console/dashboard.html` served with MIME `text/html;profile=mcp-app`; tool `_meta` declares both `qoder/ui` and `com.google.antigravity/ui` (`global` + `aux_pane`) entrypoints.
-3. **Request Context**: Reads standard `host/request-context-v1`, `mcp/request-context-v1`, `host/turnContext`, and Qoder-compatible keys.
+   - Generic MCP: `node <REPO_ROOT>/dist/server.mjs`
+
+2. **MCP Apps UI metadata**
+   - `ui://cli-team-console/dashboard.html` with `text/html;profile=mcp-app`.
+   - Tool `_meta` declares Qoder and Antigravity UI entrypoints.
+
+3. **Request context**
+   - Reads `host/request-context-v1`, `mcp/request-context-v1`, `requestContext`, `context`, `host/turnContext`, and `turnContext`.
+   - Qoder-compatible keys remain supported; new hosts can inject a generic key or `sessionId`.
+
+4. **Data directory**
+   - Precedence: `CLI_TEAM_DATA_DIR`, `QODER_PLUGIN_DATA`, then Qoder/XDG fallback.
+   - `freezeDataDirInfo()` fixes the path at startup.
+   - Subdirectories include `tasks/`, `logs/`, `worktrees/`, `bundles/`, `assets/`, and `tmp/`; existing user-local `meetings/` directories are preserved.
+
+5. **Plugin root**
+   - Precedence: `CLI_TEAM_PLUGIN_ROOT`, `QODER_PLUGIN_ROOT`, then upward manifest discovery from `dist/server.mjs`.
 
 ## Verification Commands
 
@@ -64,6 +197,8 @@
 npm run check
 npm run ui:check
 npm run screenshot
-npm run sync:antigravity
+npm run bench 10 artifacts/metrics.json
 npm run package
 ```
+
+Mock UI validation is not evidence of a real host panel. Claims about Qoder, Antigravity, or Claude Code panels require evidence from the corresponding host.

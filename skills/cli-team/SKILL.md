@@ -13,7 +13,7 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 
 1. 调用 `team_snapshot`，读取已启用 CLI、安装/登录状态、模型配置、并行上限和技能目录。
 2. 默认不要在 `team_delegate` 里传 `model`；模型由插件设置页的 provider.model 决定。
-3. 只有用户在当前请求中明确要求临时覆盖模型时才传 `model`；显式 `model` 优先于设置页（0.11.1），但必须来自 `team_provider_models` 的本机列表，否则派发会明确失败，不会静默回退。
+3. 只有用户在当前请求中明确要求临时覆盖模型时才传 `model`；显式 `model` 优先于设置页，但必须来自 `team_provider_models` 的本机列表，否则派发会明确失败，不会静默回退。
 4. 需要查看模型列表时调用 `team_provider_models`，只使用返回的模型 ID；不得凭记忆或旧上下文填写模型。
 5. 常驻主列表为 Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Kimi Code、Step Code、OpenCode、Antigravity、Qoder CLI（Qoder CLI 非交互入口为 `-p`，可用 `-o stream-json`）；MiniMax Code、小米 MiMo Code、Aider、GitHub Copilot CLI、Goose、Factory Droid、Cline 属于可选 CLI，只有已启用时才可派发。
 6. **个人可用性（如实告知）**：豆包 CLI 个人用户可直接注册使用；Antigravity 在中国大陆不支持，香港/澳门及台湾可使用，官方条款允许通过 CLI headless 作为工具/子代理调用，但禁止转售或共享个人权益。TRAE CLI 已从本插件移除，不可派发。
@@ -25,7 +25,17 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 12. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
 13. 若 CLI 未安装或未登录，给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
 14. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
-15. 0.10.0 已移除且不再提供的工具：iFlow、Crush、Amp、Cursor CLI、Continue；旧配置中的这些 id 会被归一化丢弃，不要尝试派发或重新添加。
+15. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
+
+## 宿主主导的多轮讨论与总结协议
+
+当用户要求多个 CLI 围绕同一议题讨论、互相质疑或形成结论时，由宿主 Agent 编排。
+
+1. **第一轮：并行只读分析**。宿主把议题拆成明确的讨论问题，通过 `team_delegate` 并行派发只读任务。每个 CLI 必须返回：结论、依据、假设、风险与未解决问题；不得修改文件或执行写入命令。
+2. **宿主首次综合**。等待第一轮结果后，宿主提炼共识、分歧点和关键证据，形成简明的交叉评审材料；不得提前抹平分歧。
+3. **第二至三轮：交叉评审**。宿主使用 `team_send` 把综合材料发给相关 CLI，要求其回应其他观点、指出证据缺口、修订或坚持原结论，并说明理由。每轮继续由宿主汇总新增共识与仍存在的异议。
+4. **宿主输出最终结构化总结**。至少包含：议题、共识、未解决分歧与保留意见、风险与未知项、结论建议、下一步行动。没有依据时明确标注“不确定”；不得为了形式一致删除公开异议或风险。
+5. **历史目录保留**。用户本地已有的 `meetings/` 目录继续保留，不删除、不迁移；本协议不依赖或改写其中的历史记录。
 
 ## 安全约束
 

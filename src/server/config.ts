@@ -31,7 +31,6 @@ function commands(input: {
   checkUpdate?: string[]
   quota?: string[]
   models?: string[]
-  meetingArgs?: string[]
 }): ProviderCommands {
   return {
     version: input.version ?? ["--version"],
@@ -41,7 +40,6 @@ function commands(input: {
     checkUpdate: input.checkUpdate ?? [],
     quota: input.quota ?? [],
     models: input.models ?? [],
-    meetingArgs: input.meetingArgs ?? [],
   }
 }
 
@@ -220,7 +218,6 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     checkUpdate: normalizeStringArray(rawCommands.checkUpdate ?? base.commands.checkUpdate, 12, 300),
     quota: normalizeStringArray(rawCommands.quota ?? base.commands.quota, 12, 300),
     models: normalizeStringArray(rawCommands.models ?? base.commands.models, 12, 300),
-    meetingArgs: normalizeStringArray(rawCommands.meetingArgs ?? base.commands.meetingArgs, 16, 200),
   }
   const customRaw = isRecord(raw.custom) ? raw.custom : undefined
   const custom = customRaw

@@ -1,17 +1,24 @@
 import { readFileSync } from "node:fs"
-import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type {
   DelegateInput,
   DelegateTaskInput,
   ProviderHealth,
   ProviderModels,
+  SnapshotPerf,
   TaskEvent,
   TaskExecutionMode,
   TeamSnapshot,
   TeamTask,
 } from "../shared/types.js"
-import { buildSnapshotAssets, uploadAsset } from "./assets.js"
+import {
+  buildSnapshotAssets,
+  CAT_ASSET_RESOURCE_PREFIX,
+  catAssetResourceUri,
+  parseCatAssetResourceUri,
+  readCatAssetResource,
+  uploadAsset,
+} from "./assets.js"
 import {
   avatarCustomUploadEnabled,
   buildSnapshotAvatars,
@@ -24,10 +31,8 @@ import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureFlags } from "./features.js"
 import type { HealthService } from "./health.js"
-import { assertNoOwnershipWrite, type MeetingManager } from "./meetings.js"
-import { isLeaseLive, leaseBlocksOthers, leaseHolderState, readLease } from "./meeting-lease.js"
 import { discoverProviderModels } from "./models.js"
-import { distDir, serverPaths, type ServerPaths } from "./paths.js"
+import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
@@ -55,7 +60,6 @@ export interface ToolDependencies {
   store: Store
   tasks: TaskManager
   health: HealthService
-  meetings: MeetingManager
 }
 
 type JsonSchema = Record<string, unknown>
@@ -488,127 +492,6 @@ export function toolDefinitions(): ToolDefinition[] {
       _meta: appOnlyMeta,
     },
     {
-      name: "team_meeting_create",
-      title: "创建会议",
-      description:
-        "创建一个多 CLI 会议：设定主题、参与者（数组顺序即发言顺序，未列出的 CLI 不参会）、轮数与总结者，可选主席，并必须显式提供 cwd（纪要目录）。未提供 cwd 时返回 needsInput，需先调用 team_meeting_workspace 预览并与用户确认后携带 cwd 重试。会议只讨论，禁止 CLI 调用工具/读文件；会议顺序表不携带任何任务归属字段。App 页面使用。",
-      inputSchema: {
-        type: "object",
-        properties: {
-          topic: { type: "string", maxLength: 2000 },
-          participantIds: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 6, description: "发言顺序即数组顺序；未列出的 CLI 不参会。" },
-          rounds: { type: "integer", minimum: 1, maximum: 6, description: "默认 2。" },
-          summarizerProviderId: { type: "string", description: "默认第一个参与者。" },
-          chairProviderId: { type: "string", description: "可选主席；必须是参与者之一。" },
-          orderVersion: { type: "integer", minimum: 1, description: "可选的顺序版本号（乐观锁），默认 1。" },
-          cwd: { type: "string", description: "纪要落盘的工作空间目录；必须显式提供。未提供时返回 needsInput，需先调用 team_meeting_workspace 预览并与用户确认。" },
-        },
-        required: ["topic", "participantIds", "cwd"],
-        additionalProperties: false,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-      _meta: appOnlyMeta,
-    },
-    {
-      name: "team_meeting_workspace",
-      title: "会议纪要目录",
-      description: "返回当前将用于写入会议纪要的目录与来源（显式 cwd / MCP roots / 插件数据目录兜底）。App 页面用于表单预览。",
-      inputSchema: emptySchema,
-      annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
-    },
-    {
-      name: "team_meeting_diagnostics",
-      title: "会议跨进程诊断",
-      description:
-        "只读诊断：返回本 Server 进程身份、当前会议租约（含持有者状态）以及每个会议的来源、是否在磁盘上、revision 与状态。绝不写盘、绝不改内存状态。App 页面使用。",
-      inputSchema: emptySchema,
-      annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
-    },
-    {
-      name: "team_meeting_stop",
-      title: "停止会议",
-      description: "立即终止进行中的会议：终止当前发言子进程，状态置 stopped，已产生的发言完整保留。App 页面使用。",
-      inputSchema: {
-        type: "object",
-        properties: { meetingId: { type: "string" }, reason: { type: "string", maxLength: 500 } },
-        required: ["meetingId"],
-        additionalProperties: false,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-      _meta: appOnlyMeta,
-    },
-    {
-      name: "team_meeting_detail",
-      title: "会议详情",
-      description: "读取单个会议的完整发言记录、纪要与状态，用于回看。",
-      inputSchema: {
-        type: "object",
-        properties: { meetingId: { type: "string" } },
-        required: ["meetingId"],
-        additionalProperties: false,
-      },
-      annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: {},
-    },
-    {
-      name: "team_meeting_list",
-      title: "会议历史",
-      description: "列出会议历史（主题、状态、轮数、发言数、是否有纪要）。",
-      inputSchema: emptySchema,
-      annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: {},
-    },
-    {
-      name: "team_meeting_human_decision",
-      title: "会议裁决人工确认/覆写",
-      description:
-        "对已结束会议的治理裁决做人工确认（approved）或人工覆写（override）。只写会议自身的裁决与人工确认记录，绝不写任务、配置或归属；主席治理开关关闭时拒绝，历史治理字段保持只读。App 页面使用。",
-      inputSchema: {
-        type: "object",
-        properties: {
-          meetingId: { type: "string" },
-          action: { type: "string", enum: ["approved", "override"], description: "approved=确认现有裁决；override=用人工内容替换最终裁决。" },
-          note: { type: "string", maxLength: 1000, description: "人工确认/覆写说明。" },
-          adoptedPoints: { type: "array", items: { type: "string" }, maxItems: 12, description: "仅 override：人工采纳要点。" },
-          rejectedDissents: {
-            type: "array",
-            maxItems: 12,
-            items: {
-              type: "object",
-              properties: {
-                providerId: { type: "string" },
-                point: { type: "string", maxLength: 500 },
-                reason: { type: "string", maxLength: 500 },
-              },
-              required: ["point", "reason"],
-              additionalProperties: false,
-            },
-            description: "仅 override：未采纳异议及理由。",
-          },
-          openRisks: { type: "array", items: { type: "string" }, maxItems: 12, description: "仅 override：残余风险。" },
-        },
-        required: ["meetingId", "action"],
-        additionalProperties: false,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      _meta: appOnlyMeta,
-    },
-    {
-      name: "team_meeting_adr",
-      title: "导出会议 ADR",
-      description: "只读导出一份会议的 ADR（Architecture Decision Record）Markdown：决策状态、法定人数、采纳点、未采纳异议、残余风险、缺席记录与人工确认。不写任何文件、任务或配置。",
-      inputSchema: {
-        type: "object",
-        properties: { meetingId: { type: "string" } },
-        required: ["meetingId"],
-        additionalProperties: false,
-      },
-      annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
-    },
-    {
       name: "open_team_dashboard",
       title: "团队大屏",
       description: "打开 CLI 团队控制台独立视图，展示任务、会话、技能、provider 健康与素材。",
@@ -722,28 +605,34 @@ async function buildSnapshot(
   deps: ToolDependencies,
   eventLimit = 80,
   currentSessionId?: string,
-  skipMeetingRefresh = false,
+  refreshMs = 0,
 ): Promise<TeamSnapshot> {
-  const taskList = deps.store.listTasks().map((task) => publicTask(task, eventLimit))
-  if (!skipMeetingRefresh) await deps.meetings.refreshFromDisk()
+  const started = performance.now()
+  const recentTasks = deps.store.listTasks().slice(-100)
+  const taskList = recentTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
   const [skillCatalog, snapshotAssets] = await Promise.all([
     skillCatalogEntries(deps.store.config),
-    buildSnapshotAssets(deps.store),
+    buildSnapshotAssets(deps.store, false),
   ])
+  const snapshotMs = Number((performance.now() - started).toFixed(2))
+  const perf: SnapshotPerf = {
+    refreshMs: Number(refreshMs.toFixed(2)),
+    snapshotMs,
+    totalMs: Number((refreshMs + snapshotMs).toFixed(2)),
+    taskCount: taskList.length,
+  }
   return {
     revision: deps.store.revision,
     currentSessionId,
     config: deps.store.config,
     runs: deps.store.runs.slice(-50),
-    tasks: taskList.slice(-100),
+    tasks: taskList,
     health: deps.store.health,
-    installJobs: deps.health.listInstallJobs(),
-    meetings: deps.meetings.list(),
-    activeMeetingId: deps.meetings.activeMeetingId(),
+    installJobs: deps.health.listInstallJobs(40),
     // Read-only shadow compare: both projections are derived from the same
     // task facts, the differences are reported and never written back.
     flowDiagnostics: buildFlowDiagnostics(
-      taskList.slice(-100),
+      taskList,
       deps.store.runs.slice(-50).flatMap((run) => run.taskIds),
     ),
     scheduler: deps.tasks.schedulerInfo(),
@@ -754,8 +643,9 @@ async function buildSnapshot(
     },
     features: { ...featureFlags(), avatarCustomUpload: avatarCustomUploadEnabled() },
     // Always present: process identity is a read-only diagnostic and is not
-    // gated by the cross-process switch.
+    // gated by any feature switch.
     serverIdentity: serverIdentity(),
+    _perf: perf,
   }
 }
 
@@ -886,7 +776,9 @@ export async function callTool(
   deps: ToolDependencies,
 ): Promise<ToolCallResult> {
   try {
+    const refreshStart = performance.now()
     await deps.store.refreshFromDisk()
+    const refreshMs = performance.now() - refreshStart
     const args = requireArgs(rawArgs)
     switch (name) {
       case "team_snapshot": {
@@ -903,18 +795,23 @@ export async function callTool(
         if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 200) {
           throw new Error("eventLimit 必须是 1..200 的整数")
         }
-        if (args.refreshHealth) {
-          const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
-          await deps.health.probeMany(enabled, { checkUpdate: false })
-        }
-        await deps.meetings.refreshFromDisk()
         if (sinceRevision !== undefined && !args.refreshHealth && deps.store.revision === sinceRevision) {
           return ok(`团队快照无变化（revision=${deps.store.revision}）。`, {
             unchanged: true,
             revision: deps.store.revision,
+            _perf: {
+              refreshMs: Number(refreshMs.toFixed(2)),
+              snapshotMs: 0,
+              totalMs: Number(refreshMs.toFixed(2)),
+              taskCount: deps.store.listTasks().length,
+            },
           })
         }
-        const snapshot = await buildSnapshot(deps, eventLimit, requestedSession || context.sessionId, true)
+        if (args.refreshHealth) {
+          const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
+          await deps.health.probeMany(enabled, { checkUpdate: false })
+        }
+        const snapshot = await buildSnapshot(deps, eventLimit, requestedSession || context.sessionId, refreshMs)
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
@@ -1189,173 +1086,6 @@ export async function callTool(
           dataBase64: file.bytes.toString("base64"),
         })
       }
-      case "team_meeting_create": {
-        // Governance is read-only: reject task-ownership write fields before
-        // any other validation and audit the attempt.
-        assertNoOwnershipWrite(args, "team_meeting_create")
-        assertKeys(args, ["topic", "participantIds", "rounds", "summarizerProviderId", "chairProviderId", "orderVersion", "cwd"], name)
-        const topic = assertPlainText(args.topic, "topic", 2 * 1024)
-        if (!Array.isArray(args.participantIds)) throw new Error("participantIds 必须是数组")
-        const participantIds = args.participantIds.map((item, index) => assertId(item, `participantIds[${index}]`))
-        const rounds = args.rounds === undefined ? 2 : Number(args.rounds)
-        if (!Number.isInteger(rounds) || rounds < 1 || rounds > 6) throw new Error("rounds 必须是 1..6 的整数")
-        const summarizerProviderId = args.summarizerProviderId === undefined
-          ? undefined
-          : assertId(args.summarizerProviderId, "summarizerProviderId")
-        const chairProviderId = args.chairProviderId === undefined
-          ? undefined
-          : assertId(args.chairProviderId, "chairProviderId")
-        if (chairProviderId !== undefined && !participantIds.includes(chairProviderId)) {
-          throw new Error("主席必须是会议参与者之一")
-        }
-        const orderVersion = args.orderVersion === undefined ? undefined : Number(args.orderVersion)
-        if (orderVersion !== undefined && (!Number.isInteger(orderVersion) || orderVersion < 1)) {
-          throw new Error("orderVersion 必须是 ≥1 的整数")
-        }
-        const explicitCwd = args.cwd === undefined ? undefined : asPath(args.cwd, "cwd")
-        if (!explicitCwd) {
-          // Host-initiated meetings must confirm the minutes location instead
-          // of silently using a request/process cwd.
-          const preview = await deps.meetings.previewWorkspace()
-          return {
-            isError: true,
-            content: [{
-              type: "text",
-              text: `创建会议前请先确认纪要位置：自动解析结果为 ${preview.dir}（来源：${preview.source}）。` +
-                "请调用 team_meeting_workspace 获取预览并向用户确认，再携带 cwd 重新调用 team_meeting_create。",
-            }],
-            structuredContent: { needsInput: true, workspace: preview },
-          }
-        }
-        const meeting = await deps.meetings.create(
-          { topic, participantIds, rounds, summarizerProviderId, chairProviderId, orderVersion, cwd: explicitCwd },
-          context.sessionId,
-        )
-        return ok(`已创建会议「${meeting.topic}」，发言顺序 ${meeting.orderSnapshot?.orderedParticipantIds.join(" → ") ?? meeting.participants.map((item) => item.providerId).join(" → ")}，${meeting.rounds} 轮，总结者 ${meeting.participants.find((item) => item.isSummarizer)?.providerName ?? meeting.summarizerProviderId}${meeting.chairProviderId ? `，主席 ${meeting.participants.find((item) => item.providerId === meeting.chairProviderId)?.providerName ?? meeting.chairProviderId}` : ""}。`, { meeting })
-      }
-      case "team_meeting_workspace": {
-        assertKeys(args, [], name)
-        const workspace = await deps.meetings.previewWorkspace()
-        return ok(`纪要目录：${workspace.dir}（来源：${workspace.source}）`, { workspace })
-      }
-      case "team_meeting_diagnostics": {
-        // Strictly read-only: no meeting refresh, no persist, no lease write.
-        assertKeys(args, [], name)
-        const identity = serverIdentity()
-        const rawLease = await readLease()
-        const lease = rawLease
-          ? {
-              pid: rawLease.pid,
-              pidStartTime: rawLease.pidStartTime,
-              dataDir: rawLease.dataDir,
-              meetingId: rawLease.meetingId,
-              ttlMs: rawLease.ttlMs,
-              heartbeatAt: rawLease.heartbeatAt,
-              acquiredAt: rawLease.acquiredAt,
-              live: isLeaseLive(rawLease),
-              blocksOthers: leaseBlocksOthers(rawLease),
-              holderState: leaseHolderState(rawLease),
-            }
-          : null
-        const meetingsDir = serverPaths().meetings
-        const byId = new Map<string, Record<string, unknown>>()
-        for (const meeting of deps.meetings.list()) {
-          byId.set(meeting.id, {
-            id: meeting.id,
-            origin: meeting.origin ?? null,
-            onDisk: false,
-            revision: meeting.revision,
-            status: meeting.status,
-          })
-        }
-        let entries: string[] = []
-        try {
-          entries = await readdir(meetingsDir)
-        } catch {
-          entries = []
-        }
-        for (const entry of entries) {
-          if (!entry.endsWith(".json") || entry.startsWith(".")) continue
-          let raw: unknown
-          try {
-            raw = JSON.parse(await readFile(path.join(meetingsDir, entry), "utf8"))
-          } catch {
-            continue
-          }
-          if (!isRecord(raw) || typeof raw.id !== "string") continue
-          const local = byId.get(raw.id)
-          byId.set(raw.id, {
-            id: raw.id,
-            origin: isRecord(raw.origin) ? raw.origin : null,
-            onDisk: true,
-            revision: typeof raw.revision === "number" ? raw.revision : local?.revision ?? 1,
-            status: typeof raw.status === "string" ? raw.status : local?.status ?? "stopped",
-          })
-        }
-        const meetings = [...byId.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)))
-        const text = [
-          `本进程 PID ${identity.pid}（启动于 ${identity.startedAt}），数据目录 ${identity.dataDir}（来源 ${identity.dataDirSource}）。`,
-          rawLease
-            ? `租约持有者 PID ${rawLease.pid}，heartbeat ${rawLease.heartbeatAt}，${lease?.blocksOthers ? "仍然有效" : "已过期"}。`
-            : "当前没有会议租约。",
-          `会议记录 ${meetings.length} 条。`,
-        ].join("\n")
-        return ok(text, { serverIdentity: identity, lease, meetings })
-      }
-      case "team_meeting_stop": {
-        assertKeys(args, ["meetingId", "reason"], name)
-        const meetingId = assertId(args.meetingId, "meetingId")
-        const reason = args.reason === undefined ? "用户停止会议" : assertPlainText(args.reason, "reason", 1000)
-        const meeting = await deps.meetings.stop(meetingId, reason)
-        return ok(`已请求停止会议「${meeting.topic}」，当前状态 ${meeting.status}。`, { meeting })
-      }
-      case "team_meeting_detail": {
-        assertKeys(args, ["meetingId"], name)
-        const meetingId = assertId(args.meetingId, "meetingId")
-        await deps.meetings.refreshFromDisk()
-        const meeting = deps.meetings.get(meetingId)
-        if (!meeting) return fail(`会议不存在: ${meetingId}`)
-        return ok(`会议「${meeting.topic}」：${meeting.status}，${meeting.utterances.length} 条发言，${meeting.summary ? "已生成纪要" : "无纪要"}。`, {
-          meeting,
-          origin: meeting.origin,
-          serverIdentity: serverIdentity(),
-        })
-      }
-      case "team_meeting_list": {
-        assertKeys(args, [], name)
-        await deps.meetings.refreshFromDisk()
-        const history = deps.meetings.history()
-        const text = history.length
-          ? history.map((entry) => `- ${entry.id} | ${entry.status} | ${entry.topic} | ${entry.rounds} 轮 · ${entry.utteranceCount} 发言${entry.hasSummary ? " · 有纪要" : ""}`).join("\n")
-          : "还没有会议记录。"
-        return ok(text, { meetings: history })
-      }
-      case "team_meeting_human_decision": {
-        // Governance is read-only for tasks/config: reject ownership writes first.
-        assertNoOwnershipWrite(args, "team_meeting_human_decision")
-        assertKeys(args, ["meetingId", "action", "note", "adoptedPoints", "rejectedDissents", "openRisks"], name)
-        const meetingId = assertId(args.meetingId, "meetingId")
-        if (args.action !== "approved" && args.action !== "override") {
-          throw new Error("action 必须是 approved 或 override")
-        }
-        await deps.meetings.refreshFromDisk()
-        const meeting = await deps.meetings.applyHumanDecision(meetingId, {
-          action: args.action,
-          note: args.note === undefined ? undefined : assertPlainText(args.note, "note", 1000),
-          adoptedPoints: args.adoptedPoints as string[] | undefined,
-          rejectedDissents: args.rejectedDissents as Array<{ providerId?: string; point: string; reason: string }> | undefined,
-          openRisks: args.openRisks as string[] | undefined,
-        })
-        const verb = args.action === "approved" ? "人工确认" : "人工覆写"
-        return ok(`已${verb}会议「${meeting.topic}」的裁决，当前状态 ${meeting.decisionStatus ?? "未记录"}。`, { meeting })
-      }
-      case "team_meeting_adr": {
-        assertKeys(args, ["meetingId"], name)
-        const meetingId = assertId(args.meetingId, "meetingId")
-        await deps.meetings.refreshFromDisk()
-        const adr = deps.meetings.exportAdr(meetingId)
-        return ok(adr.markdown, { adr })
-      }
       case "open_team_dashboard":
         assertKeys(args, [], name)
         return await openSnapshot(deps, "已打开团队大屏", context)
@@ -1395,11 +1125,22 @@ export function resourcesListResult(): Record<string, unknown> {
         description: "读取已通过校验的自定义头像文件；响应带 nosniff 与 sandbox CSP。",
         mimeType: "image/png",
       },
+      {
+        uriTemplate: catAssetResourceUri("{providerId}"),
+        name: "CLI 自定义动物素材",
+        title: "动物素材（按需读取）",
+        description: "按需读取已上传的 provider 动物素材，避免在快照中内联 base64。",
+        mimeType: "image/png",
+      },
     ],
   }
 }
 
-export async function resourcesReadResult(uri: string, paths?: ServerPaths): Promise<Record<string, unknown>> {
+export async function resourcesReadResult(
+  uri: string,
+  paths?: ServerPaths,
+  store?: Store,
+): Promise<Record<string, unknown>> {
   if (uri.startsWith(AVATAR_RESOURCE_PREFIX)) {
     const fileName = parseAvatarResourceUri(uri)
     if (!fileName) throw new AvatarValidationError("头像文件名无效", 400)
@@ -1412,6 +1153,22 @@ export async function resourcesReadResult(uri: string, paths?: ServerPaths): Pro
           mimeType: file.mime,
           blob: file.bytes.toString("base64"),
           _meta: { headers: file.headers },
+        },
+      ],
+    }
+  }
+  if (uri.startsWith(CAT_ASSET_RESOURCE_PREFIX)) {
+    const providerId = parseCatAssetResourceUri(uri)
+    if (!providerId) throw new Error("素材 providerId 无效")
+    if (!store) throw new Error("素材读取需要 Store 实例")
+    const asset = await readCatAssetResource(store, providerId)
+    if (!asset) throw new Error(`未找到 ${providerId} 的动物素材`)
+    return {
+      contents: [
+        {
+          uri,
+          mimeType: asset.mime,
+          blob: asset.bytes.toString("base64"),
         },
       ],
     }

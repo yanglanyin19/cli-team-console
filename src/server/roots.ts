@@ -18,7 +18,7 @@ interface PendingRoots {
  *
  * The plugin runs as an MCP Server, but MCP also lets a server ask the client
  * for its workspace roots. We only do this when the client advertised the
- * `roots` capability during initialize; otherwise every meeting creation would
+ * `roots` capability during initialize; otherwise every request would
  * pay a needless timeout on clients that do not implement it.
  */
 export class RootsRequester {

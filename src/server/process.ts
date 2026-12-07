@@ -147,33 +147,63 @@ async function isNodeEntry(file: string): Promise<boolean> {
   }
 }
 
+const shimCache = new Map<string, { stamp: string; parsed: ParsedShim }>()
+
+/** Clear the parsed-shim cache (e.g. after an npm install rewrote a launcher). */
+export function clearShimCache(): void {
+  shimCache.clear()
+}
+
 /**
  * npm/yarn .cmd shims are batch wrappers. Instead of running cmd.exe with an
  * untrusted command line, extract the Node script or native executable they
  * point at and spawn it directly. Unknown shims are refused.
  */
 export async function parseCmdShim(shimPath: string): Promise<ParsedShim> {
+  const resolvedShim = path.resolve(shimPath)
+  let info
+  try {
+    info = await stat(resolvedShim)
+  } catch (error) {
+    throw new Error(`无法读取 Windows .cmd 启动器 ${shimPath}: ${formatError(error)}`)
+  }
+  // Shims are re-read on every spawn; the mtime:size stamp keeps a parse only
+  // while the launcher is unchanged.
+  const stamp = `${info.mtimeMs}:${info.size}`
+  const cached = shimCache.get(resolvedShim)
+  if (cached && cached.stamp === stamp) {
+    return { file: cached.parsed.file, prefixArgs: [...cached.parsed.prefixArgs] }
+  }
+  const parsed = await parseCmdShimUncached(resolvedShim, info.size)
+  if (shimCache.size > 256) shimCache.clear()
+  shimCache.set(resolvedShim, { stamp, parsed: { file: parsed.file, prefixArgs: [...parsed.prefixArgs] } })
+  return parsed
+}
+
+async function parseCmdShimUncached(shimPath: string, size: number): Promise<ParsedShim> {
   const shimDir = path.dirname(shimPath)
   let text = ""
   try {
-    const info = await stat(shimPath)
-    if (info.size > 512 * 1024) throw new Error("shim too large")
+    if (size > 512 * 1024) throw new Error("shim too large")
     text = await readFile(shimPath, "utf8")
   } catch (error) {
     throw new Error(`无法读取 Windows .cmd 启动器 ${shimPath}: ${formatError(error)}`)
   }
 
   const candidates: Array<{ value: string; index: number }> = []
-  const collect = (pattern: RegExp): void => {
+  const collect = (pattern: RegExp, group = 1): void => {
     pattern.lastIndex = 0
     let match: RegExpExecArray | null
     while ((match = pattern.exec(text)) !== null) {
-      const value = match[2] ?? match[1]
+      const value = match[group] ?? match[2] ?? match[1]
       if (value) candidates.push({ value, index: match.index })
     }
   }
   collect(/"([^"]*?((?:%~?dp0%?|%dp0%|[A-Za-z]:[\\/]|\/)[^"]*\.(?:js|mjs|cjs)))"/gi)
   collect(/"([^"]*?((?:%~?dp0%?|%dp0%|[A-Za-z]:[\\/]|\/)[^"]*node_modules[\\/][^"]*[\\/]bin[\\/][^"]*))"/gi)
+  // Unquoted `%~dp0...` script paths (common in hand-written shims). The
+  // matched token is used verbatim; surrounding batch syntax is never executed.
+  collect(/%~?dp0%?[^\s"'<>|]*?\.(?:js|mjs|cjs)(?=[\s"'<>|]|$)/gi, 0)
 
   const seen = new Set<string>()
   for (const candidate of candidates.sort((a, b) => b.index - a.index)) {
@@ -195,6 +225,14 @@ export async function parseCmdShim(shimPath: string): Promise<ParsedShim> {
     const match = pattern.exec(text)
     if (!match) continue
     const native = resolveShimPath(match[1], shimDir)
+    if (path.basename(native).toLowerCase() === "node.exe") continue
+    if (await isFile(native)) return { file: native, prefixArgs: [] }
+  }
+  // Unquoted `%~dp0...\tool.exe` launchers.
+  const unquotedNative = /%~?dp0%?[^\s"'<>|]*?\.exe(?=[\s"'<>|]|$)/gi
+  let nativeMatch: RegExpExecArray | null
+  while ((nativeMatch = unquotedNative.exec(text)) !== null) {
+    const native = resolveShimPath(nativeMatch[0], shimDir)
     if (path.basename(native).toLowerCase() === "node.exe") continue
     if (await isFile(native)) return { file: native, prefixArgs: [] }
   }
