@@ -26,7 +26,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.13.0"
+  return "0.14.0"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every

@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.13.0`. This document describes the current version only.
+Current version: `0.14.0`. This document describes the current version only.
 
 ## Features
 

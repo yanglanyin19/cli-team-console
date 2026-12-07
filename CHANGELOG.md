@@ -2,6 +2,17 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.14.0] - 2026-12-07
+
+### 新增
+- **MCP 取消基建**：服务端接入 `notifications/cancelled` 请求取消信号，级联中止在途的 `team_wait`、健康探测与更新检查长调用。
+- **能力矩阵与两级显式回退**：新增 `src/shared/capabilities.ts` 作为 `reasoningEfforts` 与 `contextWindows` 单一事实源；保留旧/不兼容配置并在设置页标红提示；派发与 ACP 下发阶段显式就近降级并写入 `degradedParams`（不再静默丢弃 `minimal`），启动期零副作用参数错误最多触发一次去可选参数重试（绝不静默换模型）。
+- **工作区全能与分级两级审批**：`antigravity-policy.ts` 的 `edit + scoped` 模式开放工作区内读写与常用开发查看命令（保留全量内置 Deny 与零 `fs` 写入）；审批接入独立持久化审计日志 `<data>/audit/approvals.jsonl`（严格先落盘再写 stdin/ACP，写失败中止），新增 fail-closed 风险定级与服务端不可绕过高危拦截栅栏、多槽 `pendingApprovals` 队列、宿主一审工具 `team_host_review_approval`、控制台带 `batchDigest` 校验的批量确认 `team_approve_batch` 与置顶吸顶审批条。
+- **单写入者同 CLI 受控并发与冲突可观测**：解除全局 `clamp(8)` 截断，全局并发上限支持 `1–32`、单 CLI 并发支持 `1–16`（默认 `2`）；新增 `writer.lock.json` 单写入者互斥与基于 `ownerPid`/`ownerStartTime` 的中断恢复守卫（第二活跃进程自动 fail-closed 降级为只读模式，不抢写不误杀）；同一 Provider 并发运行期间禁用 `preferContinue`（`-c/--continue`）；支持 `team_delegate` 可选 `scopePaths` 派发前重叠预警、`crossModifiedFiles` 终态 worktree 交叉修改预警及流程卡 `#N` 实例编号。
+
+### 优化与清理
+- 清理 `src/ui/styles.css` 中未使用的历史 Office 视觉区块样式，控制 `dist/` 总产物维持在 `690 KB` 预算之内。
+
 ## [0.13.0] - 2026-12-07
 
 ### 变更与架构调整
@@ -37,6 +48,7 @@
 - 新增 Antigravity Phase 1 会话级 `--settings` 权限策略装配、权限拒绝事件采集，以及 Phase 2 `agy acp --stdio` 实时审批通道与只读全局规则诊断片段生成。
 - 补齐中英双语文档（`README.md` / `README.en.md`、`ARCHITECTURE.md` / `ARCHITECTURE.en.md`）。
 
+[0.14.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/yanglanyin19/cli-team-console/releases/tag/v0.12.0

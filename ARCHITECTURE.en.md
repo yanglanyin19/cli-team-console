@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.13.0`)
+# Architecture Overview (`0.14.0`)
 
 ## Goals
 
