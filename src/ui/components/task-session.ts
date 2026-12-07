@@ -23,9 +23,119 @@ function eventText(event: TaskEvent): string {
   return text || "（空事件）"
 }
 
+function readString(source: Record<string, unknown>, key: string): string | undefined {
+  const value = source[key]
+  return typeof value === "string" && value ? value : undefined
+}
+
+function approvalDecisionLabel(value: string): string {
+  if (/^(allow|allowed|approved)$/i.test(value)) return "已允许"
+  if (/^(host_deny|host_reject|host_denied|host_blocked)$/i.test(value)) return "宿主驳回"
+  if (/^(high_risk|blocked|blocked_high_risk)$/i.test(value)) return "高危阻断"
+  if (/^(deny|denied|rejected|reject)$/i.test(value)) return "已拒绝"
+  return value
+}
+
+/**
+ * 把结构化事件里的「参数降级」与「审批结果」渲染成可读标签：
+ * 降级展示 字段 A → B，审批展示 已允许 / 宿主驳回 / 高危阻断。
+ */
+function eventFlags(event: TaskEvent): HTMLElement | null {
+  const data = event.data
+  if (!data) return null
+  const chips: HTMLElement[] = []
+
+  const degradedRaw = data.degraded
+  const degradedObject =
+    degradedRaw && typeof degradedRaw === "object" ? (degradedRaw as Record<string, unknown>) : undefined
+  const degradedFrom = degradedObject ? readString(degradedObject, "from") : readString(data, "from")
+  const degradedTo = degradedObject ? readString(degradedObject, "to") : readString(data, "to")
+  const degradedField = degradedObject ? readString(degradedObject, "field") : undefined
+  const degradedReason = degradedObject
+    ? readString(degradedObject, "reason")
+    : readString(data, "degradeReason")
+  if (degradedRaw || degradedObject) {
+    const pair = degradedFrom || degradedTo ? `${degradedFrom ?? "默认"} → ${degradedTo ?? "省略"}` : "已降级"
+    const label = [degradedField ? `参数降级（${degradedField}）` : "参数降级", pair]
+    chips.push(flagChip(label.join("："), "warn", degradedReason ? `原因：${degradedReason}` : undefined))
+  }
+
+  const decisionRaw = readString(data, "approvalDecision")
+  if (decisionRaw) {
+    const label = approvalDecisionLabel(decisionRaw)
+    const tone = /宿主驳回|高危阻断|拒绝/.test(label) ? "danger" : "ok"
+    chips.push(flagChip(`审批：${label}`, tone, readString(data, "approvalId")))
+  }
+
+  if (chips.length === 0) return null
+  const box = document.createElement("div")
+  box.className = "session-event-flags"
+  box.dataset.eventFlags = ""
+  box.append(...chips)
+  return box
+}
+
+function flagChip(text: string, tone: "warn" | "danger" | "ok", title?: string): HTMLElement {
+  const chip = document.createElement("span")
+  chip.className = `session-event-flag is-${tone}`
+  chip.textContent = text
+  if (title) chip.title = title
+  return chip
+}
+
+/** 单条待审请求的最小视图：兼容 0.14 新增的多槽队列与风险研判字段。 */
+interface ApprovalSlot {
+  id: string
+  question: string
+  command?: string
+  requestedAt?: string
+  riskLevel?: string
+  hostAssessment?: string
+}
+
+/**
+ * 读取任务面板要展示的待审请求：优先用 `pendingApprovals` 多槽队列，
+ * 老任务缺失该字段时回退到单槽 `approval`。
+ */
+function approvalSlots(task: TeamTask): ApprovalSlot[] {
+  if (task.status !== "waiting_approval") return []
+  const rawQueue = (task as { pendingApprovals?: unknown }).pendingApprovals
+  const queue: unknown[] = Array.isArray(rawQueue) ? rawQueue : task.approval ? [task.approval] : []
+  const slots: ApprovalSlot[] = []
+  for (const entry of queue) {
+    if (!entry || typeof entry !== "object") continue
+    const approval = entry as Record<string, unknown>
+    if (approval.status !== "pending") continue
+    slots.push({
+      id: typeof approval.id === "string" && approval.id ? approval.id : `slot-${slots.length + 1}`,
+      question: typeof approval.question === "string" ? approval.question : "CLI 请求授权",
+      command: typeof approval.command === "string" && approval.command ? approval.command : undefined,
+      requestedAt: typeof approval.requestedAt === "string" ? approval.requestedAt : undefined,
+      riskLevel: typeof approval.riskLevel === "string" ? approval.riskLevel : undefined,
+      hostAssessment: typeof approval.hostAssessment === "string" ? approval.hostAssessment : undefined,
+    })
+  }
+  return slots
+}
+
+/**
+ * 风险等级徽章：只有明确 `low_risk` 才展示低危，其余（`high_risk` 或未定级）
+ * 一律按高危展示，宁严不宽。
+ */
+export function approvalRiskBadge(riskLevel?: string): HTMLElement {
+  const low = (riskLevel ?? "").toLowerCase() === "low_risk"
+  const badge = document.createElement("span")
+  badge.className = `approval-risk-badge ${low ? "is-low" : "is-high"}`
+  badge.textContent = low ? "低危" : "高危"
+  badge.setAttribute("role", "status")
+  badge.title = low ? "宿主研判为低风险操作" : "宿主研判为高风险或尚未定级，请逐条确认"
+  return badge
+}
+
 export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null {
-  const approval = task.approval
-  if (task.status !== "waiting_approval" || !approval || approval.status !== "pending") return null
+  const slots = approvalSlots(task)
+  const approval = slots[0]
+  if (!approval) return null
   const panel = document.createElement("section")
   panel.className = "inline-approval"
   const head = document.createElement("div")
@@ -33,14 +143,32 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   head.appendChild(icon("shield", 14))
   const title = document.createElement("strong")
   title.textContent = "CLI 请求授权"
-  const time = document.createElement("span")
-  time.className = "is-tabular"
-  time.textContent = fmtTime(approval.requestedAt)
-  head.append(title, time)
+  head.append(title, approvalRiskBadge(approval.riskLevel))
+  if (approval.requestedAt) {
+    const time = document.createElement("span")
+    time.className = "is-tabular"
+    time.textContent = fmtTime(approval.requestedAt)
+    head.appendChild(time)
+  }
   const question = document.createElement("p")
   question.className = "inline-approval-question"
   question.textContent = approval.question
   panel.append(head, question)
+  if (approval.hostAssessment) {
+    const assessment = document.createElement("p")
+    assessment.className = "inline-approval-assessment"
+    assessment.dataset.hostAssessment = ""
+    assessment.textContent = `宿主研判：${approval.hostAssessment}`
+    panel.appendChild(assessment)
+  }
+  if (slots.length > 1) {
+    // 多槽队列提示：面板只展示队首，其余由置顶审批条统一处理。
+    const queueNote = document.createElement("p")
+    queueNote.className = "inline-approval-queue is-tabular"
+    queueNote.dataset.approvalQueue = String(slots.length)
+    queueNote.textContent = `还有 ${slots.length - 1} 项待批请求`
+    panel.appendChild(queueNote)
+  }
 
   const latestAcpPermission = [...task.events]
     .reverse()
@@ -93,8 +221,17 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
     busy = true
     allow.disabled = true
     deny.disabled = true
-    void app
-      .respondApproval(task, decision, decision === "allow" ? allow : deny, commandInput?.value)
+    // 第 5 个参数是审批槽 id：主控接线后用于精确回传指定请求，未接线时被忽略。
+    void (app as unknown as {
+      respondApproval: (
+        task: TeamTask,
+        decision: "allow" | "deny",
+        opener?: HTMLButtonElement,
+        command?: string,
+        approvalId?: string,
+      ) => Promise<boolean>
+    })
+      .respondApproval(task, decision, decision === "allow" ? allow : deny, commandInput?.value, approval.id)
       .finally(() => {
         busy = false
         if (allow.isConnected) allow.disabled = false
@@ -324,6 +461,8 @@ export function renderTaskSession(
     text.textContent = eventText(event)
     text.title = event.text
     row.append(rowHead, text)
+    const flags = eventFlags(event)
+    if (flags) row.appendChild(flags)
     const reason = cliErrorNote(event.cliError, "session-row-reason")
     if (reason) row.appendChild(reason)
     scroller.appendChild(row)

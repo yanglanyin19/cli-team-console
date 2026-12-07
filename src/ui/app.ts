@@ -477,7 +477,10 @@ export class App {
 
   private taskFingerprint(snapshot: TeamSnapshot): string {
     return snapshot.tasks
-      .map((task) => `${task.id}:${task.status}:${task.events.at(-1)?.seq ?? 0}:${task.approval?.status ?? ""}`)
+      .map(
+        (task) =>
+          `${task.id}:${task.status}:${task.events.at(-1)?.seq ?? 0}:${task.approval?.status ?? ""}:${task.approval?.escalatedToUser ? "1" : "0"}:${task.pendingApprovals?.length ?? 0}`,
+      )
       .join("|")
   }
 
@@ -805,6 +808,7 @@ export class App {
     decision: "allow" | "deny",
     opener?: HTMLButtonElement,
     command?: string,
+    approvalId?: string,
   ): Promise<boolean> {
     if (this.disposed || this.approvalPending.has(task.id)) return false
     this.approvalPending.add(task.id)
@@ -812,7 +816,12 @@ export class App {
     try {
       const result = await this.tool<unknown>(
         "team_approve",
-        { taskId: task.id, decision, ...(decision === "allow" && command?.trim() ? { command: command.trim() } : {}) },
+        {
+          taskId: task.id,
+          ...(approvalId ? { approvalId } : {}),
+          decision,
+          ...(decision === "allow" && command?.trim() ? { command: command.trim() } : {}),
+        },
         "write",
       )
       const updated = taskDetailFromToolResult(result, task)
@@ -827,6 +836,43 @@ export class App {
     } finally {
       this.approvalPending.delete(task.id)
       if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async respondApprovalBatch(input: {
+    items: Array<{ taskId: string; approvalId: string; command?: string }>
+    decision: "allow" | "deny"
+    batchDigest: string
+    note?: string
+  }): Promise<boolean> {
+    if (this.disposed || !input.items.length) return false
+    if (input.items.some((item) => this.approvalPending.has(item.taskId))) return false
+    for (const item of input.items) this.approvalPending.add(item.taskId)
+    try {
+      await this.tool<unknown>(
+        "team_approve_batch",
+        {
+          decision: input.decision,
+          batchDigest: input.batchDigest,
+          items: input.items,
+          ...(input.note ? { note: input.note } : {}),
+        },
+        "write",
+      )
+      this.notify(
+        input.decision === "allow"
+          ? `已批量允许 ${input.items.length} 项 CLI 授权请求`
+          : `已批量拒绝 ${input.items.length} 项 CLI 授权请求`,
+        input.decision === "allow" ? "success" : "warn",
+      )
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`批量审批失败：${errorText(error)}`, "warn")
+      void this.refreshNow(true)
+      return false
+    } finally {
+      for (const item of input.items) this.approvalPending.delete(item.taskId)
     }
   }
 

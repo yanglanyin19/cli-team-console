@@ -154,14 +154,21 @@ function normalizeColor(value: unknown): string {
   return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(text) ? text : ""
 }
 
-function normalizeReasoningEffort(value: unknown, fallback = ""): string {
+/**
+ * 参数值只做通用净化（去控制字符、trim、限长），不再按枚举静默清空。
+ * 不合法的档位必须保留在配置里，交由能力矩阵标红并显式降级。
+ */
+function sanitizeParamText(value: unknown, fallback = ""): string {
   const text = asString(value, fallback)
-  return ["minimal", "low", "medium", "high", "xhigh", "max"].includes(text) ? text : ""
+  return text.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40)
+}
+
+function normalizeReasoningEffort(value: unknown, fallback = ""): string {
+  return sanitizeParamText(value, fallback)
 }
 
 function normalizeContextWindow(value: unknown, fallback = ""): string {
-  const text = asString(value, fallback)
-  return text === "400k" || text === "1m" ? text : ""
+  return sanitizeParamText(value, fallback)
 }
 
 const ANTIGRAVITY_PROFILES: AntigravityPermissionProfile[] = ["strict", "scoped", "unrestricted"]

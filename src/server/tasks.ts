@@ -3,9 +3,12 @@ import { readFile, realpath, stat, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import type {
+  ApprovalActor,
+  ApprovalAuditRecord,
   ApprovalDecision,
   AntigravityPermissionProfile,
   DelegateTaskInput,
+  ParamDegradation,
   PermissionDenial,
   ProviderConfig,
   TaskApproval,
@@ -16,6 +19,7 @@ import type {
   TaskMode,
   TaskStatus,
 } from "../shared/types.js"
+import { isRetryableStartupArgError } from "../shared/capabilities.js"
 import {
   AcpAuthError,
   AcpSessionRunner,
@@ -27,6 +31,12 @@ import {
 } from "./acp-runner.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
+import {
+  assertApprovalAuthority,
+  classifyApprovalRequest,
+  computeApprovalBatchDigest,
+  type ApprovalClassification,
+} from "./approval-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import {
   assertAcyclic,
@@ -71,6 +81,8 @@ export interface RequestContext {
   cwd?: string
   additionalDirectories: string[]
   sessionId?: string
+  /** MCP notifications/cancelled 传入的中断信号。 */
+  signal?: AbortSignal
 }
 
 export interface DelegateRequest {
@@ -85,9 +97,24 @@ export interface DelegateResult {
   tasks: TeamTask[]
 }
 
-interface PendingApproval extends TaskApproval {
-  allowInput: string
-  denyInput: string
+interface PendingApprovalEntry extends TaskApproval {
+  channel: "acp" | "stdin"
+  allowInput?: string
+  denyInput?: string
+  acpRequestId?: string | number
+  acpOptions?: AcpPermissionOption[]
+  classification: ApprovalClassification
+  tool?: string
+  target?: string
+}
+
+export interface ApproveOptions {
+  actor?: ApprovalActor
+  approvalId?: string
+  note?: string
+  command?: string
+  hostAssessment?: string
+  batchDigest?: string
 }
 
 interface TaskRuntime {
@@ -99,16 +126,12 @@ interface TaskRuntime {
   acp?: {
     runner: AcpSessionRunner
     sessionId?: string
-    pendingPermission?: {
-      requestId: string | number
-      options: AcpPermissionOption[]
-    }
   }
   skills?: SelectedSkill[]
   allowedRoots: string[]
   worktreeRequested: boolean
   effectiveCwd?: string
-  pendingApproval?: PendingApproval
+  pendingApprovals: PendingApprovalEntry[]
 }
 
 class TaskCancelledError extends Error {
@@ -436,8 +459,10 @@ export class TaskManager {
     if (!runtime) {
       runtime = {
         cancelRequested: false,
+        skills: [],
         allowedRoots: [],
         worktreeRequested: true,
+        pendingApprovals: [],
       }
       this.runtimes.set(taskId, runtime)
     }
@@ -706,7 +731,7 @@ export class TaskManager {
     runtime.cancelRequested = false
     runtime.cancelReason = undefined
     runtime.interruptReason = undefined
-    runtime.pendingApproval = undefined
+    runtime.pendingApprovals = []
     if (task.worktreePath) runtime.worktreeRequested = true
     await this.store.updateTask(
       taskId,
@@ -717,6 +742,7 @@ export class TaskManager {
         current.finishedAt = undefined
         current.startedAt = undefined
         current.blockedByUpstream = undefined
+        current.pendingApprovals = undefined
         current.attempt = normalizeAttempt(current.attempt) + 1
         current.progress = { phase: "queued", label: "追加指令排队中" }
       },
@@ -767,94 +793,433 @@ export class TaskManager {
     return (this.store.getTask(taskId) ?? task) as TeamTask
   }
 
-  async approve(taskId: string, decision: ApprovalDecision, note?: string, command?: string): Promise<TeamTask> {
-    if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
-    const task = this.store.getTask(taskId)
-    if (!task) throw new Error(`任务不存在: ${taskId}`)
-    if (task.status !== "waiting_approval" || task.approval?.status !== "pending") {
-      throw new Error("该任务当前没有等待中的授权请求")
+  private toPublicApproval(entry: PendingApprovalEntry): TaskApproval {
+    return {
+      id: entry.id,
+      question: entry.question,
+      command: entry.command,
+      status: entry.status,
+      requestedAt: entry.requestedAt,
+      resolvedAt: entry.resolvedAt,
+      decision: entry.decision,
+      riskLevel: entry.riskLevel,
+      riskReasons: entry.riskReasons,
+      ...(entry.hostAssessment ? { hostAssessment: entry.hostAssessment } : {}),
+      ...(entry.actor ? { actor: entry.actor } : {}),
+      ...(entry.escalatedToUser ? { escalatedToUser: true } : {}),
+      ...(entry.batchDigest ? { batchDigest: entry.batchDigest } : {}),
     }
-    const runtime = this.runtimeFor(taskId)
-    const acpPending = runtime.acp?.pendingPermission
-    if (acpPending && runtime.acp) {
-      runtime.acp.runner.respondPermission(acpPending.requestId, decision, acpPending.options)
-      runtime.acp.pendingPermission = undefined
-    } else {
-      const pending = runtime.pendingApproval
-      const stdin = runtime.child?.stdin
-      if (!pending || !stdin || stdin.destroyed || !stdin.writable) {
-        throw new Error("CLI 没有保持可写的标准输入，无法从插件回传授权；请在 CLI 原终端完成确认。")
-      }
-      const edited = command?.trim()
-      stdin.write(
-        decision === "allow" && edited ? `${edited}\n` : decision === "allow" ? pending.allowInput : pending.denyInput,
-        "utf8",
-      )
-      runtime.pendingApproval = undefined
-    }
-    const at = nowIso()
-    const status = decision === "allow" ? "approved" : "denied"
+  }
+
+  /** 将多槽队列同步到持久化任务记录；队列非空保持 waiting_approval，清空后恢复 running。 */
+  private async syncTaskApprovals(
+    taskId: string,
+    runtime: TaskRuntime,
+    lastResolved?: TaskApproval,
+    workingLabel?: string,
+  ): Promise<void> {
+    const queue = runtime.pendingApprovals.map((entry) => this.toPublicApproval(entry))
     await this.store.updateTask(
       taskId,
       (current) => {
-        // The CLI may finish while the approval request is being answered; do
-        // not downgrade a terminal task back to running.
+        if (queue.length > 0) {
+          current.pendingApprovals = queue
+          current.approval = queue[0]
+          if (!isTerminalStatus(current.status)) {
+            current.status = "waiting_approval"
+            const suffix = queue.length > 1 ? `（队列 ${queue.length} 项）` : ""
+            current.progress = {
+              phase: "reviewing",
+              label: `${queue[0].escalatedToUser ? "等待用户审批" : "等待授权"}${suffix}`,
+            }
+          }
+          return
+        }
+        current.pendingApprovals = undefined
+        if (lastResolved) current.approval = lastResolved
         if (current.status === "waiting_approval") {
           current.status = "running"
-          current.progress = { phase: "working", label: decision === "allow" ? "授权通过，继续执行" : "已拒绝授权" }
-        }
-        if (current.approval) {
-          current.approval.status = status
-          current.approval.decision = decision
-          current.approval.resolvedAt = at
+          current.progress = { phase: "working", label: workingLabel ?? "执行中" }
         }
       },
       true,
     )
+  }
+
+  private buildAuditRecord(input: {
+    taskId: string
+    entry: PendingApprovalEntry
+    classification: ApprovalClassification
+    actor: ApprovalActor
+    action: ApprovalDecision | "escalate"
+    note?: string
+    hostAssessment?: string
+    batchDigest?: string
+    blockedByGuard?: boolean
+  }): ApprovalAuditRecord {
+    return {
+      id: randomId("audit"),
+      at: nowIso(),
+      taskId: input.taskId,
+      approvalId: input.entry.id,
+      actor: input.actor,
+      action: input.action,
+      riskLevel: input.classification.riskLevel,
+      reasons: [...input.classification.reasons],
+      ...(input.entry.command ? { command: input.entry.command } : {}),
+      question: input.entry.question,
+      ...(input.hostAssessment ? { hostAssessment: clamp(input.hostAssessment, 1000) } : {}),
+      ...(input.note ? { note: clamp(input.note, 500) } : {}),
+      ...(input.batchDigest ? { batchDigest: input.batchDigest } : {}),
+      ...(input.blockedByGuard ? { blockedByGuard: true } : {}),
+    }
+  }
+
+  /**
+   * 审批放行/拒绝统一入口：严格“先独立落盘审计 → 硬拦截鉴权 → 再写回 stdin/ACP”。
+   * `actor === "host"` 且操作为高危或越界时，强制落盘拦截记录并拒绝执行。
+   */
+  async approve(
+    taskId: string,
+    decision: ApprovalDecision,
+    optionsOrNote?: string | ApproveOptions,
+    legacyCommand?: string,
+  ): Promise<TeamTask> {
+    if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
+    const opts: ApproveOptions =
+      typeof optionsOrNote === "string"
+        ? { actor: "user", note: optionsOrNote, command: legacyCommand }
+        : isRecord(optionsOrNote)
+          ? (optionsOrNote as ApproveOptions)
+          : { actor: "user", command: legacyCommand }
+    const actor: ApprovalActor = opts.actor === "host" ? "host" : "user"
+    const command = opts.command
+    const note = opts.note
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`任务不存在: ${taskId}`)
+    const runtime = this.runtimeFor(taskId)
+    const targetIndex = opts.approvalId
+      ? runtime.pendingApprovals.findIndex((item) => item.id === opts.approvalId)
+      : 0
+    if (task.status !== "waiting_approval" || targetIndex < 0 || !runtime.pendingApprovals[targetIndex]) {
+      throw new Error(opts.approvalId ? `未找到等待中的授权请求: ${opts.approvalId}` : "该任务当前没有等待中的授权请求")
+    }
+    const entry = runtime.pendingApprovals[targetIndex]
+    const effectiveCommand = decision === "allow" && command?.trim() ? command.trim() : entry.command
+    const classification = classifyApprovalRequest({
+      question: entry.question,
+      command: effectiveCommand,
+      tool: entry.tool,
+      target: entry.target,
+      taskCwd: task.cwd,
+      worktreePath: task.worktreePath,
+      channel: entry.channel,
+    })
+
+    // 不可绕过高危栅栏：宿主越权 allow 必须先记拦截审计再抛错，绝不写 stdin/ACP。
+    try {
+      assertApprovalAuthority({ actor, decision, classification })
+    } catch (guardError) {
+      const blockedRecord = this.buildAuditRecord({
+        taskId,
+        entry: { ...entry, command: effectiveCommand },
+        classification,
+        actor,
+        action: decision,
+        note,
+        hostAssessment: opts.hostAssessment ?? classification.summaryZh,
+        batchDigest: opts.batchDigest,
+        blockedByGuard: true,
+      })
+      await this.store.appendApprovalAudit(blockedRecord as unknown as Record<string, unknown>).catch(() => undefined)
+      this.store.appendEvent(taskId, {
+        type: "status",
+        role: "system",
+        text: `高危栅栏已拦截宿主放行：${formatError(guardError)}`,
+        data: {
+          kind: "approval_blocked_by_guard",
+          approvalId: entry.id,
+          actor,
+          riskLevel: classification.riskLevel,
+          reasons: classification.reasons,
+        },
+      })
+      throw guardError
+    }
+
+    const hostAssessment = opts.hostAssessment?.trim() || entry.hostAssessment || classification.summaryZh
+    // 先检查通道可用性，再落审计、再写入真实外部进程通道，避免失效通道写虚假放行。
+    if (entry.channel === "acp") {
+      if (!runtime.acp || entry.acpRequestId === undefined) {
+        throw new Error("ACP 会话未保持等待中的权限请求")
+      }
+    } else {
+      const stdin = runtime.child?.stdin
+      if (!stdin || stdin.destroyed || !stdin.writable) {
+        throw new Error("CLI 没有保持可写的标准输入，无法从插件回传授权；请在 CLI 原终端完成确认。")
+      }
+    }
+
+    const auditRecord = this.buildAuditRecord({
+      taskId,
+      entry: { ...entry, command: effectiveCommand },
+      classification,
+      actor,
+      action: decision,
+      note,
+      hostAssessment,
+      batchDigest: opts.batchDigest,
+    })
+    // 硬不变量：审计落盘失败时必须抛错中止，绝不向外部 CLI 写入放行/拒绝。
+    await this.store.appendApprovalAudit(auditRecord as unknown as Record<string, unknown>)
+
+    if (entry.channel === "acp" && runtime.acp && entry.acpRequestId !== undefined) {
+      runtime.acp.runner.respondPermission(entry.acpRequestId, decision, entry.acpOptions ?? [])
+    } else if (runtime.child?.stdin) {
+      const edited = command?.trim()
+      runtime.child.stdin.write(
+        decision === "allow" && edited ? `${edited}\n` : decision === "allow" ? (entry.allowInput ?? "y\n") : (entry.denyInput ?? "n\n"),
+        "utf8",
+      )
+    }
+
+    runtime.pendingApprovals.splice(targetIndex, 1)
+    const at = nowIso()
+    const resolved: TaskApproval = {
+      ...this.toPublicApproval(entry),
+      command: effectiveCommand,
+      status: decision === "allow" ? "approved" : "denied",
+      decision,
+      resolvedAt: at,
+      actor,
+      hostAssessment,
+      riskLevel: classification.riskLevel,
+      riskReasons: classification.reasons,
+      ...(opts.batchDigest ? { batchDigest: opts.batchDigest } : {}),
+    }
+    await this.syncTaskApprovals(
+      taskId,
+      runtime,
+      resolved,
+      decision === "allow" ? "授权通过，继续执行" : "已拒绝授权",
+    )
+    const actorLabel = actor === "host" ? "宿主代理" : "用户"
     this.store.appendEvent(taskId, {
       type: "status",
       role: "system",
-      text: decision === "allow" ? "用户在控制台允许了一次 CLI 授权请求" : "用户在控制台拒绝了 CLI 授权请求",
-      data: { decision, note: note ? clamp(note, 500) : undefined },
+      text:
+        decision === "allow"
+          ? `${actorLabel}允许了一次 CLI 授权请求（${classification.riskLevel}）`
+          : `${actorLabel}拒绝了 CLI 授权请求（${classification.riskLevel}）`,
+      data: {
+        kind: "approval_resolved",
+        approvalId: entry.id,
+        approvalDecision: decision,
+        decision,
+        actor,
+        riskLevel: classification.riskLevel,
+        hostAssessment,
+        note: note ? clamp(note, 500) : undefined,
+        ...(opts.batchDigest ? { batchDigest: opts.batchDigest } : {}),
+      },
     })
     return this.store.getTask(taskId) as TeamTask
   }
 
-  private requestApproval(taskId: string, runtime: TaskRuntime, detected: { question: string; command?: string; allowInput: string; denyInput: string }): void {
+  /**
+   * 宿主将待审请求升级给用户人工确认：附写中文风险研判并先落审计。
+   */
+  async hostReviewApproval(input: {
+    taskId: string
+    approvalId?: string
+    action: "allow" | "deny" | "escalate"
+    hostAssessment: string
+    note?: string
+  }): Promise<TeamTask> {
+    if (input.action === "allow" || input.action === "deny") {
+      return await this.approve(input.taskId, input.action, {
+        actor: "host",
+        approvalId: input.approvalId,
+        hostAssessment: input.hostAssessment,
+        note: input.note,
+      })
+    }
+    if (input.action !== "escalate") throw new Error("action 只能是 allow、deny 或 escalate")
+    const task = this.store.getTask(input.taskId)
+    if (!task) throw new Error(`任务不存在: ${input.taskId}`)
+    const runtime = this.runtimeFor(input.taskId)
+    const targetIndex = input.approvalId
+      ? runtime.pendingApprovals.findIndex((item) => item.id === input.approvalId)
+      : 0
+    if (task.status !== "waiting_approval" || targetIndex < 0 || !runtime.pendingApprovals[targetIndex]) {
+      throw new Error("该任务当前没有等待中的授权请求")
+    }
+    const entry = runtime.pendingApprovals[targetIndex]
+    const assessment = clamp(input.hostAssessment.trim() || entry.classification.summaryZh, 1000)
+    const auditRecord = this.buildAuditRecord({
+      taskId: input.taskId,
+      entry,
+      classification: entry.classification,
+      actor: "host",
+      action: "escalate",
+      hostAssessment: assessment,
+      note: input.note,
+    })
+    await this.store.appendApprovalAudit(auditRecord as unknown as Record<string, unknown>)
+    entry.hostAssessment = assessment
+    entry.escalatedToUser = true
+    entry.actor = "host"
+    await this.syncTaskApprovals(input.taskId, runtime)
+    this.store.appendEvent(input.taskId, {
+      type: "status",
+      role: "system",
+      text: `宿主已升级至用户审批：${assessment}`,
+      data: {
+        kind: "approval_escalated",
+        approvalId: entry.id,
+        actor: "host",
+        riskLevel: entry.classification.riskLevel,
+        hostAssessment: assessment,
+      },
+    })
+    return this.store.getTask(input.taskId) as TeamTask
+  }
+
+  /**
+   * 仅限 UI 用户通道触发的一键批量审批：校验实时计算的 batchDigest 必须完全匹配。
+   */
+  async approveBatch(input: {
+    items: Array<{ taskId: string; approvalId: string; command?: string }>
+    decision: ApprovalDecision
+    batchDigest: string
+    note?: string
+  }): Promise<TeamTask[]> {
+    if (input.decision !== "allow" && input.decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
+    if (!input.items.length) throw new Error("批量审批 items 不能为空")
+    const resolvedEntries: Array<{ taskId: string; approvalId: string; command?: string; question: string }> = []
+    for (const item of input.items) {
+      const task = this.store.getTask(item.taskId)
+      if (!task || task.status !== "waiting_approval") {
+        throw new Error(`任务当前不在等待审批状态：${item.taskId}`)
+      }
+      const runtime = this.runtimeFor(item.taskId)
+      const entry = runtime.pendingApprovals.find((candidate) => candidate.id === item.approvalId)
+      if (!entry) throw new Error(`待审请求不存在或已失效：${item.taskId}/${item.approvalId}`)
+      resolvedEntries.push({
+        taskId: item.taskId,
+        approvalId: item.approvalId,
+        command: entry.command,
+        question: entry.question,
+      })
+    }
+    const actualDigest = computeApprovalBatchDigest(resolvedEntries)
+    if (actualDigest !== input.batchDigest) {
+      throw new Error(`审批批次摘要不匹配（预期 ${actualDigest}，收到 ${input.batchDigest}），可能已有新增或变更，请刷新后确认`)
+    }
+    const updated: TeamTask[] = []
+    for (const item of input.items) {
+      updated.push(
+        await this.approve(item.taskId, input.decision, {
+          actor: "user",
+          approvalId: item.approvalId,
+          command: item.command,
+          note: input.note,
+          batchDigest: input.batchDigest,
+        }),
+      )
+    }
+    return updated
+  }
+
+  private enqueueApproval(
+    taskId: string,
+    runtime: TaskRuntime,
+    spec: {
+      channel: "acp" | "stdin"
+      question: string
+      command?: string
+      tool?: string
+      target?: string
+      allowInput?: string
+      denyInput?: string
+      acpRequestId?: string | number
+      acpOptions?: AcpPermissionOption[]
+      suggestedAllowRule?: string
+      acpEventData?: Record<string, unknown>
+    },
+  ): PendingApprovalEntry | null {
     const task = this.store.getTask(taskId)
-    if (!task || isTerminal(task.status) || task.status === "waiting_approval") return
-    if (runtime.pendingApproval) return
-    const approval: PendingApproval = {
+    if (!task || isTerminal(task.status)) return null
+    if (
+      spec.channel === "acp" &&
+      spec.acpRequestId !== undefined &&
+      runtime.pendingApprovals.some((item) => item.acpRequestId === spec.acpRequestId)
+    ) {
+      return null
+    }
+    if (
+      spec.channel === "stdin" &&
+      runtime.pendingApprovals.some((item) => item.channel === "stdin" && item.question === spec.question)
+    ) {
+      return null
+    }
+    const classification = classifyApprovalRequest({
+      question: spec.question,
+      command: spec.command,
+      tool: spec.tool,
+      target: spec.target,
+      taskCwd: task.cwd,
+      worktreePath: task.worktreePath,
+      channel: spec.channel,
+    })
+    const entry: PendingApprovalEntry = {
       id: randomId("approval"),
-      question: detected.question,
-      command: detected.command,
+      question: spec.question,
+      command: spec.command,
       status: "pending",
       requestedAt: nowIso(),
-      allowInput: detected.allowInput,
-      denyInput: detected.denyInput,
+      channel: spec.channel,
+      allowInput: spec.allowInput,
+      denyInput: spec.denyInput,
+      acpRequestId: spec.acpRequestId,
+      acpOptions: spec.acpOptions,
+      classification,
+      riskLevel: classification.riskLevel,
+      riskReasons: [...classification.reasons],
+      tool: spec.tool,
+      target: spec.target,
     }
-    runtime.pendingApproval = approval
-    const publicApproval: TaskApproval = {
-      id: approval.id,
-      question: approval.question,
-      command: approval.command,
-      status: approval.status,
-      requestedAt: approval.requestedAt,
-    }
-    void this.store.updateTask(
-      taskId,
-      (current) => {
-        current.status = "waiting_approval"
-        current.approval = publicApproval
-        current.progress = { phase: "reviewing", label: "等待授权" }
-      },
-      true,
-    )
+    runtime.pendingApprovals.push(entry)
+    void this.syncTaskApprovals(taskId, runtime)
+    const publicApproval = this.toPublicApproval(entry)
     this.store.appendEvent(taskId, {
       type: "status",
       role: "system",
-      text: `CLI 请求授权：${approval.question}`,
-      data: { approval: publicApproval },
+      text:
+        spec.suggestedAllowRule
+          ? `CLI 请求授权（${classification.riskLevel}）：${spec.question}（可在全局 allow 中加入 ${spec.suggestedAllowRule} 以减少弹窗）`
+          : `CLI 请求授权（${classification.riskLevel}）：${spec.question}`,
+      data: {
+        ...spec.acpEventData,
+        approval: publicApproval,
+        riskLevel: classification.riskLevel,
+        riskReasons: classification.reasons,
+      },
+    })
+    return entry
+  }
+
+  private requestApproval(
+    taskId: string,
+    runtime: TaskRuntime,
+    detected: { question: string; command?: string; allowInput: string; denyInput: string },
+  ): void {
+    this.enqueueApproval(taskId, runtime, {
+      channel: "stdin",
+      question: detected.question,
+      command: detected.command,
+      allowInput: detected.allowInput,
+      denyInput: detected.denyInput,
     })
   }
 
@@ -1008,33 +1373,18 @@ export class TaskManager {
     runner.on("permission", (req: AcpPermissionRequest) => {
       if (req.toolCallId) promptedToolCalls.add(req.toolCallId)
       if (!runtime.acp) return
-      runtime.acp.pendingPermission = { requestId: req.requestId, options: req.options }
       const suggestedAllowRule = suggestAllowRuleForCommand(req.command, process.platform)
-      const publicApproval: TaskApproval = {
-        id: randomId("approval"),
+      this.enqueueApproval(task.id, runtime, {
+        channel: "acp",
         question: req.question,
         command: req.command,
-        status: "pending",
-        requestedAt: nowIso(),
-      }
-      void this.store.updateTask(
-        task.id,
-        (current) => {
-          current.status = "waiting_approval"
-          current.approval = publicApproval
-          current.progress = { phase: "reviewing", label: "等待授权（ACP）" }
-        },
-        true,
-      )
-      appendTaskEvent({
-        type: "status",
-        role: "system",
-        text: suggestedAllowRule
-          ? `CLI 请求授权：${req.question}（可在全局 allow 中加入 ${suggestedAllowRule} 以减少弹窗）`
-          : `CLI 请求授权：${req.question}`,
-        data: {
+        tool: req.title,
+        target: req.command,
+        acpRequestId: req.requestId,
+        acpOptions: req.options,
+        suggestedAllowRule,
+        acpEventData: {
           kind: "acp_permission",
-          approval: publicApproval,
           options: req.options,
           ...(suggestedAllowRule ? { suggestedAllowRule } : {}),
         },
@@ -1238,7 +1588,7 @@ export class TaskManager {
     let releaseLock: (() => void) | undefined
     let agySettingsPath: string | undefined
     let agyUnrestricted = false
-    runtime.pendingApproval = undefined
+    runtime.pendingApprovals = []
     try {
       if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
       this.throwIfStopping(runtime)
@@ -1425,6 +1775,7 @@ export class TaskManager {
         model: effectiveModel,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
+        providerVersion: this.store.health[provider.id]?.version,
         resumeSessionId,
         preferContinue,
         addDirs: plan.addDirs,
@@ -1436,9 +1787,20 @@ export class TaskManager {
       }
       await this.store.updateTask(taskId, (current) => {
         current.resumeMode = resumeMode
+        if (invocation.degradedParams?.length) {
+          current.degradedParams = invocation.degradedParams
+        }
       })
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
+      if (invocation.degradedParams?.length) {
+        appendStartupEvent({
+          type: "status",
+          role: "system",
+          text: invocation.degradedParams.map((item) => item.reason).join("；"),
+          data: { kind: "param_degraded", degraded: invocation.degradedParams },
+        })
+      }
 
       // Both steps are independent: resolving the spawn spec touches only the
       // filesystem, the progress write only memory, so run them together.
@@ -1477,7 +1839,11 @@ export class TaskManager {
           },
         })
       }
-      await this.runProcess(
+      const hadOptionalParams = Boolean(
+        (task.reasoningEffort || provider.reasoningEffort)?.trim() ||
+          (task.contextWindow || provider.contextWindow)?.trim(),
+      )
+      const firstOutcome = await this.runProcess(
         task,
         runtime,
         adapter,
@@ -1486,7 +1852,49 @@ export class TaskManager {
         invocation.stdin,
         provider.custom ? provider.custom.keepStdinOpen === true : false,
         agyUnrestricted,
+        hadOptionalParams,
       )
+      // 两级回退第 2 级：仅当无任何工具/文本输出副作用、非取消/中断、非 429/auth 且命中启动参数校验白名单时重试一次，绝不换模型。
+      if (firstOutcome.deferredRetry) {
+        appendStartupEvent({
+          type: "status",
+          role: "system",
+          text: "检测到无副作用启动参数被 CLI 拒绝，已剥离思考强度与上下文参数单次重试（未更换模型）",
+          data: {
+            kind: "startup_arg_retry",
+            reason: firstOutcome.failureText,
+          },
+        })
+        const retryInvocation = adapter.build({
+          provider,
+          prompt,
+          mode: task.mode,
+          model: effectiveModel,
+          reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+          contextWindow: task.contextWindow || provider.contextWindow,
+          providerVersion: this.store.health[provider.id]?.version,
+          stripOptionalParams: true,
+          resumeSessionId,
+          preferContinue,
+          addDirs: plan.addDirs,
+          pluginDirs: plan.pluginDirs,
+          antigravity: agy,
+        })
+        const retrySpec = await buildSpawnSpec(retryInvocation.command, retryInvocation.args)
+        this.throwIfCancelled(runtime)
+        this.throwIfStopping(runtime)
+        await this.runProcess(
+          task,
+          runtime,
+          adapter,
+          retrySpec,
+          effectiveCwd,
+          retryInvocation.stdin,
+          provider.custom ? provider.custom.keepStdinOpen === true : false,
+          agyUnrestricted,
+          false,
+        )
+      }
     } catch (error) {
       if (runtime.interruptReason || this.shuttingDown) {
         await this.finalizeInterrupted(task, runtime)
@@ -1569,7 +1977,8 @@ export class TaskManager {
     stdin: string | undefined,
     keepStdinOpen: boolean,
     unrestricted: boolean,
-  ): Promise<void> {
+    allowArgRetry = false,
+  ): Promise<{ deferredRetry: boolean; failureText: string }> {
     const state = createParseState()
     const stdoutSplitter = new LineSplitter()
     const stderrSplitter = new LineSplitter(512 * 1024)
@@ -1577,6 +1986,7 @@ export class TaskManager {
     let stderrTail = ""
     let sessionRecorded = false
     let firstOutput = true
+    let hadSideEffects = false
     const permissionDenials: PermissionDenial[] = []
     const denialByKey = new Map<string, PermissionDenial>()
     const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => {
@@ -1663,6 +2073,9 @@ export class TaskManager {
 
     const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
       for (const event of events) {
+        if (event.type === "tool" || (event.type === "message" && event.role === "assistant")) {
+          hadSideEffects = true
+        }
         appendTaskEvent(event)
         if (task.providerId === "antigravity" && event.data?.kind === "permission_denied") {
           const action = typeof event.data.action === "string" && event.data.action
@@ -1758,7 +2171,7 @@ export class TaskManager {
     }
 
     const outcome = await closed
-    runtime.pendingApproval = undefined
+    runtime.pendingApprovals = []
     for (const line of stdoutSplitter.flush()) handleStdout(line)
     for (const line of stderrSplitter.flush()) {
       if (!line.trim()) continue
@@ -1768,13 +2181,15 @@ export class TaskManager {
 
     if (runtime.interruptReason) {
       await this.finalizeInterrupted(task, runtime)
-      return
+      return { deferredRetry: false, failureText: "" }
     }
     if (runtime.cancelRequested) {
       await this.finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消", outcome.code)
-      return
+      return { deferredRetry: false, failureText: "" }
     }
-    if (task.status === "interrupted" || task.status === "cancelled") return
+    if (task.status === "interrupted" || task.status === "cancelled") {
+      return { deferredRetry: false, failureText: "" }
+    }
 
     const resultText =
       (state.resultText || state.lastAssistantText || state.outputText.join("\n")).trim() ||
@@ -1800,6 +2215,17 @@ export class TaskManager {
       }
     }
     const succeeded = !failure
+    const cliCategory = state.cliError?.category
+    const categoryAllowsArgRetry = !cliCategory || cliCategory === "unknown" || cliCategory === "process_error"
+    if (
+      !succeeded &&
+      allowArgRetry &&
+      !hadSideEffects &&
+      categoryAllowsArgRetry &&
+      isRetryableStartupArgError(`${failure}\n${stderrTail}`)
+    ) {
+      return { deferredRetry: true, failureText: failure }
+    }
     const result = resultText || (succeeded ? "任务完成（CLI 未返回文本输出）。" : "")
     const error = failure
       ? `${failure}${stderrTail.trim() ? `\n${truncateBytes(stderrTail.trim(), 4000)}` : ""}`
@@ -1814,6 +2240,7 @@ export class TaskManager {
         current.result = result ? truncateBytes(result, 64 * 1024) : undefined
         current.error = error ? truncateBytes(error, 8000) : undefined
         current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
+        current.pendingApprovals = undefined
         if (denialCount > 0) current.permissionDenials = [...permissionDenials]
         if (state.sessionId) current.providerSessionId = state.sessionId
         if (state.usage) {
@@ -1848,6 +2275,7 @@ export class TaskManager {
     if (succeeded) {
       void this.health.probeProvider(task.providerId, { force: false }).catch(() => undefined)
     }
+    return { deferredRetry: false, failureText: failure }
   }
 
   private async finalizeCancelled(
@@ -1914,8 +2342,15 @@ export class TaskManager {
     return publicTask(task, Math.max(1, Math.min(eventLimit, 2000)))
   }
 
-  async wait(taskIds: string[] | undefined, runId: string | undefined, timeoutMs: number, waitFor: "all" | "any"): Promise<{
+  async wait(
+    taskIds: string[] | undefined,
+    runId: string | undefined,
+    timeoutMs: number,
+    waitFor: "all" | "any",
+    signal?: AbortSignal,
+  ): Promise<{
     timedOut: boolean
+    cancelled?: boolean
     waitedMs: number
     tasks: TeamTask[]
   }> {
@@ -1936,10 +2371,27 @@ export class TaskManager {
       if (waitFor === "any" ? terminal.length > 0 : tasks.length === ids.length && terminal.length === ids.length) {
         return { timedOut: false, waitedMs: Date.now() - started, tasks }
       }
+      if (signal?.aborted) {
+        return { timedOut: false, cancelled: true, waitedMs: Date.now() - started, tasks }
+      }
       if (Date.now() - started >= limit) {
         return { timedOut: true, waitedMs: Date.now() - started, tasks }
       }
-      await new Promise((resolve) => setTimeout(resolve, 350))
+      await new Promise<void>((resolve) => {
+        if (!signal) {
+          setTimeout(resolve, 350)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort)
+          resolve()
+        }, 350)
+        signal.addEventListener("abort", onAbort, { once: true })
+      })
     }
   }
 

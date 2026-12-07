@@ -1,7 +1,8 @@
-import { appendFile, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
 import path from "node:path"
 import type {
   CliInvocationError,
+  ParamDegradation,
   PermissionDenial,
   ProviderHealth,
   TaskApproval,
@@ -117,6 +118,10 @@ function normalizeTask(raw: unknown): TeamTask | null {
       : [],
     events,
     approval: normalizeApproval(raw.approval),
+    pendingApprovals: Array.isArray(raw.pendingApprovals)
+      ? raw.pendingApprovals.map(normalizeApproval).filter((item): item is TaskApproval => item !== undefined)
+      : undefined,
+    degradedParams: normalizeDegradedParams(raw.degradedParams),
     result: typeof raw.result === "string" ? raw.result : undefined,
     error: typeof raw.error === "string" ? raw.error : undefined,
     exitCode: typeof raw.exitCode === "number" ? raw.exitCode : undefined,
@@ -157,10 +162,32 @@ function normalizePermissionDenials(raw: unknown): PermissionDenial[] | undefine
   return denials.length ? denials : undefined
 }
 
+function normalizeDegradedParams(raw: unknown): ParamDegradation[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const list: ParamDegradation[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    if (item.field !== "reasoningEffort" && item.field !== "contextWindow") continue
+    if (typeof item.from !== "string" || !item.from) continue
+    list.push({
+      field: item.field,
+      from: item.from,
+      to: typeof item.to === "string" ? item.to : "",
+      reason: typeof item.reason === "string" ? item.reason : "",
+    })
+  }
+  return list.length ? list : undefined
+}
+
 function normalizeApproval(raw: unknown): TaskApproval | undefined {
   if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.question !== "string") return undefined
   const status = raw.status === "approved" || raw.status === "denied" ? raw.status : "pending"
   const decision = raw.decision === "allow" || raw.decision === "deny" ? raw.decision : undefined
+  const riskLevel = raw.riskLevel === "low_risk" || raw.riskLevel === "high_risk" ? raw.riskLevel : undefined
+  const actor = raw.actor === "host" || raw.actor === "user" ? raw.actor : undefined
+  const riskReasons = Array.isArray(raw.riskReasons)
+    ? raw.riskReasons.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : undefined
   return {
     id: raw.id,
     question: raw.question,
@@ -169,6 +196,12 @@ function normalizeApproval(raw: unknown): TaskApproval | undefined {
     requestedAt: typeof raw.requestedAt === "string" ? raw.requestedAt : nowIso(),
     resolvedAt: typeof raw.resolvedAt === "string" ? raw.resolvedAt : undefined,
     decision,
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(riskReasons?.length ? { riskReasons } : {}),
+    ...(typeof raw.hostAssessment === "string" && raw.hostAssessment ? { hostAssessment: raw.hostAssessment } : {}),
+    ...(actor ? { actor } : {}),
+    ...(raw.escalatedToUser === true ? { escalatedToUser: true } : {}),
+    ...(typeof raw.batchDigest === "string" && raw.batchDigest ? { batchDigest: raw.batchDigest } : {}),
   }
 }
 
@@ -292,6 +325,8 @@ export class Store {
   private logBuffers = new Map<string, { lines: string[]; bytes: number; timer?: NodeJS.Timeout }>()
   private listCache: TeamTask[] | null = null
   private configWriteQueue: Promise<void> = Promise.resolve()
+  /** 审批审计串行写链：保证先审核后落盘严格有序，且不吞掉单笔错误。 */
+  private approvalAuditQueue: Promise<void> = Promise.resolve()
   private configStamp = 0
   private runsStamp = 0
   private taskStamps = new Map<string, number>()
@@ -852,6 +887,50 @@ export class Store {
       process.stderr.write(`cli-team-console: cannot persist health: ${formatError(error)}\n`)
     })
     return health
+  }
+
+  private approvalAuditFile(): string {
+    return this.paths.approvalAudit || path.join(this.paths.data, "audit", "approvals.jsonl")
+  }
+
+  /**
+   * 审批审计落盘：不使用延迟缓冲，也不 fire-and-forget。
+   * 每笔写入串行排队并 await 完成；写失败必须抛给调用方，
+   * 调用方据此保证“审计落盘失败绝不放行”。
+   */
+  async appendApprovalAudit(record: Record<string, unknown>): Promise<void> {
+    const auditFile = this.approvalAuditFile()
+    const line = `${JSON.stringify(record)}\n`
+    const previous = this.approvalAuditQueue
+    const write = previous.then(async () => {
+      await mkdir(path.dirname(auditFile), { recursive: true })
+      await appendFile(auditFile, line, { encoding: "utf8", mode: 0o600 })
+    })
+    // 链本身吞掉单笔失败，避免污染后续写入；调用方 await 的 `write` 仍会拒绝。
+    this.approvalAuditQueue = write.catch(() => undefined)
+    await write
+  }
+
+  /** 只读读取审批审计；文件不存在返回空数组，并截尾返回最后 limit 条有效记录。 */
+  async listApprovalAudits(limit = 200): Promise<Array<Record<string, unknown>>> {
+    if (limit <= 0) return []
+    let text: string
+    try {
+      text = await readFile(this.approvalAuditFile(), "utf8")
+    } catch {
+      return []
+    }
+    const records: Array<Record<string, unknown>> = []
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      try {
+        const parsed: unknown = JSON.parse(line)
+        if (isRecord(parsed)) records.push(parsed)
+      } catch {
+        // 忽略崩溃后可能残留的截断行或无效 JSON 行。
+      }
+    }
+    return records.slice(-limit)
   }
 }
 

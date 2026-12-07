@@ -13,6 +13,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { safeAllowRules } from "./antigravity-policy.js"
 import type { ParsedEvent } from "./adapters.js"
+import { resolveEffortDegradation } from "../shared/capabilities.js"
 import { buildSpawnSpec, killProcessTree, LineSplitter } from "./process.js"
 import { formatError, isRecord, truncateBytes } from "./util.js"
 
@@ -51,6 +52,8 @@ export interface AcpHandshake {
 export interface AcpSessionConfigOption {
   id: string
   category?: string
+  /** 服务端声明的可选值；存在时用于校验降级档位确实可下发。 */
+  values?: string[]
 }
 
 export interface AcpSessionInfo {
@@ -684,7 +687,25 @@ export class AcpSessionRunner extends EventEmitter {
       ? rec.configOptions.filter(isRecord).flatMap((opt) => {
           const id = asNonEmptyString(opt.id)
           if (!id) return []
-          return [{ id, category: asNonEmptyString(opt.category) }]
+          const rawValues: unknown[] | undefined = Array.isArray(opt.options)
+            ? opt.options
+            : Array.isArray(opt.values)
+              ? opt.values
+              : undefined
+          const values: string[] = rawValues
+            ? rawValues.flatMap((item): string[] => {
+                if (typeof item === "string") return item ? [item] : []
+                if (isRecord(item) && typeof item.value === "string" && item.value) return [item.value]
+                return []
+              })
+            : []
+          return [
+            {
+              id,
+              category: asNonEmptyString(opt.category),
+              ...(values.length ? { values } : {}),
+            },
+          ]
         })
       : undefined
 
@@ -805,26 +826,36 @@ export class AcpSessionRunner extends EventEmitter {
       }
     }
 
-    // 3. 推理强度（忽略 minimal，仅在服务端声明了对应 configOption 时下发）
+    // 3. 推理强度：走能力矩阵两级回退，绝不静默丢弃 minimal
     const targetEffort = prefs.reasoningEffort?.trim()
-    if (targetEffort && targetEffort.toLowerCase() !== "minimal") {
+    if (targetEffort) {
+      const resolved = resolveEffortDegradation("antigravity", targetEffort)
+      if (resolved.degraded) warnings.push(resolved.degraded.reason)
       const effortOpt = session.configOptions?.find((opt) =>
         /effort|reasoning|thought/i.test(`${opt.category ?? ""} ${opt.id}`),
       )
-      if (effortOpt) {
+      if (!effortOpt) {
+        warnings.push(`ACP 服务端未声明推理强度选项，配置的 ${targetEffort} 未下发`)
+      } else if (!resolved.effective) {
+        warnings.push(`ACP 推理强度 ${targetEffort} 不受当前 CLI 支持且无可用降级档位，已省略`)
+      } else if (effortOpt.values && !effortOpt.values.includes(resolved.effective)) {
+        warnings.push(
+          `ACP 推理强度 ${resolved.effective} 不在服务端可选值（${effortOpt.values.join("/")}）内，未下发`,
+        )
+      } else {
         try {
           await this.sendRequest(
             "session/set_config_option",
             {
               sessionId,
               configId: effortOpt.id,
-              value: targetEffort,
+              value: resolved.effective,
             },
             5_000,
           )
-          applied.push(`effort=${targetEffort}`)
+          applied.push(`effort=${resolved.effective}`)
         } catch (error) {
-          warnings.push(`ACP 推理强度设置（${targetEffort}）未生效：${formatError(error)}`)
+          warnings.push(`ACP 推理强度设置（${resolved.effective}）未生效：${formatError(error)}`)
         }
       }
     }

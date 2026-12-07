@@ -37,7 +37,7 @@ import {
   providerAvatar,
   statusPill,
 } from "./shared.js"
-import { renderTaskApproval } from "./task-session.js"
+import { approvalRiskBadge, renderTaskApproval } from "./task-session.js"
 
 interface FlowRun {
   id: string
@@ -1205,6 +1205,227 @@ function buildCanvasRun(app: App, run: FlowRun): HTMLElement {
   return section
 }
 
+/** 置顶审批条里单条待审请求的最小视图（含 0.14 新增的风险研判字段）。 */
+interface StickyApprovalItem {
+  task: TeamTask
+  id: string
+  question: string
+  command?: string
+  requestedAt?: string
+  riskLevel?: string
+  hostAssessment?: string
+  batchDigest?: string
+}
+
+function readApprovalString(source: Record<string, unknown>, key: string): string | undefined {
+  const value = source[key]
+  return typeof value === "string" && value ? value : undefined
+}
+
+/**
+ * 汇总当前会话内所有 `waiting_approval` 任务的待审请求：
+ * 优先读取多槽 `pendingApprovals`，缺失时回退到单槽 `approval`。
+ */
+function collectPendingApprovals(tasks: TeamTask[]): StickyApprovalItem[] {
+  const items: StickyApprovalItem[] = []
+  for (const task of tasks) {
+    if (task.status !== "waiting_approval") continue
+    const rawQueue = (task as { pendingApprovals?: unknown }).pendingApprovals
+    const queue: unknown[] = Array.isArray(rawQueue) ? rawQueue : task.approval ? [task.approval] : []
+    for (const entry of queue) {
+      if (!entry || typeof entry !== "object") continue
+      const approval = entry as Record<string, unknown>
+      if (approval.status !== "pending") continue
+      const id = readApprovalString(approval, "id") ?? `${task.id}-${items.length + 1}`
+      items.push({
+        task,
+        id,
+        question: readApprovalString(approval, "question") ?? "CLI 请求授权",
+        command: readApprovalString(approval, "command"),
+        requestedAt: readApprovalString(approval, "requestedAt"),
+        riskLevel: readApprovalString(approval, "riskLevel"),
+        hostAssessment: readApprovalString(approval, "hostAssessment"),
+        batchDigest: readApprovalString(approval, "batchDigest"),
+      })
+    }
+  }
+  return items
+}
+
+/** FNV-1a 32 位散列：用于在缺少 batchDigest 时构造确定性的批次摘要。 */
+function digestOf(value: string): string {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0")
+}
+
+/** 批次摘要：优先沿用服务端下发的 batchDigest，否则按 `taskId:approvalId:command` 派生。 */
+function resolveBatchDigest(items: StickyApprovalItem[]): string {
+  const explicit = items.find((item) => item.batchDigest)?.batchDigest
+  if (explicit) return explicit
+  const seed = items.map((item) => `${item.task.id}:${item.id}:${item.command ?? item.question}`).join("|")
+  return digestOf(seed)
+}
+
+function approvalTargetLabel(item: StickyApprovalItem): string {
+  return item.task.providerName ? `${item.task.title} · ${item.task.providerName}` : item.task.title
+}
+
+function describeApprovalItem(item: StickyApprovalItem): string {
+  return `· ${approvalTargetLabel(item)}：${item.command ?? item.question}`
+}
+
+function approvalActionButton(
+  label: string,
+  className: string,
+  onClick: () => void,
+): HTMLButtonElement {
+  const button = el("button", className, label)
+  button.type = "button"
+  button.addEventListener("click", onClick)
+  return button
+}
+
+/** 置顶吸顶审批条：汇总整个会话的待审请求，单条可决策，多条可二次确认后批量决策。 */
+function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): HTMLElement {
+  const bar = el("section", "sticky-approval-bar")
+  bar.dataset.stickyApproval = ""
+  bar.setAttribute("aria-label", `待审授权请求，共 ${items.length} 项`)
+
+  const highRisk = items.some((item) => (item.riskLevel ?? "").toLowerCase() !== "low_risk")
+  const head = el("div", "sticky-approval-head")
+  const mark = el("span", "sticky-approval-mark")
+  mark.appendChild(icon("shield", 14))
+  const title = el("strong", "sticky-approval-title is-tabular", `待审批 ${items.length} 项`)
+  const hint = el(
+    "span",
+    "sticky-approval-hint",
+    highRisk ? "含高危或未定级请求，请逐条确认后再放行" : "均为低危请求，可逐条或批量放行",
+  )
+  head.append(mark, title, approvalRiskBadge(highRisk ? "high_risk" : "low_risk"), hint)
+  bar.appendChild(head)
+
+  const list = el("ul", "sticky-approval-list")
+  for (const item of items) {
+    const row = el("li", "sticky-approval-item")
+    const text = el("div", "sticky-approval-text")
+    const target = el("span", "sticky-approval-target", approvalTargetLabel(item))
+    target.title = item.hostAssessment ?? ""
+    const assessment = el(
+      "span",
+      "sticky-approval-assessment",
+      item.hostAssessment ?? "宿主尚未给出风险研判，按高危处理",
+    )
+    assessment.dataset.hostAssessment = item.hostAssessment ? "" : "absent"
+    const detail = el("code", "sticky-approval-command", item.command ?? item.question)
+    detail.title = item.question
+    text.append(target, assessment, detail)
+    const actions = el("div", "sticky-approval-actions")
+    let busy = false
+    const respond = (decision: "allow" | "deny", button: HTMLButtonElement): void => {
+      if (busy) return
+      busy = true
+      button.disabled = true
+      // 第 5 个参数是审批槽 id：主控接线后用于精确回传，未接线时被忽略。
+      void (app as unknown as {
+        respondApproval: (
+          task: TeamTask,
+          decision: "allow" | "deny",
+          opener?: HTMLButtonElement,
+          command?: string,
+          approvalId?: string,
+        ) => Promise<boolean>
+      })
+        .respondApproval(item.task, decision, button, undefined, item.id)
+        .finally(() => {
+          busy = false
+          if (button.isConnected) button.disabled = false
+        })
+    }
+    const allow = approvalActionButton("允许", "btn btn-primary btn-small", () => respond("allow", allow))
+    const deny = approvalActionButton("拒绝", "btn btn-danger-quiet btn-small", () => respond("deny", deny))
+    actions.append(allow, deny)
+    row.append(text, actions)
+    list.appendChild(row)
+  }
+  bar.appendChild(list)
+
+  if (items.length >= 2) {
+    const digest = resolveBatchDigest(items)
+    const batch = el("div", "sticky-approval-batch")
+    const digestText = el("span", "sticky-approval-digest is-tabular", `批次摘要 ${digest} · 共 ${items.length} 项`)
+    digestText.dataset.batchDigest = digest
+    digestText.title = "批量决策会把整批请求一次性回传；摘要用于事后核对"
+    let busy = false
+    const runBatch = (decision: "allow" | "deny"): void => {
+      if (busy) return
+      const verb = decision === "allow" ? "允许" : "拒绝"
+      const confirmed = window.confirm(
+        `确认批量${verb}全部 ${items.length} 项待审请求？\n批次摘要：${digest}\n${items.map(describeApprovalItem).join("\n")}`,
+      )
+      if (!confirmed) return
+      busy = true
+      allowAll.disabled = true
+      denyAll.disabled = true
+      const settle = (): void => {
+        busy = false
+        if (allowAll.isConnected) allowAll.disabled = false
+        if (denyAll.isConnected) denyAll.disabled = false
+      }
+      const batchRespond = (app as {
+        respondApprovalBatch?: (input: {
+          items: Array<{ taskId: string; approvalId: string; command?: string }>
+          decision: "allow" | "deny"
+          batchDigest: string
+        }) => Promise<unknown>
+      }).respondApprovalBatch
+      if (typeof batchRespond === "function") {
+        void Promise.resolve(
+          batchRespond.call(app, {
+            items: items.map((item) => ({
+              taskId: item.task.id,
+              approvalId: item.id,
+              command: item.command,
+            })),
+            decision,
+            batchDigest: digest,
+          }),
+        ).finally(settle)
+        return
+      }
+      // 主控尚未接线批量接口时降级为串行回传，保证吸顶条仍然可用。
+      void (async () => {
+        for (const item of items) {
+          try {
+            await (app as unknown as {
+              respondApproval: (
+                task: TeamTask,
+                decision: "allow" | "deny",
+                opener?: HTMLButtonElement,
+                command?: string,
+                approvalId?: string,
+              ) => Promise<boolean>
+            }).respondApproval(item.task, decision, undefined, undefined, item.id)
+          } catch {
+            // 单条失败不阻断后续请求，失败原因由 App 侧提示。
+          }
+        }
+      })().finally(settle)
+    }
+    const allowAll = approvalActionButton("批量允许全部", "btn btn-primary btn-small", () => runBatch("allow"))
+    const denyAll = approvalActionButton("批量拒绝全部", "btn btn-danger-quiet btn-small", () => runBatch("deny"))
+    allowAll.dataset.batchDecision = "allow"
+    denyAll.dataset.batchDecision = "deny"
+    batch.append(digestText, allowAll, denyAll)
+    bar.appendChild(batch)
+  }
+
+  return bar
+}
+
 export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
   const head = document.createElement("div")
   head.className = "flow-head"
@@ -1254,6 +1475,12 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   }
   head.appendChild(tools)
   container.appendChild(head)
+
+  // 置顶吸顶审批条：head 之后、flow-board 之前，保证授权请求永远在视野顶端。
+  const pendingApprovals = collectPendingApprovals(scope.tasks)
+  if (pendingApprovals.length > 0) {
+    container.appendChild(buildStickyApprovalBar(app, pendingApprovals))
+  }
 
   if (scope.tasks.length === 0) {
     container.appendChild(

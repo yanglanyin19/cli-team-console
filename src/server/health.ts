@@ -193,6 +193,8 @@ export interface ProbeOptions {
   fresh?: boolean
   /** Skip slow fallback checks (such as `npm root -g`) during background probes. */
   lightweight?: boolean
+  /** 请求取消信号：中断长批量探测与更新检查。 */
+  signal?: AbortSignal
 }
 
 interface PythonResolution {
@@ -602,6 +604,7 @@ export class HealthService {
     const health: Record<string, ProviderHealth> = { ...this.store.health }
     const BATCH_SIZE = 4
     for (let index = 0; index < ids.length; index += BATCH_SIZE) {
+      if (options.signal?.aborted) break
       const batch = ids.slice(index, index + BATCH_SIZE)
       const results = await Promise.allSettled(batch.map((id) => this.probeProvider(id, options)))
       results.forEach((result, offset) => {
@@ -612,11 +615,12 @@ export class HealthService {
   }
 
   /** Check updates for installed providers in small batches to avoid a network burst. */
-  async checkUpdates(providerIds?: string[]): Promise<Record<string, ProviderHealth>> {
+  async checkUpdates(providerIds?: string[], options: { signal?: AbortSignal } = {}): Promise<Record<string, ProviderHealth>> {
     const ids = (providerIds ?? Object.keys(this.store.config.providers))
       .filter((id) => !!this.store.config.providers[id]?.enabled)
       .slice(0, 40)
     for (let index = 0; index < ids.length; index += 4) {
+      if (options.signal?.aborted) break
       const batch = ids.slice(index, index + 4)
       await Promise.allSettled(batch.map((id) => this.probeProvider(id, { force: true, checkUpdate: true })))
     }

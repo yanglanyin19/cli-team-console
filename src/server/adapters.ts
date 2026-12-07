@@ -1,6 +1,7 @@
 import type { CliInvocationError, ProviderConfig, TaskEvent, TaskMode } from "../shared/types.js"
 import { describeCliError, parseCliInvocationError } from "../shared/cli-error.js"
 import { providerCatalogEntry } from "../shared/providers.js"
+import { resolveContextDegradation, resolveEffortDegradation, type ParamDegradation } from "../shared/capabilities.js"
 import { featureEnabled } from "./features.js"
 import { isRecord, oneLine, truncateBytes } from "./util.js"
 
@@ -27,6 +28,10 @@ export interface InvocationInput {
   addDirs: string[]
   pluginDirs: string[]
   antigravity?: AntigravityInvocationOptions
+  /** CLI 实际版本号，用于能力矩阵里带版本的差异判断。 */
+  providerVersion?: string
+  /** 为 true 时跳过可选增强参数（启动参数被拒后的两级回退重试轮次）。 */
+  stripOptionalParams?: boolean
 }
 
 export interface Invocation {
@@ -34,6 +39,8 @@ export interface Invocation {
   args: string[]
   stdin?: string
   resumeMode: "native" | "context" | "none"
+  /** 实际发生的参数降级明细；零降级时不设置该属性。 */
+  degradedParams?: ParamDegradation[]
 }
 
 export interface ParsedEvent {
@@ -694,6 +701,12 @@ function textParse(line: string, state: ParseState): ParsedEvent[] {
   return [{ type: "message", role: "assistant", text: truncateBytes(line, MAX_PARSED_TEXT) }]
 }
 
+/** 仅在有降级时挂上 degradedParams，保持零降级时数据结构干净。 */
+function attachDegradedParams(invocation: Invocation, degradations: ParamDegradation[]): Invocation {
+  if (degradations.length > 0) invocation.degradedParams = degradations
+  return invocation
+}
+
 function buildClaude(input: InvocationInput): Invocation {
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", input.mode === "read" ? "plan" : "acceptEdits"]
   if (input.model) args.push("--model", input.model)
@@ -714,13 +727,21 @@ function buildCodex(input: InvocationInput): Invocation {
   }
   args.push("--json", "--sandbox", input.mode === "read" ? "read-only" : "workspace-write")
   if (input.model) args.push("--model", input.model)
-  if (input.reasoningEffort) args.push("-c", `model_reasoning_effort="${input.reasoningEffort}"`)
-  args.push(input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId ? "native" : "none",
+  const degradations: ParamDegradation[] = []
+  if (!input.stripOptionalParams && input.reasoningEffort) {
+    const effort = resolveEffortDegradation("codex", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) args.push("-c", `model_reasoning_effort="${effort.effective}"`)
   }
+  args.push(input.prompt)
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 function buildOpenCode(input: InvocationInput): Invocation {
@@ -755,12 +776,12 @@ function buildAntigravity(input: InvocationInput): Invocation {
   if (input.model && input.model.trim()) {
     args.push("--model", input.model)
   }
-  if (
-    typeof input.reasoningEffort === "string" &&
-    input.reasoningEffort.trim() &&
-    input.reasoningEffort.trim().toLowerCase() !== "minimal"
-  ) {
-    args.push("--effort", input.reasoningEffort)
+  const degradations: ParamDegradation[] = []
+  if (!input.stripOptionalParams && typeof input.reasoningEffort === "string" && input.reasoningEffort.trim()) {
+    // 不再静默过滤 minimal：走能力矩阵就近降级并留下可追溯的 degradedParams。
+    const effort = resolveEffortDegradation("antigravity", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) args.push("--effort", effort.effective)
   }
 
   const seenDirs = new Set<string>()
@@ -786,11 +807,14 @@ function buildAntigravity(input: InvocationInput): Invocation {
   }
 
   args.push("-p", input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
-  }
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 function buildQwen(input: InvocationInput): Invocation {
@@ -811,17 +835,29 @@ function buildCodeBuddy(input: InvocationInput): Invocation {
   // without it write operations are blocked by the CLI (audit 0.10.0).
   const args = ["-p", "--output-format", "stream-json", "-y", "--permission-mode", input.mode === "read" ? "plan" : "acceptEdits"]
   if (input.model) args.push("--model", input.model)
-  if (input.reasoningEffort) args.push("--effort", input.reasoningEffort)
-  if (input.contextWindow) args.push("--autocompact", input.contextWindow)
+  const degradations: ParamDegradation[] = []
+  if (!input.stripOptionalParams && input.reasoningEffort) {
+    const effort = resolveEffortDegradation("codebuddy", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) args.push("--effort", effort.effective)
+  }
+  if (!input.stripOptionalParams && input.contextWindow) {
+    const context = resolveContextDegradation("codebuddy", input.contextWindow, input.providerVersion)
+    if (context.degraded) degradations.push(context.degraded)
+    if (context.effective) args.push("--autocompact", context.effective)
+  }
   for (const dir of input.pluginDirs) args.push("--plugin-dir", dir)
   if (input.resumeSessionId) args.push("-r", input.resumeSessionId)
   else if (input.preferContinue) args.push("-c")
   args.push(input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
-  }
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 const PROMPT_VALUE_FLAGS = new Set(["-p", "-t", "--message"])
@@ -853,18 +889,30 @@ function buildQoder(input: InvocationInput): Invocation {
     input.mode === "read" ? "dont_ask" : "auto",
   ]
   if (input.model) args.push("--model", input.model)
-  if (input.reasoningEffort) args.push("--reasoning-effort", input.reasoningEffort)
-  if (input.contextWindow) args.push("--context-window", input.contextWindow)
+  const degradations: ParamDegradation[] = []
+  if (!input.stripOptionalParams && input.reasoningEffort) {
+    const effort = resolveEffortDegradation("qoder", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) args.push("--reasoning-effort", effort.effective)
+  }
+  if (!input.stripOptionalParams && input.contextWindow) {
+    const context = resolveContextDegradation("qoder", input.contextWindow, input.providerVersion)
+    if (context.degraded) degradations.push(context.degraded)
+    if (context.effective) args.push("--context-window", context.effective)
+  }
   for (const dir of input.pluginDirs) args.push("--plugin-dir", dir)
   for (const dir of input.addDirs) args.push("--add-dir", dir)
   if (input.resumeSessionId) args.push("-r", input.resumeSessionId)
   else if (input.preferContinue) args.push("-c")
   args.push("-p", input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
-  }
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 function buildDoubao(input: InvocationInput): Invocation {
@@ -872,16 +920,24 @@ function buildDoubao(input: InvocationInput): Invocation {
   // stream-json avoids full-turn stdout buffering; ask_always keeps read-only calls safe.
   const args: string[] = ["--output-format", "stream-json"]
   if (input.model) args.push("--model", input.model)
-  if (input.reasoningEffort) args.push("--effort", input.reasoningEffort)
+  const degradations: ParamDegradation[] = []
+  if (!input.stripOptionalParams && input.reasoningEffort) {
+    const effort = resolveEffortDegradation("doubao", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) args.push("--effort", effort.effective)
+  }
   args.push("--permission-mode", input.mode === "read" ? "ask_always" : "always_allow")
   if (input.resumeSessionId) args.push("--resume", input.resumeSessionId)
   else if (input.preferContinue) args.push("-c")
   args.push("-p", input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
-  }
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 function buildCustom(input: InvocationInput): Invocation {

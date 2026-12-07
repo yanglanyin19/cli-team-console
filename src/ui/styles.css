@@ -6508,6 +6508,194 @@ select.input {
   margin-top: 7px;
 }
 
+/* 0.14 新增：风险徽章 / 能力矩阵非法值提示 / 置顶审批条 */
+
+.approval-risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.approval-risk-badge.is-high {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.approval-risk-badge.is-low {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.inline-approval-head .approval-risk-badge {
+  margin-left: 0;
+}
+
+.inline-approval-assessment {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+}
+
+.inline-approval-queue {
+  margin-top: 4px;
+  color: var(--warn);
+  font-size: var(--fs-xs);
+}
+
+.session-event-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.session-event-flag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  font-size: var(--fs-xs);
+}
+
+.session-event-flag.is-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.session-event-flag.is-danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.session-event-flag.is-ok {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.field-invalid-warn {
+  margin-top: 3px;
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+}
+
+.sticky-approval-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin-bottom: 8px;
+  padding: 8px;
+  border: 1px solid var(--danger-line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  box-shadow: 0 6px 14px rgb(0 0 0 / 14%);
+}
+
+.sticky-approval-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sticky-approval-mark {
+  display: inline-flex;
+  color: var(--danger);
+}
+
+.sticky-approval-title {
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+
+.sticky-approval-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.sticky-approval-list {
+  display: grid;
+  gap: 5px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sticky-approval-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.sticky-approval-text {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sticky-approval-target {
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.sticky-approval-assessment {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.sticky-approval-assessment[data-host-assessment="absent"] {
+  color: var(--warn);
+}
+
+.sticky-approval-command {
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  font-size: var(--fs-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sticky-approval-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+}
+
+.sticky-approval-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+}
+
+.sticky-approval-digest {
+  flex: 1 1 auto;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
 .provider-grid-optional {
   margin-top: 6px;
 }

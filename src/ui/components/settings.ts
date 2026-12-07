@@ -9,6 +9,7 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
+import { resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
   builtinDenyRules,
@@ -30,6 +31,68 @@ import { icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
 import { healthFromToolResult } from "../model.js"
 import { STATUS_META } from "../status.js"
 import { THEME_OPTIONS } from "../theme.js"
+
+const EFFORT_OPTION_LABEL: Record<string, string> = {
+  none: "无",
+  minimal: "最小",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+}
+
+const CONTEXT_OPTION_LABEL: Record<string, string> = {
+  "400k": "400K",
+  "1m": "1M",
+}
+
+function capabilityOptionLabel(value: string, labels: Record<string, string>): string {
+  return labels[value] ?? value
+}
+
+/**
+ * 按能力矩阵裁剪下拉选项：只保留「默认」与当前 CLI 支持的取值。
+ * 已保存但不被支持的旧值仍追加为可见选项并标记非法，避免静默丢弃用户配置。
+ * 返回非法取值，调用方据此在该字段下方渲染红色提示。
+ */
+function fillCapabilityOptions(
+  select: HTMLSelectElement,
+  supported: readonly string[],
+  saved: string,
+  labels: Record<string, string>,
+): string | undefined {
+  const current = saved.trim()
+  const options = [...new Set(supported)]
+  const defaultLabel = options.length === 0 ? "默认（当前 CLI 不支持覆盖）" : "默认"
+  const nodes: HTMLOptionElement[] = []
+  const addOption = (value: string, text: string): HTMLOptionElement => {
+    const option = document.createElement("option")
+    option.value = value
+    option.textContent = text
+    nodes.push(option)
+    return option
+  }
+  addOption("", defaultLabel)
+  for (const value of options) addOption(value, capabilityOptionLabel(value, labels))
+  const unsupported = Boolean(current) && !options.includes(current)
+  if (unsupported) {
+    const option = addOption(current, `${capabilityOptionLabel(current, labels)}（不支持）`)
+    option.dataset.invalid = "true"
+  }
+  select.replaceChildren(...nodes)
+  select.value = current
+  if (unsupported) select.dataset.invalid = "true"
+  return unsupported ? current : undefined
+}
+
+function fieldInvalidWarning(field: string, value: string): HTMLElement {
+  const warn = document.createElement("p")
+  warn.className = "field-invalid-warn"
+  warn.setAttribute("role", "alert")
+  warn.textContent = `当前 CLI 不支持${field}「${value}」，派发时将显式降级或省略`
+  return warn
+}
 
 function sectionHead(title: string, hint: string, iconName?: IconName): HTMLElement {
   const head = document.createElement("div")
@@ -1072,22 +1135,15 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   const effortSelect = document.createElement("select")
   effortSelect.className = "input input-compact"
   effortSelect.id = `effort-${provider.id}`
-  for (const [value, text] of [
-    ["", "默认"],
-    ["minimal", "最小"],
-    ["low", "低"],
-    ["medium", "中"],
-    ["high", "高"],
-    ["xhigh", "极高"],
-    ["max", "最大"],
-  ]) {
-    const option = document.createElement("option")
-    option.value = value
-    option.textContent = text
-    effortSelect.appendChild(option)
-  }
-  effortSelect.value = provider.reasoningEffort || ""
+  const capabilities = resolveProviderCapabilities(provider.id, health?.version)
+  const effortInvalid = fillCapabilityOptions(
+    effortSelect,
+    capabilities.reasoningEfforts,
+    provider.reasoningEffort ?? "",
+    EFFORT_OPTION_LABEL,
+  )
   effortField.append(effortLabel, effortSelect)
+  if (effortInvalid) effortField.appendChild(fieldInvalidWarning("思考强度", effortInvalid))
 
   const contextField = document.createElement("div")
   contextField.className = "field"
@@ -1098,18 +1154,14 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   const contextSelect = document.createElement("select")
   contextSelect.className = "input input-compact"
   contextSelect.id = `context-${provider.id}`
-  for (const [value, text] of [
-    ["", "默认"],
-    ["400k", "400K"],
-    ["1m", "1M"],
-  ]) {
-    const option = document.createElement("option")
-    option.value = value
-    option.textContent = text
-    contextSelect.appendChild(option)
-  }
-  contextSelect.value = provider.contextWindow || ""
+  const contextInvalid = fillCapabilityOptions(
+    contextSelect,
+    capabilities.contextWindows,
+    provider.contextWindow ?? "",
+    CONTEXT_OPTION_LABEL,
+  )
   contextField.append(contextLabel, contextSelect)
+  if (contextInvalid) contextField.appendChild(fieldInvalidWarning("上下文长度", contextInvalid))
 
   const advancedRow = document.createElement("div")
   advancedRow.className = "provider-advanced"

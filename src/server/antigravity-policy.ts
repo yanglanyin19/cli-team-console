@@ -93,6 +93,22 @@ const POSIX_EDIT_ALLOW: readonly string[] = [
   "command(ls)",
   "command(find)",
   "command(grep)",
+  // 工作区内的常规开发与安全诊断命令：均为创建/查看/构建类，不含进程注入与网络写入。
+  "command(mkdir)",
+  "command(cp)",
+  "command(mv)",
+  "command(touch)",
+  "command(echo)",
+  "command(pwd)",
+  "command(which)",
+  "command(head)",
+  "command(tail)",
+  "command(wc)",
+  "command(diff)",
+  "command(uv)",
+  "command(pip list)",
+  "command(dotnet test)",
+  "command(dotnet build)",
 ]
 
 const WINDOWS_EDIT_ALLOW: readonly string[] = [
@@ -104,6 +120,18 @@ const WINDOWS_EDIT_ALLOW: readonly string[] = [
   "command(regex:cargo (test|check|build)( .*)?)",
   "command(regex:(mvn|gradle) test( .*)?)",
   "command(regex:(rg|findstr|where|Get-ChildItem|Get-Content|Select-String)( .*)?)",
+  // 路径解析与只读查看工具；参数中用 `[^|;&]` 排除管道与命令串联，避免 shell 注入。
+  "command(regex:(Test-Path|Resolve-Path|Get-Location|Get-Item|Measure-Object) [^|;&]+)",
+  // 目录/文件创建与复制移动（工作区内常规开发动作）。
+  "command(regex:(mkdir|New-Item) [^|;&]+)",
+  "command(regex:(Copy-Item|Move-Item) [^|;&]+)",
+  // 删除只放行“单个路径且命令到此结束”的非递归、非强制形式：
+  // `$` 锚定 + 字符类排除空格，使 `-Recurse`/`-Force` 无法被追加。
+  "command(regex:Remove-Item [^|;& -]+$)",
+  // Python / uv / dotnet 的构建与自检子命令。
+  "command(regex:(python|py) -m (pytest|pip|venv|build)( [^|;&]*)?)",
+  "command(regex:uv (run|sync|pip|venv|build)( [^|;&]*)?)",
+  "command(regex:dotnet (test|build|check)( [^|;&]*)?)",
 ]
 
 const POSIX_READ_ALLOW: readonly string[] = [

@@ -22,7 +22,8 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 9. 修改类任务优先使用独立 Git worktree；只读任务可共享目录。非 Git 目录的写任务必须串行。
 10. 调用 `team_delegate`，每个任务包含：providerId、标题、提示词、验收标准、mode、skillIds、cwd、worktree。提示词必须说明产出文件、验证方式和禁止事项。
 11. 调用 `team_wait` 等待阶段性结果，或用 `team_snapshot` 查看进度。不要虚构百分比；以真实阶段和事件为准。
-12. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
+12. 若任务进入 `waiting_approval` 授权等待：可先调用 `team_host_review_approval` 进行宿主一审——工作区内常规构建、只读检查与单测等低风险请求可调 `action="allow"`；明显偏离任务可直接 `action="deny"`；**任何高危或权限外操作（工作区外路径、`git push`/强改历史、`rm -rf`、全局安装、敏感凭证）严禁放行（服务端硬栅栏也会拦截），必须调 `action="escalate"` 附中文风险研判升级由用户在控制台人工确认**。
+13. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
 13. 若 CLI 未安装或未登录，给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
 14. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
 15. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。

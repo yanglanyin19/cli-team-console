@@ -280,6 +280,11 @@ export function normalizeApproval(value: unknown): TaskApproval | undefined {
   if (!isRecord(value) || typeof value.id !== "string" || typeof value.question !== "string") return undefined
   const status = value.status === "approved" || value.status === "denied" ? value.status : "pending"
   const decision = value.decision === "allow" || value.decision === "deny" ? value.decision : undefined
+  const riskLevel = value.riskLevel === "low_risk" || value.riskLevel === "high_risk" ? value.riskLevel : undefined
+  const actor = value.actor === "host" || value.actor === "user" ? value.actor : undefined
+  const riskReasons = Array.isArray(value.riskReasons)
+    ? value.riskReasons.filter((item): item is string => typeof item === "string" && Boolean(item))
+    : undefined
   return {
     id: value.id,
     question: value.question,
@@ -288,7 +293,26 @@ export function normalizeApproval(value: unknown): TaskApproval | undefined {
     requestedAt: asString(value.requestedAt),
     resolvedAt: asString(value.resolvedAt) || undefined,
     decision,
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(riskReasons?.length ? { riskReasons } : {}),
+    ...(asString(value.hostAssessment) ? { hostAssessment: asString(value.hostAssessment) } : {}),
+    ...(actor ? { actor } : {}),
+    ...(value.escalatedToUser === true ? { escalatedToUser: true } : {}),
+    ...(asString(value.batchDigest) ? { batchDigest: asString(value.batchDigest) } : {}),
   }
+}
+
+function normalizeDegradedParams(value: unknown): TeamTask["degradedParams"] {
+  if (!Array.isArray(value)) return undefined
+  const list = value.filter(isRecord).flatMap((item) => {
+    const field: "reasoningEffort" | "contextWindow" | undefined =
+      item.field === "reasoningEffort" || item.field === "contextWindow" ? item.field : undefined
+    const from = asString(item.from)
+    const to = asString(item.to)
+    const reason = asString(item.reason)
+    return field && from ? [{ field, from, to, reason }] : []
+  })
+  return list.length ? list : undefined
 }
 
 function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
@@ -333,6 +357,10 @@ function normalizeTask(value: unknown, fallback?: TeamTask): TeamTask | null {
     injectedSkills: stringArray(value.injectedSkills),
     events: events.length > 0 ? events.sort((a, b) => a.seq - b.seq) : fallback?.events ?? [],
     approval: normalizeApproval(value.approval) ?? fallback?.approval,
+    pendingApprovals: Array.isArray(value.pendingApprovals)
+      ? value.pendingApprovals.map(normalizeApproval).filter((item): item is TaskApproval => item !== undefined)
+      : fallback?.pendingApprovals,
+    degradedParams: normalizeDegradedParams(value.degradedParams) ?? fallback?.degradedParams,
     result: asString(value.result) || undefined,
     error: asString(value.error) || undefined,
     promptTruncated: value.promptTruncated === true ? true : fallback?.promptTruncated,

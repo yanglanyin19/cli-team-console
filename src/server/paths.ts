@@ -101,6 +101,10 @@ export interface ServerPaths {
   assets: string
   /** Controlled directory for validated custom avatars. */
   avatars: string
+  /** 审批审计专用目录，与任务日志隔离。 */
+  auditDir: string
+  /** 审批决定落盘的 JSONL 文件。 */
+  approvalAudit: string
   tmp: string
 }
 
@@ -119,6 +123,8 @@ export function serverPaths(): ServerPaths {
     bundles: path.join(data, "bundles"),
     assets: path.join(data, "assets"),
     avatars: path.join(data, "avatars"),
+    auditDir: path.join(data, "audit"),
+    approvalAudit: path.join(data, "audit", "approvals.jsonl"),
     tmp: path.join(data, "tmp"),
   }
 }
@@ -132,6 +138,7 @@ export async function ensureServerDirs(paths: ServerPaths): Promise<void> {
     ensureDir(paths.bundles),
     ensureDir(paths.assets),
     ensureDir(paths.avatars),
+    ...(paths.auditDir ? [ensureDir(paths.auditDir)] : []),
     ensureDir(paths.tmp),
   ])
 }

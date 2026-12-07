@@ -70,7 +70,10 @@
 3. `TaskManager` 以 `shell: false` 启动 CLI，解析 stdout/stderr，并把有界事件写入任务与日志队列。
 4. UI 使用 `sinceRevision` 与 `eventLimit=20` 轮询；服务端批量比对磁盘变更，无变化时返回 `{ unchanged: true, revision }`。
 5. 选中任务「打开会话」时，UI 先渲染快照尾部，再按需调用 `team_task_detail` 读取完整历史事件。
-6. 审批提示写入任务 `approval`；用户操作调用 `team_approve`，Server 写回 CLI stdin 或 ACP `session/request_permission`。
+6. **分级两级审批与独立审计**：
+   - 待审请求先经 `src/server/approval-policy.ts` 进行严格 fail-closed 风险定级（`low_risk` / `high_risk`）并进入 `pendingApprovals` 多槽队列；
+   - 宿主一审通过模型可见工具 `team_host_review_approval` 提交（服务端硬编码 `actor: "host"`），工作区内低风险可放行，高危/权限外试图放行会被服务端不可绕过的高危栅栏拦截，宿主仅可驳回或附中文研判升级（`escalate`）给用户；
+   - 控制台用户单条（`team_approve`）与带摘要校验的批量审批（`team_approve_batch`）通过 `appOnlyMeta` 通道调用（服务端硬编码 `actor: "user"`）；所有审批均严格遵守「**先独立写盘 `<data>/audit/approvals.jsonl` 审计成功 → 再向 CLI stdin 或 ACP 发送响应**」，审计写失败绝不放行。
 7. 安装/更新任务立即返回 `ProviderInstallJob`，流式命令输出进入 `job.lines`，UI 通过快照刷新。
 8. 设置页先读取模型缓存与本地配置，再针对过期 Provider 分批后台补刷；更新检查由用户手动触发。
 9. `team_snapshot.scheduler` 暴露真实 maxParallel、运行/排队数、活跃 cwd 与同 cwd 锁等待数，UI 据此显示串行/并行状态。
@@ -116,6 +119,12 @@
 - 文件写入使用受控目录、服务端强制重命名、原子写入与旧文件清理。
 - UI 一律使用 `<img>`，回退链为自定义 → Provider 内置动物 → 全局默认 → 文字徽章。
 - `avatar.customUpload` 关闭时隐藏并拒绝上传，已保存配置只读不动。
+
+## 能力矩阵、两级参数回退与取消信号
+
+- **能力矩阵（`src/shared/capabilities.ts`）**：统一描述各内置 CLI 的 `reasoningEfforts` 与 `contextWindows` 真实支持集合，由 Adapter 与设置页共享数据源；`config.ts` 不再静默清空不合法枚举，UI 对不支持的已存配置显式保留并渲染警示。
+- **两级显式回退**：① 派发与 ACP 会话下发阶段先经 `resolveEffortDegradation` / `resolveContextDegradation` 就近降级，并把 `degradedParams` 写入任务字段与事件（不再静默过滤 `minimal`）；② 运行期若未产出任何 `tool`/文本副作用即因启动参数校验错误退出，允许在不更换模型的前提下最多触发一次剥离可选参数的重试。
+- **MCP 取消信号**：`src/server/index.ts` 为在途 `tools/call` 维护 `AbortController` 并消费 `notifications/cancelled`，透传 `AbortSignal` 至 `team_wait` 与批量健康探测/更新检查，实现长调用即时中断。
 
 ## 结构化 CLI 错误
 

@@ -39,6 +39,32 @@ export type TeamView = "flow"
 export type ThemePreset = "system" | "dark" | "light" | "midnight" | "forest" | "sand" | "sakura"
 export type ApprovalDecision = "allow" | "deny"
 export type ApprovalStatus = "pending" | "approved" | "denied"
+export type ApprovalRiskLevel = "low_risk" | "high_risk"
+export type ApprovalActor = "host" | "user"
+
+export interface ParamDegradation {
+  field: "reasoningEffort" | "contextWindow"
+  from: string
+  to: string
+  reason: string
+}
+
+export interface ApprovalAuditRecord {
+  id: string
+  at: string
+  taskId: string
+  approvalId: string
+  actor: ApprovalActor
+  action: ApprovalDecision | "escalate"
+  riskLevel: ApprovalRiskLevel
+  reasons: string[]
+  command?: string
+  question: string
+  hostAssessment?: string
+  note?: string
+  batchDigest?: string
+  blockedByGuard?: boolean
+}
 export type DialogLayout = "right" | "bottom"
 
 export type AvatarSource = "builtin" | "custom"
@@ -256,6 +282,12 @@ export interface TaskApproval {
   requestedAt: string
   resolvedAt?: string
   decision?: ApprovalDecision
+  riskLevel?: ApprovalRiskLevel
+  riskReasons?: string[]
+  hostAssessment?: string
+  actor?: ApprovalActor
+  escalatedToUser?: boolean
+  batchDigest?: string
 }
 
 /**
@@ -299,6 +331,10 @@ export interface TeamTask {
   injectedSkills: string[]
   events: TaskEvent[]
   approval?: TaskApproval
+  /** 多槽审批队列（含当前待审批的所有并发请求）。 */
+  pendingApprovals?: TaskApproval[]
+  /** 派发时发生的参数降级明细。 */
+  degradedParams?: ParamDegradation[]
   result?: string
   resultTruncated?: boolean
   error?: string

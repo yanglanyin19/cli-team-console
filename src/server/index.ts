@@ -16,6 +16,9 @@ const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "
 const LATEST_PROTOCOL_VERSION = "2025-11-25"
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024
 
+/** 进行中的 tools/call 请求，key 为 String(id)，供 notifications/cancelled 取消。 */
+const inFlightRequests = new Map<string, AbortController>()
+
 function readServerVersion(): string {
   try {
     const raw = JSON.parse(readFileSync(path.join(distDir(), "build.json"), "utf8"))
@@ -65,7 +68,7 @@ function replyError(id: string | number | null, code: number, message: string, d
   })
 }
 
-function toolContext(params: Record<string, unknown>): RequestContext {
+function toolContext(params: Record<string, unknown>, signal?: AbortSignal): RequestContext & { signal?: AbortSignal } {
   const meta = isRecord(params._meta) ? params._meta : {}
   const rawContext =
     (isRecord(meta["host/request-context-v1"]) && meta["host/request-context-v1"]) ||
@@ -99,7 +102,10 @@ function toolContext(params: Record<string, unknown>): RequestContext {
         : undefined
   // Process identity reports the most recent request-level sessionId.
   recordSessionId(sessionId)
-  return { cwd, additionalDirectories, sessionId }
+  const existing: RequestContext = { cwd, additionalDirectories, sessionId }
+  // 透传取消信号：整合阶段由 tasks.wait / health.probeMany 消费 context.signal，
+  // 本阶段只完成基建与编译契约，不改动 tasks.ts / tools.ts。
+  return { ...existing, ...(signal ? { signal } : {}) } as RequestContext & { signal?: AbortSignal }
 }
 
 function initialize(params: Record<string, unknown>): Record<string, unknown> {
@@ -129,7 +135,19 @@ async function handleRequest(request: unknown): Promise<void> {
     return
   }
   if (request.id === undefined) {
-    // Notifications (initialized, cancelled, ...) require no response.
+    // 通知类消息无需回复；notifications/cancelled 用于取消进行中的 tools/call。
+    if (request.method === "notifications/cancelled" && isRecord(request.params)) {
+      const rawId = request.params.requestId
+      if (typeof rawId === "string" || typeof rawId === "number") {
+        const controller = inFlightRequests.get(String(rawId))
+        if (controller) {
+          const rawReason = request.params.reason
+          const reason = typeof rawReason === "string" && rawReason.trim() ? rawReason : "cancelled"
+          controller.abort(reason)
+          inFlightRequests.delete(String(rawId))
+        }
+      }
+    }
     return
   }
   if (typeof request.id !== "string" && typeof request.id !== "number") {
@@ -197,10 +215,30 @@ async function handleRequest(request: unknown): Promise<void> {
           replyError(id, -32602, "Tool arguments must be an object")
           return
         }
-        await ensureReady()
-        const result = await callTool(params.name, params.arguments, toolContext(params), { store, tasks, health })
-        reply(id, result as unknown as Record<string, unknown>)
-        return
+        const controller = new AbortController()
+        inFlightRequests.set(String(id), controller)
+        try {
+          await ensureReady()
+          // 取消可能发生在等待就绪或工具执行期间，回复前统一检查，避免回写已取消请求。
+          if (controller.signal.aborted) {
+            replyError(id, -32800, "请求已取消")
+            return
+          }
+          const result = await callTool(
+            params.name,
+            params.arguments,
+            toolContext(params, controller.signal),
+            { store, tasks, health },
+          )
+          if (controller.signal.aborted) {
+            replyError(id, -32800, "请求已取消")
+            return
+          }
+          reply(id, result as unknown as Record<string, unknown>)
+          return
+        } finally {
+          inFlightRequests.delete(String(id))
+        }
       }
       case "logging/setLevel":
         reply(id, {})

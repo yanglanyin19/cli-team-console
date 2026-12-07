@@ -70,7 +70,10 @@
 3. `TaskManager` starts each CLI with `shell: false`, parses stdout/stderr, and writes bounded events to task and log queues.
 4. The UI polls with `sinceRevision` and `eventLimit=20`; the server compares disk changes in batches and returns `{ unchanged: true, revision }` when nothing changed.
 5. Opening a full session renders the snapshot tail first, then calls `team_task_detail` on demand for complete history.
-6. Approval prompts update task `approval`; `team_approve` writes the decision back to CLI stdin or the ACP permission request.
+6. **Tiered Approval & Audit Store**:
+   - Pending prompts pass through fail-closed classification in `src/server/approval-policy.ts` (`low_risk` / `high_risk`) into a multi-slot `pendingApprovals` queue;
+   - The host agent submits first-line review via `team_host_review_approval` (`actor: "host"` enforced server-side): low-risk in-workspace requests may be allowed, while high-risk/out-of-scope allow attempts are blocked by an unbypassable server guard and must be denied or escalated (`escalate`) with a Chinese risk assessment;
+   - Console single-item (`team_approve`) and digest-checked batch approval (`team_approve_batch`) are restricted to `appOnlyMeta` (`actor: "user"`), strictly enforcing **persist `<data>/audit/approvals.jsonl` first → then write to CLI stdin or ACP** (if audit persistence fails, approval never fires).
 7. Install/update jobs return immediately and stream output into `job.lines`; the UI refreshes through snapshots.
 8. Settings reads model cache and local configuration first, then refreshes stale providers in background batches; update checks are manual.
 9. `team_snapshot.scheduler` reports real maxParallel, running/queued counts, active cwds, and same-cwd lock waits for serial/parallel badges.
@@ -116,6 +119,12 @@ An existing user-local `meetings/` directory remains in place. It is not deleted
 - Writes use a controlled directory, server-forced naming, atomic replacement, and old-file cleanup.
 - The UI always uses `<img>` with fallback order custom → provider animal → global animal → text badge.
 - Disabling `avatar.customUpload` rejects uploads and keeps saved custom configuration read-only.
+
+## Capability Matrix, Two-Stage Fallback & Cancellation
+
+- **Capability matrix (`src/shared/capabilities.ts`)**: Shared single source of truth for per-CLI `reasoningEfforts` and `contextWindows` consumed by adapters and settings UI; `config.ts` preserves incompatible saved values instead of silently clearing them, while UI renders an explicit warning.
+- **Two-stage explicit fallback**: (1) `resolveEffortDegradation` / `resolveContextDegradation` perform nearest safe fallback at dispatch/ACP preference time and emit auditable `degradedParams` events (no longer silently dropping `minimal`); (2) at runtime, if startup fails on allowlisted argument errors before any `tool` or assistant output side effect occurs, a single optional-param-stripped retry runs without ever switching models.
+- **MCP cancellation**: `src/server/index.ts` tracks active `tools/call` requests with `AbortController` and consumes `notifications/cancelled`, propagating `AbortSignal` into `team_wait` and batched health/update probes.
 
 ## Structured CLI Errors
 

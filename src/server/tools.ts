@@ -27,6 +27,7 @@ import {
   uploadProviderAvatar,
 } from "./avatars.js"
 import { AVATAR_RESOURCE_PREFIX, AvatarValidationError, parseAvatarResourceUri } from "../shared/avatars.js"
+import { computeApprovalBatchDigest } from "./approval-policy.js"
 import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureFlags } from "./features.js"
@@ -257,11 +258,12 @@ export function toolDefinitions(): ToolDefinition[] {
       name: "team_approve",
       title: "回传授权",
       description:
-        "把用户在控制台中的允许/拒绝决定写回正在等待授权的 CLI 标准输入。仅在 CLI 已显示授权提示且进程保持 stdin 时可用，不绕过 CLI 权限。",
+        "把用户在控制台中的允许/拒绝决定写回正在等待授权的 CLI（支持 ACP 与标准输入）。支持可选 approvalId 指定多槽队列中的某一条；仅限控制台用户操作，不绕过 CLI 权限。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
+          approvalId: { type: "string", description: "可选：多槽排队时的特定审批请求 ID，默认队头。" },
           decision: { type: "string", enum: ["allow", "deny"] },
           note: { type: "string", maxLength: 500 },
           command: { type: "string", maxLength: 4000, description: "可选：修改后的命令；仅对支持命令输入的 CLI 生效。" },
@@ -271,6 +273,59 @@ export function toolDefinitions(): ToolDefinition[] {
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       _meta: appOnlyMeta,
+    },
+    {
+      name: "team_approve_batch",
+      title: "批量审批",
+      description:
+        "仅限控制台用户对同批等待授权的请求进行一次性允许/拒绝，必须匹配当前批次摘要 batchDigest，先审计再写入。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          decision: { type: "string", enum: ["allow", "deny"] },
+          batchDigest: { type: "string", maxLength: 64 },
+          note: { type: "string", maxLength: 500 },
+          items: {
+            type: "array",
+            minItems: 1,
+            maxItems: 32,
+            items: {
+              type: "object",
+              properties: {
+                taskId: { type: "string" },
+                approvalId: { type: "string" },
+                command: { type: "string", maxLength: 4000 },
+              },
+              required: ["taskId", "approvalId"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["decision", "batchDigest", "items"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_host_review_approval",
+      title: "宿主一审授权",
+      description:
+        "由宿主代理对 CLI 发起的待审请求执行一审：工作区内低风险可放行（allow），跑偏可直接驳回（deny），高危或权限外操作必须附中文风险研判升级用户（escalate）。服务端高危栅栏不可绕过，宿主试图放行高危请求会被拦截并记录审计。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          approvalId: { type: "string", description: "可选：指定排队中的审批项 ID，默认队头。" },
+          action: { type: "string", enum: ["allow", "deny", "escalate"] },
+          hostAssessment: { type: "string", maxLength: 1000, description: "宿主对本条操作风险与范围的中文研判。" },
+          note: { type: "string", maxLength: 500 },
+        },
+        required: ["taskId", "action", "hostAssessment"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+      _meta: {},
     },
     {
       name: "team_cancel",
@@ -610,6 +665,36 @@ async function buildSnapshot(
   const started = performance.now()
   const recentTasks = deps.store.listTasks().slice(-100)
   const taskList = recentTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
+  // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
+  const pendingSeed: Array<{ taskId: string; approvalId: string; command?: string; question: string }> = []
+  for (const task of taskList) {
+    if (task.status !== "waiting_approval") continue
+    const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
+    for (const approval of queue) {
+      if (approval.status === "pending") {
+        pendingSeed.push({
+          taskId: task.id,
+          approvalId: approval.id,
+          command: approval.command,
+          question: approval.question,
+        })
+      }
+    }
+  }
+  if (pendingSeed.length > 0) {
+    const batchDigest = computeApprovalBatchDigest(pendingSeed)
+    for (const task of taskList) {
+      if (task.status !== "waiting_approval") continue
+      if (task.approval && task.approval.status === "pending") {
+        task.approval = { ...task.approval, batchDigest }
+      }
+      if (task.pendingApprovals?.length) {
+        task.pendingApprovals = task.pendingApprovals.map((item) =>
+          item.status === "pending" ? { ...item, batchDigest } : item,
+        )
+      }
+    }
+  }
   const [skillCatalog, snapshotAssets] = await Promise.all([
     skillCatalogEntries(deps.store.config),
     buildSnapshotAssets(deps.store, false),
@@ -809,7 +894,7 @@ export async function callTool(
         }
         if (args.refreshHealth) {
           const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
-          await deps.health.probeMany(enabled, { checkUpdate: false })
+          await deps.health.probeMany(enabled, { checkUpdate: false, signal: context.signal })
         }
         const snapshot = await buildSnapshot(deps, eventLimit, requestedSession || context.sessionId, refreshMs)
         return ok(snapshotText(snapshot), { ...snapshot })
@@ -841,17 +926,21 @@ export async function callTool(
             if (typeof value === "number" && Number.isFinite(value)) sinceSeq[key] = value
           }
         }
-        const waited = await deps.tasks.wait(taskIds, runId, timeoutMs, waitFor)
+        const waited = await deps.tasks.wait(taskIds, runId, timeoutMs, waitFor, context.signal)
         const tasks = waited.tasks.map((task) => {
           const since = sinceSeq[task.id] ?? 0
           const events = task.events.filter((event) => event.seq > since).slice(-200)
           return { ...taskSummary(task), events }
         })
         const text = [
-          waited.timedOut ? `等待超时（${waited.waitedMs}ms）` : `等待完成（${waited.waitedMs}ms）`,
+          waited.cancelled
+            ? `等待已取消（${waited.waitedMs}ms）`
+            : waited.timedOut
+              ? `等待超时（${waited.waitedMs}ms）`
+              : `等待完成（${waited.waitedMs}ms）`,
           ...waited.tasks.map(taskStatusSummary),
         ].join("\n")
-        return ok(text, { timedOut: waited.timedOut, waitedMs: waited.waitedMs, tasks })
+        return ok(text, { timedOut: waited.timedOut, cancelled: waited.cancelled === true, waitedMs: waited.waitedMs, tasks })
       }
       case "team_delegate": {
         assertKeys(args, ["title", "tasks", "executionMode"], name)
@@ -877,14 +966,65 @@ export async function callTool(
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_approve": {
-        assertKeys(args, ["taskId", "decision", "note", "command"], name)
+        assertKeys(args, ["taskId", "approvalId", "decision", "note", "command"], name)
         const taskId = assertId(args.taskId, "taskId")
+        const approvalId = args.approvalId === undefined ? undefined : assertId(args.approvalId, "approvalId")
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
         const note = optionalString(args.note, "note", 1000)
         const command = optionalString(args.command, "command", 4000)
-        const task = await deps.tasks.approve(taskId, decision, note, command)
+        // appOnly 工具强制固定 actor="user"，防止混淆代理越权。
+        const task = await deps.tasks.approve(taskId, decision, {
+          actor: "user",
+          approvalId,
+          note,
+          command,
+        })
         return ok(`已回传授权决定：${decision}\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
+      }
+      case "team_approve_batch": {
+        assertKeys(args, ["decision", "batchDigest", "items", "note"], name)
+        const decision = args.decision
+        if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
+        const batchDigest = assertPlainText(args.batchDigest, "batchDigest", 64).trim()
+        if (!batchDigest) throw new Error("batchDigest 不能为空")
+        if (!Array.isArray(args.items) || !args.items.length || args.items.length > 32) {
+          throw new Error("items 必须是 1..32 个待审项")
+        }
+        const items = args.items.map((rawItem, index) => {
+          if (!isRecord(rawItem)) throw new Error(`items[${index}] 必须是对象`)
+          assertKeys(rawItem, ["taskId", "approvalId", "command"], `items[${index}]`)
+          const taskId = assertId(rawItem.taskId, `items[${index}].taskId`)
+          const approvalId = assertId(rawItem.approvalId, `items[${index}].approvalId`)
+          const command = optionalString(rawItem.command, `items[${index}].command`, 4000)
+          return { taskId, approvalId, ...(command ? { command } : {}) }
+        })
+        const note = optionalString(args.note, "note", 1000)
+        const updated = await deps.tasks.approveBatch({ items, decision, batchDigest, note })
+        return ok(
+          `已完成批量审批（${decision}，共 ${updated.length} 项，摘要 ${batchDigest}）`,
+          { batchDigest, tasks: updated.map((task) => publicTask(task, 80)) },
+        )
+      }
+      case "team_host_review_approval": {
+        assertKeys(args, ["taskId", "approvalId", "action", "hostAssessment", "note"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const approvalId = args.approvalId === undefined ? undefined : assertId(args.approvalId, "approvalId")
+        const action = args.action
+        if (action !== "allow" && action !== "deny" && action !== "escalate") {
+          throw new Error("action 只能是 allow、deny 或 escalate")
+        }
+        const hostAssessment = assertPlainText(args.hostAssessment, "hostAssessment", 1000).trim()
+        if (!hostAssessment) throw new Error("hostAssessment 不能为空")
+        const note = optionalString(args.note, "note", 1000)
+        const task = await deps.tasks.hostReviewApproval({
+          taskId,
+          approvalId,
+          action,
+          hostAssessment,
+          note,
+        })
+        return ok(`宿主一审完成（${action}）：\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
       }
       case "team_cancel": {
         assertKeys(args, ["taskId", "reason"], name)
@@ -902,7 +1042,7 @@ export async function callTool(
           return ok(healthText(health), { health })
         }
         const ids = Object.keys(deps.store.config.providers)
-        const health = await deps.health.probeMany(ids, { checkUpdate, force: true })
+        const health = await deps.health.probeMany(ids, { checkUpdate, force: true, signal: context.signal })
         const text = ids.map((id) => (health[id] ? healthText(health[id]) : `${id}: 未探测`)).join("\n\n")
         return ok(text, { health })
       }
@@ -966,7 +1106,7 @@ export async function callTool(
           if (!Array.isArray(args.providerIds)) throw new Error("providerIds 必须是数组")
           providerIds = args.providerIds.map((item) => assertId(item, "providerId"))
         }
-        const health = await deps.health.checkUpdates(providerIds)
+        const health = await deps.health.checkUpdates(providerIds, { signal: context.signal })
         const checked = providerIds ?? Object.keys(health)
         const available = checked.filter((id) => health[id]?.update?.status === "available")
         const failed = checked.filter((id) => health[id]?.update?.status === "failed")
