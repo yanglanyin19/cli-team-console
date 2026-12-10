@@ -298,6 +298,23 @@ async function mtimeOf(file: string): Promise<number> {
   }
 }
 
+/**
+ * Read a JSON file together with the mtime of the bytes actually read.
+ * Retries when the file is replaced between stat/read/stat, so a concurrent
+ * atomic rename cannot pair an old value with a new stamp (or vice versa).
+ * Unstable after retries returns stamp 0 so the next refresh re-reads.
+ */
+async function readJsonFileWithStamp<T>(file: string): Promise<{ value: T | null; stamp: number }> {
+  let value: T | null = null
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const before = await mtimeOf(file)
+    value = await readJsonFile<T>(file)
+    const after = await mtimeOf(file)
+    if (before === after) return { value, stamp: after }
+  }
+  return { value, stamp: 0 }
+}
+
 async function readLogTail(file: string, maxBytes: number): Promise<string> {
   try {
     const info = await stat(file)
@@ -419,8 +436,8 @@ export class Store {
     await ensureServerDirs(this.paths)
     // Member migration is idempotent: a config that already covers every
     // provider is returned unchanged and never triggers a second backup.
-    const rawConfig = await readJsonFile<unknown>(this.paths.config)
-    const configExists = rawConfig !== undefined
+    const { value: rawConfig, stamp: configStampAtRead } = await readJsonFileWithStamp<unknown>(this.paths.config)
+    const configExists = rawConfig !== null
     const migration = migrateConfigMembers(rawConfig)
     if (migration.migrated) {
       const backup = await backupConfigFile(this.paths.config).catch(() => null)
@@ -457,7 +474,9 @@ export class Store {
     if (!this.readOnlyMode && (migration.migrated || !configExists)) {
       await this.atomicPersistConfig()
     } else {
-      this.configStamp = await mtimeOf(this.paths.config)
+      // Stamp the config we actually read. If another process replaced it
+      // while init() was running, the next refresh must see a newer mtime.
+      this.configStamp = configStampAtRead
     }
     this.runsStamp = await mtimeOf(this.paths.runs)
     this.loaded = true
@@ -600,10 +619,9 @@ export class Store {
   private async doRefreshFromDisk(): Promise<void> {
     let changed = false
 
-    const configStamp = await mtimeOf(this.paths.config)
+    const { value: rawConfig, stamp: configStamp } = await readJsonFileWithStamp<unknown>(this.paths.config)
     if (configStamp > this.configStamp) {
-      const raw = await readJsonFile<unknown>(this.paths.config)
-      this.config = normalizeConfig(raw)
+      this.config = normalizeConfig(rawConfig)
       this.configStamp = configStamp
       changed = true
     }

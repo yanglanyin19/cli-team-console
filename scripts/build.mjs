@@ -9,7 +9,17 @@ const dist = path.join(root, "dist")
 await rm(dist, { recursive: true, force: true })
 await mkdir(dist, { recursive: true })
 
-await build({
+// Build in memory and write with Node fs: some endpoint-security setups deny
+// esbuild's own file writes while Node fs writes still work. Output is identical.
+async function bundle(options) {
+  const result = await build({ ...options, write: false })
+  for (const file of result.outputFiles) {
+    await mkdir(path.dirname(file.path), { recursive: true })
+    await writeFile(file.path, file.contents)
+  }
+}
+
+await bundle({
   entryPoints: [path.join(root, "src/server/index.ts")],
   outfile: path.join(dist, "server.mjs"),
   bundle: true,
@@ -20,7 +30,7 @@ await build({
   sourcemap: false,
 })
 
-await build({
+await bundle({
   entryPoints: [path.join(root, "src/ui/main.ts")],
   outfile: path.join(dist, "app.js"),
   bundle: true,
@@ -33,11 +43,6 @@ await build({
 })
 
 const html = await readFile(path.join(root, "src/ui/app.html"), "utf8")
-const cssPath = path.join(dist, "app.css")
-try {
-  const css = await readFile(cssPath, "utf8")
-  await writeFile(cssPath, css)
-} catch {}
 
 await writeFile(path.join(dist, "app.html"), html)
 await mkdir(path.join(dist, "assets", "icons"), { recursive: true })
