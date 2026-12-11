@@ -4,6 +4,7 @@ import type {App} from "../app.js"
 import {el,icon} from "../dom.js"
 import {isTaskActive,sessionScope} from "../model.js"
 import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
+import {eventSignature,planStreamUpdate} from "../stream-diff.js"
 import {cliErrorNote,providerAvatar} from "./shared.js"
 
 export interface ChatSkillItem { id:string; name:string; description:string; source:string; originLabel?:string; providerId?:string }
@@ -83,7 +84,16 @@ export class ChatViewController {
   skillIds=new Set<string>()
   selectedTaskId:string|null=null
   syncedTaskKey=""
-  streamKey=""
+  streamTaskId:string|null=null
+  streamHeadKey=""
+  streamHead:HTMLElement[]=[]
+  streamRows:HTMLElement[]=[]
+  streamSigs:string[]=[]
+  streamEmpty:HTMLElement|null=null
+  rail:HTMLElement|null=null
+  inspector:HTMLElement|null=null
+  railKey=""
+  inspectorKey=""
   approvalKey=""
   resourcesSig=""
   resourcesRequestedFor=""
@@ -92,7 +102,9 @@ export class ChatViewController {
     this.app=app;this.snap=snapshot
     this.selectedTaskId=typeof app.activeChatTaskId==="string"?app.activeChatTaskId:null
     this.root=el("section","chat-view")
+    this.root.dataset.layout=snapshot.features?.sessionT3Layout?"t3":"legacy"
     this.build()
+    if(this.root.dataset.layout==="t3")this.buildT3()
     container.appendChild(this.root)
     this.patch(snapshot)
   }
@@ -105,7 +117,7 @@ export class ChatViewController {
     else if(incoming===null)this.selectedTaskId=null
     if(this.selectedTaskId&&!snapshot.tasks.some(t=>t.id===this.selectedTaskId))this.selectedTaskId=null
     this.syncSelected();this.syncSessions();this.syncCli();this.syncCwd();this.syncParams()
-    this.syncResources();this.syncBanner();this.syncApprovals();this.syncStream();this.syncComposer()
+    this.syncResources();this.syncBanner();this.syncApprovals();this.syncStream();this.syncComposer();this.syncT3()
   }
 
   private task():TeamTask|undefined{return this.selectedTaskId?this.snap.tasks.find(t=>t.id===this.selectedTaskId):undefined}
@@ -293,17 +305,84 @@ export class ChatViewController {
 
   private syncStream():void{
     const t=this.task()
-    const key=t?`${t.id}|${t.status}|${t.events.length}|${t.events.at(-1)?.seq??0}|${t.prompt.length}|${t.degradedParams?.length??0}|${t.result??""}|${t.error??""}`:"empty"
-    if(key===this.streamKey)return
-    this.streamKey=key
     const atBottom=this.stream.scrollHeight-this.stream.scrollTop-this.stream.clientHeight<30
-    this.stream.replaceChildren()
-    if(!t){this.stream.appendChild(el("p","chat-empty","选择上方会话继续，或直接输入开始新对话。"));return}
-    if(t.degradedParams?.length){const d=el("div","chat-degrade");d.dataset.degradedParams="";for(const p of t.degradedParams)d.appendChild(el("span","chat-degrade-chip",`${p.field} ${p.from} → ${p.to||"省略"}`));this.stream.appendChild(d)}
-    this.stream.appendChild(this.row(t,t.prompt,"user","用户",t.createdAt))
-    for(const e of t.events)this.stream.appendChild(this.eventRow(t,e))
-    if(t.events.length===0)this.stream.appendChild(el("p","chat-empty","等待第一条事件…"))
-    if(atBottom)requestAnimationFrame(()=>{this.stream.scrollTop=this.stream.scrollHeight})
+    let changed=false
+    if(!t){
+      if(this.streamTaskId===null&&this.streamHeadKey==="empty")return
+      this.streamTaskId=null;this.streamHeadKey="empty";this.streamHead=[];this.streamRows=[];this.streamSigs=[];this.streamEmpty=null
+      this.stream.replaceChildren(el("p","chat-empty","选择上方会话继续，或直接输入开始新对话。"))
+      return
+    }
+    const headKey=`${t.id}|${t.createdAt}|${t.prompt.length}|${(t.degradedParams??[]).map(p=>`${p.field}:${p.from}:${p.to??""}`).join(",")}`
+    if(this.streamTaskId!==t.id){
+      this.streamTaskId=t.id;this.streamHeadKey="";this.streamHead=[];this.streamRows=[];this.streamSigs=[];this.streamEmpty=null
+      this.stream.replaceChildren();changed=true
+    }
+    if(headKey!==this.streamHeadKey){
+      this.streamHeadKey=headKey;changed=true
+      for(const n of this.streamHead)n.remove()
+      const head:HTMLElement[]=[]
+      if(t.degradedParams?.length){const d=el("div","chat-degrade");d.dataset.degradedParams="";for(const p of t.degradedParams)d.appendChild(el("span","chat-degrade-chip",`${p.field} ${p.from} → ${p.to||"省略"}`));head.push(d)}
+      head.push(this.row(t,t.prompt,"user","用户",t.createdAt))
+      this.stream.prepend(...head);this.streamHead=head
+    }
+    const sigs=t.events.map(eventSignature)
+    const plan=planStreamUpdate(this.streamSigs,sigs)
+    if(plan.drop>0||plan.append>0)changed=true
+    for(let k=0;k<plan.drop;k++){const r=this.streamRows.pop();this.streamSigs.pop();r?.remove()}
+    for(let k=plan.keep;k<sigs.length;k++){const r=this.eventRow(t,t.events[k]);this.stream.appendChild(r);this.streamRows.push(r);this.streamSigs.push(sigs[k])}
+    if(t.events.length===0){
+      if(!this.streamEmpty){this.streamEmpty=el("p","chat-empty","等待第一条事件…");this.stream.appendChild(this.streamEmpty);changed=true}
+    }else if(this.streamEmpty){this.streamEmpty.remove();this.streamEmpty=null;changed=true}
+    if(changed&&atBottom)requestAnimationFrame(()=>{this.stream.scrollTop=this.stream.scrollHeight})
+  }
+
+  // t3 三栏工作台：左会话栏 / 中对话 / 右检查器。只读展示，不复制审批动作。
+  private buildT3():void{
+    const center=el("div","chat-center")
+    center.append(...Array.from(this.root.childNodes))
+    const rail=el("aside","chat-rail");rail.setAttribute("aria-label","会话列表")
+    const insp=el("aside","chat-inspector");insp.setAttribute("aria-label","工具事件与审批")
+    this.root.append(rail,center,insp)
+    this.rail=rail;this.inspector=insp
+  }
+
+  private syncT3():void{
+    if(!this.rail||!this.inspector)return
+    const ts=this.scoped().filter(t=>t.events.length>0||t.id===this.selectedTaskId)
+    const rk=`${this.selectedTaskId??""}|${ts.map(t=>`${t.id}:${t.status}:${t.title}`).join("|")}`
+    if(rk!==this.railKey){this.railKey=rk;this.renderRail(ts)}
+    const t=this.task()
+    const tools=t?t.events.filter(e=>e.type==="tool").slice(-20):[]
+    const approvals=t?.pendingApprovals?.length??(t?.approval?1:0)
+    const files=t?.modifiedFiles??[]
+    const ik=`${t?.id??""}|${tools.length}|${tools.at(-1)?.seq??0}|${approvals}|${files.length}`
+    if(ik!==this.inspectorKey){this.inspectorKey=ik;this.renderInspector(t,tools,approvals,files)}
+  }
+
+  private renderRail(ts:TeamTask[]):void{
+    if(!this.rail)return
+    const head=el("div","chat-rail-head");head.textContent="会话"
+    const list=el("div","chat-rail-list")
+    for(const t of ts){
+      const b=el("button","chat-rail-item");b.type="button";b.dataset.railTask=t.id
+      if(t.id===this.selectedTaskId)b.classList.add("is-active")
+      b.append(el("span","chat-rail-title",t.title.length>18?t.title.slice(0,17)+"…":t.title),el("span","chat-rail-meta",`${t.providerName||t.providerId} · ${t.status}`))
+      b.addEventListener("click",()=>{this.selectedTaskId=t.id;this.syncedTaskKey="";this.app.setActiveChatTask?.(t.id);this.patch(this.snap)})
+      list.appendChild(b)
+    }
+    if(ts.length===0)list.appendChild(el("p","chat-rail-empty","暂无会话"))
+    this.rail.replaceChildren(head,list)
+  }
+
+  private renderInspector(t:TeamTask|undefined,tools:TaskEvent[],approvals:number,files:string[]):void{
+    if(!this.inspector)return
+    const kids:HTMLElement[]=[]
+    const sec=(title:string,body:HTMLElement[])=>{const s=el("section","chat-insp-section");s.append(el("h3","chat-insp-title",title),...body);kids.push(s)}
+    sec("审批",[el("p","chat-insp-note",approvals>0?`${approvals} 项待审批，请在对话区处理`:"当前没有待审批项")])
+    sec("工具事件",tools.length?tools.map(e=>{const r=el("div","chat-insp-tool");r.textContent=evText(e).slice(0,160);return r}):[el("p","chat-insp-note","暂无工具事件")])
+    sec("变更文件",files.length?files.slice(0,50).map(f=>{const r=el("div","chat-insp-file");r.textContent=f;return r}):[el("p","chat-insp-note","当前会话没有变更文件")])
+    this.inspector.replaceChildren(...kids)
   }
 
   private row(task:TeamTask,text:string,tone:"user"|"assistant",roleText:string,at:string):HTMLElement{

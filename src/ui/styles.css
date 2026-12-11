@@ -4879,7 +4879,25 @@ select.input {
 /* ---------------------------------------------------------------------------
    0.15.0 — standalone chat view
 --------------------------------------------------------------------------- */
+.chat-view{--chat-rail: 180px;--chat-inspector: 260px;--chat-gap: 8px;}
 .chat-view{display: flex;flex-direction: column;gap: 8px;min-width: 0;min-height: 0;height: 100%;container-type: inline-size;}
+.chat-view[data-layout="t3"]{display: grid;grid-template-columns: auto minmax(0,1fr) auto;column-gap: var(--chat-gap);align-items: stretch;}
+.chat-view[data-layout="t3"]>.chat-center{display: flex;flex-direction: column;gap: 8px;min-width: 0;min-height: 0;height: 100%;overflow: hidden;}
+.chat-rail,.chat-inspector{display: flex;flex-direction: column;gap: 6px;min-width: 0;min-height: 0;overflow-x: hidden;overflow-y: auto;font-size: 12px;}
+.chat-rail{width: var(--chat-rail);}
+.chat-inspector{width: var(--chat-inspector);}
+.chat-rail-head,.chat-insp-title{margin: 0;font-size: 11px;font-weight: 600;opacity: .7;}
+.chat-rail-list{display: flex;flex-direction: column;gap: 4px;}
+.chat-rail-item{display: flex;flex-direction: column;gap: 2px;align-items: flex-start;text-align: left;padding: 6px 8px;border: 1px solid transparent;border-radius: 6px;background: transparent;color: inherit;cursor: pointer;font: inherit;}
+.chat-rail-item:hover{border-color: var(--border, rgba(128,128,128,.35));}
+.chat-rail-item.is-active{background: var(--surface-2, rgba(128,128,128,.16));}
+.chat-rail-title{font-size: 12px;line-height: 1.3;}
+.chat-rail-meta,.chat-insp-note,.chat-insp-warn,.chat-insp-tool,.chat-insp-file{font-size: 11px;line-height: 1.35;opacity: .8;}
+.chat-rail-empty,.chat-insp-note{margin: 0;}
+.chat-insp-section{display: flex;flex-direction: column;gap: 4px;}
+.chat-insp-tool,.chat-insp-file{word-break: break-all;}
+@container (max-width: 959px){.chat-inspector{display: none;}}
+@container (max-width: 719px){.chat-rail{display: none;}}
 .chat-toolbar,.chat-group{display: flex;flex-wrap: wrap;align-items: flex-end;gap: 6px;min-width: 0;}
 .chat-group.is-cwd{flex: 1 1 240px;}
 .chat-field{display: flex;flex-direction: column;gap: 3px;min-width: 0;}

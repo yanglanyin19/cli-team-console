@@ -266,6 +266,14 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 
 ## WSL 桥接
+## 对话工作台（t3 三栏）
+
+- **开关**：`session.t3Layout`（`CLI_TEAM_WORKBENCH_LAYOUT`）开发期默认关闭，验收通过后默认开启。
+- **结构**：`chat-view[data-layout="t3"]` 为 `auto / minmax(0,1fr) / auto` 三列网格；`build()` 产出的节点整体移入 `.chat-center`，左右两栏是只读容器，轮询不重建。
+- **增量对话流**：`src/ui/stream-diff.ts` 提供 `eventSignature` 与 `planStreamUpdate`；`syncStream()` 只删除并重绘签名分叉后的尾部，已完成消息的 DOM 保持冻结（500 事件追加 1 条只渲染 1 行）。
+- **只读边界**：右栏只展示待审批计数、工具事件与变更文件清单；审批仍只在吸顶审批条处理，不新增第二条审批写路径。
+- **窄屏**：容器宽度 ≤959px 隐藏右栏，≤719px 隐藏左栏；360px 下无横向溢出。
+
 
 - **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`。
 - **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。

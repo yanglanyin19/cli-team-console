@@ -119,6 +119,13 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     description: "开启后允许探测并执行 WSL 发行版内的 CLI（仅发行版本地路径，拒绝 /mnt 落点）；关闭时只走宿主链路。验收通过后默认开启。",
     defaultEnabled: false,
   },
+  {
+    name: "sessionT3Layout",
+    env: "CLI_TEAM_WORKBENCH_LAYOUT",
+    label: "对话工作台三栏布局",
+    description: "开启后对话视图采用三栏工作台（左会话栏 / 中对话 / 右工具事件与审批检查器），窄屏自动折叠；关闭时保持单列布局。验收通过后默认开启。",
+    defaultEnabled: false,
+  },
 ]
 
 const SWITCH_BY_NAME = new Map(FEATURE_SWITCHES.map((entry) => [entry.name, entry]))

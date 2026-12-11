@@ -433,7 +433,7 @@ export class App implements ChatHost {
         }
       }
       const previous = this.snapshot
-      if (!previous && !this.viewSelectedByUser && snapshot.config.defaultView === "chat") {
+      if (!previous && !this.viewSelectedByUser && (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true)) {
         this.view = "chat"
       }
       const fingerprint = this.taskFingerprint(snapshot)
@@ -1609,7 +1609,7 @@ export class App implements ChatHost {
         if (!snapshot) continue
         if (this.snapshot && snapshot.revision < this.snapshot.revision) return
         const previous = this.snapshot
-        if (!previous && !this.viewSelectedByUser && snapshot.config.defaultView === "chat") {
+        if (!previous && !this.viewSelectedByUser && (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true)) {
           this.view = "chat"
         }
         const fingerprint = this.taskFingerprint(snapshot)

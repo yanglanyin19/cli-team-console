@@ -544,6 +544,8 @@ export interface FeatureFlags {
   taskWatchdog: boolean
   /** Probe and run CLIs that live inside a WSL distro. */
   wslCliBridge: boolean
+  /** Three-column chat workbench (rail / conversation / inspector). */
+  sessionT3Layout: boolean
 }
 
 export interface SnapshotPerf {

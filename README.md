@@ -168,6 +168,8 @@
 | `task.watchdog` | `features.taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG=1`（默认 `false`） | 开启后 headless 子进程异常退出/长时无输出时清理进程组并保留半截输出；等待授权期间暂停 idle 计时，审批解除后恢复强杀；Windows 子进程始终 `detached:false`，控制台/进程组语义不随开关变化。`team_task_retry` 与 `team_task_takeover` 仅声明 `_meta.ui.visibility=["app"]`，模型侧是否隐藏取决于宿主（非服务端硬隔离）。重试/接盘不自动换模型、不扩大权限、不自动审批；关闭时错误文案保持旧路径 |
 | `wsl.cliBridge` | `features.wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE=1`（默认 `false`） | 开启后允许探测并执行 WSL 发行版内的 CLI：仅接受发行版本地绝对路径，`readlink -f` 落在 `/mnt` 一律判为假命中并拒绝；宿主 `QODER_CONFIG_DIR`/`QODER_PLUGIN_ROOT`/`QODER_NODE_RUNTIME` 不传入发行版；WSL + worktree 组合 fail-closed 拒绝；关闭时只走宿主链路。验收通过后默认开启 |
 
+| `session.t3Layout` | `features.sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT=1`（默认 `false`） | 开启后对话视图切到三栏工作台：左会话栏 / 中对话 / 右检查器；右栏只读展示待审批计数、最近 20 条工具事件与 `modifiedFiles` 清单，不复制审批按钮、不做文件级 Git Diff；窄屏按容器宽度折叠右栏（≤959px）与左栏（≤719px）；首次进入默认落在对话视图。关闭时保持单列布局与原首屏。验收通过后默认开启 |
+
 ## Antigravity 权限与沙箱
 
 - **默认 `scoped`**：设置页的「高级权限与 ACP」提供 `strict` / `scoped` / `unrestricted` 三档分段选择器，缺省与旧配置都按 `scoped` 处理；`strict` 不自动放行任何规则。
