@@ -10,6 +10,7 @@ import { callTool, createSnapshotPrebuilder, resourcesListResult, resourcesReadR
 import { UI_RESOURCE_URI } from "./ui.js"
 import { CAT_ASSET_RESOURCE_PREFIX } from "./assets.js"
 import { featureEnabled } from "./features.js"
+import { startStandalone } from "./standalone.js"
 import { AVATAR_RESOURCE_PREFIX } from "../shared/avatars.js"
 import { isRecord, nowIso } from "./util.js"
 
@@ -19,6 +20,9 @@ const MAX_REQUEST_BYTES = 10 * 1024 * 1024
 
 /** 进行中的 tools/call 请求，key 为 String(id)，供 notifications/cancelled 取消。 */
 const inFlightRequests = new Map<string, AbortController>()
+const standaloneMode = process.argv.includes("--mode=standalone")
+const responseSinks = new Map<string | number, (message: Record<string, unknown>) => void>()
+let broadcaster: ((message: Record<string, unknown>) => void) | null = null
 
 function readServerVersion(): string {
   try {
@@ -27,7 +31,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.18.0"
+  return "0.19.0"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -72,6 +76,17 @@ async function ensureReady(): Promise<void> {
 const serverVersion = readServerVersion()
 
 function writeMessage(message: Record<string, unknown>): void {
+  const id = message.id
+  if ((typeof id === "string" || typeof id === "number") && responseSinks.has(id)) {
+    const sink = responseSinks.get(id)
+    responseSinks.delete(id)
+    sink?.({ jsonrpc: "2.0", ...message })
+    return
+  }
+  if (standaloneMode) {
+    broadcaster?.({ jsonrpc: "2.0", ...message })
+    return
+  }
   if (process.stdout.destroyed) return
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
 }
@@ -383,6 +398,43 @@ async function bootstrap(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  if (standaloneMode) {
+    const hostInfo = { name: "cli-team-console standalone", version: serverVersion }
+    const hostContext = { displayMode: "fullscreen" }
+    const handle = await startStandalone({
+      distDir: distDir(),
+      hostInfo,
+      hostContext,
+      dispatch: (request, respond) => {
+        if (isRecord(request) && request.method === "ui/initialize") {
+          respond({ id: request.id as string | number, result: { protocolVersion: "2026-01-26", hostInfo, hostCapabilities: {}, hostContext } })
+          return
+        }
+        const id = isRecord(request) && (typeof request.id === "string" || typeof request.id === "number") ? request.id : null
+        if (id !== null) responseSinks.set(id, respond)
+        void handleRequest(request).catch((error: unknown) => {
+          if (id !== null) responseSinks.delete(id)
+          respond({ id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } })
+        })
+      },
+    })
+    broadcaster = handle.broadcast
+    process.stderr.write(`cli-team-console standalone: ${handle.url}\n`)
+    process.on("SIGINT", () => void shutdown("SIGINT"))
+    process.on("SIGTERM", () => void shutdown("SIGTERM"))
+    // standalone uncaught: a stray rejection must not kill a long-lived workbench.
+    process.on("uncaughtException", (error) => {
+      process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}
+`)
+    })
+    process.on("unhandledRejection", (reason) => {
+      process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}
+`)
+    })
+    readyPromise = bootstrap()
+    await readyPromise
+    return
+  }
   // Attach stdin listeners immediately so MCP initialize/tools/list/resources/list
   // respond with zero disk-init blocking while store loads concurrently.
   let buffer = ""

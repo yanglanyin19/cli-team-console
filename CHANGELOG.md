@@ -2,6 +2,16 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.19.0] - 2026-12-11
+
+### 新增
+- **standalone 双模**：`node dist/server.mjs --mode=standalone` 启动本地工作台并打印带一次性口令的回环 URL，浏览器直接使用；调度、存储、审批与单目录沙箱完全复用，不新增第二条写路径。安全锁含 127.0.0.1 绑定、fragment 一次性口令换 `HttpOnly; SameSite=Strict` 会话、Origin/Host 校验、无 CORS、空闲 30 分钟过期与 CSP。
+- **HTTP 传输桥**：`HostBridge` 在 standalone 下自动切换 `fetch /rpc` + `EventSource /events`，事件流中断退回既有轮询；`app.html` 的宿主占位符替换为 `/app.css`、`/app.js` 引用，CSP 保持 `script-src 'self'`。
+- **便携口袋**：`CLI_TEAM_PROFILE_DIR` 将全部状态收进单一目录，显式 `CLI_TEAM_DATA_DIR` 优先。
+
+### 优化与清理
+- 服务端打包启用 esbuild `splitting`，懒加载模块拆为独立 chunk，`server.mjs` 由 352,103B 降至 332,196B，为后续阶段腾出预算。
+
 ## [0.18.0] - 2026-12-11
 
 ### 新增

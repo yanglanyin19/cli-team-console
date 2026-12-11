@@ -39,6 +39,10 @@ export function distDir(): string {
 function resolveDataDirInfo(): { dir: string; source: DataDirSource } {
   const cliTeam = process.env.CLI_TEAM_DATA_DIR
   if (cliTeam && cliTeam.trim()) return { dir: path.resolve(cliTeam.trim()), source: "env_cli_team" }
+  // Portable pocket: one directory carries the whole profile (config, runs, tasks,
+  // health and avatars), so it can be copied between machines. CLI_TEAM_DATA_DIR wins.
+  const profile = process.env.CLI_TEAM_PROFILE_DIR
+  if (profile && profile.trim()) return { dir: path.resolve(profile.trim()), source: "env_cli_team" }
   const qoder = process.env.QODER_PLUGIN_DATA
   if (qoder && qoder.trim()) return { dir: path.resolve(qoder.trim()), source: "env_qoder" }
   const home = os.homedir()

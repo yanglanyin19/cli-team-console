@@ -170,6 +170,14 @@
 
 | `session.t3Layout` | `features.sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT=1`（默认 `false`） | 开启后对话视图切到三栏工作台：左会话栏 / 中对话 / 右检查器；右栏只读展示待审批计数、最近 20 条工具事件与 `modifiedFiles` 清单，不复制审批按钮、不做文件级 Git Diff；窄屏按容器宽度折叠右栏（≤959px）与左栏（≤719px）；首次进入默认落在对话视图。关闭时保持单列布局与原首屏。验收通过后默认开启 |
 
+## standalone 双模与便携口袋
+
+- **双模**：同一份 `dist/server.mjs` 默认以 MCP 模式运行（宿主 MCP Apps + postMessage 桥）；加 `--mode=standalone` 则启动本地工作台，终端打印 `http://127.0.0.1:<port>/#token=...`，浏览器打开即可使用，调度、存储、审批与沙箱全部复用同一条链路。
+- **安全锁**：仅监听 `127.0.0.1`（内核分配端口）；一次性口令经 URL fragment 传递，首次 `/rpc` 换取 `HttpOnly; SameSite=Strict` 会话 cookie 后立即作废，空闲 30 分钟失效；每个请求校验 `Origin`/`Host`，预检一律 403，不返回任何 CORS 头；静态文件只来自 dist 白名单，HTML 响应带 CSP。
+- **传输**：`/rpc` 承载与 MCP 相同的 JSON-RPC（`ui/initialize`、`tools/call`），`/events` 提供 SSE 推送；断流时退回既有轮询，不新增第二条写路径。
+- **头像**：内置猫随 `app.js` 内联，两模一致；自定义头像仍走 `team_avatar_read`，standalone 经 `/rpc` 调用同一工具，回退链不变。
+- **便携口袋**：`CLI_TEAM_PROFILE_DIR=<目录>` 把配置、runs、tasks、健康与头像等全部状态收进单一目录，便于整体拷贝迁移；显式 `CLI_TEAM_DATA_DIR` 优先级更高。
+
 ## Antigravity 权限与沙箱
 
 - **默认 `scoped`**：设置页的「高级权限与 ACP」提供 `strict` / `scoped` / `unrestricted` 三档分段选择器，缺省与旧配置都按 `scoped` 处理；`strict` 不自动放行任何规则。

@@ -1,0 +1,199 @@
+/**
+ * Standalone transport: a loopback-only HTTP bridge that serves the same
+ * single-file app and speaks the same JSON-RPC surface as the MCP transport.
+ *
+ * Security locks (all mandatory, none optional):
+ *   - listen on 127.0.0.1 only, kernel-assigned port
+ *   - one-time token in the URL fragment, exchanged for a session cookie
+ *   - Origin/Host must match the loopback origin, no CORS, preflight denied
+ *   - HttpOnly + SameSite=Strict session with an idle timeout
+ *   - static files are served from a fixed dist whitelist, never from disk paths
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import http from "node:http"
+import path from "node:path"
+
+export interface StandaloneOptions {
+  distDir: string
+  dispatch(request: unknown, respond: (message: Record<string, unknown>) => void): void
+  hostInfo: Record<string, unknown>
+  hostContext: Record<string, unknown>
+  idleTimeoutMs?: number
+}
+
+export interface StandaloneHandle {
+  url: string
+  port: number
+  broadcast(message: Record<string, unknown>): void
+  close(): Promise<void>
+}
+
+const SESSION_COOKIE = "cli_team_session"
+const STATIC_FILES: Record<string, string> = { "/": "app.html", "/app.html": "app.html", "/app.js": "app.js", "/app.css": "app.css" }
+const MIME: Record<string, string> = {
+  "app.html": "text/html; charset=utf-8",
+  "app.js": "text/javascript; charset=utf-8",
+  "app.css": "text/css; charset=utf-8",
+  svg: "image/svg+xml",
+}
+const CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a)
+  const y = Buffer.from(b)
+  return x.length === y.length && timingSafeEqual(x, y)
+}
+
+function sessionOf(request: http.IncomingMessage): string {
+  for (const part of (request.headers.cookie ?? "").split(";")) {
+    const [key, value] = part.split("=")
+    if (key?.trim() === SESSION_COOKIE) return (value ?? "").trim()
+  }
+  return ""
+}
+
+function deny(response: http.ServerResponse, code = 403): void {
+  if (!response.headersSent) response.writeHead(code, { "content-type": "text/plain; charset=utf-8" })
+  response.end(code === 404 ? "not found" : "forbidden")
+}
+
+export async function startStandalone(options: StandaloneOptions): Promise<StandaloneHandle> {
+  const distDir = path.resolve(options.distDir)
+  const assetsRoot = path.join(distDir, "assets")
+  const idle = options.idleTimeoutMs ?? 30 * 60_000
+  let token = randomBytes(32).toString("hex")
+  let session = ""
+  let lastActivity = Date.now()
+  const clients = new Set<http.ServerResponse>()
+
+  function broadcast(message: Record<string, unknown>): void {
+    const payload = `data: ${JSON.stringify(message)}\n\n`
+    for (const client of clients) client.write(payload)
+  }
+
+  const server = http.createServer((request, response) => {
+    void route(request, response).catch(() => {
+      if (!response.headersSent) response.writeHead(500)
+      response.end()
+    })
+  })
+
+  async function route(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
+    const host = request.headers.host ?? ""
+    if (host !== `127.0.0.1:${port}`) return deny(response)
+    const origin = request.headers.origin
+    if (origin && origin !== `http://127.0.0.1:${port}`) return deny(response)
+    if (request.method === "OPTIONS") return deny(response)
+    response.setHeader("x-content-type-options", "nosniff")
+    const url = new URL(request.url ?? "/", `http://127.0.0.1:${port}`)
+
+    if (url.pathname === "/rpc") {
+      if (request.method !== "POST") return deny(response, 405)
+      let current = sessionOf(request)
+      if (!session || current !== session) {
+        const presented = request.headers["x-cli-team-token"]
+        if (typeof presented !== "string" || !token || !safeEqual(presented, token)) return deny(response)
+        token = ""
+        session = randomBytes(32).toString("hex")
+        current = session
+        response.setHeader("set-cookie", `${SESSION_COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/`)
+      }
+      lastActivity = Date.now()
+      const chunks: Buffer[] = []
+      let size = 0
+      for await (const chunk of request) {
+        const buffer = chunk as Buffer
+        size += buffer.length
+        if (size > 10 * 1024 * 1024) return deny(response, 413)
+        chunks.push(buffer)
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")
+      } catch {
+        return deny(response, 400)
+      }
+      let answered = false
+      options.dispatch(parsed, (message) => {
+        if (answered) return
+        answered = true
+        const body = JSON.stringify({ jsonrpc: "2.0", ...message })
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8" })
+        response.end(body)
+      })
+      return
+    }
+
+    if (url.pathname === "/events") {
+      if (!session || sessionOf(request) !== session) return deny(response)
+      lastActivity = Date.now()
+      response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" })
+      response.write(": connected\n\n")
+      clients.add(response)
+      request.on("close", () => clients.delete(response))
+      return
+    }
+
+    if (request.method !== "GET") return deny(response, 405)
+    const staticName = STATIC_FILES[url.pathname]
+    let file = ""
+    if (staticName) file = path.join(distDir, staticName)
+    else if (url.pathname.startsWith("/assets/")) {
+      const relative = url.pathname.slice("/assets/".length)
+      if (!relative || relative.includes("..") || relative.includes(String.fromCharCode(92))) return deny(response)
+      const candidate = path.join(assetsRoot, relative)
+      if (candidate !== assetsRoot && !candidate.startsWith(assetsRoot + path.sep)) return deny(response)
+      file = candidate
+    }
+    if (!file) return deny(response, 404)
+    let body: Buffer
+    try {
+      if (staticName === "app.html") {
+        // The MCP host inlines the placeholders itself; standalone references the
+        // same two dist files instead, so script-src 'self' stays strict.
+        body = Buffer.from((await readFile(file, "utf8"))
+          .replace("/* APP_STYLE */", () => '<link rel="stylesheet" href="/app.css">')
+          .replace("/* APP_SCRIPT */", () => '<script src="/app.js"></script>'), "utf8")
+      } else {
+        body = await readFile(file)
+      }
+    } catch {
+      return deny(response, 404)
+    }
+    const type = MIME[path.extname(file).slice(1)] ?? MIME[path.basename(file)] ?? "application/octet-stream"
+    response.writeHead(200, { "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" })
+    response.end(body)
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === "string" || address.address !== "127.0.0.1") {
+    server.close()
+    throw new Error("standalone 必须绑定 127.0.0.1")
+  }
+  const port = address.port
+  const timer = setInterval(() => {
+    if (Date.now() - lastActivity <= idle) return
+    session = ""
+    for (const client of clients) client.end()
+    clients.clear()
+  }, 60_000)
+  timer.unref()
+
+  return {
+    url: `http://127.0.0.1:${port}/#token=${token}`,
+    port,
+    broadcast,
+    close: () =>
+      new Promise<void>((resolve) => {
+        clearInterval(timer)
+        for (const client of clients) client.end()
+        clients.clear()
+        server.close(() => resolve())
+      }),
+  }
+}

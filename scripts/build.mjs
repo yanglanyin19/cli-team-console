@@ -1,5 +1,5 @@
 import { build } from "esbuild"
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
 
@@ -20,12 +20,13 @@ async function bundle(options) {
 }
 
 await bundle({
-  entryPoints: [path.join(root, "src/server/index.ts")],
-  outfile: path.join(dist, "server.mjs"),
+  entryPoints: { server: path.join(root, "src/server/index.ts") },
+  outdir: dist,
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node22",
+  splitting: true,
   minify: true,
   sourcemap: false,
 })
@@ -41,6 +42,9 @@ await bundle({
   sourcemap: false,
   loader: { ".svg": "dataurl", ".png": "dataurl", ".webp": "dataurl" },
 })
+
+// The entry is emitted as server.js by the splitter; the manifest expects server.mjs.
+await rename(path.join(dist, "server.js"), path.join(dist, "server.mjs"))
 
 const html = await readFile(path.join(root, "src/ui/app.html"), "utf8")
 

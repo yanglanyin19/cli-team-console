@@ -67,6 +67,13 @@ const INIT_TIMEOUT_MS = 10_000
 const READ_TIMEOUT_MS = 25_000
 const WRITE_TIMEOUT_MS = 45_000
 
+/** Standalone serves the app top-level with a one-time token in the fragment. */
+function standaloneToken(): string {
+  if (typeof window === "undefined" || window.parent !== window) return ""
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return ""
+  return new URLSearchParams(window.location.hash.slice(1)).get("token") ?? ""
+}
+
 export class HostBridge {
   private readonly callbacks: BridgeCallbacks
   private readonly pending = new Map<string | number, PendingRequest>()
@@ -79,11 +86,13 @@ export class HostBridge {
   private capabilities: HostCapabilities = {}
   private context: HostContext = {}
   private stateDetail = ""
+  private readonly httpToken = standaloneToken()
+  private events: EventSource | null = null
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
     this.listener = (event: MessageEvent) => this.receive(event)
-    window.addEventListener("message", this.listener)
+    if (!this.httpToken) window.addEventListener("message", this.listener)
   }
 
   get connectionState(): ConnectionState {
@@ -126,7 +135,7 @@ export class HostBridge {
     if (this.disposed) {
       throw new BridgeError("页面已拆除", "teardown")
     }
-    if (window.parent === window) {
+    if (window.parent === window && !this.httpToken) {
       this.setConnection("disconnected", "当前页面不在宿主 iframe 中")
       throw new BridgeError("当前页面不在宿主 iframe 中，无法连接 MCP Apps 桥接", "no_parent")
     }
@@ -156,11 +165,13 @@ export class HostBridge {
     if (isRecord(result.hostContext)) this.context = { ...result.hostContext }
     this.notify("ui/notifications/initialized", {})
     this.setConnection("connected", "桥接已连接")
+    if (this.httpToken) this.startEvents()
     if (Object.keys(this.context).length > 0) this.callbacks.onHostContext?.(this.context)
     return result
   }
 
   request<T = unknown>(method: string, params: unknown, options: RequestOptions = {}): Promise<T> {
+    if (this.httpToken) return this.httpRequest<T>(method, params, options)
     if (this.disposed) {
       return Promise.reject(new BridgeError("页面已拆除，无法继续调用", "teardown"))
     }
@@ -237,6 +248,7 @@ export class HostBridge {
   }
 
   notify(method: string, params: unknown): void {
+    if (this.httpToken) return
     if (this.disposed) return
     try {
       this.post({ jsonrpc: "2.0", method, params })
@@ -256,6 +268,7 @@ export class HostBridge {
   }
 
   dispose(): void {
+    this.events?.close();this.events = null
     if (this.disposed) return
     this.disposed = true
     window.removeEventListener("message", this.listener)
@@ -265,6 +278,47 @@ export class HostBridge {
       this.pending.delete(id)
     }
     this.setConnection("disconnected", "页面已拆除")
+  }
+
+  private async httpRequest<T>(method: string, params: unknown, options: RequestOptions): Promise<T> {
+    if (this.disposed) throw new BridgeError("页面已拆除，无法继续调用", "teardown")
+    const label = options.label ?? method
+    const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const response = await fetch(`${window.location.origin}/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-cli-team-token": this.httpToken },
+        body: JSON.stringify({ jsonrpc: "2.0", id: `app-${++this.sequence}`, method, params }),
+        signal: controller.signal,
+      })
+      if (response.status !== 200) throw new BridgeError(`${label} 被 standalone 拒绝（HTTP ${response.status}）`, "http_status")
+      const data: unknown = await response.json()
+      if (!isRecord(data)) throw new BridgeError(`${label} 返回无效响应`, "bad_response")
+      if (isRecord(data.error)) throw new BridgeError(asString(data.error.message) || `${label} 失败`, "rpc_error", false, data.error)
+      return data.result as T
+    } catch (error) {
+      if (controller.signal.aborted) throw new BridgeError(`${label} 在 ${Math.round(timeoutMs / 1000)} 秒内未得到 standalone 确认`, "timeout", true)
+      throw error instanceof BridgeError ? error : new BridgeError(`${label} 无法连接 standalone`, "http_failed", false, error)
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
+  private startEvents(): void {
+    if (this.disposed || this.events) return
+    const source = new EventSource(`${window.location.origin}/events`)
+    source.onmessage = (event) => {
+      try {
+        const data: unknown = JSON.parse(event.data as string)
+        if (isRecord(data)) this.handleIncoming(data, typeof data.id === "string" || typeof data.id === "number" ? data.id : null)
+      } catch {
+        /* ignore malformed frames */
+      }
+    }
+    source.onerror = () => this.markDegraded("standalone 事件流中断，退回轮询")
+    this.events = source
   }
 
   private setConnection(state: ConnectionState, detail = ""): void {

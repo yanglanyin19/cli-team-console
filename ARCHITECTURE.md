@@ -266,6 +266,15 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 
 ## WSL 桥接
+
+## standalone 双模与传输桥
+
+- **入口**：`src/server/index.ts` 识别 `--mode=standalone`（缺省 `mcp`）；standalone 分支不注册 stdio 传输，只启动 `src/server/standalone.ts` 的回环 HTTP 服务。
+- **响应路由**：`writeMessage` 按请求 id 查 `responseSinks`，命中则回写给对应 HTTP 请求；无 id 的通知在 standalone 下经 SSE 广播，MCP 模式仍写 stdout。
+- **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口且 URL fragment 带 `token=` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），其余 UI 代码零改动。
+- **应用外壳**：standalone 把 `app.html` 的 `/* APP_STYLE */`、`/* APP_SCRIPT */` 替换为 `/app.css`、`/app.js` 引用，保持 `script-src 'self'` 严格 CSP，不做内联脚本。
+- **构建**：`scripts/build.mjs` 的服务端打包启用 esbuild `splitting`，懒加载模块拆为独立 chunk，入口仍输出 `dist/server.mjs`；这是 server.mjs 预算余量的关键来源。
+- **便携口袋**：`CLI_TEAM_PROFILE_DIR` 在 `paths.ts` 中解析为数据目录，`CLI_TEAM_DATA_DIR` 优先；解析结果仍在进程启动时冻结。
 ## 对话工作台（t3 三栏）
 
 - **开关**：`session.t3Layout`（`CLI_TEAM_WORKBENCH_LAYOUT`）开发期默认关闭，验收通过后默认开启。
