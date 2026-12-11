@@ -27,7 +27,7 @@ import {
 } from "../assets.js"
 import { errorIsTimeout, errorText, extractCallToolError } from "../bridge.js"
 import { copyButton, modeLabel, providerAvatar, statusPill } from "./shared.js"
-import { icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
+import { el, icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
 import { healthFromToolResult } from "../model.js"
 import { STATUS_META } from "../status.js"
 import { THEME_OPTIONS } from "../theme.js"
@@ -92,19 +92,16 @@ function fillCapabilityOptions(
 }
 
 function fieldInvalidWarning(field: string, value: string): HTMLElement {
-  const warn = document.createElement("p")
-  warn.className = "field-invalid-warn"
+  const warn = el("p", "field-invalid-warn")
   warn.setAttribute("role", "alert")
   warn.textContent = `当前 CLI 不支持${field}「${value}」，派发时将显式降级或省略`
   return warn
 }
 
 function sectionHead(title: string, hint: string, iconName?: IconName): HTMLElement {
-  const head = document.createElement("div")
-  head.className = "settings-section-head"
+  const head = el("div", "settings-section-head")
   if (iconName) {
-    const mark = document.createElement("span")
-    mark.className = "section-mark"
+    const mark = el("span", "section-mark")
     mark.appendChild(icon(iconName, 14))
     head.appendChild(mark)
   }
@@ -158,8 +155,7 @@ const AUTOSAVE_TEXT: Record<ConfigAutoSaveState, string> = {
 }
 
 function autosavePill(app: App): HTMLElement {
-  const pill = document.createElement("span")
-  pill.className = "autosave-pill"
+  const pill = el("span", "autosave-pill")
   pill.dataset.autosaveState = app.configAutoSaveState
   pill.setAttribute("role", "status")
   pill.textContent = app.configAutoSaveText || AUTOSAVE_TEXT[app.configAutoSaveState]
@@ -168,8 +164,7 @@ function autosavePill(app: App): HTMLElement {
 }
 
 function scopeNote(): HTMLParagraphElement {
-  const note = document.createElement("p")
-  note.className = "settings-scope-note"
+  const note = el("p", "settings-scope-note")
   const strong = document.createElement("strong")
   strong.textContent = "仅对新派发任务生效"
   note.append(strong, document.createTextNode("，不追溯运行中任务"))
@@ -288,8 +283,7 @@ function installPanel(app: App, job: ProviderInstallJob | undefined): HTMLElemen
   const panel = document.createElement("section")
   panel.className = `install-panel is-${job.status}`
   panel.dataset.installJobId = job.id
-  const head = document.createElement("div")
-  head.className = "install-panel-head"
+  const head = el("div", "install-panel-head")
   const title = document.createElement("strong")
   title.textContent = job.kind === "install" ? "安装输出" : "更新输出"
   const state = document.createElement("span")
@@ -298,16 +292,14 @@ function installPanel(app: App, job: ProviderInstallJob | undefined): HTMLElemen
   head.append(title, state)
   panel.appendChild(head)
 
-  const command = document.createElement("div")
-  command.className = "install-command"
+  const command = el("div", "install-command")
   const code = document.createElement("code")
   code.textContent = job.command
   command.appendChild(code)
   command.appendChild(copyButton("复制手动安装命令", job.command, app, "icon-btn tiny"))
   panel.appendChild(command)
 
-  const log = document.createElement("pre")
-  log.className = "install-log"
+  const log = el("pre", "install-log")
   log.setAttribute("aria-label", "安装或更新命令的流式输出")
   const lines = job.lines.slice(-120)
   log.textContent = lines.length
@@ -319,15 +311,13 @@ function installPanel(app: App, job: ProviderInstallJob | undefined): HTMLElemen
   })
 
   if (job.error) {
-    const error = document.createElement("p")
-    error.className = "install-error"
+    const error = el("p", "install-error")
     error.setAttribute("role", "alert")
     error.textContent = `失败原因：${job.error}。可复制上方命令在终端手动执行。`
     panel.appendChild(error)
   }
   if (job.status === "running") {
-    const hint = document.createElement("p")
-    hint.className = "install-hint"
+    const hint = el("p", "install-hint")
     hint.textContent = "命令仍在运行，日志每秒刷新；关闭设置页不会终止命令。"
     panel.appendChild(hint)
   }
@@ -340,26 +330,22 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
   panel.className = `quota-panel quota-${quota?.kind ?? "unknown"}`
   panel.setAttribute("aria-label", "额度可视化")
 
-  const head = document.createElement("div")
-  head.className = "quota-head"
+  const head = el("div", "quota-head")
   const label = document.createElement("strong")
   label.textContent = quota?.label ?? "额度未上报"
-  const badge = document.createElement("span")
-  badge.className = "quota-badge"
+  const badge = el("span", "quota-badge")
   badge.textContent = quota?.kind === "official" ? "官方" : quota?.kind === "local_usage" ? "本地" : "未知"
   head.append(label, badge)
   panel.appendChild(head)
 
-  const value = document.createElement("p")
-  value.className = "quota-value"
+  const value = el("p", "quota-value")
   value.textContent = quota?.value ?? "等待检测"
   panel.appendChild(value)
 
   if (quota?.remainingPercent !== undefined || quota?.usedPercent !== undefined) {
     const remaining = quota.remainingPercent
     const used = quota.usedPercent ?? (remaining !== undefined ? 100 - remaining : undefined)
-    const track = document.createElement("div")
-    track.className = "quota-track"
+    const track = el("div", "quota-track")
     track.setAttribute("role", "progressbar")
     track.setAttribute("aria-label", remaining !== undefined ? "剩余额度" : "已用额度")
     track.setAttribute("aria-valuemin", "0")
@@ -370,8 +356,7 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
     fill.style.width = `${remaining ?? used ?? 0}%`
     track.appendChild(fill)
     panel.appendChild(track)
-    const scale = document.createElement("div")
-    scale.className = "quota-scale"
+    const scale = el("div", "quota-scale")
     const usedText = document.createElement("span")
     usedText.textContent = used !== undefined ? `已用 ${used}%` : "已用未知"
     const remainingText = document.createElement("span")
@@ -380,8 +365,7 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
     panel.appendChild(scale)
   } else if (quota?.local) {
     const local = quota.local
-    const track = document.createElement("div")
-    track.className = "quota-track quota-local-track"
+    const track = el("div", "quota-track quota-local-track")
     track.setAttribute("role", "img")
     track.setAttribute("aria-label", `本地任务 ${local.total} 个：进行中 ${local.active}，成功 ${local.succeeded}，失败 ${local.failed}，取消 ${local.cancelled}`)
     const segments = [
@@ -399,8 +383,7 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
       track.appendChild(segment)
     }
     panel.appendChild(track)
-    const legend = document.createElement("div")
-    legend.className = "quota-legend"
+    const legend = el("div", "quota-legend")
     for (const [key, text] of [
       ["active", `进行中 ${local.active}`],
       ["succeeded", `成功 ${local.succeeded}`],
@@ -414,15 +397,13 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
     }
     panel.appendChild(legend)
   } else {
-    const empty = document.createElement("div")
-    empty.className = "quota-empty"
+    const empty = el("div", "quota-empty")
     empty.textContent = "无可视化百分比"
     panel.appendChild(empty)
   }
 
   if (quota?.detail) {
-    const detail = document.createElement("p")
-    detail.className = "quota-detail"
+    const detail = el("p", "quota-detail")
     detail.textContent = quota.detail
     panel.appendChild(detail)
   }
@@ -430,8 +411,7 @@ function quotaPanel(health: ProviderHealth | undefined): HTMLElement {
 }
 
 function metaRow(label: string, value: string, toneClass = ""): HTMLElement {
-  const row = document.createElement("div")
-  row.className = "health-row"
+  const row = el("div", "health-row")
   const dt = document.createElement("dt")
   dt.textContent = label
   const dd = document.createElement("dd")
@@ -458,15 +438,12 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 /** Per-CLI avatar editor: built-in animal library, custom upload, reset. */
 function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "provider-avatar-editor"
+  const section = el("section", "provider-avatar-editor")
 
-  const head = document.createElement("div")
-  head.className = "provider-avatar-head"
+  const head = el("div", "provider-avatar-head")
   const title = document.createElement("strong")
   title.textContent = "头像"
-  const current = document.createElement("span")
-  current.className = "settings-note"
+  const current = el("span", "settings-note")
   const avatar = provider.avatar
   current.textContent = avatar?.source === "custom"
     ? "当前：自定义图片"
@@ -474,8 +451,7 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
   head.append(title, current)
   section.appendChild(head)
 
-  const status = document.createElement("p")
-  status.className = "settings-status"
+  const status = el("p", "settings-status")
   status.setAttribute("role", "status")
   status.hidden = true
   const setStatus = (text: string, tone: "info" | "error" | "success" = "info"): void => {
@@ -484,8 +460,7 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
     status.textContent = text
   }
 
-  const library = document.createElement("div")
-  library.className = "avatar-library"
+  const library = el("div", "avatar-library")
   const activeBuiltin = avatar?.source === "builtin" ? avatar.builtinId : undefined
   for (const id of BUILTIN_AVATAR_CHOICES) {
     const option = document.createElement("button")
@@ -519,22 +494,19 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
   section.appendChild(library)
 
   if (app.snapshot?.features?.avatarCustomUpload === false) {
-    const disabled = document.createElement("p")
-    disabled.className = "settings-note"
+    const disabled = el("p", "settings-note")
     disabled.textContent = "自定义头像上传已关闭（avatar.customUpload），统一显示内置动物形象。"
     section.append(disabled, status)
     return section
   }
 
-  const actions = document.createElement("div")
-  actions.className = "asset-actions"
+  const actions = el("div", "asset-actions")
   const input = document.createElement("input")
   input.type = "file"
   input.id = `avatar-upload-${provider.id}`
   input.accept = AVATAR_UPLOAD_MIMES.join(",")
   input.className = "sr-only"
-  const label = document.createElement("label")
-  label.className = "btn btn-quiet btn-small"
+  const label = el("label", "btn btn-quiet btn-small")
   label.htmlFor = input.id
   label.appendChild(icon("upload", 12))
   label.appendChild(document.createTextNode("上传自定义头像"))
@@ -545,8 +517,7 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
   reset.disabled = app.configBusy
   actions.append(label, input, reset)
 
-  const notice = document.createElement("p")
-  notice.className = "settings-note"
+  const notice = el("p", "settings-note")
   notice.textContent =
     "插件不内置厂商 Logo，自定义图片由用户自行负责版权与合规，插件仅做基本安全校验（PNG/JPEG/WebP ≤2MB、≤1024×1024；SVG ≤256KB 且必须为无脚本无外链的静态图形）。"
 
@@ -634,25 +605,21 @@ function agyRejectText(reason: string, line: number, rule: string): string {
  */
 function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLElement {
   const policy = provider.permissionPolicy
-  const section = document.createElement("section")
-  section.className = "provider-permission-editor"
+  const section = el("section", "provider-permission-editor")
 
-  const head = document.createElement("h3")
-  head.className = "settings-subhead"
+  const head = el("h3", "settings-subhead")
   head.textContent = "权限策略（Antigravity）"
   section.appendChild(head)
 
   let pendingProfile: AntigravityPermissionProfile = policy?.profile ?? "scoped"
   let confirmedAt = policy?.unrestrictedConfirmedAt
 
-  const segmented = document.createElement("div")
-  segmented.className = "agy-profile-segmented"
+  const segmented = el("div", "agy-profile-segmented")
   segmented.setAttribute("role", "radiogroup")
   segmented.dataset.agyProfile = ""
   segmented.setAttribute("aria-label", "权限配置（profile）")
 
-  const warning = document.createElement("p")
-  warning.className = "settings-status tone-error"
+  const warning = el("p", "settings-status tone-error")
   warning.dataset.agyHighPermission = ""
   warning.setAttribute("role", "alert")
   warning.textContent = "unrestricted 会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务。"
@@ -725,26 +692,21 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
 
   // Everything secondary (extra rules, builtin deny, ACP snippet) lives in one
   // drawer so the main view stays a single decision plus one explicit save.
-  const advanced = document.createElement("details")
-  advanced.className = "agy-advanced-drawer"
+  const advanced = el("details", "agy-advanced-drawer")
   advanced.dataset.agyAdvanced = ""
   const advancedSummary = document.createElement("summary")
   advancedSummary.textContent = "高级权限与 ACP"
-  const advancedBody = document.createElement("div")
-  advancedBody.className = "agy-advanced-body"
+  const advancedBody = el("div", "agy-advanced-body")
   advanced.append(advancedSummary, advancedBody)
   const openAcpSnippet = app.settingsOpenAgySnippet
   if (app.features.antigravityAcpTransport || openAcpSnippet) advanced.open = true
   if (openAcpSnippet) app.settingsOpenAgySnippet = false
 
-  const extraField = document.createElement("div")
-  extraField.className = "field"
-  const extraLabel = document.createElement("label")
-  extraLabel.className = "field-label"
+  const extraField = el("div", "field")
+  const extraLabel = el("label", "field-label")
   extraLabel.htmlFor = "agy-extra-commands"
   extraLabel.textContent = "额外放行规则（一行一条，例如 command(git status)）"
-  const extraArea = document.createElement("textarea")
-  extraArea.className = "input textarea"
+  const extraArea = el("textarea", "input textarea")
   extraArea.id = "agy-extra-commands"
   extraArea.rows = 4
   extraArea.spellcheck = false
@@ -753,8 +715,7 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   extraField.append(extraLabel, extraArea)
   advancedBody.appendChild(extraField)
 
-  const rejectedList = document.createElement("ul")
-  rejectedList.className = "agy-rejected"
+  const rejectedList = el("ul", "agy-rejected")
   rejectedList.dataset.agyRejected = ""
   advancedBody.appendChild(rejectedList)
 
@@ -789,24 +750,20 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     validate()
   })
 
-  const denyDetails = document.createElement("details")
-  denyDetails.className = "agy-builtin-deny"
+  const denyDetails = el("details", "agy-builtin-deny")
   denyDetails.dataset.agyBuiltinDeny = ""
   const denySummary = document.createElement("summary")
   const denyPlatform = sandbox?.platform && sandbox.platform !== "unknown" ? sandbox.platform : "win32"
   const denyRules = builtinDenyRules(denyPlatform, { homeDir: "~", taskCwd: "." })
   denySummary.textContent = `内置 Deny 规则（${denyRules.length}，只读）`
-  const denyBody = document.createElement("pre")
-  denyBody.className = "agy-builtin-deny-rules"
+  const denyBody = el("pre", "agy-builtin-deny-rules")
   denyBody.textContent = denyRules.join("\n")
-  const denyNote = document.createElement("p")
-  denyNote.className = "settings-note"
+  const denyNote = el("p", "settings-note")
   denyNote.textContent = "内置 Deny 不可移除；规则冲突时 Deny 优先"
   denyDetails.append(denySummary, denyBody, denyNote)
   advancedBody.appendChild(denyDetails)
 
-  const sandboxBadge = document.createElement("span")
-  sandboxBadge.className = "settings-status"
+  const sandboxBadge = el("span", "settings-status")
   sandboxBadge.dataset.agySandbox = ""
   sandboxBadge.setAttribute("role", "status")
   if (sandbox?.available === true) {
@@ -821,8 +778,7 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   }
   section.insertBefore(sandboxBadge, warning.nextSibling)
 
-  const status = document.createElement("p")
-  status.className = "settings-status"
+  const status = el("p", "settings-status")
   status.setAttribute("role", "status")
   status.textContent = "此页不会自动保存，修改后需点击「保存权限策略」。"
   const save = document.createElement("button")
@@ -871,24 +827,20 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
 
   // §7.10 ACP first-time configuration: read-only snippet + copy button only.
   // Never provides an auto-write/apply button or writes global settings.json.
-  const acpSnippetDetails = document.createElement("details")
-  acpSnippetDetails.className = "agy-acp-snippet"
+  const acpSnippetDetails = el("details", "agy-acp-snippet")
   acpSnippetDetails.dataset.agyAcpSnippet = ""
   if (openAcpSnippet) acpSnippetDetails.open = true
   const acpSnippetSummary = document.createElement("summary")
   acpSnippetSummary.textContent = "ACP 首次配置（只读规则片段）"
-  const acpSnippetIntro = document.createElement("p")
-  acpSnippetIntro.className = "settings-note"
+  const acpSnippetIntro = el("p", "settings-note")
   acpSnippetIntro.textContent =
     "agy acp 不支持会话级 --settings；插件永不写入全局配置文件。请手动复制下面只读规则片段，合并粘贴到 ~/.gemini/antigravity-cli/settings.json 的 permissions 中。"
 
   const snippet = buildGlobalRulesSnippet(denyPlatform, sandbox?.available ?? "probe")
-  const acpSnippetTime = document.createElement("p")
-  acpSnippetTime.className = "settings-note"
+  const acpSnippetTime = el("p", "settings-note")
   acpSnippetTime.textContent = `片段生成时间：${snippet.generatedAt}`
 
-  const staleWarn = document.createElement("p")
-  staleWarn.className = "settings-status tone-warn"
+  const staleWarn = el("p", "settings-status tone-warn")
   staleWarn.dataset.agyAcpSnippetStale = ""
   staleWarn.hidden = true
   staleWarn.textContent = "片段可能已过期，请重新复制"
@@ -899,11 +851,9 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     // Ignore storage access restriction in sandboxed webviews.
   }
 
-  const snippetLinesTitle = document.createElement("p")
-  snippetLinesTitle.className = "field-label"
+  const snippetLinesTitle = el("p", "field-label")
   snippetLinesTitle.textContent = `规则行清单（allow ${snippet.allow.length} 条 / deny ${snippet.deny.length} 条）`
-  const snippetLinesPre = document.createElement("pre")
-  snippetLinesPre.className = "agy-acp-snippet-lines"
+  const snippetLinesPre = el("pre", "agy-acp-snippet-lines")
   snippetLinesPre.textContent = [
     "// allow:",
     ...snippet.allow,
@@ -912,11 +862,9 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     ...snippet.deny,
   ].join("\n")
 
-  const snippetJsonTitle = document.createElement("p")
-  snippetJsonTitle.className = "field-label"
+  const snippetJsonTitle = el("p", "field-label")
   snippetJsonTitle.textContent = "完整只读 JSON 片段"
-  const snippetJsonPre = document.createElement("pre")
-  snippetJsonPre.className = "agy-acp-snippet-json"
+  const snippetJsonPre = el("pre", "agy-acp-snippet-json")
   snippetJsonPre.dataset.agyAcpSnippetJson = ""
   snippetJsonPre.textContent = snippet.json
 
@@ -925,8 +873,7 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   copySnippetBtn.className = "btn btn-small"
   copySnippetBtn.dataset.agyCopySnippet = ""
   copySnippetBtn.textContent = "复制规则片段"
-  const copySnippetStatus = document.createElement("p")
-  copySnippetStatus.className = "settings-status tone-success"
+  const copySnippetStatus = el("p", "settings-status tone-success")
   copySnippetStatus.setAttribute("role", "status")
   copySnippetStatus.hidden = true
   copySnippetBtn.addEventListener("click", () => {
@@ -978,22 +925,19 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   card.tabIndex = -1
   card.style.setProperty("--provider-color", providerColor(provider.id, provider.color))
 
-  const head = document.createElement("div")
-  head.className = "provider-head"
+  const head = el("div", "provider-head")
   const expand = document.createElement("button")
   expand.type = "button"
   expand.className = "provider-head-toggle"
   expand.setAttribute("aria-expanded", String(expanded))
   expand.appendChild(providerAvatar(app, provider, 32))
-  const identity = document.createElement("div")
-  identity.className = "provider-identity"
+  const identity = el("div", "provider-identity")
   const nameRow = document.createElement("div")
   const name = document.createElement("strong")
   name.textContent = provider.name
   nameRow.appendChild(name)
   if (provider.custom) {
-    const badge = document.createElement("span")
-    badge.className = "mini-badge"
+    const badge = el("span", "mini-badge")
     badge.textContent = "自定义"
     nameRow.appendChild(badge)
   }
@@ -1006,8 +950,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     nameRow.appendChild(badge)
   }
   if (entry?.individualUse && entry.individualUse !== "yes") {
-    const availability = document.createElement("span")
-    availability.className = "mini-badge is-availability"
+    const availability = el("span", "mini-badge is-availability")
     availability.textContent = entry.individualUse === "no" ? "个人不可用" : "有条件可用"
     availability.title = entry.individualUseNotice ?? "个人可用性受限"
     nameRow.appendChild(availability)
@@ -1018,34 +961,28 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   installBadge.title = state.title
   nameRow.appendChild(installBadge)
   if (health?.update?.status === "available") {
-    const updateBadge = document.createElement("span")
-    updateBadge.className = "mini-badge is-update"
+    const updateBadge = el("span", "mini-badge is-update")
     updateBadge.textContent = health.update.latest ? `可更新 v${health.update.latest}` : "可更新"
     updateBadge.title = "检测到新版本，可展开后一键更新"
     nameRow.appendChild(updateBadge)
   }
-  const id = document.createElement("span")
-  id.className = "provider-id mono"
+  const id = el("span", "provider-id mono")
   id.textContent = provider.id
   identity.append(nameRow, id)
-  const chevron = document.createElement("span")
-  chevron.className = "provider-chevron"
+  const chevron = el("span", "provider-chevron")
   chevron.setAttribute("aria-hidden", "true")
   chevron.appendChild(icon("chevronDown", 12))
   expand.append(identity, chevron)
   head.appendChild(expand)
 
-  const toggleLabel = document.createElement("label")
-  toggleLabel.className = "switch"
+  const toggleLabel = el("label", "switch")
   const enableToggle = document.createElement("input")
   enableToggle.type = "checkbox"
   enableToggle.checked = provider.enabled
   enableToggle.disabled = app.configBusy
   enableToggle.setAttribute("aria-label", `启用 ${provider.name}`)
-  const track = document.createElement("span")
-  track.className = "switch-track"
-  const thumb = document.createElement("span")
-  thumb.className = "switch-thumb"
+  const track = el("span", "switch-track")
+  const thumb = el("span", "switch-thumb")
   track.appendChild(thumb)
   toggleLabel.append(enableToggle, track)
   head.appendChild(toggleLabel)
@@ -1057,8 +994,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     )
   })
 
-  const body = document.createElement("div")
-  body.className = "provider-body"
+  const body = el("div", "provider-body")
   body.id = `provider-body-${provider.id}`
   body.hidden = !expanded
   expand.setAttribute("aria-controls", body.id)
@@ -1074,10 +1010,8 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   expand.addEventListener("click", () => setExpanded(body.hidden))
   card.append(head, body)
 
-  const modelForm = document.createElement("form")
-  modelForm.className = "provider-model"
-  const modelLabel = document.createElement("label")
-  modelLabel.className = "field-label"
+  const modelForm = el("form", "provider-model")
+  const modelLabel = el("label", "field-label")
   modelLabel.htmlFor = `model-${provider.id}`
   modelLabel.textContent = "模型"
 
@@ -1087,8 +1021,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     models.unshift({ id: provider.model, source: "当前 TeamConfig", origin: "configured", isDefault: true })
   }
   const modelListId = `models-${provider.id}`
-  const combobox = document.createElement("div")
-  combobox.className = "model-combobox"
+  const combobox = el("div", "model-combobox")
   const modelInput = document.createElement("input")
   modelInput.type = "text"
   modelInput.className = "input input-compact"
@@ -1102,12 +1035,10 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   modelInput.setAttribute("aria-autocomplete", "list")
   modelInput.setAttribute("aria-expanded", "false")
   modelInput.setAttribute("aria-controls", modelListId)
-  const caret = document.createElement("span")
-  caret.className = "model-combobox-caret"
+  const caret = el("span", "model-combobox-caret")
   caret.setAttribute("aria-hidden", "true")
   caret.appendChild(icon("chevronDown", 11))
-  const modelMenu = document.createElement("div")
-  modelMenu.className = "model-options"
+  const modelMenu = el("div", "model-options")
   modelMenu.id = modelListId
   modelMenu.setAttribute("role", "listbox")
   modelMenu.hidden = true
@@ -1118,8 +1049,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     .filter((kind) => sourceCounts[kind] > 0)
     .map((kind) => `${MODEL_SOURCE_LABEL[kind]} ${sourceCounts[kind]}`)
   const discovery = app.providerModels[provider.id]
-  const modelHint = document.createElement("span")
-  modelHint.className = "model-source-hint"
+  const modelHint = el("span", "model-source-hint")
   modelHint.textContent = models.length
     ? `共 ${models.length} 个${sourceBreakdown.length ? ` · ${sourceBreakdown.join(" · ")}` : ""}`
     : discovery
@@ -1131,14 +1061,11 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       modelHint.textContent += " · 实时列表失败，已回退配置/缓存"
     }
   }
-  const effortField = document.createElement("div")
-  effortField.className = "field"
-  const effortLabel = document.createElement("label")
-  effortLabel.className = "field-label"
+  const effortField = el("div", "field")
+  const effortLabel = el("label", "field-label")
   effortLabel.htmlFor = `effort-${provider.id}`
   effortLabel.textContent = "思考强度"
-  const effortSelect = document.createElement("select")
-  effortSelect.className = "input input-compact"
+  const effortSelect = el("select", "input input-compact")
   effortSelect.id = `effort-${provider.id}`
   const capabilities = resolveProviderCapabilities(provider.id, health?.version)
   const effortInvalid = fillCapabilityOptions(
@@ -1150,14 +1077,11 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   effortField.append(effortLabel, effortSelect)
   if (effortInvalid) effortField.appendChild(fieldInvalidWarning("思考强度", effortInvalid))
 
-  const contextField = document.createElement("div")
-  contextField.className = "field"
-  const contextLabel = document.createElement("label")
-  contextLabel.className = "field-label"
+  const contextField = el("div", "field")
+  const contextLabel = el("label", "field-label")
   contextLabel.htmlFor = `context-${provider.id}`
   contextLabel.textContent = "上下文长度"
-  const contextSelect = document.createElement("select")
-  contextSelect.className = "input input-compact"
+  const contextSelect = el("select", "input input-compact")
   contextSelect.id = `context-${provider.id}`
   const contextInvalid = fillCapabilityOptions(
     contextSelect,
@@ -1169,12 +1093,10 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   contextField.append(contextLabel, contextSelect)
   if (contextInvalid) contextField.appendChild(fieldInvalidWarning("上下文长度", contextInvalid))
 
-  const advancedRow = document.createElement("div")
-  advancedRow.className = "provider-advanced"
+  const advancedRow = el("div", "provider-advanced")
   advancedRow.append(effortField, contextField)
 
-  const modelWarning = document.createElement("p")
-  modelWarning.className = "settings-status tone-warn model-warning"
+  const modelWarning = el("p", "settings-status tone-warn model-warning")
   modelWarning.setAttribute("role", "status")
   modelWarning.hidden = true
 
@@ -1232,8 +1154,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     })
     modelMenu.replaceChildren()
     if (visibleModels.length === 0) {
-      const empty = document.createElement("div")
-      empty.className = "model-empty"
+      const empty = el("div", "model-empty")
       empty.textContent = query ? "没有匹配模型，可保留手动输入" : "未发现模型，可手动输入"
       modelMenu.appendChild(empty)
       activeIndex = -1
@@ -1241,18 +1162,14 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       return
     }
     visibleModels.forEach((model, index) => {
-      const option = document.createElement("div")
-      option.className = "model-option"
+      const option = el("div", "model-option")
       option.id = `${modelListId}-option-${index}`
       option.setAttribute("role", "option")
       option.dataset.modelId = model.id
-      const main = document.createElement("span")
-      main.className = "model-option-main"
-      const id = document.createElement("span")
-      id.className = "model-option-id"
+      const main = el("span", "model-option-main")
+      const id = el("span", "model-option-id")
       id.textContent = model.id
-      const meta = document.createElement("span")
-      meta.className = "model-option-meta"
+      const meta = el("span", "model-option-meta")
       const kind = modelSourceKind(model)
       meta.textContent = [model.name, MODEL_SOURCE_LABEL[kind], model.isDefault ? "默认" : ""].filter(Boolean).join(" · ")
       meta.title = model.source
@@ -1372,25 +1289,21 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     queueModelPatch()
     void app.flushPendingConfig()
   })
-  const policy = document.createElement("p")
-  policy.className = "settings-note model-policy"
+  const policy = el("p", "settings-note model-policy")
   policy.textContent = "设置页模型优先：主控任务参数里的旧 model 不会覆盖这里保存的值。"
-  const autosaveMeta = document.createElement("div")
-  autosaveMeta.className = "model-autosave"
+  const autosaveMeta = el("div", "model-autosave")
   autosaveMeta.append(autosavePill(app), scopeNote())
   modelForm.append(modelLabel, autosaveMeta, combobox, modelHint, reloadModels, advancedRow, modelWarning, policy)
   syncModelWarning()
   body.appendChild(modelForm)
   if (provider.id === "antigravity") body.appendChild(antigravityPermissionEditor(app, provider))
-  const avatarFold = document.createElement("details")
-  avatarFold.className = "avatar-fold"
+  const avatarFold = el("details", "avatar-fold")
   const avatarSummary = document.createElement("summary")
   avatarSummary.textContent = "自定义头像与形象"
   avatarFold.append(avatarSummary, avatarEditor(app, provider))
   body.appendChild(avatarFold)
 
-  const healthGrid = document.createElement("dl")
-  healthGrid.className = "health-grid"
+  const healthGrid = el("dl", "health-grid")
   const installedLabel = health?.installState === "broken"
     ? "启动器损坏"
     : health
@@ -1405,15 +1318,13 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   )
   body.appendChild(healthGrid)
   if (entry?.individualUse && entry.individualUse !== "yes" && entry.individualUseNotice) {
-    const availabilityNote = document.createElement("p")
-    availabilityNote.className = "provider-availability-note"
+    const availabilityNote = el("p", "provider-availability-note")
     availabilityNote.setAttribute("role", "status")
     availabilityNote.textContent = `个人可用性提示：${entry.individualUseNotice}`
     body.appendChild(availabilityNote)
   }
   if (health?.detectionNote) {
-    const note = document.createElement("p")
-    note.className = "settings-status tone-warn provider-detection-note"
+    const note = el("p", "settings-status tone-warn provider-detection-note")
     note.setAttribute("role", "status")
     note.textContent = health.detectionNote
     body.appendChild(note)
@@ -1421,8 +1332,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   body.appendChild(quotaPanel(health))
 
   if (health?.executablePath) {
-    const path = document.createElement("div")
-    path.className = "provider-path"
+    const path = el("div", "provider-path")
     path.title = health.executablePath
     path.appendChild(icon("folder", 11))
     const text = document.createElement("span")
@@ -1432,16 +1342,13 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     body.appendChild(path)
   }
   if (health?.checkedAt) {
-    const checked = document.createElement("p")
-    checked.className = "provider-checked"
+    const checked = el("p", "provider-checked")
     checked.textContent = `上次检测：${new Date(health.checkedAt).toLocaleString("zh-CN", { hour12: false })}`
     body.appendChild(checked)
   }
 
-  const actions = document.createElement("div")
-  actions.className = "provider-actions"
-  const status = document.createElement("p")
-  status.className = "provider-action-status"
+  const actions = el("div", "provider-actions")
+  const status = el("p", "provider-action-status")
   status.setAttribute("role", "status")
   status.hidden = true
 
@@ -1575,15 +1482,12 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     else void runInstall(primaryKind, primary)
   })
 
-  const more = document.createElement("details")
-  more.className = "provider-more-menu"
-  const moreSummary = document.createElement("summary")
-  moreSummary.className = "btn btn-quiet btn-small"
+  const more = el("details", "provider-more-menu")
+  const moreSummary = el("summary", "btn btn-quiet btn-small")
   moreSummary.textContent = "…"
   moreSummary.setAttribute("aria-label", "更多操作")
   moreSummary.title = "更多操作"
-  const moreList = document.createElement("div")
-  moreList.className = "provider-more-list"
+  const moreList = el("div", "provider-more-list")
   more.append(moreSummary, moreList)
 
   const menuItem = (
@@ -1664,8 +1568,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   if (updateCommand) commands.push(`更新命令：${updateCommand}`)
   if (provider.commands.auth.length) commands.push(`登录命令：${provider.commands.auth.join(" && ")}`)
   if (commands.length) {
-    const hint = document.createElement("p")
-    hint.className = "provider-command-hint"
+    const hint = el("p", "provider-command-hint")
     hint.textContent = commands.join(" · ")
     body.appendChild(hint)
   }
@@ -1747,12 +1650,10 @@ async function uploadImage(app: App, slot: UploadSlot, file: File): Promise<void
 }
 
 function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "settings-section concurrency-section"
+  const section = el("section", "settings-section concurrency-section")
   section.appendChild(sectionHead("并发与调度", "单宿主进程单写入者内并发；非 Git 同目录写任务串行。", "branch"))
 
-  const row = document.createElement("div")
-  row.className = "provider-advanced"
+  const row = el("div", "provider-advanced")
   const addField = (
     id: string,
     label: string,
@@ -1762,10 +1663,8 @@ function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement 
     key: "maxParallel" | "maxParallelPerProvider",
     toast: string,
   ): void => {
-    const field = document.createElement("div")
-    field.className = "field"
-    const name = document.createElement("label")
-    name.className = "field-label"
+    const field = el("div", "field")
+    const name = el("label", "field-label")
     name.htmlFor = id
     name.textContent = label
     const input = document.createElement("input")
@@ -1809,18 +1708,14 @@ function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement 
 }
 
 function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "settings-section appearance-section"
+  const section = el("section", "settings-section appearance-section")
   section.appendChild(sectionHead("外观与视图", "这些偏好写入 TeamConfig，不改变 CLI 权限。", "branch"))
 
-  const themeField = document.createElement("div")
-  themeField.className = "field"
-  const themeLabel = document.createElement("label")
-  themeLabel.className = "field-label"
+  const themeField = el("div", "field")
+  const themeLabel = el("label", "field-label")
   themeLabel.htmlFor = "setting-theme"
   themeLabel.textContent = "主题预设"
-  const themeSelect = document.createElement("select")
-  themeSelect.className = "input"
+  const themeSelect = el("select", "input")
   themeSelect.id = "setting-theme"
   for (const theme of THEME_OPTIONS) {
     const option = document.createElement("option")
@@ -1835,8 +1730,7 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   themeField.append(themeLabel, themeSelect)
   section.appendChild(themeField)
 
-  const colors = document.createElement("div")
-  colors.className = "theme-colors"
+  const colors = el("div", "theme-colors")
   type ThemeColorKey = "accentColor" | "backgroundColor" | "surfaceColor"
   const colorRefs: Array<{ key: ThemeColorKey; picker: HTMLInputElement; text: HTMLInputElement; fallback: string }> = []
   const queueColors = (): void => {
@@ -1845,18 +1739,14 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   }
   const makeColor = (key: ThemeColorKey, label: string, fallback: string): void => {
     const value = snapshot.config.appearance[key]
-    const field = document.createElement("div")
-    field.className = "field"
-    const name = document.createElement("label")
-    name.className = "field-label"
+    const field = el("div", "field")
+    const name = el("label", "field-label")
     name.textContent = label
-    const row = document.createElement("div")
-    row.className = "color-input-wrap"
+    const row = el("div", "color-input-wrap")
     const picker = document.createElement("input")
     picker.type = "color"
     picker.value = value || fallback
-    const text = document.createElement("input")
-    text.className = "input input-compact"
+    const text = el("input", "input input-compact")
     text.value = value
     text.placeholder = "留空使用预设"
     text.spellcheck = false
@@ -1881,8 +1771,7 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   makeColor("accentColor", "主色", "#5fd6ae")
   makeColor("backgroundColor", "背景色", "#141517")
   makeColor("surfaceColor", "面板色", "#1e2023")
-  const colorActions = document.createElement("div")
-  colorActions.className = "theme-color-actions"
+  const colorActions = el("div", "theme-color-actions")
   const resetColors = document.createElement("button")
   resetColors.type = "button"
   resetColors.className = "btn btn-quiet btn-small"
@@ -1899,15 +1788,12 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   colors.appendChild(colorActions)
   section.appendChild(colors)
 
-  const note = document.createElement("p")
-  note.className = "settings-note"
+  const note = el("p", "settings-note")
   note.textContent = "主题与配色立即生效。自定义颜色留空时使用当前主题预设。"
   section.appendChild(note)
 
-  const cats = document.createElement("div")
-  cats.className = "asset-block"
-  const catHead = document.createElement("div")
-  catHead.className = "asset-head"
+  const cats = el("div", "asset-block")
+  const catHead = el("div", "asset-head")
   const catTitle = document.createElement("div")
   const catName = document.createElement("strong")
   catName.textContent = "猫咪素材"
@@ -1917,10 +1803,8 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   catHead.appendChild(catTitle)
   cats.appendChild(catHead)
 
-  const catControls = document.createElement("div")
-  catControls.className = "cat-asset-controls"
-  const picker = document.createElement("select")
-  picker.className = "input input-compact"
+  const catControls = el("div", "cat-asset-controls")
+  const picker = el("select", "input input-compact")
   picker.setAttribute("aria-label", "选择要替换素材的 provider")
   for (const provider of app.providers) {
     const option = document.createElement("option")
@@ -1930,31 +1814,25 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   }
   catControls.appendChild(picker)
 
-  const catPreviewWrap = document.createElement("div")
-  catPreviewWrap.className = "cat-preview-wrap"
-  const catImg = document.createElement("img")
-  catImg.className = "asset-preview cat-preview"
+  const catPreviewWrap = el("div", "cat-preview-wrap")
+  const catImg = el("img", "asset-preview cat-preview")
   catImg.alt = ""
   catPreviewWrap.appendChild(catImg)
-  const catMeta = document.createElement("span")
-  catMeta.className = "cat-asset-meta"
+  const catMeta = el("span", "cat-asset-meta")
   catPreviewWrap.appendChild(catMeta)
   cats.appendChild(catPreviewWrap)
 
-  const catActions = document.createElement("div")
-  catActions.className = "asset-actions"
+  const catActions = el("div", "asset-actions")
   const catInput = document.createElement("input")
   catInput.type = "file"
   catInput.id = "upload-cat"
   catInput.accept = "image/png,image/webp"
   catInput.className = "sr-only"
-  const catLabel = document.createElement("label")
-  catLabel.className = "btn btn-quiet btn-small"
+  const catLabel = el("label", "btn btn-quiet btn-small")
   catLabel.htmlFor = catInput.id
   catLabel.appendChild(icon("upload", 12))
   catLabel.appendChild(document.createTextNode("上传此猫"))
-  const catStatus = document.createElement("p")
-  catStatus.className = "settings-status"
+  const catStatus = el("p", "settings-status")
   catStatus.setAttribute("role", "status")
   catStatus.hidden = true
 
@@ -2000,8 +1878,7 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
       })
   })
   catActions.appendChild(resetCat)
-  const catSize = document.createElement("span")
-  catSize.className = "asset-limit"
+  const catSize = el("span", "asset-limit")
   catSize.textContent = "PNG/WebP，服务端校验 magic bytes"
   catActions.appendChild(catSize)
   cats.append(catControls, catActions, catStatus)
@@ -2010,17 +1887,14 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
 }
 
 function buildCustomForm(app: App): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "settings-section custom-section"
+  const section = el("section", "settings-section custom-section")
   section.appendChild(
     sectionHead("添加自定义 CLI", "仅添加本机可执行文件；不读取凭证，不自动绕过 CLI 权限。", "terminal"),
   )
-  const form = document.createElement("form")
-  form.className = "custom-form"
+  const form = el("form", "custom-form")
   form.noValidate = true
 
-  const fields = document.createElement("div")
-  fields.className = "form-grid two"
+  const fields = el("div", "form-grid two")
   const addField = (
     key: string,
     label: string,
@@ -2028,10 +1902,8 @@ function buildCustomForm(app: App): HTMLElement {
     required = true,
     type = "text",
   ): HTMLInputElement => {
-    const wrap = document.createElement("div")
-    wrap.className = "field"
-    const labelNode = document.createElement("label")
-    labelNode.className = "field-label"
+    const wrap = el("div", "field")
+    const labelNode = el("label", "field-label")
     labelNode.htmlFor = `custom-${key}`
     labelNode.textContent = label
     const input = document.createElement("input")
@@ -2053,20 +1925,16 @@ function buildCustomForm(app: App): HTMLElement {
   const nameInput = addField("name", "名称", "My CLI")
   const executableInput = addField("executable", "可执行文件", "mycli 或绝对路径")
   const modelFlagInput = addField("modelFlag", "模型参数", "--model")
-  const colorField = document.createElement("div")
-  colorField.className = "field"
-  const colorLabel = document.createElement("label")
-  colorLabel.className = "field-label"
+  const colorField = el("div", "field")
+  const colorLabel = el("label", "field-label")
   colorLabel.htmlFor = "custom-color"
   colorLabel.textContent = "代表色"
-  const colorWrap = document.createElement("div")
-  colorWrap.className = "color-input-wrap"
+  const colorWrap = el("div", "color-input-wrap")
   const colorInput = document.createElement("input")
   colorInput.type = "color"
   colorInput.id = "custom-color"
   colorInput.value = "#8a8479"
-  const colorText = document.createElement("span")
-  colorText.className = "mono"
+  const colorText = el("span", "mono")
   colorText.textContent = colorInput.value
   colorInput.addEventListener("input", () => {
     colorText.textContent = colorInput.value
@@ -2075,10 +1943,8 @@ function buildCustomForm(app: App): HTMLElement {
   colorField.append(colorLabel, colorWrap)
   fields.appendChild(colorField)
 
-  const installField = document.createElement("div")
-  installField.className = "field"
-  const installLabel = document.createElement("label")
-  installLabel.className = "field-label"
+  const installField = el("div", "field")
+  const installLabel = el("label", "field-label")
   installLabel.htmlFor = "custom-installUrl"
   installLabel.textContent = "安装地址（可选）"
   const installInput = document.createElement("input")
@@ -2091,10 +1957,8 @@ function buildCustomForm(app: App): HTMLElement {
   installField.append(installLabel, installInput)
   fields.appendChild(installField)
 
-  const argsField = document.createElement("div")
-  argsField.className = "field field-wide"
-  const argsLabel = document.createElement("label")
-  argsLabel.className = "field-label"
+  const argsField = el("div", "field field-wide")
+  const argsLabel = el("label", "field-label")
   argsLabel.htmlFor = "custom-args"
   argsLabel.textContent = "启动参数（可选，每行一个）"
   const argsInput = document.createElement("textarea")
@@ -2106,14 +1970,11 @@ function buildCustomForm(app: App): HTMLElement {
   argsField.append(argsLabel, argsInput)
   fields.appendChild(argsField)
 
-  const promptField = document.createElement("div")
-  promptField.className = "field"
-  const promptLabel = document.createElement("label")
-  promptLabel.className = "field-label"
+  const promptField = el("div", "field")
+  const promptLabel = el("label", "field-label")
   promptLabel.htmlFor = "custom-promptMode"
   promptLabel.textContent = "提示词传递"
-  const promptSelect = document.createElement("select")
-  promptSelect.className = "input"
+  const promptSelect = el("select", "input")
   promptSelect.id = "custom-promptMode"
   for (const [value, text] of [
     ["arg", "命令行参数"],
@@ -2127,14 +1988,11 @@ function buildCustomForm(app: App): HTMLElement {
   promptField.append(promptLabel, promptSelect)
   fields.appendChild(promptField)
 
-  const outputField = document.createElement("div")
-  outputField.className = "field"
-  const outputLabel = document.createElement("label")
-  outputLabel.className = "field-label"
+  const outputField = el("div", "field")
+  const outputLabel = el("label", "field-label")
   outputLabel.htmlFor = "custom-outputFormat"
   outputLabel.textContent = "输出格式"
-  const outputSelect = document.createElement("select")
-  outputSelect.className = "input"
+  const outputSelect = el("select", "input")
   outputSelect.id = "custom-outputFormat"
   for (const [value, text] of [
     ["text", "纯文本"],
@@ -2148,14 +2006,11 @@ function buildCustomForm(app: App): HTMLElement {
   outputField.append(outputLabel, outputSelect)
   fields.appendChild(outputField)
 
-  const error = document.createElement("p")
-  error.className = "inline-error"
+  const error = el("p", "inline-error")
   error.setAttribute("role", "alert")
   error.hidden = true
-  const actions = document.createElement("div")
-  actions.className = "custom-actions"
-  const note = document.createElement("span")
-  note.className = "settings-note"
+  const actions = el("div", "custom-actions")
+  const note = el("span", "settings-note")
   note.textContent = "新 CLI 默认启用；不会执行额外探测，可在上方卡片手动检测。"
   const submit = document.createElement("button")
   submit.type = "submit"
@@ -2259,8 +2114,7 @@ function memberAvatar(app: App, member: TeamMember, provider: ProviderConfig | u
   const builtinId = member.avatarConfig?.source === "builtin" ? member.avatarConfig.builtinId : undefined
   const source = builtinId ? BUILTIN_AVATAR_LIBRARY[builtinId] : undefined
   if (!source) return providerAvatar(app, provider, size)
-  const wrap = document.createElement("span")
-  wrap.className = "provider-avatar"
+  const wrap = el("span", "provider-avatar")
   if (provider) wrap.style.setProperty("--provider-color", providerColor(provider.id, provider.color))
   wrap.style.width = `${size}px`
   wrap.style.height = `${size}px`
@@ -2280,41 +2134,33 @@ function memberAvatar(app: App, member: TeamMember, provider: ProviderConfig | u
 
 /** Read-only member card: identity, role, capabilities and collaboration visibility. */
 function buildMemberCard(app: App, member: TeamMember, provider: ProviderConfig | undefined): HTMLElement {
-  const card = document.createElement("article")
-  card.className = "member-card"
+  const card = el("article", "member-card")
   card.dataset.memberId = member.memberId
   card.dataset.providerId = member.providerId
 
-  const head = document.createElement("div")
-  head.className = "member-card-head"
+  const head = el("div", "member-card-head")
   head.appendChild(memberAvatar(app, member, provider))
-  const identity = document.createElement("div")
-  identity.className = "member-card-identity"
+  const identity = el("div", "member-card-identity")
   const name = document.createElement("strong")
   name.textContent = member.displayName
-  const role = document.createElement("span")
-  role.className = "member-role"
+  const role = el("span", "member-role")
   role.textContent = member.role
   identity.append(name, role)
   head.appendChild(identity)
   card.appendChild(head)
 
-  const cli = document.createElement("p")
-  cli.className = "member-cli"
+  const cli = el("p", "member-cli")
   cli.textContent = `映射 CLI：${provider?.name ?? member.providerId}（${member.providerId}）`
   card.appendChild(cli)
 
-  const caps = document.createElement("div")
-  caps.className = "skill-chips"
+  const caps = el("div", "skill-chips")
   if (member.capabilities.length === 0) {
-    const none = document.createElement("span")
-    none.className = "skill-chip"
+    const none = el("span", "skill-chip")
     none.textContent = "未声明能力标签"
     caps.appendChild(none)
   } else {
     for (const capability of member.capabilities) {
-      const chip = document.createElement("span")
-      chip.className = "skill-chip"
+      const chip = el("span", "skill-chip")
       chip.textContent = capability
       chip.title = capability
       caps.appendChild(chip)
@@ -2322,15 +2168,13 @@ function buildMemberCard(app: App, member: TeamMember, provider: ProviderConfig 
   }
   card.appendChild(caps)
 
-  const scope = document.createElement("p")
-  scope.className = "member-scope"
+  const scope = el("p", "member-scope")
   scope.textContent = `协作可见性：${CONTEXT_SCOPE_LABEL[member.contextScope]}（白名单字段 + 二次脱敏 + 只读数据块）`
   scope.title = `contextScope: ${member.contextScope}`
   card.appendChild(scope)
 
   if (member.defaultSkillIds.length) {
-    const skills = document.createElement("p")
-    skills.className = "member-skills"
+    const skills = el("p", "member-skills")
     skills.textContent = `推荐技能（不会自动注入）：${member.defaultSkillIds.join("、")}`
     card.appendChild(skills)
   }
@@ -2338,8 +2182,7 @@ function buildMemberCard(app: App, member: TeamMember, provider: ProviderConfig 
 }
 
 function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "settings-section members-section"
+  const section = el("section", "settings-section members-section")
   const members = Object.values(snapshot.config.members ?? {})
   section.appendChild(
     sectionHead(
@@ -2351,22 +2194,19 @@ function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
   if (!app.features.memberView) {
     // Switch off: fall back to the plain provider view. Member facts stay in
     // the config but are neither shown nor assembled into dispatched prompts.
-    const off = document.createElement("p")
-    off.className = "settings-status tone-warn"
+    const off = el("p", "settings-status tone-warn")
     off.dataset.memberView = "off"
     off.textContent = "团队成员视图已关闭（team.memberView）：这里回退为 Provider 基础视图，任务派发不再装配成员 brief 与协作上下文。"
     section.appendChild(off)
     return section
   }
   if (members.length === 0) {
-    const empty = document.createElement("p")
-    empty.className = "muted-note"
+    const empty = el("p", "muted-note")
     empty.textContent = "尚未生成团队成员。"
     section.appendChild(empty)
     return section
   }
-  const grid = document.createElement("div")
-  grid.className = "member-grid"
+  const grid = el("div", "member-grid")
   for (const member of members) {
     grid.appendChild(buildMemberCard(app, member, app.providers.find((provider) => provider.id === member.providerId)))
   }
@@ -2375,8 +2215,7 @@ function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
 }
 
 function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "settings-section trust-section"
+  const section = el("section", "settings-section trust-section")
   section.appendChild(
     sectionHead(
       "技能与信任边界",
@@ -2385,8 +2224,7 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
     ),
   )
 
-  const trustBox = document.createElement("div")
-  trustBox.className = "trust-box"
+  const trustBox = el("div", "trust-box")
   trustBox.appendChild(icon("shield", 15))
   const trustText = document.createElement("div")
   const trustTitle = document.createElement("strong")
@@ -2398,18 +2236,15 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
   trustBox.appendChild(trustText)
   section.appendChild(trustBox)
 
-  const dirsHead = document.createElement("h3")
-  dirsHead.className = "settings-subhead"
+  const dirsHead = el("h3", "settings-subhead")
   dirsHead.textContent = `受信任目录（${snapshot.config.trustedSkillDirectories.length}）`
   section.appendChild(dirsHead)
   if (snapshot.config.trustedSkillDirectories.length === 0) {
-    const none = document.createElement("p")
-    none.className = "muted-note"
+    const none = el("p", "muted-note")
     none.textContent = "未配置受信任目录。仅内置技能可用。"
     section.appendChild(none)
   } else {
-    const dirs = document.createElement("ul")
-    dirs.className = "trust-dirs"
+    const dirs = el("ul", "trust-dirs")
     for (const dir of snapshot.config.trustedSkillDirectories) {
       const li = document.createElement("li")
       li.appendChild(icon("folder", 12))
@@ -2423,18 +2258,15 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
     section.appendChild(dirs)
   }
 
-  const catalogHead = document.createElement("h3")
-  catalogHead.className = "settings-subhead"
+  const catalogHead = el("h3", "settings-subhead")
   catalogHead.textContent = `技能目录（${snapshot.skillCatalog.length}）`
   section.appendChild(catalogHead)
   if (snapshot.skillCatalog.length === 0) {
-    const none = document.createElement("p")
-    none.className = "muted-note"
+    const none = el("p", "muted-note")
     none.textContent = "技能目录为空，或读取失败。"
     section.appendChild(none)
   } else {
-    const list = document.createElement("ul")
-    list.className = "catalog-list"
+    const list = el("ul", "catalog-list")
     for (const skill of snapshot.skillCatalog) {
       const li = document.createElement("li")
       const top = document.createElement("div")
@@ -2446,8 +2278,7 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
       top.append(name, badge)
       const desc = document.createElement("p")
       desc.textContent = skill.description || "无描述"
-      const id = document.createElement("span")
-      id.className = "catalog-id mono"
+      const id = el("span", "catalog-id mono")
       id.textContent = skill.id
       li.append(top, desc, id)
       list.appendChild(li)
@@ -2455,8 +2286,7 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
     section.appendChild(list)
   }
 
-  const injectedHead = document.createElement("h3")
-  injectedHead.className = "settings-subhead"
+  const injectedHead = el("h3", "settings-subhead")
   injectedHead.textContent = "实际注入记录"
   section.appendChild(injectedHead)
   const injected = app.tasks
@@ -2464,19 +2294,16 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .slice(0, 8)
   if (injected.length === 0) {
-    const none = document.createElement("p")
-    none.className = "muted-note"
+    const none = el("p", "muted-note")
     none.textContent = "还没有任务注入技能。派发任务后，这里会显示实际注入清单。"
     section.appendChild(none)
   } else {
-    const list = document.createElement("ul")
-    list.className = "injection-list"
+    const list = el("ul", "injection-list")
     for (const task of injected) {
       const li = document.createElement("li")
       const provider = app.providers.find((entry) => entry.id === task.providerId)
       li.appendChild(providerAvatar(app, provider, 24))
-      const info = document.createElement("div")
-      info.className = "injection-info"
+      const info = el("div", "injection-info")
       const top = document.createElement("div")
       const button = document.createElement("button")
       button.type = "button"
@@ -2487,12 +2314,10 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
       top.appendChild(button)
       const status = statusPill(task)
       top.appendChild(status)
-      const meta = document.createElement("span")
-      meta.className = "injection-meta"
+      const meta = el("span", "injection-meta")
       meta.textContent = `${task.providerName || task.providerId} · ${STATUS_META[task.status].label} · ${modeLabel(task)}`
       const skills = [...new Set([...task.injectedSkills, ...task.skillIds])]
-      const skillText = document.createElement("span")
-      skillText.className = "injection-skills"
+      const skillText = el("span", "injection-skills")
       skillText.textContent = skills.map((id) => skillLabel(id, app.skillNames)).join("、")
       info.append(top, meta, skillText)
       li.appendChild(info)
@@ -2504,11 +2329,9 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
 }
 
 export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
-  const view = document.createElement("div")
-  view.className = "settings-view"
+  const view = el("div", "settings-view")
 
-  const header = document.createElement("div")
-  header.className = "settings-header"
+  const header = el("div", "settings-header")
   const back = document.createElement("button")
   back.type = "button"
   back.className = "btn btn-quiet btn-small settings-back"
@@ -2516,24 +2339,20 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   back.appendChild(document.createTextNode("返回团队"))
   back.addEventListener("click", () => app.closeSettings())
   const titleBlock = document.createElement("div")
-  const eyebrow = document.createElement("span")
-  eyebrow.className = "eyebrow"
+  const eyebrow = el("span", "eyebrow")
   eyebrow.textContent = "SETTINGS · LOCAL ONLY"
   const h1 = document.createElement("h1")
   h1.textContent = "团队设置"
   const sub = document.createElement("p")
   sub.textContent = "管理 CLI 健康、会话布局与素材信任边界。常规设置自动保存；权限策略等高风险改动仍需显式确认。"
   titleBlock.append(eyebrow, h1, sub)
-  const headerMeta = document.createElement("div")
-  headerMeta.className = "settings-autosave"
+  const headerMeta = el("div", "settings-autosave")
   headerMeta.append(autosavePill(app), scopeNote())
   header.append(back, titleBlock, headerMeta)
   view.appendChild(header)
 
-  const layout = document.createElement("div")
-  layout.className = "settings-layout"
-  const providers = document.createElement("section")
-  providers.className = "settings-section providers-section"
+  const layout = el("div", "settings-layout")
+  const providers = el("section", "settings-section providers-section")
   const coreIds = new Set<string>(CORE_PROVIDER_IDS)
   const coreProviders = app.providers.filter((provider) => coreIds.has(provider.id))
   const optionalProviders = app.providers.filter((provider) => !coreIds.has(provider.id))
@@ -2544,8 +2363,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
       "cpu",
     ),
   )
-  const grid = document.createElement("div")
-  grid.className = "provider-grid"
+  const grid = el("div", "provider-grid")
   for (const provider of coreProviders) {
     grid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id]))
   }
@@ -2557,23 +2375,19 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     "plus",
   )
   providers.appendChild(optionalHead)
-  const optionalGrid = document.createElement("div")
-  optionalGrid.className = "provider-grid provider-grid-optional"
+  const optionalGrid = el("div", "provider-grid provider-grid-optional")
   for (const provider of optionalProviders) {
     optionalGrid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], true))
   }
   if (optionalProviders.length === 0) {
-    const empty = document.createElement("p")
-    empty.className = "muted-note"
+    const empty = el("p", "muted-note")
     empty.textContent = "尚未添加其他 CLI 工具。"
     optionalGrid.appendChild(empty)
   }
   providers.appendChild(optionalGrid)
 
-  const updateRow = document.createElement("div")
-  updateRow.className = "provider-update-row"
-  const updateHint = document.createElement("span")
-  updateHint.className = "settings-note"
+  const updateRow = el("div", "provider-update-row")
+  const updateHint = el("span", "settings-note")
   updateHint.textContent = "启动时自动做一次轻量版本检测；离线或查询失败只降级提示，不阻断使用。"
   const checkAll = document.createElement("button")
   checkAll.type = "button"
@@ -2587,11 +2401,9 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const available = PROVIDER_CATALOG.filter(
     (entry) => entry.group === "optional" && !app.providers.some((provider) => provider.id === entry.id),
   )
-  const addRow = document.createElement("div")
-  addRow.className = "provider-add-row"
+  const addRow = el("div", "provider-add-row")
   if (available.length > 0) {
-    const select = document.createElement("select")
-    select.className = "input input-compact"
+    const select = el("select", "input input-compact")
     select.setAttribute("aria-label", "选择要添加的其他 CLI 工具")
     for (const entry of available) {
       const option = document.createElement("option")
@@ -2614,16 +2426,14 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     })
     addRow.append(select, add)
   } else {
-    const done = document.createElement("span")
-    done.className = "muted-note"
+    const done = el("span", "muted-note")
     done.textContent = "所有内置可选 CLI 都已添加。"
     addRow.appendChild(done)
   }
   providers.appendChild(addRow)
   layout.appendChild(providers)
 
-  const side = document.createElement("div")
-  side.className = "settings-side"
+  const side = el("div", "settings-side")
   side.appendChild(buildConcurrencySection(app, snapshot))
   side.appendChild(buildAppearance(app, snapshot))
   side.appendChild(buildCustomForm(app))
@@ -2633,8 +2443,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   view.appendChild(buildMembers(app, snapshot))
   view.appendChild(buildTrust(app, snapshot))
 
-  const phase1a = document.createElement("p")
-  phase1a.className = "settings-note"
+  const phase1a = el("p", "settings-note")
   phase1a.dataset.phase1aSwitches = ""
   const onOff = (value: boolean): string => (value ? "开" : "关")
   phase1a.textContent =
@@ -2645,8 +2454,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     `任务看门狗=${onOff(app.features.taskWatchdog)}。默认关闭，独立验收后统一切默认开启。`
   view.appendChild(phase1a)
 
-  const foot = document.createElement("p")
-  foot.className = "settings-footnote"
+  const foot = el("p", "settings-footnote")
   foot.textContent =
     "控制台只通过同一 Server 的 tools/call 读取与修改团队状态。不会展示 API key、OAuth token 或缓存内容，不会自动重试写操作。"
   view.appendChild(foot)

@@ -31,7 +31,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.19.0"
+  return "0.19.1"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -401,6 +401,10 @@ async function main(): Promise<void> {
   if (standaloneMode) {
     const hostInfo = { name: "cli-team-console standalone", version: serverVersion }
     const hostContext = { displayMode: "fullscreen" }
+    // Single-directory sandbox: standalone has no host roots, so every tool call
+    // is confined to the launch directory unless the operator points the env var
+    // elsewhere. This never widens the MCP-mode sandbox.
+    const standaloneRoot = path.resolve(process.env.CLI_TEAM_STANDALONE_ROOT ?? process.cwd())
     const handle = await startStandalone({
       distDir: distDir(),
       hostInfo,
@@ -409,6 +413,10 @@ async function main(): Promise<void> {
         if (isRecord(request) && request.method === "ui/initialize") {
           respond({ id: request.id as string | number, result: { protocolVersion: "2026-01-26", hostInfo, hostCapabilities: {}, hostContext } })
           return
+        }
+        if (isRecord(request) && request.method === "tools/call" && isRecord(request.params)) {
+          const meta = isRecord(request.params._meta) ? request.params._meta : {}
+          if (!isRecord(meta["host/request-context-v1"])) request.params._meta = { ...meta, "host/request-context-v1": { cwd: standaloneRoot } }
         }
         const id = isRecord(request) && (typeof request.id === "string" || typeof request.id === "number") ? request.id : null
         if (id !== null) responseSinks.set(id, respond)

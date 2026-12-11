@@ -91,16 +91,13 @@ function buildExecutionIndicator(snapshot: TeamSnapshot, tasks: TeamTask[]): HTM
   node.dataset.execMode = mode.tone
   node.setAttribute("role", "status")
   node.title = "由配置 maxParallel、当前运行/排队数与同目录互斥实时推导"
-  const dot = document.createElement("i")
-  dot.className = "flow-exec-dot"
-  const text = document.createElement("span")
-  text.className = "flow-exec-text is-tabular"
+  const dot = el("i", "flow-exec-dot")
+  const text = el("span", "flow-exec-text is-tabular")
   text.textContent = mode.text
   node.append(dot, text)
   if (scheduler?.readOnlyMode) {
     // 只读模式：调度器拒绝一切写入派发，这里给出常驻醒目标签。
-    const readonlyTag = document.createElement("span")
-    readonlyTag.className = "flow-chip is-readonly"
+    const readonlyTag = el("span", "flow-chip is-readonly")
     readonlyTag.dataset.readonlyMode = "true"
     readonlyTag.setAttribute("role", "alert")
     readonlyTag.textContent = "只读模式"
@@ -177,8 +174,7 @@ function executionBadge(snapshot: TeamSnapshot, task: TeamTask): { text: string;
 }
 
 function buildLegend(): HTMLElement {
-  const legend = document.createElement("div")
-  legend.className = "flow-legend"
+  const legend = el("div", "flow-legend")
   legend.setAttribute("aria-label", "任务状态图例")
   const items: Array<[TeamTask["status"], string]> = [
     ["running", "执行中"],
@@ -190,8 +186,7 @@ function buildLegend(): HTMLElement {
   for (const [status, label] of items) {
     const item = document.createElement("span")
     item.className = `flow-legend-item tone-${STATUS_META[status].tone}`
-    const dot = document.createElement("i")
-    dot.className = "flow-legend-dot"
+    const dot = el("i", "flow-legend-dot")
     item.append(dot, document.createTextNode(label))
     legend.appendChild(item)
   }
@@ -252,20 +247,16 @@ function buildLanes(tasks: TeamTask[], projection: FlowProjection): FlowLane[] {
 function buildRoot(run: FlowRun, active: number, waiting: number): HTMLElement {
   const root = document.createElement("article")
   root.className = `flow-root${active > 0 ? " is-live" : ""}`
-  const mark = document.createElement("span")
-  mark.className = "flow-root-mark"
+  const mark = el("span", "flow-root-mark")
   mark.style.animation = "none"
   mark.appendChild(icon("sparkle", 18))
-  const copy = document.createElement("div")
-  copy.className = "flow-root-copy"
-  const eyebrow = document.createElement("span")
-  eyebrow.className = "eyebrow"
+  const copy = el("div", "flow-root-copy")
+  const eyebrow = el("span", "eyebrow")
   eyebrow.textContent = "主控 AGENT"
   const title = document.createElement("h2")
   title.textContent = run.title
   title.title = run.title
-  const meta = document.createElement("p")
-  meta.className = "is-tabular"
+  const meta = el("p", "is-tabular")
   const providers = new Set(run.tasks.map((task) => task.providerId)).size
   meta.textContent = `主控 → ${providers} 个 CLI · ${run.tasks.length} 个任务${active ? ` · ${active} 个子任务运行中` : ""}${waiting ? ` · ${waiting} 个等待授权` : ""}`
   copy.append(eyebrow, title, meta)
@@ -309,32 +300,26 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   node.dataset.focusKey = `flow-task-${task.id}`
   if (provider) node.style.setProperty("--flow-accent", provider.color)
 
-  const avatar = document.createElement("span")
-  avatar.className = "flow-node-avatar"
+  const avatar = el("span", "flow-node-avatar")
   avatar.appendChild(providerAvatar(app, provider, 42))
-  const live = document.createElement("i")
-  live.className = "flow-node-live"
+  const live = el("i", "flow-node-live")
   live.style.animation = "none"
   live.setAttribute("aria-hidden", "true")
   avatar.appendChild(live)
   node.appendChild(avatar)
 
-  const head = document.createElement("div")
-  head.className = "flow-node-head"
-  const identity = document.createElement("div")
-  identity.className = "flow-node-identity"
+  const head = el("div", "flow-node-head")
+  const identity = el("div", "flow-node-identity")
   const name = document.createElement("strong")
   name.textContent = provider?.name || task.providerName || task.providerId
-  const cli = document.createElement("span")
-  cli.className = "mono"
+  const cli = el("span", "mono")
   cli.textContent = task.providerId
   identity.append(name, cli)
   head.append(identity, statusPill(task))
   // 独立实例号：同一 CLI 的并发实例各占一卡，编号来自任务字段而非画布位置。
   const instanceNumber = instanceNumberFor(app, task)
   if (instanceNumber) {
-    const tag = document.createElement("span")
-    tag.className = "flow-instance-tag is-tabular"
+    const tag = el("span", "flow-instance-tag is-tabular")
     tag.dataset.instanceNumber = String(instanceNumber)
     tag.textContent = `#${instanceNumber}`
     tag.title = `instanceNumber: ${instanceNumber}`
@@ -349,31 +334,25 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   }
   node.appendChild(head)
 
-  const chips = document.createElement("div")
-  chips.className = "flow-node-meta"
-  const model = document.createElement("span")
-  model.className = "flow-chip"
+  const chips = el("div", "flow-node-meta")
+  const model = el("span", "flow-chip")
   model.appendChild(icon("cpu", 10))
   model.appendChild(document.createTextNode(modelLabel(task, provider)))
   model.title = model.textContent
-  const mode = document.createElement("span")
-  mode.className = "flow-chip"
+  const mode = el("span", "flow-chip")
   mode.textContent = modeLabel(task)
-  const time = document.createElement("span")
-  time.className = "flow-chip is-tabular"
+  const time = el("span", "flow-chip is-tabular")
   time.dataset.flowElapsed = "true"
   time.appendChild(icon("clock", 10))
   time.appendChild(document.createTextNode(elapsed(task)))
   chips.append(model, mode, time)
 
-  const execMode = document.createElement("span")
-  execMode.className = "flow-chip"
+  const execMode = el("span", "flow-chip")
   execMode.textContent = task.executionMode === "serial" ? "串行" : task.executionMode === "parallel" ? "并行" : "独立"
   execMode.title = `executionMode: ${task.executionMode}`
   chips.appendChild(execMode)
 
-  const attempt = document.createElement("span")
-  attempt.className = "flow-chip is-tabular"
+  const attempt = el("span", "flow-chip is-tabular")
   attempt.textContent = `第 ${task.attempt} 次尝试`
   attempt.title = `attempt: ${task.attempt}`
   chips.appendChild(attempt)
@@ -381,30 +360,26 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   // Frozen member facts of the dispatch: later member edits never rewrite them.
   // With `team.memberView` off the UI falls back to the plain provider view.
   if (task.memberSnapshot && app.features.memberView) {
-    const member = document.createElement("span")
-    member.className = "flow-chip is-member"
+    const member = el("span", "flow-chip is-member")
     member.textContent = `成员 ${task.memberSnapshot.displayName} · ${task.memberSnapshot.role}`
     member.title = `memberId: ${task.memberSnapshot.memberId} · contextScope: ${task.memberSnapshot.contextScope}`
     chips.appendChild(member)
   }
 
   if (task.dependsOn.length) {
-    const deps = document.createElement("span")
-    deps.className = "flow-chip is-tabular"
+    const deps = el("span", "flow-chip is-tabular")
     deps.appendChild(icon("branch", 10))
     deps.appendChild(document.createTextNode(`依赖 ${task.dependsOn.length}`))
     deps.title = `dependsOn: ${task.dependsOn.join(", ")}`
     chips.appendChild(deps)
   } else {
-    const implicit = document.createElement("span")
-    implicit.className = "flow-chip is-implicit"
+    const implicit = el("span", "flow-chip is-implicit")
     implicit.textContent = "无显式依赖"
     chips.appendChild(implicit)
   }
   node.appendChild(chips)
 
-  const title = document.createElement("h3")
-  title.className = "flow-node-title"
+  const title = el("h3", "flow-node-title")
   title.textContent = task.title
   title.title = task.title
   title.tabIndex = 0
@@ -421,23 +396,19 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   node.appendChild(title)
 
   const percent = taskPercent(task)
-  const progress = document.createElement("div")
-  progress.className = "flow-progress"
-  const track = document.createElement("div")
-  track.className = "flow-progress-track"
+  const progress = el("div", "flow-progress")
+  const track = el("div", "flow-progress-track")
   const fill = document.createElement("i")
   fill.style.width = `${percent}%`
   track.appendChild(fill)
-  const percentLabel = document.createElement("strong")
-  percentLabel.className = "is-tabular"
+  const percentLabel = el("strong", "is-tabular")
   percentLabel.textContent = `${percent}%`
   progress.append(track, percentLabel)
   node.appendChild(progress)
 
   const signalText = taskSignal(task)
   if (signalText) {
-    const signal = document.createElement("div")
-    signal.className = "flow-node-event"
+    const signal = el("div", "flow-node-event")
     signal.textContent = signalText.length > 180 ? `${signalText.slice(0, 179)}…` : signalText
     signal.title = signalText
     node.appendChild(signal)
@@ -446,8 +417,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   if (reason) node.appendChild(reason)
 
   if (task.blockedByUpstream?.length) {
-    const blocked = document.createElement("p")
-    blocked.className = "flow-node-blocked"
+    const blocked = el("p", "flow-node-blocked")
     blocked.setAttribute("role", "alert")
     blocked.textContent = `blocked_by_upstream：${task.blockedByUpstream.join(", ")}`
     blocked.title = task.error ?? blocked.textContent
@@ -458,8 +428,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   const crossModified = (task as { crossModifiedFiles?: string[] }).crossModifiedFiles
   if (crossModified?.length) {
     const names = crossModified.slice(0, 3).map((file) => file.split(/[\\/]/).pop() || file)
-    const warn = document.createElement("p")
-    warn.className = "flow-node-cross"
+    const warn = el("p", "flow-node-cross")
     warn.dataset.crossModified = "true"
     warn.setAttribute("role", "alert")
     warn.textContent = `交叉修改 ${names.join("、")}${crossModified.length > 3 ? ` 等 ${crossModified.length} 个文件` : ""}`
@@ -470,10 +439,8 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   const approval = renderTaskApproval(app, task)
   if (approval) node.appendChild(approval)
 
-  const footer = document.createElement("div")
-  footer.className = "flow-node-footer"
-  const actions = document.createElement("div")
-  actions.className = "flow-node-actions"
+  const footer = el("div", "flow-node-footer")
+  const actions = el("div", "flow-node-actions")
   const open = document.createElement("button")
   open.type = "button"
   open.className = "btn btn-quiet btn-small"
@@ -517,8 +484,7 @@ function buildLane(app: App, lane: FlowLane, selectedTaskId: string | undefined)
   const wrap = document.createElement("div")
   wrap.className = `flow-lane${lane.id === IMPLICIT_ROOT_LANE ? " is-implicit" : ""}`
   wrap.dataset.lane = lane.id
-  const head = document.createElement("div")
-  head.className = "flow-lane-head"
+  const head = el("div", "flow-lane-head")
   const title = document.createElement("h3")
   title.textContent = lane.label
   const hint = document.createElement("p")
@@ -542,13 +508,11 @@ function buildLane(app: App, lane: FlowLane, selectedTaskId: string | undefined)
 }
 
 function buildRun(app: App, run: FlowRun, selectedTaskId: string | undefined): HTMLElement {
-  const section = document.createElement("section")
-  section.className = "flow-run"
+  const section = el("section", "flow-run")
   const active = run.tasks.filter((task) => task.status === "running").length
   const waiting = run.tasks.filter((task) => task.status === "waiting_approval").length
   section.appendChild(buildRoot(run, active, waiting))
-  const connector = document.createElement("div")
-  connector.className = "flow-connector"
+  const connector = el("div", "flow-connector")
   connector.setAttribute("aria-hidden", "true")
   connector.append(document.createElement("i"), document.createElement("i"))
   section.appendChild(connector)
@@ -559,19 +523,16 @@ function buildRun(app: App, run: FlowRun, selectedTaskId: string | undefined): H
 }
 
 function buildProviderStrip(app: App, tasks: TeamTask[]): HTMLElement {
-  const strip = document.createElement("section")
-  strip.className = "flow-providers"
+  const strip = el("section", "flow-providers")
   strip.setAttribute("aria-label", "CLI 待命状态")
-  const head = document.createElement("div")
-  head.className = "flow-providers-head"
+  const head = el("div", "flow-providers-head")
   const title = document.createElement("h2")
   title.textContent = "CLI 状态"
   const hint = document.createElement("span")
   hint.textContent = "点击查看任务或设置"
   head.append(title, hint)
   strip.appendChild(head)
-  const list = document.createElement("div")
-  list.className = "flow-provider-list"
+  const list = el("div", "flow-provider-list")
   for (const provider of app.providers) {
     const task = taskForProvider(tasks, provider.id)
     const chip = document.createElement("button")
@@ -579,8 +540,7 @@ function buildProviderStrip(app: App, tasks: TeamTask[]): HTMLElement {
     chip.className = "flow-provider"
     chip.style.setProperty("--provider-color", provider.color)
     chip.appendChild(providerAvatar(app, provider, 28))
-    const text = document.createElement("span")
-    text.className = "flow-provider-text"
+    const text = el("span", "flow-provider-text")
     const name = document.createElement("strong")
     name.textContent = provider.name
     const state = document.createElement("span")
@@ -1476,16 +1436,13 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
 }
 
 export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
-  const head = document.createElement("div")
-  head.className = "flow-head"
+  const head = el("div", "flow-head")
   const titles = document.createElement("div")
-  const eyebrow = document.createElement("span")
-  eyebrow.className = "eyebrow"
+  const eyebrow = el("span", "eyebrow")
   eyebrow.textContent = "HOST → CLI · REALTIME FLOW"
   const title = document.createElement("h1")
   title.textContent = "任务流程"
-  const sub = document.createElement("p")
-  sub.className = "is-tabular"
+  const sub = el("p", "is-tabular")
   const scope = sessionScope(snapshot)
   const runId = scope.latestRunTasks[0]?.runId
   const run = snapshot.runs.find((item) => item.id === runId)
@@ -1512,12 +1469,10 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
     : `仅显示当前主控会话的最近一批任务。${active ? `${active} 个执行中。` : ""}${waiting ? `${waiting} 个等待授权。` : ""}`
   titles.append(eyebrow, title, sub)
   head.appendChild(titles)
-  const tools = document.createElement("div")
-  tools.className = "flow-head-tools"
+  const tools = el("div", "flow-head-tools")
   tools.append(buildExecutionIndicator(snapshot, runTasks), buildLegend())
   if (!useDag) {
-    const note = document.createElement("p")
-    note.className = "flow-projection-note"
+    const note = el("p", "flow-projection-note")
     note.dataset.flowProjection = "legacy_status"
     note.textContent = "流程读投影已回退为旧的状态排序（flow.dataSource 关闭）；任务事实与写路径不变。"
     tools.appendChild(note)
@@ -1548,8 +1503,7 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
       app.selectedTaskId && runTasks.some((task) => task.id === app.selectedTaskId)
         ? app.selectedTaskId
         : undefined
-    const board = document.createElement("div")
-    board.className = "flow-board"
+    const board = el("div", "flow-board")
     const flowRun: FlowRun = {
       id: runId ?? runTasks[0].runId,
       title: run?.title || runTasks[0].providerName || "最近任务",
@@ -1570,8 +1524,7 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   }
 
   container.appendChild(buildProviderStrip(app, scope.tasks))
-  const foot = document.createElement("p")
-  foot.className = "flow-footnote"
+  const foot = el("p", "flow-footnote")
   foot.textContent =
     "流程图只追踪通过本插件派发的任务。授权回传仅在 CLI 保持标准输入且输出可识别授权提示时生效；否则请回到 CLI 原终端完成授权。"
   container.appendChild(foot)

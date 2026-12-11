@@ -2,6 +2,15 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.19.1] - 2026-12-11
+
+### 优化与清理
+- **设置页/流程/会话组件瘦身**：272 处 `document.createElement` + `className` 成对写法改为复用 `el()`，DOM 行为与元素类型完全不变；src 减少 272 行，`app.js` 304,576B → 295,262B（-9,314B），dist 余量由 104B 提升到 9,418B。
+- **standalone 单目录沙箱**：standalone 为每个 `tools/call` 注入请求上下文（`cwd` = 启动目录，可用 `CLI_TEAM_STANDALONE_ROOT` 指定），`validateCwd` 的单目录白名单在独立模式下同样生效；不改变 MCP 模式边界。
+- 验收补充：`team_delegate` 缺失 cwd 拒绝、`team_approve` 未知任务拒绝、`team_avatar_upload` → `team_avatar_read` 字节级回环、快照携带新头像哈希、`team_chat_resources` 仅暴露单工作目录。
+- 验收：全量 317/317 通过，`ui:check` 68 项全过（含 12 项设置页/提供商/头像用例），standalone 与 t3 浏览器 E2E 零异常。
+
+
 ## [0.19.0] - 2026-12-11
 
 ### 新增

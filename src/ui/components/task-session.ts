@@ -1,7 +1,7 @@
 import type { ProviderConfig, TaskEvent, TeamTask } from "../../shared/types.js"
 import type { App } from "../app.js"
 import { contextStats, formatTokens } from "../context.js"
-import { fmtTime, icon } from "../dom.js"
+import { el, fmtTime, icon } from "../dom.js"
 import { STATUS_META } from "../status.js"
 import { cliErrorNote, eventTypeLabel, providerAvatar } from "./shared.js"
 
@@ -68,8 +68,7 @@ function eventFlags(event: TaskEvent): HTMLElement | null {
   }
 
   if (chips.length === 0) return null
-  const box = document.createElement("div")
-  box.className = "session-event-flags"
+  const box = el("div", "session-event-flags")
   box.dataset.eventFlags = ""
   box.append(...chips)
   return box
@@ -136,35 +135,29 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   const slots = approvalSlots(task)
   const approval = slots[0]
   if (!approval) return null
-  const panel = document.createElement("section")
-  panel.className = "inline-approval"
-  const head = document.createElement("div")
-  head.className = "inline-approval-head"
+  const panel = el("section", "inline-approval")
+  const head = el("div", "inline-approval-head")
   head.appendChild(icon("shield", 14))
   const title = document.createElement("strong")
   title.textContent = "CLI 请求授权"
   head.append(title, approvalRiskBadge(approval.riskLevel))
   if (approval.requestedAt) {
-    const time = document.createElement("span")
-    time.className = "is-tabular"
+    const time = el("span", "is-tabular")
     time.textContent = fmtTime(approval.requestedAt)
     head.appendChild(time)
   }
-  const question = document.createElement("p")
-  question.className = "inline-approval-question"
+  const question = el("p", "inline-approval-question")
   question.textContent = approval.question
   panel.append(head, question)
   if (approval.hostAssessment) {
-    const assessment = document.createElement("p")
-    assessment.className = "inline-approval-assessment"
+    const assessment = el("p", "inline-approval-assessment")
     assessment.dataset.hostAssessment = ""
     assessment.textContent = `宿主研判：${approval.hostAssessment}`
     panel.appendChild(assessment)
   }
   if (slots.length > 1) {
     // 多槽队列提示：面板只展示队首，其余由置顶审批条统一处理。
-    const queueNote = document.createElement("p")
-    queueNote.className = "inline-approval-queue is-tabular"
+    const queueNote = el("p", "inline-approval-queue is-tabular")
     queueNote.dataset.approvalQueue = String(slots.length)
     queueNote.textContent = `还有 ${slots.length - 1} 项待批请求`
     panel.appendChild(queueNote)
@@ -177,8 +170,7 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
     ? latestAcpPermission.data.suggestedAllowRule
     : undefined
   if (suggestedAllowRule) {
-    const hint = document.createElement("p")
-    hint.className = "inline-approval-note"
+    const hint = el("p", "inline-approval-note")
     hint.dataset.acpSuggestedAllow = ""
     hint.textContent = `可在全局 allow 中加入 ${suggestedAllowRule} 以减少弹窗（需手动粘贴到全局 settings.json）`
     panel.appendChild(hint)
@@ -186,8 +178,7 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
 
   let commandInput: HTMLTextAreaElement | null = null
   if (approval.command) {
-    const label = document.createElement("label")
-    label.className = "field-label"
+    const label = el("label", "field-label")
     label.textContent = "命令（可修改后批准；仅支持命令输入的 CLI 生效）"
     commandInput = document.createElement("textarea")
     commandInput.className = "input textarea inline-approval-command"
@@ -197,14 +188,12 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
     label.appendChild(commandInput)
     panel.appendChild(label)
   } else {
-    const note = document.createElement("p")
-    note.className = "inline-approval-note"
+    const note = el("p", "inline-approval-note")
     note.textContent = "该提示未包含可编辑命令，批准会向 CLI 发送确认输入。"
     panel.appendChild(note)
   }
 
-  const actions = document.createElement("div")
-  actions.className = "inline-approval-actions"
+  const actions = el("div", "inline-approval-actions")
   const allow = document.createElement("button")
   allow.type = "button"
   allow.className = "btn btn-primary btn-small"
@@ -256,15 +245,12 @@ export function renderTaskSession(
     (event) => event.data?.kind === "session_init" && typeof event.data?.permissionMode === "string",
   )
   const downgrade = task.events.find((event) => event.data?.kind === "mode_downgraded")
-  const section = document.createElement("section")
-  section.className = "task-session"
+  const section = el("section", "task-session")
   section.dataset.sessionTask = task.id
   section.setAttribute("aria-label", `CLI 会话流：${task.title}`)
 
-  const head = document.createElement("div")
-  head.className = "task-session-head"
-  const left = document.createElement("div")
-  left.className = "task-session-title"
+  const head = el("div", "task-session-head")
+  const left = el("div", "task-session-title")
   left.appendChild(providerAvatar(app, provider, 24))
   const title = document.createElement("strong")
   title.textContent = "会话流"
@@ -286,13 +272,11 @@ export function renderTaskSession(
     badge.style.fontWeight = "600"
     left.appendChild(badge)
   }
-  const meta = document.createElement("span")
-  meta.className = "task-session-meta is-tabular"
+  const meta = el("span", "task-session-meta is-tabular")
   meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
   head.append(left)
   if (sessionInit) {
-    const permission = document.createElement("span")
-    permission.className = "task-session-permission"
+    const permission = el("span", "task-session-permission")
     permission.textContent = `权限模式：${String(sessionInit.data?.permissionMode)}`
     head.appendChild(permission)
   }
@@ -313,8 +297,7 @@ export function renderTaskSession(
           ? downgrade.data.to
           : "default"
     const reason = typeof downgrade.data?.reason === "string" ? downgrade.data.reason : "sandbox_unavailable"
-    const bar = document.createElement("p")
-    bar.className = "session-downgrade"
+    const bar = el("p", "session-downgrade")
     bar.dataset.modeDowngraded = ""
     bar.setAttribute("role", "status")
     bar.textContent = `请求 ${from} 但本机无沙箱，已降级为 ${to}（原因：${reason}）`
@@ -340,16 +323,14 @@ export function renderTaskSession(
             suggestedRule: typeof event.data?.suggestedRule === "string" ? event.data.suggestedRule : undefined,
           }))
   if (denials.length > 0) {
-    const box = document.createElement("div")
-    box.className = "session-permission-denials"
+    const box = el("div", "session-permission-denials")
     box.dataset.permissionDenials = ""
     box.style.background = "rgba(191, 135, 0, 0.12)"
     box.style.borderRadius = "6px"
     box.style.padding = "4px 10px"
     box.style.margin = "8px 0"
     const details = document.createElement("details")
-    const summary = document.createElement("summary")
-    summary.className = "is-tabular"
+    const summary = el("summary", "is-tabular")
     summary.textContent = `本次执行有 ${denials.length} 项工具操作因权限限制被跳过（查看详情/建议规则）`
     details.appendChild(summary)
     const list = document.createElement("ul")
@@ -366,8 +347,7 @@ export function renderTaskSession(
 
   const acpBroadDeny = task.events.find((event) => event.data?.kind === "acp_broad_deny")
   if (acpBroadDeny) {
-    const bar = document.createElement("p")
-    bar.className = "session-acp-broad-deny"
+    const bar = el("p", "session-acp-broad-deny")
     bar.dataset.acpBroadDeny = ""
     bar.setAttribute("role", "status")
     bar.textContent = "全局 deny 过于宽泛，ACP 审批不会触发"
@@ -381,8 +361,7 @@ export function renderTaskSession(
 
   const acpRuleDenied = task.events.find((event) => event.data?.kind === "acp_rule_denied")
   if (acpRuleDenied) {
-    const bar = document.createElement("div")
-    bar.className = "session-acp-rule-denied"
+    const bar = el("div", "session-acp-rule-denied")
     bar.dataset.acpRuleDenied = ""
     bar.setAttribute("role", "status")
     bar.style.background = "rgba(234, 88, 12, 0.15)"
@@ -412,26 +391,20 @@ export function renderTaskSession(
   const approval = renderTaskApproval(app, task)
   if (approval) section.appendChild(approval)
 
-  const scroller = document.createElement("div")
-  scroller.className = "session-scroll"
+  const scroller = el("div", "session-scroll")
   scroller.tabIndex = 0
   scroller.setAttribute("role", "log")
   scroller.setAttribute("aria-live", "polite")
   scroller.setAttribute("aria-label", `会话内容，共 ${task.events.length + 1} 条`)
 
-  const promptRow = document.createElement("article")
-  promptRow.className = "session-row session-row-user"
-  const promptHead = document.createElement("div")
-  promptHead.className = "session-row-head"
-  const promptRole = document.createElement("span")
-  promptRole.className = "session-row-role"
+  const promptRow = el("article", "session-row session-row-user")
+  const promptHead = el("div", "session-row-head")
+  const promptRole = el("span", "session-row-role")
   promptRole.textContent = "用户"
-  const promptTime = document.createElement("span")
-  promptTime.className = "is-tabular"
+  const promptTime = el("span", "is-tabular")
   promptTime.textContent = fmtTime(task.createdAt)
   promptHead.append(promptRole, promptTime)
-  const promptText = document.createElement("p")
-  promptText.className = "session-row-text"
+  const promptText = el("p", "session-row-text")
   promptText.textContent = task.prompt
   promptRow.append(promptHead, promptText)
   scroller.appendChild(promptRow)
@@ -444,20 +417,15 @@ export function renderTaskSession(
       row.style.borderLeft = "3px solid #e5484d"
       row.style.background = "rgba(229, 72, 77, 0.08)"
     }
-    const rowHead = document.createElement("div")
-    rowHead.className = "session-row-head"
-    const type = document.createElement("span")
-    type.className = "session-row-type"
+    const rowHead = el("div", "session-row-head")
+    const type = el("span", "session-row-type")
     type.textContent = eventTypeLabel(event.type)
-    const role = document.createElement("span")
-    role.className = "session-row-role"
+    const role = el("span", "session-row-role")
     role.textContent = roleLabel(event.role)
-    const time = document.createElement("span")
-    time.className = "is-tabular"
+    const time = el("span", "is-tabular")
     time.textContent = fmtTime(event.at)
     rowHead.append(type, role, time)
-    const text = document.createElement("p")
-    text.className = "session-row-text"
+    const text = el("p", "session-row-text")
     text.textContent = eventText(event)
     text.title = event.text
     row.append(rowHead, text)
@@ -469,8 +437,7 @@ export function renderTaskSession(
   }
 
   if (task.events.length === 0) {
-    const empty = document.createElement("p")
-    empty.className = "session-empty"
+    const empty = el("p", "session-empty")
     empty.textContent = "CLI 还没有输出，等待第一条事件。"
     scroller.appendChild(empty)
   }
