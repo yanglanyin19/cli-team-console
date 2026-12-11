@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.16.0`。本文只描述当前版本的功能与用法。
+当前版本：`0.17.0`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -166,6 +166,7 @@
 | `capability.negotiation` | `features.capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION=1`（默认 `false`） | 开启后 opencode 等不支持的思考/上下文参数显式记录 `degradedParams`；关闭时保持旧参数路径 |
 | `startup.snapshotPrebuild` | `features.startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD=1`（默认 `false`） | 开启后 `initialize` 等待启动期首个快照构建完成，首个 `team_snapshot` 返回该冷构建快照；关闭时保持非阻塞 initialize。该开关把构建成本前移到启动，不降低端到端冷启动总时间 |
 | `task.watchdog` | `features.taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG=1`（默认 `false`） | 开启后 headless 子进程异常退出/长时无输出时清理进程组并保留半截输出；等待授权期间暂停 idle 计时，审批解除后恢复强杀；Windows 子进程始终 `detached:false`，控制台/进程组语义不随开关变化。`team_task_retry` 与 `team_task_takeover` 仅声明 `_meta.ui.visibility=["app"]`，模型侧是否隐藏取决于宿主（非服务端硬隔离）。重试/接盘不自动换模型、不扩大权限、不自动审批；关闭时错误文案保持旧路径 |
+| `wsl.cliBridge` | `features.wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE=1`（默认 `false`） | 开启后允许探测并执行 WSL 发行版内的 CLI：仅接受发行版本地绝对路径，`readlink -f` 落在 `/mnt` 一律判为假命中并拒绝；宿主 `QODER_CONFIG_DIR`/`QODER_PLUGIN_ROOT`/`QODER_NODE_RUNTIME` 不传入发行版；WSL + worktree 组合 fail-closed 拒绝；关闭时只走宿主链路。验收通过后默认开启 |
 
 ## Antigravity 权限与沙箱
 

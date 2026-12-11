@@ -430,6 +430,66 @@ export class HealthService {
     }
   }
 
+  /**
+   * Probe a CLI that lives inside a WSL distro. A resolved path under /mnt is
+   * rejected so a host mount can never masquerade as a distro-local binary.
+   */
+  private async probeWsl(
+    providerId: string,
+    provider: ProviderConfig,
+    executable: string,
+    checkedAt: string,
+    options: ProbeOptions,
+    capabilities: ProviderHealth["capabilities"],
+  ): Promise<ProviderHealth> {
+    const wsl = await import("./wsl.js")
+    const exe = await wsl.resolveWslExecutable()
+    const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await wsl.listDistros())[0]
+    const name = executable.split("/").filter(Boolean).at(-1) ?? executable
+    const found = exe && distro ? await wsl.discoverWslCommand(distro, name) : null
+    const base = {
+      providerId,
+      quota: this.localQuota(providerId),
+      update: { status: options.checkUpdate ? ("unsupported" as const) : ("unknown" as const) },
+      capabilities,
+      checkedAt,
+      source: `wsl:${distro ?? "unknown"}` as const,
+    }
+    if (!found || !exe || !distro) {
+      const missing: ProviderHealth = {
+        ...base,
+        installed: false,
+        installState: "missing",
+        auth: "unsupported",
+        authDetail: "未检测到可执行文件，未读取任何凭证",
+        detectionNote: found ? `WSL 发行版 ${distro} 内未找到可执行文件：${name}` : "未找到可用的 wsl.exe 或 WSL 发行版",
+      }
+      this.lastProbe.set(providerId, Date.now())
+      return this.store.updateHealth(providerId, missing)
+    }
+    const versionArgv = commandArgv(provider, provider.commands.version)
+    const pathValue = [...found.dirs, wsl.WSL_DEFAULT_PATH].join(":")
+    const versionResult = versionArgv
+      ? await runCommand(exe, wsl.buildWslArgs(distro, found.path, versionArgv.args, pathValue), {
+          timeoutMs: 12_000,
+          env: wsl.buildWslHostEnv(process.env),
+        })
+      : null
+    const version = looksLikeVersion(versionResult?.stdout || versionResult?.stderr || "")
+    const health: ProviderHealth = {
+      ...base,
+      installed: !!version,
+      installState: version ? "installed" : "broken",
+      executablePath: found.path,
+      version,
+      auth: "unknown",
+      authDetail: "WSL 探测未读取任何凭证",
+      detectionNote: version ? undefined : `WSL 发行版 ${distro} 内命中 ${found.path}，但版本命令失败`,
+    }
+    this.lastProbe.set(providerId, Date.now())
+    return this.store.updateHealth(providerId, health)
+  }
+
   private async runProbe(providerId: string, options: ProbeOptions): Promise<ProviderHealth> {
     const provider = this.store.config.providers[providerId]
     const checkedAt = nowIso()
@@ -438,6 +498,9 @@ export class HealthService {
     }
     const capabilities = providerId === "antigravity" ? { sandbox: await this.detectAntigravitySandbox() } : undefined
     const executable = effectiveExecutable(provider)
+    if (featureEnabled("wslCliBridge") && executable.startsWith("/")) {
+      return await this.probeWsl(providerId, provider, executable, checkedAt, options, capabilities)
+    }
     let executablePath = await which(executable)
     if (!executablePath && (await this.refreshPathOnce())) {
       // Installed outside this plugin (or before the host started): the binary

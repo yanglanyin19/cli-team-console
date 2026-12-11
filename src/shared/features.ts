@@ -112,6 +112,13 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     description: "开启后监控 headless 子进程异常退出/长时无输出、清理进程组，并启用原地重试与换人接盘工具；关闭时保持旧路径。",
     defaultEnabled: false,
   },
+  {
+    name: "wslCliBridge",
+    env: "CLI_TEAM_WSL_CLI_BRIDGE",
+    label: "WSL CLI 桥接",
+    description: "开启后允许探测并执行 WSL 发行版内的 CLI（仅发行版本地路径，拒绝 /mnt 落点）；关闭时只走宿主链路。验收通过后默认开启。",
+    defaultEnabled: false,
+  },
 ]
 
 const SWITCH_BY_NAME = new Map(FEATURE_SWITCHES.map((entry) => [entry.name, entry]))

@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.16.0）
+# 架构说明（0.17.0）
 
 ## 目标
 
@@ -163,7 +163,7 @@
 
 ## 正交回退开关
 
-13 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
+14 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
 
 | 开关名 | 快照字段 | 环境变量 | 关闭行为 |
 | --- | --- | --- | --- |
@@ -263,3 +263,13 @@ npm run package
 ```
 
 UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravity 或 Claude Code 面板的结论应以对应宿主中的实际运行证据为准。
+
+
+## WSL 桥接
+
+- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`。
+- **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
+- **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
+- **隔离**：宿主 `QODER_CONFIG_DIR`、`QODER_PLUGIN_ROOT`、`QODER_NODE_RUNTIME` 不传入发行版；内层 env 仅显式设置 PATH/HOME/LANG/TERM 与必要代理。
+- **首期边界**：WSL + `worktree:true` 全路径 fail-closed 拒绝；不开 WSL ACP；不做跨文件系统 worktree。
+- **开关**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭，验收通过后默认开启。

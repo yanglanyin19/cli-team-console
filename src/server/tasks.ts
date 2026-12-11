@@ -50,12 +50,7 @@ import { buildMemberBrief, freezeMemberSnapshot } from "../shared/team-members.j
 import { buildTeamContext } from "../shared/team-context.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
-import {
-  buildSpawnSpec,
-  killProcessTree,
-  LineSplitter,
-  type SpawnSpec,
-} from "./process.js"
+import { killProcessTree, LineSplitter, resolveSpawnSpec, wslWorktreeBlocked, type SpawnSpec } from "./process.js"
 import { assertProviderModelKnown, discoverProviderModels } from "./models.js"
 import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
 import { createProcessWatchdog, formatProcessFailure, waitForProcess, watchdogIdleTimeoutMs } from "./watchdog.js"
@@ -2103,6 +2098,11 @@ export class TaskManager {
         this.throwIfCancelled(runtime)
         this.throwIfStopping(runtime)
         if (git) {
+          // WSL CLI + worktree is fail-closed in the first phase: a host worktree
+          // must never be handed to a distro-local binary.
+          if (wslWorktreeBlocked(provider?.executable)) {
+            throw new Error("WSL CLI 不支持 worktree 隔离（首期 fail-closed 拒绝）")
+          }
           const created = await createTaskWorktree(task.cwd, this.store.paths.data, task.id)
           this.throwIfCancelled(runtime)
           this.throwIfStopping(runtime)
@@ -2276,7 +2276,7 @@ export class TaskManager {
       // Both steps are independent: resolving the spawn spec touches only the
       // filesystem, the progress write only memory, so run them together.
       const [spec] = await Promise.all([
-        buildSpawnSpec(invocation.command, invocation.args),
+        resolveSpawnSpec(invocation.command, invocation.args),
         this.store.updateTask(taskId, (current) => {
           current.progress = { phase: "working", label: "执行中" }
         }),
@@ -2351,7 +2351,7 @@ export class TaskManager {
           pluginDirs: plan.pluginDirs,
           antigravity: agy,
         })
-        const retrySpec = await buildSpawnSpec(retryInvocation.command, retryInvocation.args)
+        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args)
         this.throwIfCancelled(runtime)
         this.throwIfStopping(runtime)
         await this.runProcess(

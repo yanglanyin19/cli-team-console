@@ -450,7 +450,7 @@ export interface ProviderHealth {
   }
   checkedAt?: string
   /** Where this health result came from: live probe, cache, or stale fallback. */
-  source?: "live" | "cache" | "stale-cache"
+  source?: "live" | "cache" | "stale-cache" | `wsl:${string}`
   /** Original probe time when this is a cache/stale-cache result. */
   cachedAt?: string
   /** Runtime capabilities probed for this provider (e.g. native sandbox). */
@@ -542,6 +542,8 @@ export interface FeatureFlags {
   startupSnapshotPrebuild: boolean
   /** Headless process watchdog and user-triggered recovery tools. */
   taskWatchdog: boolean
+  /** Probe and run CLIs that live inside a WSL distro. */
+  wslCliBridge: boolean
 }
 
 export interface SnapshotPerf {

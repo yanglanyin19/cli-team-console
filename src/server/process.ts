@@ -814,3 +814,40 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
   }
   return [...killed]
 }
+
+/** A command that starts with "/" lives inside a WSL distro, not on the host. */
+export function isWslCommand(command: string): boolean {
+  return command.startsWith("/")
+}
+
+/**
+ * Resolve a spawn spec, routing distro-local commands through wsl.exe when the
+ * bridge switch is on. wsl.js is imported lazily so this module keeps no
+ * load-time cycle with it.
+ */
+export async function resolveSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
+  if (!isWslCommand(command)) return await buildSpawnSpec(command, args)
+  const { featureEnabled } = await import("./features.js")
+  if (!featureEnabled("wslCliBridge")) {
+    throw new Error("该 CLI 位于 WSL 发行版内，需开启「WSL CLI 桥接」开关后才能执行。")
+  }
+  const wsl = await import("./wsl.js")
+  const exe = await wsl.resolveWslExecutable()
+  if (!exe) throw new Error("未找到 wsl.exe：宿主 PATH 不可见，且系统目录兜底路径不存在。")
+  const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await wsl.listDistros())[0]
+  if (!distro) throw new Error("未找到可用的 WSL 发行版。")
+  const name = command.split("/").filter(Boolean).at(-1) ?? command
+  const found = await wsl.discoverWslCommand(distro, name)
+  if (!found) throw new Error(`WSL 发行版 ${distro} 内未找到可执行文件：${name}`)
+  const pathValue = [...found.dirs, wsl.WSL_DEFAULT_PATH].join(":")
+  return {
+    file: exe,
+    args: wsl.buildWslArgs(distro, found.path, args, pathValue),
+    display: `wsl.exe -d ${distro} -- ${found.path} ${args.join(" ")}`.trim(),
+  }
+}
+
+/** A distro-local CLI may never be handed a host worktree (first phase). */
+export function wslWorktreeBlocked(executable: string | undefined): boolean {
+  return typeof executable === "string" && isWslCommand(executable)
+}
