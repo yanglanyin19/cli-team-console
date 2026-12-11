@@ -9,7 +9,7 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
-import { resolveProviderCapabilities } from "../../shared/capabilities.js"
+import { canonicalContextWindowValue, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
   builtinDenyRules,
@@ -61,8 +61,10 @@ function fillCapabilityOptions(
   supported: readonly string[],
   saved: string,
   labels: Record<string, string>,
+  normalize: (value: string) => string = (value) => value.trim(),
 ): string | undefined {
   const current = saved.trim()
+  const canonical = normalize(current)
   const options = [...new Set(supported)]
   const defaultLabel = options.length === 0 ? "默认（当前 CLI 不支持覆盖）" : "默认"
   const nodes: HTMLOptionElement[] = []
@@ -75,10 +77,13 @@ function fillCapabilityOptions(
   }
   addOption("", defaultLabel)
   for (const value of options) addOption(value, capabilityOptionLabel(value, labels))
-  const unsupported = Boolean(current) && !options.includes(current)
+  const unsupported = Boolean(current) && !options.includes(canonical)
   if (unsupported) {
     const option = addOption(current, `${capabilityOptionLabel(current, labels)}（不支持）`)
     option.dataset.invalid = "true"
+  } else if (current && canonical !== current) {
+    // Keep the saved human form (e.g. qoder "1m") visible without rewriting user config.
+    addOption(current, `${capabilityOptionLabel(current, labels)}（等价 ${canonical}）`)
   }
   select.replaceChildren(...nodes)
   select.value = current
@@ -864,14 +869,14 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   })
   section.append(save, status, advanced)
 
-  // §7.10 Phase 2 (ACP) first-time configuration: read-only snippet + copy button only.
+  // §7.10 ACP first-time configuration: read-only snippet + copy button only.
   // Never provides an auto-write/apply button or writes global settings.json.
   const acpSnippetDetails = document.createElement("details")
   acpSnippetDetails.className = "agy-acp-snippet"
   acpSnippetDetails.dataset.agyAcpSnippet = ""
   if (openAcpSnippet) acpSnippetDetails.open = true
   const acpSnippetSummary = document.createElement("summary")
-  acpSnippetSummary.textContent = "Phase 2（ACP）首次配置（只读规则片段）"
+  acpSnippetSummary.textContent = "ACP 首次配置（只读规则片段）"
   const acpSnippetIntro = document.createElement("p")
   acpSnippetIntro.className = "settings-note"
   acpSnippetIntro.textContent =
@@ -1159,6 +1164,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     capabilities.contextWindows,
     provider.contextWindow ?? "",
     CONTEXT_OPTION_LABEL,
+    (value) => canonicalContextWindowValue(provider.id, value),
   )
   contextField.append(contextLabel, contextSelect)
   if (contextInvalid) contextField.appendChild(fieldInvalidWarning("上下文长度", contextInvalid))
@@ -2626,6 +2632,18 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   view.appendChild(layout)
   view.appendChild(buildMembers(app, snapshot))
   view.appendChild(buildTrust(app, snapshot))
+
+  const phase1a = document.createElement("p")
+  phase1a.className = "settings-note"
+  phase1a.dataset.phase1aSwitches = ""
+  const onOff = (value: boolean): string => (value ? "开" : "关")
+  phase1a.textContent =
+    `热路径开关（开发隔离）：健康缓存=${onOff(app.features.healthProbeCache)}，` +
+    `空闲跳扫=${onOff(app.features.storeIdleSkipScan)}，24ms 合帧=${onOff(app.features.eventFrameCoalesce)}，` +
+    `扩展能力协商=${onOff(app.features.capabilityNegotiation)}，` +
+    `启动快照预构建=${onOff(app.features.startupSnapshotPrebuild)}，` +
+    `任务看门狗=${onOff(app.features.taskWatchdog)}。默认关闭，独立验收后统一切默认开启。`
+  view.appendChild(phase1a)
 
   const foot = document.createElement("p")
   foot.className = "settings-footnote"

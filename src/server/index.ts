@@ -6,9 +6,10 @@ import { distDir, freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
 import { recordSessionId, serverIdentity } from "./process-identity.js"
 import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
-import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions } from "./tools.js"
+import { callTool, createSnapshotPrebuilder, resourcesListResult, resourcesReadResult, toolDefinitions, type SnapshotPrebuilder } from "./tools.js"
 import { UI_RESOURCE_URI } from "./ui.js"
 import { CAT_ASSET_RESOURCE_PREFIX } from "./assets.js"
+import { featureEnabled } from "./features.js"
 import { AVATAR_RESOURCE_PREFIX } from "../shared/avatars.js"
 import { isRecord, nowIso } from "./util.js"
 
@@ -26,7 +27,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.15.0"
+  return "0.16.0"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -43,6 +44,7 @@ let closing = false
 let readyPromise: Promise<void> | null = null
 let cachedWorkspaceRoots: string[] = []
 let rootsFetchPromise: Promise<string[]> | null = null
+let snapshotPrebuilder: SnapshotPrebuilder | undefined
 
 function refreshWorkspaceRoots(): Promise<string[]> {
   if (!roots.isSupported) return Promise.resolve(cachedWorkspaceRoots)
@@ -192,9 +194,12 @@ async function handleRequest(request: unknown): Promise<void> {
   const method = request.method
   try {
     switch (method) {
-      case "initialize":
-        reply(id, initialize(params))
+      case "initialize": {
+        const result = initialize(params)
+        if (featureEnabled("startupSnapshotPrebuild")) await ensureReady()
+        reply(id, result)
         return
+      }
       case "ping":
         reply(id, {})
         return
@@ -260,7 +265,7 @@ async function handleRequest(request: unknown): Promise<void> {
             params.name,
             params.arguments,
             toolContext(params, controller.signal),
-            { store, tasks, health },
+            { store, tasks, health, snapshotPrebuilder },
           )
           if (controller.signal.aborted) {
             replyError(id, -32800, "请求已取消")
@@ -350,6 +355,11 @@ async function bootstrap(): Promise<void> {
   process.stderr.write(
     `cli-team-console identity: pid=${identity.pid} pidStartTime=${identity.pidStartTime} startedAt=${identity.startedAt} dataDirSource=${identity.dataDirSource}\n`,
   )
+
+  if (featureEnabled("startupSnapshotPrebuild")) {
+    snapshotPrebuilder = createSnapshotPrebuilder({ store, tasks, health })
+    await snapshotPrebuilder.prepare()
+  }
 
   // Only probe enabled providers missing a recent persisted health snapshot.
   const now = Date.now()

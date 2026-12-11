@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
+import { featureEnabled } from "./features.js"
 import { clearWhichCache, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
@@ -216,6 +217,8 @@ export class HealthService {
   private pythonPromise: Promise<PythonResolution | null> | null = null
   private npmRootPromise: Promise<string | null> | null = null
   private agySandbox?: { value: SandboxCapability; at: number }
+  /** Exponential backoff after a probe throws; never used for rate/auth retries. */
+  private probeFailures = new Map<string, { count: number; until: number }>()
 
   constructor(store: Store) {
     this.store = store
@@ -333,15 +336,40 @@ export class HealthService {
       // includes the new state, so let the old probe settle and run again.
       await existing.catch(() => undefined)
     }
+    const backoff = this.probeFailures.get(providerId)
+    if (featureEnabled("healthProbeCache") && !options.force && !options.fresh && backoff && backoff.until > Date.now()) {
+      const cached = this.store.health[providerId]
+      if (cached) return { ...cached, source: "stale-cache" as const, cachedAt: cached.checkedAt }
+    }
     const last = this.lastProbe.get(providerId) ?? 0
     if (!options.force && !options.fresh && Date.now() - last < 15_000) {
       const cached = this.store.health[providerId]
-      if (cached) return cached
+      if (cached) {
+        return featureEnabled("healthProbeCache")
+          ? { ...cached, source: "cache" as const, cachedAt: cached.checkedAt }
+          : cached
+      }
     }
     let promise: Promise<ProviderHealth>
-    promise = this.runProbe(providerId, options).finally(() => {
-      if (this.inflight.get(providerId) === promise) this.inflight.delete(providerId)
-    })
+    promise = this.runProbe(providerId, options)
+      .then((health) => {
+        this.probeFailures.delete(providerId)
+        return health
+      })
+      .catch((error) => {
+        const previous = this.probeFailures.get(providerId)?.count ?? 0
+        const count = previous + 1
+        const until = Date.now() + Math.min(30_000 * 2 ** (count - 1), 5 * 60_000)
+        this.probeFailures.set(providerId, { count, until })
+        const cached = this.store.health[providerId]
+        if (featureEnabled("healthProbeCache") && !options.force && !options.fresh && cached) {
+          return { ...cached, source: "stale-cache" as const, cachedAt: cached.checkedAt }
+        }
+        throw error
+      })
+      .finally(() => {
+        if (this.inflight.get(providerId) === promise) this.inflight.delete(providerId)
+      })
     this.inflight.set(providerId, promise)
     return await promise
   }
@@ -421,9 +449,19 @@ export class HealthService {
     // shim) can match but fail to run. Require a successful version command
     // with a parseable version before treating the CLI as installed.
     const versionArgv = commandArgv(provider, provider.commands.version)
-    const versionResult = executablePath && versionArgv
-      ? await runCommand(versionArgv.command, versionArgv.args, { timeoutMs: 12_000, env: providerSpawnEnv(providerId) })
-      : null
+    const authArgv = commandArgv(provider, provider.commands.auth)
+    // Version, auth and quota are independent read-only commands. Run them
+    // concurrently so a cold probe costs one spawn wave instead of three
+    // sequential waits; if version fails, auth/quota results are discarded.
+    const [versionResult, authResult, quota] = await Promise.all([
+      executablePath && versionArgv
+        ? runCommand(versionArgv.command, versionArgv.args, { timeoutMs: 12_000, env: providerSpawnEnv(providerId) })
+        : Promise.resolve(null),
+      executablePath && authArgv
+        ? runCommand(authArgv.command, authArgv.args, { timeoutMs: 15_000, env: providerSpawnEnv(providerId) })
+        : Promise.resolve(null),
+      executablePath ? this.quotaFor(provider) : Promise.resolve(this.localQuota(providerId)),
+    ])
 
     const versionOk = !!versionResult && versionResult.code === 0 && !!looksLikeVersion(versionResult.stdout || versionResult.stderr)
 
@@ -451,6 +489,7 @@ export class HealthService {
           },
           capabilities,
           checkedAt,
+          source: featureEnabled("healthProbeCache") ? "live" : undefined,
         }
         this.lastProbe.set(providerId, Date.now())
         return this.store.updateHealth(providerId, health)
@@ -473,13 +512,11 @@ export class HealthService {
         },
         capabilities,
         checkedAt,
+        source: featureEnabled("healthProbeCache") ? "live" : undefined,
       }
       this.lastProbe.set(providerId, Date.now())
       return this.store.updateHealth(providerId, health)
     }
-
-    const authArgv = commandArgv(provider, provider.commands.auth)
-    const authResult = authArgv ? await runCommand(authArgv.command, authArgv.args, { timeoutMs: 15_000, env: providerSpawnEnv(providerId) }) : null
 
     const version = extractVersion(versionResult?.stdout || versionResult?.stderr || "")
 
@@ -509,10 +546,11 @@ export class HealthService {
       version,
       auth,
       authDetail,
-      quota: await this.quotaFor(provider),
+      quota,
       update,
       capabilities,
       checkedAt,
+      source: featureEnabled("healthProbeCache") ? "live" : undefined,
     }
     this.lastProbe.set(providerId, Date.now())
     return this.store.updateHealth(providerId, health)

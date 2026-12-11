@@ -1,7 +1,7 @@
 import type { CliInvocationError, ProviderConfig, TaskEvent, TaskMode } from "../shared/types.js"
 import { describeCliError, parseCliInvocationError } from "../shared/cli-error.js"
 import { providerCatalogEntry } from "../shared/providers.js"
-import { resolveContextDegradation, resolveEffortDegradation, type ParamDegradation } from "../shared/capabilities.js"
+import { modelEffortSuffix, qoderContextWindowArg, resolveContextDegradation, resolveEffortDegradation, type ParamDegradation } from "../shared/capabilities.js"
 import { featureEnabled } from "./features.js"
 import { isRecord, oneLine, truncateBytes } from "./util.js"
 
@@ -750,11 +750,23 @@ function buildOpenCode(input: InvocationInput): Invocation {
   if (input.resumeSessionId) args.push("--session", input.resumeSessionId)
   else if (input.preferContinue) args.push("--continue")
   args.push(input.prompt)
-  return {
-    command: input.provider.executable,
-    args,
-    resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+  const degradations: ParamDegradation[] = []
+  if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.reasoningEffort) {
+    const effort = resolveEffortDegradation("opencode", input.reasoningEffort, input.providerVersion)
+    if (effort.degraded) degradations.push(effort.degraded)
   }
+  if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.contextWindow) {
+    const context = resolveContextDegradation("opencode", input.contextWindow, input.providerVersion)
+    if (context.degraded) degradations.push(context.degraded)
+  }
+  return attachDegradedParams(
+    {
+      command: input.provider.executable,
+      args,
+      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+    },
+    degradations,
+  )
 }
 
 function buildAntigravity(input: InvocationInput): Invocation {
@@ -778,10 +790,22 @@ function buildAntigravity(input: InvocationInput): Invocation {
   }
   const degradations: ParamDegradation[] = []
   if (!input.stripOptionalParams && typeof input.reasoningEffort === "string" && input.reasoningEffort.trim()) {
-    // 不再静默过滤 minimal：走能力矩阵就近降级并留下可追溯的 degradedParams。
-    const effort = resolveEffortDegradation("antigravity", input.reasoningEffort, input.providerVersion)
-    if (effort.degraded) degradations.push(effort.degraded)
-    if (effort.effective) args.push("--effort", effort.effective)
+    const suffix = modelEffortSuffix(input.model)
+    if (suffix) {
+      // The model id already encodes the effort; sending --effort too makes
+      // newer agy builds fail with a conflict. Omit it and keep a trace.
+      degradations.push({
+        field: "reasoningEffort",
+        from: input.reasoningEffort,
+        to: "",
+        reason: `模型 ${input.model} 已包含思考档位后缀 ${suffix}，已省略 --effort 以避免冲突`,
+      })
+    } else {
+      // 不再静默过滤 minimal：走能力矩阵就近降级并留下可追溯的 degradedParams。
+      const effort = resolveEffortDegradation("antigravity", input.reasoningEffort, input.providerVersion)
+      if (effort.degraded) degradations.push(effort.degraded)
+      if (effort.effective) args.push("--effort", effort.effective)
+    }
   }
 
   const seenDirs = new Set<string>()
@@ -898,7 +922,18 @@ function buildQoder(input: InvocationInput): Invocation {
   if (!input.stripOptionalParams && input.contextWindow) {
     const context = resolveContextDegradation("qoder", input.contextWindow, input.providerVersion)
     if (context.degraded) degradations.push(context.degraded)
-    if (context.effective) args.push("--context-window", context.effective)
+    if (context.effective) {
+      const numeric = qoderContextWindowArg(context.effective)
+      if (numeric) args.push("--context-window", numeric)
+      else {
+        degradations.push({
+          field: "contextWindow",
+          from: input.contextWindow,
+          to: "",
+          reason: "qodercli 要求正整数 contextWindow，已省略无法转换为正整数的值",
+        })
+      }
+    }
   }
   for (const dir of input.pluginDirs) args.push("--plugin-dir", dir)
   for (const dir of input.addDirs) args.push("--add-dir", dir)
@@ -927,14 +962,13 @@ function buildDoubao(input: InvocationInput): Invocation {
     if (effort.effective) args.push("--effort", effort.effective)
   }
   args.push("--permission-mode", input.mode === "read" ? "ask_always" : "always_allow")
-  if (input.resumeSessionId) args.push("--resume", input.resumeSessionId)
-  else if (input.preferContinue) args.push("-c")
+  // doubao 2.40.2 headless --resume/-c can crash with 0xC000013A; continuation uses team-context.
   args.push("-p", input.prompt)
   return attachDegradedParams(
     {
       command: input.provider.executable,
       args,
-      resumeMode: input.resumeSessionId || input.preferContinue ? "native" : "none",
+      resumeMode: "none",
     },
     degradations,
   )
@@ -1022,8 +1056,9 @@ const qoderAdapter: ProviderAdapter = {
 
 const doubaoAdapter: ProviderAdapter = {
   id: "doubao",
-  supportsResume: true,
-  supportsContinue: true,
+  // doubao 2.40.2 headless resume can exit 0xC000013A; continuation uses team-context instead.
+  supportsResume: false,
+  supportsContinue: false,
   outputFormat: "ndjson",
   build: buildDoubao,
   parseLine: (line, state) => claudeCompatibleParse(line, state, "doubao"),

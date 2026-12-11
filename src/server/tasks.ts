@@ -19,7 +19,7 @@ import type {
   TaskMode,
   TaskStatus,
 } from "../shared/types.js"
-import { isRetryableStartupArgError } from "../shared/capabilities.js"
+import { isQoderSdkWorkerRemoved, isRetryableStartupArgError } from "../shared/capabilities.js"
 import {
   AcpAuthError,
   AcpSessionRunner,
@@ -31,6 +31,7 @@ import {
   type AcpSessionInfo,
 } from "./acp-runner.js"
 import { adapterFor, createParseState, type ParseState, type ProviderAdapter } from "./adapters.js"
+import { createTaskEventSink } from "./event-coalescer.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
 import {
   assertApprovalAuthority,
@@ -55,7 +56,9 @@ import {
   LineSplitter,
   type SpawnSpec,
 } from "./process.js"
-import { discoverProviderModels } from "./models.js"
+import { assertProviderModelKnown, discoverProviderModels } from "./models.js"
+import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
+import { createProcessWatchdog, formatProcessFailure, waitForProcess, watchdogIdleTimeoutMs } from "./watchdog.js"
 import { detectCrossModifiedFiles, detectScopeOverlaps } from "./concurrency-guard.js"
 import { processStartTime } from "./process-identity.js"
 import { createTaskWorktree, isGitRepository, listWorktreeChangedFiles } from "./worktree.js"
@@ -413,10 +416,20 @@ export class TaskManager {
   private cwdLocks = new Map<string, Promise<void>>()
   private cwdWaiters = new Map<string, number>()
   private shuttingDown = false
+  private recovery: TaskRecovery
 
   constructor(store: Store, health: HealthService) {
     this.store = store
     this.health = health
+    this.recovery = new TaskRecovery(store, () => this.pump())
+  }
+
+  async retry(taskId: string, reason?: string): Promise<TeamTask> {
+    return this.recovery.retry(taskId, reason)
+  }
+
+  async takeover(taskId: string, providerId: TeamTask["providerId"], reason?: string): Promise<TaskRecoveryResult> {
+    return this.recovery.takeover(taskId, providerId, reason)
   }
 
   /** 全局并发上限：不再被 8 截断，最大 32。 */
@@ -537,6 +550,12 @@ export class TaskManager {
 
   private blockTask(task: TeamTask, upstreamIds: string[]): void {
     const reason = `上游任务未成功，已跳过：${upstreamIds.join(", ")}`
+    this.store.appendEvent(task.id, {
+      type: "status",
+      role: "system",
+      text: reason,
+      data: { blockedByUpstream: upstreamIds },
+    })
     void this.store
       .updateTask(
         task.id,
@@ -551,12 +570,6 @@ export class TaskManager {
         true,
       )
       .catch(() => undefined)
-    this.store.appendEvent(task.id, {
-      type: "status",
-      role: "system",
-      text: reason,
-      data: { blockedByUpstream: upstreamIds },
-    })
     this.store.recomputeRunStatus(task.runId)
   }
 
@@ -755,17 +768,10 @@ export class TaskManager {
         : ""
       const model = requestedModel || provider.model
       if (model && !provider.custom) {
-        let discovery = modelCache.get(provider.id)
-        if (!discovery) {
-          discovery = await discoverProviderModels(provider)
-          modelCache.set(provider.id, discovery)
-        }
-        const known = discovery.models.filter((entry) => entry.origin !== "configured")
-        if (known.length > 0 && !known.some((entry) => entry.id === model)) {
-          throw new Error(
-            `模型 "${model}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认 CLI 支持的模型 ID；插件不会静默改用其他模型。`,
-          )
-        }
+        await assertProviderModelKnown(provider, model, {
+          cacheFile: this.store.paths.modelsCache,
+          cache: modelCache,
+        })
       }
       const titleSource = (input.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
       const title = assertPlainText(titleSource, `tasks[${index}].title`, 1000).trim().slice(0, 200)
@@ -922,13 +928,7 @@ export class TaskManager {
       : assertPlainText(overrides.model, "model", 200).trim()
     if (overrides.model !== undefined && !nextModel) throw new Error("model 不能为空")
     if (nextModel && !provider.custom) {
-      const discovery = await discoverProviderModels(provider)
-      const known = discovery.models.filter((entry) => entry.origin !== "configured")
-      if (known.length > 0 && !known.some((entry) => entry.id === nextModel)) {
-        throw new Error(
-          `模型 "${nextModel}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认 CLI 支持的模型 ID；插件不会静默改用其他模型。`,
-        )
-      }
+      await assertProviderModelKnown(provider, nextModel, { cacheFile: this.store.paths.modelsCache })
     }
     let nextSkills: SelectedSkill[] | undefined
     if (overrides.skillIds !== undefined) {
@@ -1023,6 +1023,7 @@ export class TaskManager {
     runtime.cancelRequested = true
     runtime.cancelReason = reason
     if (task.status === "queued") {
+      this.store.appendEvent(taskId, { type: "status", role: "system", text: `任务已取消：${reason}` })
       await this.store.updateTask(
         taskId,
         (current) => {
@@ -1033,7 +1034,6 @@ export class TaskManager {
         },
         true,
       )
-      this.store.appendEvent(taskId, { type: "status", role: "system", text: `任务已取消：${reason}` })
       this.store.recomputeRunStatus(task.runId)
       if (runtime.child) await killProcessTree(runtime.child, 6000)
       const queuedAcp = runtime.acp
@@ -1606,17 +1606,13 @@ export class TaskManager {
     })
     const idleRaw = Number(process.env.CLI_TEAM_ACP_IDLE_TIMEOUT_MS)
     const idleTimeoutMs = Number.isFinite(idleRaw) && idleRaw > 0 ? Math.floor(idleRaw) : undefined
-    const appendTaskEvent = (event: {
-      type: "status" | "message" | "tool" | "result" | "error" | "raw"
-      role?: "assistant" | "user" | "system" | "tool"
-      text: string
-      data?: Record<string, unknown>
-    }): void => {
+    const eventSink = createTaskEventSink((event) => {
       this.store.appendEvent(
         task.id,
         unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
       )
-    }
+    }, featureEnabled("eventFrameCoalesce"))
+    const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => eventSink.push(event)
 
     let runner: AcpSessionRunner | null = null
     let sessionId = ""
@@ -1708,7 +1704,7 @@ export class TaskManager {
         this.store.appendEvent(task.id, {
           type: "status",
           role: "system",
-          text: `ACP 通道不可用，已回退到 Phase 1 headless：${reason}`,
+          text: `ACP 通道不可用，已回退到 headless：${reason}`,
           data: { kind: "acp_fallback", reason, authError },
         })
         return "fallback"
@@ -1856,19 +1852,6 @@ export class TaskManager {
       const finalText = assistantText.trim()
       const failedByRule = !!ruleDeniedReason && !finalText
       const resultText = finalText || (failedByRule ? "" : "任务完成（ACP 回合结束，无文本输出）。")
-      await this.store.updateTask(
-        task.id,
-        (current) => {
-          current.status = failedByRule ? "failed" : "succeeded"
-          current.finishedAt = nowIso()
-          current.exitCode = failedByRule ? 1 : 0
-          current.providerSessionId = sessionId
-          current.result = resultText ? truncateBytes(resultText, 64 * 1024) : undefined
-          current.error = failedByRule ? ruleDeniedReason : undefined
-          current.progress = { phase: "done", label: failedByRule ? "失败" : "已完成" }
-        },
-        true,
-      )
       if (failedByRule) {
         appendTaskEvent({ type: "error", role: "system", text: ruleDeniedReason! })
       } else {
@@ -1884,6 +1867,19 @@ export class TaskManager {
           },
         })
       }
+      await this.store.updateTask(
+        task.id,
+        (current) => {
+          current.status = failedByRule ? "failed" : "succeeded"
+          current.finishedAt = nowIso()
+          current.exitCode = failedByRule ? 1 : 0
+          current.providerSessionId = sessionId
+          current.result = resultText ? truncateBytes(resultText, 64 * 1024) : undefined
+          current.error = failedByRule ? ruleDeniedReason : undefined
+          current.progress = { phase: "done", label: failedByRule ? "失败" : "已完成" }
+        },
+        true,
+      )
       this.store.recomputeRunStatus(task.runId)
       await this.store.flushTask(task.id)
       keepWarm =
@@ -1896,6 +1892,7 @@ export class TaskManager {
       return "handled"
     } finally {
       runner.endTurn(turnGen)
+      eventSink.close()
       runner.off("stderr", onStderr)
       runner.off("permission", onPermission)
       runner.off("update", onUpdate)
@@ -2172,9 +2169,9 @@ export class TaskManager {
       let resumeMode: TeamTask["resumeMode"] = task.resumeMode
       let contextBlock = ""
       if (followUp) {
-        // 同 CLI 并发时绝不触发 `-c` / `--continue`，避免串会话。
+        // 同 CLI 并发时绝不触发 `-c` / `--continue` / `--resume`，避免串会话。
         const concurrent = this.hasConcurrentSameProvider(task)
-        if (adapter.supportsResume && task.providerSessionId) {
+        if (!concurrent && adapter.supportsResume && task.providerSessionId) {
           resumeSessionId = task.providerSessionId
           resumeMode = "native"
         } else if (!concurrent && adapter.supportsContinue && task.providerSessionId !== undefined) {
@@ -2186,11 +2183,11 @@ export class TaskManager {
         } else {
           resumeMode = "context"
           contextBlock = this.buildContextBlock(task)
-          if (concurrent && adapter.supportsContinue) {
+          if (concurrent) {
             this.store.appendEvent(taskId, {
               type: "status",
               role: "system",
-              text: "同 CLI 存在并发活跃任务，已禁用 --continue，改为上下文续接",
+              text: adapter.supportsResume || adapter.supportsContinue ? "同 CLI 存在并发活跃任务，已禁用原生续接（--resume/-c/--continue），改为上下文续接" : "同 CLI 存在并发活跃任务，改为上下文续接（该 CLI 无原生续接）",
               data: { kind: "continue_disabled_concurrent", providerId: task.providerId },
             })
           }
@@ -2201,7 +2198,7 @@ export class TaskManager {
       const env = environmentBlock(task, effectiveCwd, worktreePath, task.branch)
       const memberBlocks = this.buildMemberBlocks(task)
       const prompt = truncateBytes(
-        [contextBlock, ...memberBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
+        [contextBlock, this.recovery.consumeContext(task.id), ...memberBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
         MAX_PROMPT_BYTES + 64 * 1024,
       )
 
@@ -2463,12 +2460,13 @@ export class TaskManager {
     let hadSideEffects = false
     const permissionDenials: PermissionDenial[] = []
     const denialByKey = new Map<string, PermissionDenial>()
-    const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => {
+    const eventSink = createTaskEventSink((event) => {
       this.store.appendEvent(
         task.id,
         unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
       )
-    }
+    }, featureEnabled("eventFrameCoalesce"))
+    const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => eventSink.push(event)
     const recordDenial = (denial: PermissionDenial): void => {
       const key = denial.tool ?? denial.action
       const existing = denialByKey.get(key)
@@ -2543,6 +2541,9 @@ export class TaskManager {
       throw new Error(`无法启动 ${task.providerName}: ${formatError(error)}`)
     }
     runtime.child = child
+    const watchdog = featureEnabled("taskWatchdog")
+      ? createProcessWatchdog(child, { idleTimeoutMs: watchdogIdleTimeoutMs(), isPaused: () => runtime.pendingApprovals.length > 0 })
+      : undefined
     child.stdin?.on("error", () => undefined)
 
     const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
@@ -2606,9 +2607,11 @@ export class TaskManager {
     child.stdout?.setEncoding("utf8")
     child.stderr?.setEncoding("utf8")
     child.stdout?.on("data", (chunk: string) => {
+      watchdog?.touch()
       for (const line of stdoutSplitter.push(chunk)) handleStdout(line)
     })
     child.stderr?.on("data", (chunk: string) => {
+      watchdog?.touch()
       stderrTail = truncateBytes(stderrTail + chunk, 64 * 1024)
       for (const line of stderrSplitter.push(chunk)) {
         if (!line.trim()) continue
@@ -2624,33 +2627,30 @@ export class TaskManager {
       }
     })
 
-    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; spawnError?: string }>((resolve) => {
-      let settled = false
-      child.on("error", (error) => {
-        if (settled) return
-        settled = true
-        resolve({ code: null, signal: null, spawnError: formatError(error) })
-      })
-      child.on("close", (code, signal) => {
-        if (settled) return
-        settled = true
-        resolve({ code, signal })
-      })
-    })
-
     if (stdin !== undefined) {
       child.stdin?.end(stdin, "utf8")
     } else if (!keepStdinOpen) {
       child.stdin?.end()
     }
 
-    const outcome = await closed
+    const outcome = await waitForProcess(child, watchdog)
     runtime.pendingApprovals = []
     for (const line of stdoutSplitter.flush()) handleStdout(line)
     for (const line of stderrSplitter.flush()) {
       if (!line.trim()) continue
       appendTaskEvent({ type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
       if (task.providerId === "antigravity") handleAntigravityStderr(line)
+    }
+    // Flush buffered frames before any terminal write or early return below.
+    eventSink.close()
+
+    if (outcome.timedOut) {
+      appendTaskEvent({
+        type: "status",
+        role: "system",
+        text: "看门狗：CLI 长时无输出，已终止进程组；已保留半截输出。",
+        data: { kind: "watchdog_timeout", idleTimeoutMs: watchdogIdleTimeoutMs(), cleanupError: outcome.cleanupError },
+      })
     }
 
     if (runtime.interruptReason) {
@@ -2671,10 +2671,7 @@ export class TaskManager {
         .reverse()
         .find((event) => event.seq > runStartSeq && (event.type === "message" || event.type === "result"))?.text ||
       ""
-    let failure =
-      outcome.spawnError ||
-      state.errorText ||
-      (outcome.code !== 0 ? `CLI 退出码 ${outcome.code ?? "null"}${outcome.signal ? `，信号 ${outcome.signal}` : ""}` : "")
+    let failure = formatProcessFailure(task.providerId, outcome, state.errorText)
     const denialCount = permissionDenials.length
     if (task.providerId === "antigravity") {
       if (!failure && !resultText && denialCount > 0) {
@@ -2688,9 +2685,11 @@ export class TaskManager {
         failure = failure || "CLI 退出码 3（print timeout 截断）"
       }
     }
+    if (isQoderSdkWorkerRemoved(task.providerId, outcome.code, `${failure}\n${stderrTail}`)) {
+      failure = "qodercli 已移除 SDK worker（exit 42）：请升级或重新登录 qodercli，并改用当前 headless CLI；插件不会自动换模型或重试。"
+    }
     const succeeded = !failure
-    const cliCategory = state.cliError?.category
-    const categoryAllowsArgRetry = !cliCategory || cliCategory === "unknown" || cliCategory === "process_error"
+    const categoryAllowsArgRetry = outcome.code !== 3221225786 && !/0xC000013A|3221225786/.test(`${failure}\n${stderrTail}`) && (!state.cliError?.category || state.cliError.category === "unknown" || state.cliError.category === "process_error")
     if (
       !succeeded &&
       allowArgRetry &&
@@ -2705,25 +2704,10 @@ export class TaskManager {
       ? `${failure}${stderrTail.trim() ? `\n${truncateBytes(stderrTail.trim(), 4000)}` : ""}`
       : undefined
 
-    await this.store.updateTask(
-      task.id,
-      (current) => {
-        current.status = succeeded ? "succeeded" : "failed"
-        current.finishedAt = nowIso()
-        current.exitCode = outcome.code ?? undefined
-        current.result = result ? truncateBytes(result, 64 * 1024) : undefined
-        current.error = error ? truncateBytes(error, 8000) : undefined
-        current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
-        current.pendingApprovals = undefined
-        if (denialCount > 0) current.permissionDenials = [...permissionDenials]
-        if (state.sessionId) current.providerSessionId = state.sessionId
-        if (state.usage) {
-          const last = current.events.at(-1)
-          if (last?.type === "status") last.data = { ...last.data, usage: state.usage }
-        }
-      },
-      true,
-    )
+    // Terminal invariant: tail events must exist before the status flips.
+    if (succeeded && task.mode === "edit" && task.worktreePath) {
+      await this.recordCrossModifiedFiles(task).catch(() => undefined)
+    }
     if (succeeded) {
       const last = task.events.at(-1)
       if (!last || last.type !== "result" || last.text !== result) {
@@ -2743,9 +2727,25 @@ export class TaskManager {
         cliError: state.cliError,
       })
     }
-    if (succeeded && task.mode === "edit" && task.worktreePath) {
-      await this.recordCrossModifiedFiles(task)
-    }
+    await this.store.updateTask(
+      task.id,
+      (current) => {
+        current.status = succeeded ? "succeeded" : "failed"
+        current.finishedAt = nowIso()
+        current.exitCode = outcome.code ?? undefined
+        current.result = result ? truncateBytes(result, 64 * 1024) : undefined
+        current.error = error ? truncateBytes(error, 8000) : undefined
+        current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
+        current.pendingApprovals = undefined
+        if (denialCount > 0) current.permissionDenials = [...permissionDenials]
+        if (state.sessionId) current.providerSessionId = state.sessionId
+        if (state.usage) {
+          const lastStatus = [...current.events].reverse().find((event) => event.type === "status")
+          if (lastStatus) lastStatus.data = { ...lastStatus.data, usage: state.usage }
+        }
+      },
+      true,
+    )
     this.store.recomputeRunStatus(task.runId)
     await this.store.flushTask(task.id)
 
@@ -2786,6 +2786,7 @@ export class TaskManager {
     exitCode?: number | null,
   ): Promise<void> {
     if (isTerminal(task.status) && task.status !== "running") return
+    this.store.appendEvent(task.id, { type: "status", role: "system", text: `任务已取消：${reason ?? runtime.cancelReason ?? ""}` })
     await this.store.updateTask(
       task.id,
       (current) => {
@@ -2797,7 +2798,6 @@ export class TaskManager {
       },
       true,
     )
-    this.store.appendEvent(task.id, { type: "status", role: "system", text: `任务已取消：${reason ?? runtime.cancelReason ?? ""}` })
     this.store.recomputeRunStatus(task.runId)
     await this.store.flushTask(task.id)
   }
@@ -2805,6 +2805,7 @@ export class TaskManager {
   private async finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> {
     if (isTerminal(task.status)) return
     const reason = runtime.interruptReason ?? "MCP Server 已停止，任务中断（不会自动恢复）"
+    this.store.appendEvent(task.id, { type: "error", role: "system", text: reason, data: { serverStopped: true } })
     await this.store.updateTask(
       task.id,
       (current) => {
@@ -2815,13 +2816,13 @@ export class TaskManager {
       },
       true,
     )
-    this.store.appendEvent(task.id, { type: "error", role: "system", text: reason, data: { serverStopped: true } })
     this.store.recomputeRunStatus(task.runId)
     await this.store.flushTask(task.id)
   }
 
   private async failTask(task: TeamTask, message: string): Promise<void> {
     if (isTerminal(task.status)) return
+    this.store.appendEvent(task.id, { type: "error", role: "system", text: truncateBytes(message, 8000) })
     await this.store.updateTask(
       task.id,
       (current) => {
@@ -2832,7 +2833,6 @@ export class TaskManager {
       },
       true,
     )
-    this.store.appendEvent(task.id, { type: "error", role: "system", text: truncateBytes(message, 8000) })
     this.store.recomputeRunStatus(task.runId)
     await this.store.flushTask(task.id)
   }

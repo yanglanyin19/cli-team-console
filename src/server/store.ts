@@ -20,6 +20,7 @@ import {
 } from "../shared/task-dag.js"
 import { isPidAlive } from "./concurrency-guard.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
+import { featureEnabled } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
@@ -371,6 +372,9 @@ export class Store {
   private taskStamps = new Map<string, number>()
   private refreshInFlight: Promise<void> | null = null
   private lastRefreshAt = 0
+  /** Cheap external-change detector for the single-writer fast path. */
+  private tasksDirStamp = 0
+  private taskScanCount = 0
   /** 进程归属写锁：检测到另一活跃写入进程时降级为只读，绝不抢写。 */
   private readOnlyMode = false
   private readOnlyReason?: string
@@ -410,6 +414,11 @@ export class Store {
 
   isReadOnly(): boolean {
     return this.readOnlyMode
+  }
+
+  /** Diagnostic counter: number of full tasks-directory scans performed. */
+  getTaskScanCount(): number {
+    return this.taskScanCount
   }
 
   readOnlyReasonText(): string | undefined {
@@ -468,6 +477,7 @@ export class Store {
       await atomicWriteJson(this.paths.health, this.health)
     }
     await this.loadTasks()
+    this.tasksDirStamp = await mtimeOf(this.paths.tasks)
     // 只读实例绝不回收任务，避免误杀另一进程正在执行的任务。
     if (!this.readOnlyMode) await this.recoverInterruptedTasks()
     if (!this.readOnlyMode) await this.cleanupStaleAgySettings()
@@ -512,20 +522,24 @@ export class Store {
     }
     this.listCache = null
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
-    // Startup loads task metadata and the persisted tail events concurrently in
-    // small batches; full `.jsonl` logs are lazy-loaded in `ensureTaskLogLoaded()`.
-    const BATCH_SIZE = 16
+    // Startup loads task metadata concurrently in one batch. When the
+    // single-writer idle-skip switch is on, per-file mtimes are filled lazily
+    // by the first external scan; otherwise keep the legacy stamps so the
+    // first post-init refresh does not reload every task.
+    const skipStamps = featureEnabled("storeIdleSkipScan")
+    const BATCH_SIZE = 128
     for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
       const batch = jsonEntries.slice(index, index + BATCH_SIZE)
       const loaded = await Promise.all(
         batch.map(async (entry) => {
           const file = path.join(this.paths.tasks, entry)
+          if (skipStamps) return { entry, raw: await readJsonFile<unknown>(file), stamp: 0 }
           const [raw, stamp] = await Promise.all([readJsonFile<unknown>(file), mtimeOf(file)])
           return { entry, raw, stamp }
         }),
       )
       for (const { entry, raw, stamp } of loaded) {
-        this.taskStamps.set(entry, stamp)
+        if (!skipStamps) this.taskStamps.set(entry, stamp)
         const task = normalizeTask(raw)
         if (!task) continue
         task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
@@ -619,14 +633,24 @@ export class Store {
   private async doRefreshFromDisk(): Promise<void> {
     let changed = false
 
-    const { value: rawConfig, stamp: configStamp } = await readJsonFileWithStamp<unknown>(this.paths.config)
+    // Config and runs are file-stamped, not directory-stamped: an in-place
+    // rewrite changes their mtime without touching the data/tasks directory
+    // mtime. Refresh them before any early return so the idle fast path can
+    // never mask an external config/runs edit.
+    const [configStamp, runsStamp, tasksStamp] = await Promise.all([
+      mtimeOf(this.paths.config),
+      mtimeOf(this.paths.runs),
+      mtimeOf(this.paths.tasks),
+    ])
     if (configStamp > this.configStamp) {
-      this.config = normalizeConfig(rawConfig)
-      this.configStamp = configStamp
-      changed = true
+      const { value: rawConfig, stamp: readStamp } = await readJsonFileWithStamp<unknown>(this.paths.config)
+      if (readStamp > this.configStamp) {
+        this.config = normalizeConfig(rawConfig)
+        this.configStamp = readStamp
+        changed = true
+      }
     }
 
-    const runsStamp = await mtimeOf(this.paths.runs)
     if (runsStamp > this.runsStamp) {
       const rawRuns = await readJsonFile<unknown>(this.paths.runs)
       if (Array.isArray(rawRuns)) {
@@ -637,6 +661,24 @@ export class Store {
         changed = true
       }
     }
+
+    // Single-writer idle fast path: skip the per-file scan only when the tasks
+    // directory mtime is unchanged since the last refresh. Local task writes
+    // rename into that directory (mtime bump) and config/runs were refreshed
+    // above, so an own write is never the sole reason to skip. Read-only
+    // instances never take this shortcut.
+    if (featureEnabled("storeIdleSkipScan") && !this.readOnlyMode && this.holdsWriterLock) {
+      const idle = tasksStamp === this.tasksDirStamp
+      this.tasksDirStamp = tasksStamp
+      if (idle) {
+        if (changed) {
+          this.listCache = null
+          this.revision += 1
+        }
+        return
+      }
+    }
+    this.taskScanCount += 1
 
     let entries: string[] = []
     try {

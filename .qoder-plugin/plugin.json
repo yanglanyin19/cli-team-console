@@ -1,7 +1,7 @@
 {
   "name": "cli-team-console",
   "displayName": "CLI 团队控制台",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "轻量侧栏 CLI 团队控制台：流程·对话·设置三段导航、单会话 ACP 热复用、技能双源 opt-in 与 MCP 只读发现、17 个 CLI 目录、一键安装与流式输出、实时任务流程、分层授权与多主题配色。",
   "descriptionZh": "由主控 Agent 统一指挥 Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Kimi Code、Step Code、OpenCode、Antigravity、Qoder CLI，以及按需添加的 MiniMax Code、小米 MiMo Code、Aider、Copilot、Goose、Droid、Cline；提供任务摘要+紧凑会话窗口、串行/并行执行指示、官方安装文档/官网双入口、一键安装/更新与流式日志、版本检测提醒、内联审批、模型与思考强度/上下文设置、多主题配色。",
   "keywords": [

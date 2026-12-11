@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.15.0）
+# 架构说明（0.16.0）
 
 ## 目标
 
@@ -14,7 +14,7 @@
 ### shared
 
 - `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、主题、成员与头像契约；包含 `CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：7 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`：13 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/cli-error.ts`：`parseCliInvocationError()` 白名单提取与截断、`normalizeCliInvocationError()`、`cliErrorHeadline()`、`describeCliError()` 与 `formatRetryAfter()`。
 - `src/shared/task-dag.ts`：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` 与 `CYCLIC_LANE`。
 - `src/shared/flow-projection.ts`：`dagProjection()`、`legacyStatusProjection()`、`selectFlowProjection()`、`compareFlowProjections()` 与 `legacyStatusRank()`。
@@ -30,14 +30,16 @@
 - `src/server/process-identity.ts`：当前 Server 进程身份与最近请求的会话 ID，用于诊断与日志。
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
 - `src/server/antigravity-policy.ts`：纯函数权限策略装配，包括沙箱能力探测、会话级 `--settings`、内置 Deny、额外放行规则校验、`unrestricted` 门禁与只读全局规则片段。
-- `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，维护 generation 与单会话热复用状态机，处理握手、会话更新、实时审批、取消、基线变更重建与进程树清理；失败时由任务层确定性回退 Phase 1。
+- `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，维护 generation 与单会话热复用状态机，处理握手、会话更新、实时审批、取消、基线变更重建与进程树清理；失败时由任务层确定性回退 headless。
 - `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应与事件截断、任务详情、Provider 模型发现、素材读取、UI 资源清单，以及 `team_chat_resources` / `team_chat_close` 会话资源工具。
-- `src/server/tasks.ts`：任务队列（全局 1–32、单 Provider 1–16 默认 2）、并发期间禁用 `preferContinue`、`scopePaths` 重叠与终态交叉修改预警、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步。
+- `src/server/tasks.ts`：任务队列（全局 1–32、单 Provider 1–16 默认 2）、并发期间禁用 `preferContinue`、`scopePaths` 重叠与终态交叉修改预警、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步；看门狗与恢复投影拆到独立模块，禁净增长。
+- `src/server/watchdog.ts`：headless 子进程 idle 超时、异常退出进程组清理、Windows `taskkill /T /F` 与 doubao `0xC000013A` 终态诊断；异常退出在 `exit` 早于 `close` 时清理，保留半截输出，开关关闭时保持旧错误文案。
+- `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；复用 `buildTeamContext` 白名单/脱敏/只读数据块，不自动换模型或扩权。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
 - `src/server/adapters.ts`：CLI 参数构建与输出解析；通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
 - `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验，受 `avatar.customUpload` 门控。
-- `src/server/health.ts`：版本、认证、额度与更新探测；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析。
-- `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫。
+- `src/server/health.ts`：版本、认证、额度与更新探测（三者并发只读执行）；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析；`health.probeCache` 开启时带来源/时间戳与失败退避。
+- `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫；实时失败时合并缓存与本地配置，派发校验缓存优先、未知模型才实时发现。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验与目录外 provider 过滤。
 - `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁（`writer.lock.json`）与基于 `ownerPid`/`ownerStartTime` 的 fail-closed 中断恢复守卫（他进程仍存活的任务绝不误杀，第二进程自动降级为只读模式）；revision 递增、按任务串行写队列、批量 flush，以及 `.jsonl` 懒加载。
 - `src/server/assets.ts` / `src/server/ui.ts`：图片 DataURL、自包含 UI HTML 与按需 MCP 资源读取。
@@ -90,7 +92,7 @@
 - **增量控制**：`chat.ts` 只负责对话状态、单轮覆写校验、摘要续接标注与资源生命周期；任务创建、取消、审批和结果持久化仍由既有模块负责。
 - **唯一底层通道**：图形化对话不直接拼接第二套 CLI 启动参数，也不直接写审批结果，而是复用统一派发与审批通道，保证流程页与对话页状态一致。
 - **单轮覆写**：`model`、`reasoningEffort`、`contextWindow`、`skillIds`、`mode` 仅作用于当前轮；模型与技能仍按既有目录和路径边界校验。
-- **透明续接**：原生 resume 与摘要续接分开记录并展示；摘要续接明确标注，不伪造原生会话标识。
+- **透明续接**：原生 resume 与摘要续接分开记录并展示；摘要续接明确标注，不伪造原生会话标识。doubao headless 续接默认走摘要上下文（不使用 `--resume`/`-c`），因为 2.40.2 resume 路径可导致 `0xC000013A`。
 - **ACP 状态机**：generation 标识当前可复用会话代次；握手、活跃、等待审批、关闭与重建状态均显式记录。会话基线变化使旧代次失效，重建成功后才接受下一条对话消息。
 - **审批与资源**：审批条置顶但流程不变；`team_chat_resources` 返回会话资源视图，`team_chat_close` 关闭并释放单会话 ACP 资源。
 
@@ -148,6 +150,7 @@
 
 - **能力矩阵（`src/shared/capabilities.ts`）**：统一描述各内置 CLI 的 `reasoningEfforts` 与 `contextWindows` 真实支持集合，由 Adapter 与设置页共享数据源；`config.ts` 不再静默清空不合法枚举，UI 对不支持的已存配置显式保留并渲染警示。
 - **两级显式回退**：① 派发与 ACP 会话下发阶段先经 `resolveEffortDegradation` / `resolveContextDegradation` 就近降级，并把 `degradedParams` 写入任务字段与事件（不再静默过滤 `minimal`）；② 运行期若未产出任何 `tool`/文本副作用即因启动参数校验错误退出，允许在不更换模型的前提下最多触发一次剥离可选参数的重试。
+- **用户显式恢复**：`task.watchdog` 开启时，headless 子进程 idle 超时或异常退出会清理进程组并保留半截输出；等待授权（`runtime.pendingApprovals` 非空）期间 pause idle 计时，审批解除后恢复强杀；`detached` 在 Windows 恒为 `false`，不随开关变化，进程组清理由 `taskkill /PID /T /F` 完成。异常退出在 `exit`（早于 `close`）时按已记录的进程组 PID 执行 Windows `taskkill /T /F` 或 POSIX 负 pid 强杀。`team_task_retry` / `team_task_takeover` 使用既有 `appOnlyMeta` 声明 `["app"]` 可见性；服务端 `tools/list` 仍返回全部工具，请求元数据由客户端提供，仓库内无可信来源信号，因此模型侧是否隐藏取决于宿主，不是服务端硬隔离，需真机验证。恢复动作复用 `buildTeamContext`，不自动换模型、扩权或审批。关闭开关时错误文案保持旧路径。
 - **MCP 取消信号**：`src/server/index.ts` 为在途 `tools/call` 维护 `AbortController` 并消费 `notifications/cancelled`，透传 `AbortSignal` 至 `team_wait` 与批量健康探测/更新检查，实现长调用即时中断。
 
 ## 结构化 CLI 错误
@@ -160,7 +163,7 @@
 
 ## 正交回退开关
 
-7 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。
+13 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
 
 | 开关名 | 快照字段 | 环境变量 | 关闭行为 |
 | --- | --- | --- | --- |
@@ -170,15 +173,26 @@
 | `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 回退 Provider 基础视图；不冻结成员快照、不装配 brief/上下文 |
 | `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 隐藏并拒绝上传，全部回退内置动物形象 |
 | `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | 不生成会话级 `--settings`；保留 `--mode`/`--effort`/`--add-dir` 与 soft-deny 诊断 |
-| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；任务走 Phase 1 headless，开启后使用 ACP，失败确定性回退 Phase 1 |
+| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；任务走 headless，开启后使用 ACP，失败确定性回退 headless |
+| `health.probeCache` | `healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE` | 默认关闭；开启后健康结果带 live/cache/stale-cache 与 cachedAt，失败指数退避 |
+| `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | 默认关闭；开启后单写者无外部变更时跳过 tasks 全量盘扫，只读实例仍扫描 |
+| `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | 默认关闭；开启后 message/raw 24ms 合帧，终态/审批/错误/取消立即落盘 |
+| `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认关闭；开启后 opencode 等不支持的参数显式记录 degradedParams |
+| `startup.snapshotPrebuild` | `startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD` | 默认关闭；开启后 initialize 等待启动期快照预构建，首个 team_snapshot 返回冷构建快照；构建成本前移到启动，端到端冷启动总时间不降低 |
+| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认关闭；开启后 headless 异常退出/长时无输出清理进程组并保留半截输出；恢复工具仅声明 appOnly 元数据，模型侧隐藏依赖宿主；不自动换模型/扩权/审批，关闭时错误文案保持旧路径 |
 
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按需读取，最多 2000 条。
+- **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按需读取，最多 2000 条。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
+- **启动期快照预构建**：`startup.snapshotPrebuild` 开启时，`initialize` 等待一次启动期 `refreshFromDisk(true)` + 快照构建；首个 `team_snapshot` 消费该快照，revision 变化则重建。该模式降低首包延迟，但把成本前移到 initialize，端到端冷启动总时间不降低；默认关闭以保留非阻塞握手。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。
 - **批量日志 flush**：任务 JSON 与 `.jsonl` 分别使用按任务串行队列；短时间内的状态变更合并持久化，终态与关闭时等待在途队列完成。
+- **单写者空闲跳扫**：开启 `store.idleSkipScan` 后，单写者仅在 tasks 目录 mtime 未变化时跳过逐文件扫描（本地写入走原子重命名，同样会改变目录 mtime）；config/runs 始终按各自文件 mtime 在任何早退之前刷新。已知边界：外部进程**就地改写**已有 `tasks/<id>.json`（不改目录 mtime）在开关开启时不会被本进程发现；任务文件只由单一写者原子写入，就地改写属不支持的外部写路径，任何新建/删除/重命名仍会被发现，下一次目录 mtime 变化后的全量扫描会重新 stat 并读入该文件。只读实例始终扫描以保持多进程一致。
+- **24ms 事件合帧**：开启 `event.frameCoalesce` 后，CLI stdout 与 ACP message/raw 事件在 24ms 窗口内合并；`status/error/result`、审批、取消与权限事件立即 flush，缓冲区按 128 条/64KB 有界。
+- **并发只读探测**：健康探测的版本、认证、额度命令并发执行；开启 `health.probeCache` 后结果带 `source`/`cachedAt` 并失败退避，缓存命中不冒充实时探测。
+- **模型缓存合并**：实时模型命令失败（含“未找到可执行文件”）时合并磁盘缓存与本地配置并进入冷却，不再每次请求都 spawn；无 `sourcesKey` 的旧缓存按 TTL 视为有效，不再永久失效。派发校验先查新鲜缓存，未知模型才触发一次实时发现；`force` 会绕过磁盘冷却，因此失败的强制发现在进程内额外冷却 30s。实时不可用时只信任配置/内置发现，不使用可能过期的缓存放行已移除模型。
 
 ## 安装与更新模型
 
@@ -208,7 +222,9 @@
 
 - 内置 Provider 的命令、可执行文件和链接以目录值为准；用户模型、思考强度、上下文窗口、启用状态、颜色与头像偏好保留。
 - 自定义 Provider 不受目录覆盖。
-- 模型发现支持 CLI 实时列表、用户配置与内置快照；成功时以实时列表为准，失败时回退配置或缓存并标注来源。
+- 模型发现支持 CLI 实时列表、用户配置与内置快照；成功时以实时列表为准，失败时合并缓存与配置并标注 `cached/stale/cachedAt`。
+- qodercli 新版的 `--context-window` 要求正整数：适配层把 `400k`/`1m` 转成 `400000`/`1000000` 后再下发；antigravity 模型 ID 已带思考后缀时省略 `--effort` 并记录 `degradedParams`；qodercli `sdk_worker_removed` exit 42 作为终态错误提示，不重试。
+- qoder 派发 env：`src/server/cli-env.ts` 的 `providerSpawnEnv("qoder")` 大小写不敏感地剔除桌面宿主注入的 `QODER_AGENT_SDK_*`、`QODER_SDK_*`、`QODERCLI_RUNTIME_PACKAGING` 与 `QODER_CONFIG_DIR`，保留 PATH/HOME/TEMP/TMP/LANG/TERM 与代理变量；其它 provider 的 env 原样。`QODER_SDK_AUTH_PAYLOAD_FILE` 只按名剔除，不读取文件。该剔除以本机 CLI 直接调用核验；插件内真实 qoder 任务尚未跑通，未验证。
 - `which()` 在 Windows 先遍历 PATH 匹配 PATHEXT 扩展名，再回退无扩展名文件，避免 Git Bash shim 抢先于真实启动器。
 
 ## 宿主依赖点

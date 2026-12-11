@@ -449,6 +449,10 @@ export interface ProviderHealth {
     channelMismatch?: boolean
   }
   checkedAt?: string
+  /** Where this health result came from: live probe, cache, or stale fallback. */
+  source?: "live" | "cache" | "stale-cache"
+  /** Original probe time when this is a cache/stale-cache result. */
+  cachedAt?: string
   /** Runtime capabilities probed for this provider (e.g. native sandbox). */
   capabilities?: { sandbox?: SandboxCapability }
 }
@@ -524,8 +528,20 @@ export interface FeatureFlags {
   memberView: boolean
   /** Antigravity 受控 headless：关闭后不生成会话级 --settings（仍保留 --mode/--effort/--add-dir）。 */
   antigravityScopedHeadless: boolean
-  /** Antigravity ACP 通道：Phase 2 灰度预留，当前不发生作用。 */
+  /** Antigravity ACP 通道：灰度预留，关闭时任务走 headless。 */
   antigravityAcpTransport: boolean
+  /** Health probe memory cache, source labels and failure backoff. */
+  healthProbeCache: boolean
+  /** Single-writer idle refresh skips the full tasks-directory scan. */
+  storeIdleSkipScan: boolean
+  /** Coalesce high-frequency CLI/ACP output into 24ms frames. */
+  eventFrameCoalesce: boolean
+  /** Extended capability negotiation/degradation for new CLI params. */
+  capabilityNegotiation: boolean
+  /** Build the first snapshot during startup (development isolation). */
+  startupSnapshotPrebuild: boolean
+  /** Headless process watchdog and user-triggered recovery tools. */
+  taskWatchdog: boolean
 }
 
 export interface SnapshotPerf {

@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.15.0`。本文只描述当前版本的功能与用法。
+当前版本：`0.16.0`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -14,7 +14,7 @@
 - **每 CLI 自定义头像**：内置动物形象作为默认兜底，每个 CLI 可切换内置形象或上传自定义头像；服务端校验格式、大小、魔数与 SVG 安全，使用受控目录、原子写入和旧文件清理。
 - **结构化 CLI 错误**：`CliInvocationError` 按白名单提取 `message` / `type` / `status` / `retryAfterMs` 并换算 `retryAt`；429 与免费额度耗尽归类为 `quota_exhausted` 且不可立即重试；适配器零自动重试，严禁静默更换用户配置的模型。
 - **宿主主导的多轮讨论**：多个 CLI 可通过并行只读任务与 `team_send` 交叉评审围绕同一议题讨论，由宿主 Agent 综合共识、分歧、风险和最终建议；完整协议见 [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md)。
-- **7 个正交回退开关**：`adapter.structuredErrors`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`antigravity.scopedHeadless`、`antigravity.acpTransport` 互相独立；除 `antigravity.acpTransport` 默认关闭外，其余默认开启。
+- **13 个正交回退开关**：`adapter.structuredErrors`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`antigravity.scopedHeadless`、`antigravity.acpTransport`、`health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation`、`startup.snapshotPrebuild`、`task.watchdog` 互相独立；除 `antigravity.acpTransport` 与六个热路径开关默认关闭外，其余默认开启。
 - **流程 · 对话 · 设置主导航**：三个一级入口分别承担任务编排、CLI 会话交互与系统配置；对话 Tab 与流程页读取同一份任务事实。
 - **图形化 CLI 对话 Tab**：复用统一派发通道，支持单轮覆写模型、思考强度、上下文窗口、技能与模式；摘要续接会明确标注，审批条固定置顶。
 - **单会话 ACP 热复用**：同一会话按 generation 状态机复用 ACP 连接；会话基线变化时确定性重建，关闭会话时释放对应资源。
@@ -57,7 +57,7 @@
 | --- | --- | --- | --- |
 | doubao | 豆包 CLI | 按官方文档核验 installDocUrl/homepageUrl/install(npm+registry)/update/checkUpdate；模型走 `doubao model list` 实时列表 | 个人用户可直接注册使用 |
 | antigravity | Antigravity | 官方 PowerShell 安装脚本 + `agy update`；模型走 `agy models` 实时列表，失败时回退内置快照并标注；无公开版本检测端点 | 中国大陆不支持；香港/澳门/台湾可用；官方条款允许 CLI headless 作为工具/子代理调用，禁止转售或共享权益 |
-| qoder | Qoder CLI | 官方 PowerShell 安装脚本、`qodercli update`、`npm view @qoder-ai/qodercli version`；模型走 `qodercli --list-models` 实时列表；非交互默认 `-o stream-json` + `--permission-mode`（`dont_ask`/`auto`）+ `-p` | 探测与调用统一使用原生 `qodercli`；`stream-json` 非交互调用已在本机实测 |
+| qoder | Qoder CLI | 官方 PowerShell 安装脚本、`qodercli update`、`npm view @qoder-ai/qodercli version`；模型走 `qodercli --list-models` 实时列表；非交互默认 `-o stream-json` + `--permission-mode`（`dont_ask`/`auto`）+ `-p` | 探测与调用统一使用原生 `qodercli`；`stream-json` 非交互调用已在本机 CLI 直接实测，插件内真实 qoder 任务未跑通、未验证；派发时剔除桌面宿主注入的 `QODER_AGENT_SDK_*`、`QODER_SDK_*`、`QODERCLI_RUNTIME_PACKAGING` 与 `QODER_CONFIG_DIR`（大小写不敏感），改用 qodercli 自身登录态与默认配置目录（`QODER_SDK_AUTH_PAYLOAD_FILE` 只按名剔除，不读取文件） |
 
 ### 不纳入内置目录（6）
 
@@ -82,7 +82,7 @@
 - **紧凑会话窗口**：固定约 4 行高度、内部滚动，仅显示最近 8 条事件，文本最多 2 行省略；审批面板仍在窗口上方完整可见。
 - **完整会话**：「打开会话」按钮打开弹窗，显示全部事件与审批；Esc、点击遮罩或关闭按钮退出。
 - **执行方式与同 CLI 并发**：支持单宿主进程单写入者内同 CLI 并发多实例；全局并发上限为 `1–32`，单 CLI 并发上限为 `1–16`（默认 `2`），由设置页直接配置；当检测到另一活跃写入进程持有 `writer.lock.json` 时，后续实例按 fail-closed 原则降级为只读模式且拒绝派发，不抢写也不误杀运行中任务。
-- **并发防串话与冲突预警**：同一 Provider 并发运行期间强制禁用 `-c / --continue`（只允许精确 `resumeSessionId` 或只读上下文续接）；`team_delegate` 支持可选 `scopePaths` 在派发前提示范围重叠，隔离 worktree 写任务完成后自动扫描变更文件并对交叉修改输出 `crossModifiedFiles` 预警（只预警不阻断）；流程卡独立标注 `#1`、`#2` 等 `instanceNumber` 实例编号，工具栏状态结合真实 `maxParallel`、`maxParallelPerProvider` 与同目录互斥锁推导。
+- **并发防串话与冲突预警**：同一 Provider 并发运行期间强制禁用 `-c / --continue / --resume`（只允许只读上下文续接）；doubao headless 因 2.40.2 续接路径不稳定，默认不使用 `--resume`/`-c`，改走摘要上下文续接；`team_delegate` 支持可选 `scopePaths` 在派发前提示范围重叠，隔离 worktree 写任务完成后自动扫描变更文件并对交叉修改输出 `crossModifiedFiles` 预警（只预警不阻断）；流程卡独立标注 `#1`、`#2` 等 `instanceNumber` 实例编号，工具栏状态结合真实 `maxParallel`、`maxParallelPerProvider` 与同目录互斥锁推导。
 
 ## 图形化 CLI 对话
 
@@ -149,6 +149,8 @@
 
 所有开关互相独立；关闭只降级各自的读或装配路径，不打开第二条写路径。开关值通过 `team_snapshot.features` 暴露给 UI，缺失字段按文档默认值处理。
 
+已拍板：`health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation`、`startup.snapshotPrebuild`、`task.watchdog` 六个热路径开关，在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
+
 | 开关名 | 快照字段 | 关闭环境变量 | 关闭后的确定性降级行为 |
 | --- | --- | --- | --- |
 | `adapter.structuredErrors` | `features.adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS=0` | 仅退回基础错误文本抽取与展示；仍禁止静默换模型、仍零重试 |
@@ -157,7 +159,13 @@
 | `team.memberView` | `features.memberView` | `CLI_TEAM_MEMBER_VIEW=0` | UI 回退 Provider 基础视图；派发不冻结成员快照、不装配成员 brief 与协作上下文 |
 | `avatar.customUpload` | `features.avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD=0` | 隐藏并拒绝自定义头像上传，全部回退内置动物形象；已保存配置保持只读 |
 | `antigravity.scopedHeadless` | `features.antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS=0` | 不生成会话级 `--settings`，仍保留 `--mode`/`--effort`/`--add-dir`；输出解析与 soft-deny 诊断不受影响 |
-| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=1`（默认 `false`） | 默认任务走 Phase 1 headless；开启后通过 `agy acp --stdio` 运行，握手或鉴权失败时确定性回退 Phase 1 并记录 `acp_fallback` |
+| `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=1`（默认 `false`） | 默认任务走 headless；开启后通过 `agy acp --stdio` 运行，握手或鉴权失败时确定性回退 headless 并记录 `acp_fallback` |
+| `health.probeCache` | `features.healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE=1`（默认 `false`） | 开启后健康探测结果标注 `live/cache/stale-cache` 来源并带 `cachedAt`，失败后指数退避；关闭时保持旧探测路径（版本/认证/额度仍并发只读执行） |
+| `store.idleSkipScan` | `features.storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN=1`（默认 `false`） | 开启后单写者无外部变更时跳过 tasks 全量盘扫；config/runs 始终按文件 mtime 刷新；只读实例仍全量扫描，保证多进程一致。已知边界：外部进程就地改写已有 `tasks/<id>.json`（不改目录 mtime）不会被发现——任务文件仅由单一写者原子写入，就地改写属不支持的外部写路径 |
+| `event.frameCoalesce` | `features.eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE=1`（默认 `false`） | 开启后高频 message/raw 输出按 24ms 合帧；终态、审批、错误、取消立即落盘，不延迟不丢失 |
+| `capability.negotiation` | `features.capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION=1`（默认 `false`） | 开启后 opencode 等不支持的思考/上下文参数显式记录 `degradedParams`；关闭时保持旧参数路径 |
+| `startup.snapshotPrebuild` | `features.startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD=1`（默认 `false`） | 开启后 `initialize` 等待启动期首个快照构建完成，首个 `team_snapshot` 返回该冷构建快照；关闭时保持非阻塞 initialize。该开关把构建成本前移到启动，不降低端到端冷启动总时间 |
+| `task.watchdog` | `features.taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG=1`（默认 `false`） | 开启后 headless 子进程异常退出/长时无输出时清理进程组并保留半截输出；等待授权期间暂停 idle 计时，审批解除后恢复强杀；Windows 子进程始终 `detached:false`，控制台/进程组语义不随开关变化。`team_task_retry` 与 `team_task_takeover` 仅声明 `_meta.ui.visibility=["app"]`，模型侧是否隐藏取决于宿主（非服务端硬隔离）。重试/接盘不自动换模型、不扩大权限、不自动审批；关闭时错误文案保持旧路径 |
 
 ## Antigravity 权限与沙箱
 
@@ -165,7 +173,7 @@
 - **`unrestricted` 默认关闭**：仅在隔离开关与明确二次确认后启用，确认有效期 24 小时；只允许隔离 worktree 内的 edit 任务，永不用于只读任务。该档位与额外放行规则均需手动保存，不参与常规字段的自动保存。
 - **`--settings` 只写临时文件**：会话级权限写入本次任务自己的临时 settings 文件，任务结束即清理；永不写全局 `~/.gemini/antigravity-cli/settings.json`。
 - **soft-deny 可观测**：CLI 结果中的 `denied_actions` 与工具错误解析为 `permissionDenials` 会话告警，只用于展示与诊断，不会自动放行或重试。
-- **Phase 2 ACP 实时审批**：`antigravity.acpTransport` 默认 `false`；`agy acp --stdio` 不支持 `--settings`，规则需用户在设置页复制后手动合并到全局配置，插件永不写全局配置；运行时将 `session/request_permission` 接入 `waiting_approval` / `team_approve`。会话提示命令被全局规则直接拒绝时，「复制规则片段」会打开 Antigravity 设置并定位到 ACP 只读规则区域。
+- **ACP 实时审批**：`antigravity.acpTransport` 默认 `false`；`agy acp --stdio` 不支持 `--settings`，规则需用户在设置页复制后手动合并到全局配置，插件永不写全局配置；运行时将 `session/request_permission` 接入 `waiting_approval` / `team_approve`。会话提示命令被全局规则直接拒绝时，「复制规则片段」会打开 Antigravity 设置并定位到 ACP 只读规则区域。
 
 ## 一键安装与更新
 
@@ -302,6 +310,7 @@ npm run package
 - 不纳入目录的工具产生的历史任务记录会保留并显示，这是有意行为；这些工具不在目录中，也不能再派发。
 - 豆包个人可直接注册；Antigravity 在中国大陆不在官方支持清单，香港/澳门/台湾可用；Qoder CLI 非交互 `-o stream-json`、`--permission-mode` 与 `--list-models` 已在本机核验，安装渠道以官方文档为准。
 - Antigravity 可能在父进程退出后延迟留下后台进程；插件会按本次派生的 PID 与延迟子进程做短窗口补查清理，不触碰用户自行启动的其他进程。
+- `taskWatchdog` 的恢复工具仅声明 `_meta.ui.visibility=["app"]` 可见性约定；服务端 `tools/list` 仍返回全部工具，仓库内无可信的控制台/模型调用来源信号。模型侧是否隐藏取决于宿主，需真机验证，不能视为服务端硬隔离。
 - 豆包 CLI 首次在插件沙箱或任务模式运行时，可能自动初始化内置连接器，首次等待时间较长；部分连接器需要额外授权。插件不会代用户授权或修改连接器配置。
 
 ## 开源协议

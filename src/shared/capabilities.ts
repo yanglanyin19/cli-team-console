@@ -34,6 +34,9 @@ const FULL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as con
 const AGY_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const
 const DOUBAO_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const
 const CONTEXT_400K_1M = ["400k", "1m"] as const
+// qodercli 1.1.110 rejects "400k"/"1m" with "Invalid context window: ... Must be a positive integer".
+// Declare only positive-integer strings; the documented k/m inputs are canonicalized before matching.
+const CONTEXT_QODER = ["400000", "1000000"] as const
 const EMPTY_LIST: readonly string[] = []
 
 interface CapabilityEntry {
@@ -47,7 +50,7 @@ interface CapabilityEntry {
 const CAPABILITY_MATRIX: Record<string, CapabilityEntry> = {
   qoder: {
     reasoningEfforts: FULL_EFFORTS,
-    contextWindows: CONTEXT_400K_1M,
+    contextWindows: CONTEXT_QODER,
     supportsNativeResume: true,
     supportsContinue: true,
   },
@@ -159,26 +162,55 @@ function parseContextSize(value: string): number {
   return match[2].toLowerCase() === "k" ? amount * 1_000 : amount * 1_000_000
 }
 
+/** Numeric-aware parser used only for qoder, whose capability list is integer-only. */
+function parseContextSizeNumeric(value: string): number {
+  const match = /^(\d+(?:\.\d+)?)([km])?$/i.exec(value.trim())
+  if (!match) return Number.POSITIVE_INFINITY
+  const amount = Number(match[1])
+  const unit = match[2]?.toLowerCase()
+  if (unit === "k") return amount * 1_000
+  if (unit === "m") return amount * 1_000_000
+  return amount
+}
+
+/** qodercli only accepts positive integers; keep the documented k/m inputs working. */
+function canonicalQoderContextWindow(value: string): string {
+  if (value === "400k") return "400000"
+  if (value === "1m") return "1000000"
+  return value
+}
+
+/** Canonical wire value for providers with integer-only context windows. */
+export function canonicalContextWindowValue(providerId: string, value: string): string {
+  const trimmed = value.trim()
+  if (providerId !== "qoder") return trimmed
+  return canonicalQoderContextWindow(trimmed.toLowerCase())
+}
+
 /**
  * 上下文窗口降级：优先取不超过请求值的最大受支持档；
  * 请求值过小或无法解析时回退到最小（最保守）受支持档。
  */
-function conservativeContextWindow(supported: readonly string[], requestedLower: string): string {
-  const requestedSize = parseContextSize(requestedLower)
+function conservativeContextWindow(
+  supported: readonly string[],
+  requestedLower: string,
+  parse: (value: string) => number = parseContextSize,
+): string {
+  const requestedSize = parse(requestedLower)
   if (Number.isFinite(requestedSize)) {
     let floor: string | undefined
     for (const candidate of supported) {
-      const size = parseContextSize(candidate)
-      if (size <= requestedSize && (floor === undefined || size > parseContextSize(floor))) {
+      const size = parse(candidate)
+      if (size <= requestedSize && (floor === undefined || size > parse(floor))) {
         floor = candidate
       }
     }
     if (floor) return floor
   }
   let smallest = supported[0]
-  let smallestSize = parseContextSize(smallest)
+  let smallestSize = parse(smallest)
   for (const candidate of supported) {
-    const size = parseContextSize(candidate)
+    const size = parse(candidate)
     if (size < smallestSize) {
       smallest = candidate
       smallestSize = size
@@ -227,7 +259,9 @@ export function resolveContextDegradation(providerId: string, requested?: string
   if (!requestedText) return { effective: "", valid: true }
   const spec = resolveProviderCapabilities(providerId, version)
   const requestedLower = requestedText.toLowerCase()
-  const matched = findSupported(spec.contextWindows, requestedLower)
+  const qoder = providerId === "qoder"
+  const candidate = canonicalContextWindowValue(providerId, requestedLower)
+  const matched = findSupported(spec.contextWindows, candidate)
   if (matched) return { effective: matched, valid: true }
   if (spec.contextWindows.length === 0) {
     return {
@@ -241,7 +275,11 @@ export function resolveContextDegradation(providerId: string, requested?: string
       },
     }
   }
-  const fallback = conservativeContextWindow(spec.contextWindows, requestedLower)
+  const fallback = conservativeContextWindow(
+    spec.contextWindows,
+    candidate,
+    qoder ? parseContextSizeNumeric : parseContextSize,
+  )
   return {
     effective: fallback,
     valid: false,
@@ -254,6 +292,26 @@ export function resolveContextDegradation(providerId: string, requested?: string
   }
 }
 
+/** qodercli new versions require a positive integer context window. */
+export function qoderContextWindowArg(value: string): string {
+  const trimmed = value.trim().toLowerCase()
+  if (trimmed === "400k") return "400000"
+  if (trimmed === "1m") return "1000000"
+  if (/^\d+$/.test(trimmed)) {
+    const numeric = Number(trimmed)
+    return Number.isSafeInteger(numeric) && numeric > 0 ? String(numeric) : ""
+  }
+  return ""
+}
+
+const MODEL_EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/i
+
+/** Antigravity model ids may encode the effort suffix; combining it with --effort conflicts. */
+export function modelEffortSuffix(model: string | undefined): string | undefined {
+  if (!model) return undefined
+  return MODEL_EFFORT_SUFFIX.exec(model.trim())?.[1]?.toLowerCase()
+}
+
 /** 只有严格白名单里的启动参数错误才允许带降级参数重试一次。 */
 const STARTUP_ARG_PATTERNS: readonly RegExp[] = [
   /unknown option/i,
@@ -264,10 +322,15 @@ const STARTUP_ARG_PATTERNS: readonly RegExp[] = [
   /unsupported\s+(reasoning|effort|context)/i,
   /invalid reasoning effort/i,
   /flag provided but not defined/i,
+  /conflicts?\s+with\s+--effort/i,
+  /invalid\s+context\s+window/i,
 ]
 
-/** 绝不允许触发重试的失败文本：限流、配额、鉴权、超时、权限。 */
+/** 绝不允许触发重试的失败文本：崩溃、限流、配额、鉴权、超时、权限。 */
 const NON_RETRYABLE_PATTERNS: readonly RegExp[] = [
+  /0xC000013A/i,
+  /3221225786/,
+  /sdk_worker_removed/i,
   /429/,
   /rate limit/i,
   /quota/i,
@@ -281,4 +344,9 @@ export function isRetryableStartupArgError(text: string): boolean {
   if (typeof text !== "string" || !text.trim()) return false
   if (NON_RETRYABLE_PATTERNS.some((pattern) => pattern.test(text))) return false
   return STARTUP_ARG_PATTERNS.some((pattern) => pattern.test(text))
+}
+
+/** qodercli removed its SDK worker; exit 42 is terminal and must never be retried. */
+export function isQoderSdkWorkerRemoved(providerId: string, exitCode: number | null | undefined, text: string): boolean {
+  return providerId === "qoder" && exitCode === 42 && /sdk_worker_removed/i.test(text)
 }

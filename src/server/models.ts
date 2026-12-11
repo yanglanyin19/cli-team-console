@@ -1,4 +1,5 @@
 import { readFile, readdir, stat } from "node:fs/promises"
+import { createHash } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
 import { gunzipSync } from "node:zlib"
@@ -254,6 +255,49 @@ function configFiles(providerId: string, home: string, env: NodeJS.ProcessEnv): 
     add(path.join(home, ".gemini", "config", "config.json"), ".gemini/config/config.json")
   }
   return files
+}
+
+/** Fingerprint the config files (mtime/size) and PATH that feed model discovery. */
+async function modelSourcesKey(provider: string, home: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const files = configFiles(provider, home, env)
+  const parts = await Promise.all(files.map(async (config) => {
+    try {
+      const info = await stat(config.file)
+      return `${config.file}:${info.mtimeMs}:${info.size}`
+    } catch {
+      return `${config.file}:missing`
+    }
+  }))
+  if (provider === "codebuddy") {
+    try {
+      const info = await stat(path.join(home, ".codebuddy", "local_storage"))
+      parts.push(`local_storage:${info.mtimeMs}`)
+    } catch {
+      parts.push("local_storage:missing")
+    }
+  }
+  return createHash("sha1").update(`${parts.join("|")}|${env.PATH ?? ""}`).digest("hex")
+}
+
+/** Merge model lists by id; later lists win only for names/defaults/origin upgrades. */
+function mergeModelLists(...lists: ProviderModelOption[][]): ProviderModelOption[] {
+  const merged = new Map<string, ProviderModelOption>()
+  for (const list of lists) {
+    for (const model of list) {
+      const existing = merged.get(model.id)
+      if (!existing) {
+        merged.set(model.id, { ...model })
+        continue
+      }
+      if (!existing.name && model.name) existing.name = model.name
+      if (model.isDefault) existing.isDefault = true
+      if (existing.origin === "vendor" && model.origin !== "vendor") {
+        existing.origin = model.origin
+        existing.source = model.source
+      }
+    }
+  }
+  return [...merged.values()]
 }
 
 function parseInfoPayload(text: string): unknown {
@@ -589,6 +633,8 @@ interface CachedModelEntry {
   updatedAt: number
   models: ProviderModelOption[]
   detail: string
+  /** mtimes of the config sources (and PATH) that produced this entry. */
+  sourcesKey?: string
 }
 
 interface CacheBucket {
@@ -645,6 +691,7 @@ async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
             updatedAt: item.updatedAt,
             models,
             detail: typeof item.detail === "string" ? item.detail : "",
+            sourcesKey: typeof item.sourcesKey === "string" ? item.sourcesKey : undefined,
           })
         }
       }
@@ -758,10 +805,25 @@ export async function discoverProviderModels(
   const cooldownUntil = bucket?.cooldownUntil.get(provider.id) ?? 0
   const inCooldown = !options.force && cooldownUntil > now
   const hasRealtimeCommand = (provider.commands.models?.length ?? 0) > 0
+  const sourcesKey = await modelSourcesKey(provider.id, home, env)
+  // Legacy entries written before the sources key existed must not invalidate
+  // the cache forever: they stay fresh until the TTL expires, and the next
+  // successful realtime discovery backfills the key.
+  const cacheFresh = !!cached && now - cached.updatedAt < MODEL_CACHE_TTL_MS &&
+    (cached.sourcesKey === undefined || cached.sourcesKey === sourcesKey)
+  const cachedAt = cached ? new Date(cached.updatedAt).toISOString() : undefined
+  const cacheMeta = {
+    cached: !!cached,
+    stale: !!cached,
+    ...(cachedAt ? { cachedAt } : {}),
+  }
 
   if (options.cachedOnly) {
     if (cached) {
-      const stale = hasRealtimeCommand && !options.skipRealtime && !inCooldown && now - cached.updatedAt >= MODEL_CACHE_TTL_MS
+      // Staleness reflects the cache itself (TTL + config fingerprint), not
+      // whether a refresh is currently possible: a cooldown must not make an
+      // expired cache look fresh to dispatch-time validation.
+      const stale = hasRealtimeCommand && !options.skipRealtime && !cacheFresh
       return {
         providerId: provider.id,
         configuredModel: provider.model || undefined,
@@ -769,7 +831,7 @@ export async function discoverProviderModels(
         detail: cached.detail,
         cached: true,
         stale,
-        cachedAt: new Date(cached.updatedAt).toISOString(),
+        cachedAt,
       }
     }
     const local = await discoverBuiltinModels(provider, home, env)
@@ -788,32 +850,32 @@ export async function discoverProviderModels(
     }
   }
 
-  if (!options.force && cached && now - cached.updatedAt < MODEL_CACHE_TTL_MS) {
+  if (!options.force && cacheFresh) {
     return {
       providerId: provider.id,
       configuredModel: provider.model || undefined,
-      models: withConfiguredModel(provider, cached.models),
-      detail: cached.detail,
+      models: withConfiguredModel(provider, cached!.models),
+      detail: cached!.detail,
       cached: true,
       stale: false,
-      cachedAt: new Date(cached.updatedAt).toISOString(),
+      cachedAt,
     }
   }
 
   if (inCooldown || (!options.force && options.skipRealtime)) {
-    const fallback = await discoverBuiltinModels(provider, home, env)
+    const local = await discoverBuiltinModels(provider, home, env)
+    const models = mergeModelLists(cached?.models ?? [], local)
     const detail = inCooldown
-      ? `实时模型命令冷却中，已快速回退配置发现${fallback.length ? `（${fallback.length} 个）` : ""}。`
-      : fallback.length
-        ? `发现 ${fallback.length} 个模型（已跳过未启用/未安装 CLI 的实时检测）。`
+      ? `实时模型命令冷却中，已回退${cached ? `缓存（${cached.models.length} 个，${cachedAt}）+ ` : ""}配置发现（${models.length} 个）。`
+      : models.length
+        ? `发现 ${models.length} 个模型（已跳过未启用/未安装 CLI 的实时检测${cached ? "，含缓存" : ""}）。`
         : "未在已知配置或缓存中发现模型，可继续手动输入。"
     return {
       providerId: provider.id,
       configuredModel: provider.model || undefined,
-      models: withConfiguredModel(provider, fallback),
+      models: withConfiguredModel(provider, models),
       detail,
-      cached: false,
-      stale: false,
+      ...cacheMeta,
     }
   }
 
@@ -839,28 +901,108 @@ export async function discoverProviderModels(
         updatedAt: now,
         models: models.filter((item) => item.origin !== "configured").map((item) => ({ ...item })),
         detail,
+        sourcesKey,
       })
       persistBucket(options.cacheFile, bucket)
     }
+    return {
+      providerId: provider.id,
+      configuredModel: provider.model || undefined,
+      models: withConfiguredModel(provider, models),
+      detail,
+      cached: false,
+      stale: false,
+    }
+  }
+
+  // Every realtime failure cools down, including "executable not found":
+  // otherwise a permanently missing CLI would spawn a probe on every request.
+  if (bucket && realtime?.error) {
+    bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
+  }
+  const local = await discoverBuiltinModels(provider, home, env)
+  models = mergeModelLists(cached?.models ?? [], local)
+  if (realtime?.error) {
+    detail = `实时模型命令失败（${realtime.error}），已回退${cached ? `缓存（${cached.models.length} 个，${cachedAt}）+ ` : ""}配置发现（${models.length} 个）。`
   } else {
-    if (bucket && realtime?.error && !realtime.error.startsWith("未找到可执行文件")) {
-      bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
-    }
-    models = await discoverBuiltinModels(provider, home, env)
-    if (realtime?.error) {
-      detail = `实时模型命令失败（${realtime.error}），已回退配置发现${models.length ? `（${models.length} 个）` : ""}。`
-    } else {
-      detail = models.length
-        ? `发现 ${models.length} 个模型。`
-        : "未在已知配置或缓存中发现模型，可继续手动输入。"
-    }
+    detail = models.length
+      ? `发现 ${models.length} 个模型。`
+      : "未在已知配置或缓存中发现模型，可继续手动输入。"
   }
   return {
     providerId: provider.id,
     configuredModel: provider.model || undefined,
     models: withConfiguredModel(provider, models),
     detail,
-    cached: false,
-    stale: false,
+    cached: !!cached,
+    // A failed realtime command means the list is not live, even with no cache.
+    stale: !!cached || !!realtime?.error,
+    ...(cachedAt ? { cachedAt } : {}),
   }
+}
+
+/** In-process short cooldown for forced discoveries that just failed. */
+const forcedDiscoveryRetryAt = new Map<string, number>()
+const FORCED_DISCOVERY_COOLDOWN_MS = 30_000
+
+/**
+ * Strict dispatch-time model validation with a cache-first fast path.
+ * A model present in a fresh cache/local list is accepted without spawning the
+ * CLI. An unknown model (or a stale cache hit) triggers one realtime
+ * discovery. A fresh realtime list is authoritative. When realtime discovery
+ * fails, a stale cache may still list models the CLI already removed, so the
+ * check falls back to config/builtin discovery only; the user's configured
+ * model is never silently swapped.
+ */
+export async function assertProviderModelKnown(
+  provider: ProviderConfig,
+  model: string,
+  options: {
+    cacheFile?: string
+    cache?: Map<string, ProviderModels>
+    homeDir?: string
+    env?: NodeJS.ProcessEnv
+  } = {},
+): Promise<void> {
+  if (!model || provider.custom) return
+  const discover = (force: boolean): Promise<ProviderModels> =>
+    discoverProviderModels(provider, {
+      cacheFile: options.cacheFile,
+      homeDir: options.homeDir,
+      env: options.env,
+      force,
+      cachedOnly: !force,
+    })
+  const reject = (): void => {
+    throw new Error(
+      `模型 "${model}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认 CLI 支持的模型 ID；插件不会静默改用其他模型。`,
+    )
+  }
+  let discovery = options.cache?.get(provider.id)
+  if (!discovery) {
+    discovery = await discover(false)
+    options.cache?.set(provider.id, discovery)
+  }
+  if (!discovery.stale && discovery.models.some((entry) => entry.origin !== "configured" && entry.id === model)) return
+  // `force` bypasses the disk cooldown, so a persistently failing realtime
+  // command would otherwise spawn once per dispatch. Keep a process-local
+  // short cooldown for forced discoveries that just failed.
+  const cooldownKey = `${provider.id}\u0000${options.cacheFile ?? ""}`
+  let live: ProviderModels | undefined
+  if ((forcedDiscoveryRetryAt.get(cooldownKey) ?? 0) <= Date.now()) {
+    live = await discover(true)
+    options.cache?.set(provider.id, live)
+    if (live.stale) forcedDiscoveryRetryAt.set(cooldownKey, Date.now() + FORCED_DISCOVERY_COOLDOWN_MS)
+    else forcedDiscoveryRetryAt.delete(cooldownKey)
+  }
+  if (live && !live.stale) {
+    const liveKnown = live.models.filter((entry) => entry.origin !== "configured")
+    if (liveKnown.length > 0 && !liveKnown.some((entry) => entry.id === model)) reject()
+    return
+  }
+  // Realtime discovery is unavailable: trust config/builtin discovery only,
+  // never the stale disk cache (it may list a model the CLI has since removed).
+  const localOnly = await discoverProviderModels(provider, { homeDir: options.homeDir, env: options.env, skipRealtime: true })
+  const localKnown = localOnly.models.filter((entry) => entry.origin !== "configured")
+  if (localKnown.length > 0 && !localKnown.some((entry) => entry.id === model)) reject()
 }

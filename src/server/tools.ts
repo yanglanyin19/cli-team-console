@@ -58,10 +58,16 @@ export interface ToolCallResult {
   isError?: boolean
 }
 
+export interface SnapshotPrebuilder {
+  prepare: () => Promise<void>
+  take: () => Promise<TeamSnapshot>
+}
+
 export interface ToolDependencies {
   store: Store
   tasks: TaskManager
   health: HealthService
+  snapshotPrebuilder?: SnapshotPrebuilder
 }
 
 type JsonSchema = Record<string, unknown>
@@ -268,6 +274,39 @@ export function toolDefinitions(): ToolDefinition[] {
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       _meta: {},
+    },
+    {
+      name: "team_task_retry",
+      title: "原地重试",
+      description: "仅控制台用户显式触发：失败/中断任务保留事件与半截输出，原 provider、原模型、原权限重新排队；不自动批准。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          reason: { type: "string", maxLength: 500 },
+        },
+        required: ["taskId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_task_takeover",
+      title: "换人接盘",
+      description: "仅控制台用户显式触发：失败/中断任务改由另一已启用 provider 接盘；复用 team-context 白名单/脱敏/只读数据块，模型与权限不自动改变。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          providerId: { type: "string" },
+          reason: { type: "string", maxLength: 500 },
+        },
+        required: ["taskId", "providerId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      _meta: appOnlyMeta,
     },
     {
       name: "team_approve",
@@ -764,14 +803,7 @@ async function buildSnapshot(
     skillCatalogEntries(deps.store.config),
     buildSnapshotAssets(deps.store, false),
   ])
-  const snapshotMs = Number((performance.now() - started).toFixed(2))
-  const perf: SnapshotPerf = {
-    refreshMs: Number(refreshMs.toFixed(2)),
-    snapshotMs,
-    totalMs: Number((refreshMs + snapshotMs).toFixed(2)),
-    taskCount: taskList.length,
-  }
-  return {
+  const snapshot = {
     revision: deps.store.revision,
     currentSessionId,
     config: deps.store.config,
@@ -796,7 +828,49 @@ async function buildSnapshot(
     // Always present: process identity is a read-only diagnostic and is not
     // gated by any feature switch.
     serverIdentity: serverIdentity(),
-    _perf: perf,
+  }
+  const snapshotMs = Number((performance.now() - started).toFixed(2))
+  const perf: SnapshotPerf = {
+    refreshMs: Number(refreshMs.toFixed(2)),
+    snapshotMs,
+    totalMs: Number((refreshMs + snapshotMs).toFixed(2)),
+    taskCount: taskList.length,
+  }
+  return { ...snapshot, _perf: perf }
+}
+
+/**
+ * Development-isolation prebuilder for the first snapshot. The work is done
+ * during startup (and is therefore included in initialize time when the
+ * switch is on); the first team_snapshot still consumes a single cold-built
+ * snapshot, never a warm/sinceRevision response.
+ */
+export function createSnapshotPrebuilder(deps: ToolDependencies): SnapshotPrebuilder {
+  let cached: { revision: number; snapshot: TeamSnapshot } | null = null
+  let preparing: Promise<void> | null = null
+  const prepare = (): Promise<void> => {
+    if (cached && cached.revision === deps.store.revision) return Promise.resolve()
+    if (!preparing) {
+      preparing = (async () => {
+        const refreshStart = performance.now()
+        await deps.store.refreshFromDisk(true)
+        const refreshMs = performance.now() - refreshStart
+        const snapshot = await buildSnapshot(deps, 80, undefined, refreshMs, undefined)
+        cached = { revision: deps.store.revision, snapshot }
+      })().finally(() => {
+        preparing = null
+      })
+    }
+    return preparing
+  }
+  return {
+    prepare,
+    take: async () => {
+      if (!cached || cached.revision !== deps.store.revision) await prepare()
+      const snapshot = cached!.snapshot
+      cached = null
+      return snapshot
+    },
   }
 }
 
@@ -975,6 +1049,18 @@ export async function callTool(
             },
           })
         }
+        if (
+          deps.snapshotPrebuilder &&
+          !args.refreshHealth &&
+          sinceRevision === undefined &&
+          !requestedSession &&
+          !context.sessionId &&
+          eventLimit === 80 &&
+          workspaceRootsFromContext(context).length === 0
+        ) {
+          const snapshot = await deps.snapshotPrebuilder.take()
+          return ok(snapshotText(snapshot), { ...snapshot })
+        }
         if (args.refreshHealth) {
           const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
           await deps.health.probeMany(enabled, { checkUpdate: false, signal: context.signal })
@@ -1070,6 +1156,24 @@ export async function callTool(
           ...(mode !== undefined ? { mode } : {}),
         })
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
+      }
+      case "team_task_retry": {
+        assertKeys(args, ["taskId", "reason"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const reason = optionalString(args.reason, "reason", 500)
+        const task = await deps.tasks.retry(taskId, reason)
+        return ok(`已原地重试并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
+      }
+      case "team_task_takeover": {
+        assertKeys(args, ["taskId", "providerId", "reason"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const providerId = assertPlainText(args.providerId, "providerId", 80).trim() as TeamTask["providerId"]
+        const reason = optionalString(args.reason, "reason", 500)
+        const result = await deps.tasks.takeover(taskId, providerId, reason)
+        return ok(`已换人接盘并重新排队：\n${taskStatusSummary(result.task)}`, {
+          task: taskSummary(result.task),
+          context: result.context,
+        })
       }
       case "team_approve": {
         assertKeys(args, ["taskId", "approvalId", "decision", "note", "command"], name)
