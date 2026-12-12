@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.15.0`)
+# Architecture Overview (`0.19.2`)
 
 ## Goals
 
@@ -14,7 +14,7 @@
 ### `src/shared/` — Pure Contracts and Projections
 
 - `types.ts`: Shared config, task, event, approval, install-job, theme, member, and avatar contracts, including `CliInvocationError` and `FeatureFlags`.
-- `features.ts`: The single registry of seven orthogonal fallback switches, plus `switchEnabled()`, `normalizeFeatureFlags()`, and `DEFAULT_FEATURE_FLAGS`.
+- `features.ts`: The single registry of fifteen orthogonal fallback switches, plus `switchEnabled()`, `normalizeFeatureFlags()`, and `DEFAULT_FEATURE_FLAGS`.
 - `cli-error.ts`: Allowlisted parsing and truncation, normalization, headlines, descriptions, and retry-after formatting.
 - `task-dag.ts`: Deterministic DAG layering, cycle detection, `IMPLICIT_ROOT_LANE`, and `CYCLIC_LANE`.
 - `flow-projection.ts`: DAG and legacy read projections, switch-aware selection, shadow comparison, and legacy status ranking.
@@ -142,6 +142,7 @@ An existing user-local `meetings/` directory remains in place. It is not deleted
 - Server validation covers format allowlists, magic bytes, MIME, extension, size, and pixel limits; SVG scripts, event attributes, dangerous protocols, external links, and embedded documents are rejected.
 - Writes use a controlled directory, server-forced naming, atomic replacement, and old-file cleanup.
 - The UI always uses `<img>` with fallback order custom → provider animal → global animal → text badge.
+- Custom avatars prefer MCP `resources/read` (`ui://cli-team-console/avatar/<file>?v=<hash>`) and fall back to `team_avatar_read` when the host does not support resources or the read fails; standalone `/rpc` reuses the same `resourcesReadResult`.
 - Disabling `avatar.customUpload` rejects uploads and keeps saved custom configuration read-only.
 
 ## Capability Matrix, Two-Stage Fallback & Cancellation
@@ -160,7 +161,7 @@ An existing user-local `meetings/` directory remains in place. It is not deleted
 
 ## Orthogonal Fallback Switches
 
-Seven switches are declared in `src/shared/features.ts`. The server reads environment values on each call and exposes effective values through `team_snapshot.features`. Disabling a switch only degrades its read or assembly path and never opens a second write path.
+Fifteen switches are declared in `src/shared/features.ts`. The server reads environment values on each call and exposes effective values through `team_snapshot.features`. Disabling a switch only degrades its read or assembly path and never opens a second write path. The six hot-path switches are off by default; decided: they stay off and must not be enabled early until the real-CLI first-probe p95 and firstSnapshot metrics are met under the original definitions and accepted.
 
 | Switch | Snapshot Field | Environment Variable | Fallback |
 | --- | --- | --- | --- |
@@ -171,6 +172,14 @@ Seven switches are declared in `src/shared/features.ts`. The server reads enviro
 | `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | Built-in animal avatars only |
 | `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | No session `--settings`; keep `--mode`/`--effort`/`--add-dir` and soft-deny diagnostics |
 | `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | Off by default; Phase 1 headless, or ACP with deterministic Phase 1 fallback |
+| `health.probeCache` | `healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE` | Off by default; when on, health results carry live/cache/stale-cache and cachedAt with exponential backoff after failures |
+| `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | Off by default; when on, a single writer skips the full tasks disk scan when nothing changed externally; read-only instances still scan |
+| `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | Off by default; when on, message/raw output is coalesced in 24ms frames; terminal states, approvals, errors, and cancellations are persisted immediately |
+| `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | Off by default; when on, unsupported parameters (for example on opencode) are explicitly recorded in degradedParams |
+| `startup.snapshotPrebuild` | `startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD` | Off by default; when on, initialize waits for the startup snapshot prebuild and the first team_snapshot returns the cold-built snapshot; the cost moves to startup and end-to-end cold start time is not reduced |
+| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | Off by default; when on, abnormal headless exits or long silent periods clean up the process group and preserve partial output; recovery tools only declare appOnly metadata and model-side hiding depends on the host; no automatic model switch, permission widening, or approval; when off, error text keeps the legacy path |
+| `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | Off by default; when on, CLIs inside WSL distros can be probed and executed; only distro-local absolute paths are accepted and /mnt hits are rejected; WSL + worktree is fail-closed |
+| `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | Off by default; when on, the chat view becomes a three-column workbench with a read-only inspector that collapses on narrow containers; when off, the single-column layout is kept |
 
 ## Startup, Snapshots, and Log Performance
 
@@ -233,6 +242,35 @@ Constraints:
 
 5. **Plugin root**
    - Precedence: `CLI_TEAM_PLUGIN_ROOT`, `QODER_PLUGIN_ROOT`, then upward manifest discovery from `dist/server.mjs`.
+
+## WSL Bridge
+
+- **Discovery**: `src/server/wsl.ts` first checks that the host `wsl.exe` is visible and falls back to the system-directory absolute path when it is not; `wsl --list --quiet` is decoded as UTF-16LE to enumerate distros; a single `find` scans `/usr/local/bin`, `~/.local/bin`, and `~/.nvm/versions/node/*/bin`.
+- **No shell**: every call looks like `wsl.exe -d <distro> -- env PATH=... <absolute path> <args>`; distro names and executable names are validated before entering argv. `wsl.exe` re-parses the command line, so no `sh -c` scripts are used.
+- **False-hit protection**: a hit path must be re-checked with `readlink -f`, and anything landing under `/mnt` is rejected; `health.source` is `host | wsl:<distro> | cache`.
+- **Cwd fork**: a WSL CLI cwd is canonicalized with `readlink -f` (rejecting a final `/mnt` landing) and validated inside the distro with `/usr/bin/test -d`; a host path is rejected with its `toWslPath` mapping, while a `/mnt` landing is rejected with the corresponding `toWindowsPath`; launch uses `wsl.exe --cd`, and the host `spawn` cwd is left undefined instead of passing a Linux path to Windows.
+- **Inner lifecycle**: each task gets a random `CLI_TEAM_WSL_TASK` marker in the explicit inner env; `killProcessTree` reads the distro and marker from `wsl.exe` spawnargs, filters `/proc/*/environ` with shell-free `find ... -exec grep -l`, and kills only those pids with `/usr/bin/kill -KILL` before the usual host `taskkill /T /F`.
+- **Isolation**: host `QODER_CONFIG_DIR`, `QODER_PLUGIN_ROOT`, and `QODER_NODE_RUNTIME` are never passed into the distro; the inner env only sets PATH/HOME/LANG/TERM and required proxies explicitly.
+- **First-phase boundary**: WSL + `worktree:true` is fail-closed on every path; no WSL ACP; no cross-filesystem worktrees.
+- **Switch**: `wsl.cliBridge` (`CLI_TEAM_WSL_CLI_BRIDGE`) is off by default during development and turns on by default after acceptance.
+
+## Standalone Dual Mode and Transport Bridge
+
+- **Entry**: `src/server/index.ts` recognizes `--mode=standalone` (default `mcp`); the standalone branch does not register the stdio transport and only starts the loopback HTTP service in `src/server/standalone.ts`.
+- **Response routing**: `writeMessage` looks up `responseSinks` by request id and writes back to the matching HTTP request; notifications without an id are broadcast over SSE in standalone mode and still written to stdout in MCP mode.
+- **Client**: `HostBridge` in `src/ui/bridge.ts` switches to HTTP transport (`fetch /rpc` + `EventSource /events`) when it runs in a top-level window whose URL fragment contains `token=`; all other UI code is unchanged.
+- **App shell**: standalone replaces the `/* APP_STYLE */` and `/* APP_SCRIPT */` placeholders in `app.html` with `/app.css` and `/app.js` references, keeping the strict `script-src 'self'` CSP with no inline scripts.
+- **Build**: server bundling in `scripts/build.mjs` enables esbuild `splitting`, so lazily loaded modules become separate chunks while the entry still emits `dist/server.mjs`; this is the main source of server.mjs budget headroom.
+- **Chunk gate**: `scripts/check.mjs` resolves relative module references in `server.mjs`, `app.js`, and every chunk, asserting that targets exist, modules are non-empty, and every chunk is reachable from an entry; missing, escaping, and stale orphan chunks fail without hard-coding content-hashed names.
+- **Portable profile**: `CLI_TEAM_PROFILE_DIR` resolves to the data directory in `paths.ts`, with `CLI_TEAM_DATA_DIR` taking precedence; the resolved value is still frozen at process start.
+
+## Chat Workbench (t3)
+
+- **Switch**: `session.t3Layout` (`CLI_TEAM_WORKBENCH_LAYOUT`) is off by default during development and turns on by default after acceptance.
+- **Structure**: `chat-view[data-layout="t3"]` is an `auto / minmax(0,1fr) / auto` three-column grid; nodes produced by `build()` move into `.chat-center`, and both side columns are read-only containers that are not rebuilt on polling.
+- **Incremental stream**: `src/ui/stream-diff.ts` provides `eventSignature` and `planStreamUpdate`; `syncStream()` only deletes and redraws the tail after a signature divergence, so the DOM of finished messages stays frozen (appending 1 event to 500 renders 1 row).
+- **Read-only boundary**: the inspector only shows the pending approval count, tool events, and changed-file lists; approvals are still handled exclusively by the sticky approval bar, with no second approval write path.
+- **Narrow screens**: container width ≤959px hides the inspector and ≤719px hides the rail; no horizontal overflow at 360px.
 
 ## Verification Commands
 

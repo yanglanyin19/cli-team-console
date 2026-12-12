@@ -1,5 +1,6 @@
 import type { FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
 import { DEFAULT_FEATURE_FLAGS } from "../shared/features.js"
+import { avatarResourceUri } from "../shared/avatars.js"
 import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
 import { HostBridge, errorIsTimeout, errorText, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
 import { ENTRY_ICONS } from "./assets.js"
@@ -129,16 +130,36 @@ export class App implements ChatHost {
     return null
   }
 
+  private async readAvatarResource(providerId: string, contentHash: string): Promise<{ mime: string; base64: string } | null> {
+    const customFile = this.snapshot?.config.providers[providerId]?.avatar?.customFile
+    if (!customFile) return null
+    try {
+      const uri = avatarResourceUri(customFile, contentHash)
+      const result = await this.bridge.request<unknown>("resources/read", { uri }, { timeoutMs: 10_000, label: "resources/read avatar" })
+      if (!isRecord(result) || !Array.isArray(result.contents)) return null
+      const entry = result.contents.find((item) => isRecord(item) && typeof item.blob === "string")
+      if (!isRecord(entry)) return null
+      return { mime: asString(entry.mimeType), base64: asString(entry.blob) }
+    } catch {
+      return null
+    }
+  }
+
   private async loadCustomAvatar(providerId: string, contentHash: string): Promise<void> {
     const key = `${providerId}:${contentHash}`
     if (this.avatarLoading.has(key)) return
     this.avatarLoading.add(key)
     try {
-      const result = await this.tool<unknown>("team_avatar_read", { providerId }, "read")
-      const structured = unwrapStructured(result)
-      const data = isRecord(structured) ? structured : {}
-      const mime = asString(data.mime)
-      const base64 = asString(data.dataBase64)
+      const resource = await this.readAvatarResource(providerId, contentHash)
+      let mime = resource?.mime ?? ""
+      let base64 = resource?.base64 ?? ""
+      if (!base64) {
+        const result = await this.tool<unknown>("team_avatar_read", { providerId }, "read")
+        const structured = unwrapStructured(result)
+        const data = isRecord(structured) ? structured : {}
+        mime = asString(data.mime)
+        base64 = asString(data.dataBase64)
+      }
       if (!/^image\/(?:png|jpeg|webp|svg\+xml)$/.test(mime) || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
         throw new Error("头像响应无效")
       }

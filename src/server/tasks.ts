@@ -757,7 +757,7 @@ export class TaskManager {
         if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
       }
 
-      const cwd = await validateCwd(input.cwd || context.cwd || process.cwd(), context)
+      const cwd = provider.executable?.startsWith("/") ? await (await import("./wsl.js")).validateWslCwd(input.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]) : await validateCwd(input.cwd || context.cwd || process.cwd(), context)
       const requestedModel = typeof input.model === "string"
         ? assertPlainText(input.model, `tasks[${index}].model`, 200).trim()
         : ""
@@ -2276,7 +2276,7 @@ export class TaskManager {
       // Both steps are independent: resolving the spawn spec touches only the
       // filesystem, the progress write only memory, so run them together.
       const [spec] = await Promise.all([
-        resolveSpawnSpec(invocation.command, invocation.args),
+        resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd),
         this.store.updateTask(taskId, (current) => {
           current.progress = { phase: "working", label: "执行中" }
         }),
@@ -2351,7 +2351,7 @@ export class TaskManager {
           pluginDirs: plan.pluginDirs,
           antigravity: agy,
         })
-        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args)
+        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args, effectiveCwd)
         this.throwIfCancelled(runtime)
         this.throwIfStopping(runtime)
         await this.runProcess(
@@ -2524,7 +2524,7 @@ export class TaskManager {
     let child: ChildProcess
     try {
       child = spawn(spec.file, spec.args, {
-        cwd,
+        cwd: spec.wsl ? undefined : cwd,
         env: {
           ...providerSpawnEnv(task.providerId),
           NO_COLOR: "1",

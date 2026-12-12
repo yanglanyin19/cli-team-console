@@ -552,7 +552,7 @@ export class HealthService {
           },
           capabilities,
           checkedAt,
-          source: featureEnabled("healthProbeCache") ? "live" : undefined,
+          source: featureEnabled("healthProbeCache") ? "live" : "host",
         }
         this.lastProbe.set(providerId, Date.now())
         return this.store.updateHealth(providerId, health)
@@ -575,7 +575,7 @@ export class HealthService {
         },
         capabilities,
         checkedAt,
-        source: featureEnabled("healthProbeCache") ? "live" : undefined,
+        source: featureEnabled("healthProbeCache") ? "live" : "host",
       }
       this.lastProbe.set(providerId, Date.now())
       return this.store.updateHealth(providerId, health)
@@ -613,7 +613,7 @@ export class HealthService {
       update,
       capabilities,
       checkedAt,
-      source: featureEnabled("healthProbeCache") ? "live" : undefined,
+      source: featureEnabled("healthProbeCache") ? "live" : "host",
     }
     this.lastProbe.set(providerId, Date.now())
     return this.store.updateHealth(providerId, health)

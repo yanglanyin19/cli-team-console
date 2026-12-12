@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { spawn, type ChildProcess } from "node:child_process"
 import { constants } from "node:fs"
 import { access, lstat, open, readFile, stat } from "node:fs/promises"
@@ -10,6 +11,8 @@ export interface SpawnSpec {
   /** Human-readable form for logs. Never executed through a shell. */
   display: string
   shim?: boolean
+  /** Distro-local process: the host spawn must not receive the Linux cwd. */
+  wsl?: boolean
 }
 
 export interface CommandResult {
@@ -587,6 +590,42 @@ export async function runCommandStreaming(
   })
 }
 
+/** WSL inner-process cleanup, scoped by a per-task random env marker. */
+const WSL_TASK_ENV = "CLI_TEAM_WSL_TASK="
+const WSL_DISTRO_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const WSL_MARKER_SAFE = /^[A-Za-z0-9-]{8,80}$/
+
+/** Extract the unique inner-process marker from a wsl.exe child, never from user input. */
+export function wslCleanupTarget(child: ChildProcess): { distro: string; marker: string } | null {
+  if (path.win32.basename(String(child.spawnfile ?? "")).toLowerCase() !== "wsl.exe") return null
+  const args = child.spawnargs ?? []
+  const distro = args[args.indexOf("-d") + 1] ?? ""
+  const marker = args.find((arg) => arg.startsWith(WSL_TASK_ENV))?.slice(WSL_TASK_ENV.length) ?? ""
+  return WSL_DISTRO_SAFE.test(distro) && WSL_MARKER_SAFE.test(marker) ? { distro, marker } : null
+}
+
+/** Shell-free /proc scan or kill argv; grep -l prints only matching environ paths. */
+export function wslCleanupArgv(distro: string, marker: string, pids: string[] = []): string[] {
+  if (pids.length) return ["-d", distro, "--", "/usr/bin/kill", "-KILL", ...pids]
+  return ["-d", distro, "--", "/usr/bin/find", "/proc", "-maxdepth", "2", "-name", "environ", "-exec", "/usr/bin/grep", "-l", WSL_TASK_ENV + marker, "{}", "+"]
+}
+
+async function cleanupWslTask(child: ChildProcess): Promise<void> {
+  const target = wslCleanupTarget(child)
+  if (!target) return
+  try {
+    const wsl = await import("./wsl.js")
+    const env = wsl.buildWslHostEnv(process.env)
+    const found = await runCommand(child.spawnfile, wslCleanupArgv(target.distro, target.marker), { timeoutMs: 8000, env })
+    const pids = found.stdout.split(String.fromCharCode(10)).map((line) => line.trim())
+      .filter((line) => line.startsWith("/proc/") && line.endsWith("/environ"))
+      .map((line) => line.slice(6, -8)).filter((pid) => /^[1-9][0-9]*$/.test(pid) && Number(pid) > 1).slice(0, 128)
+    if (pids.length) await runCommand(child.spawnfile, wslCleanupArgv(target.distro, target.marker, pids), { timeoutMs: 5000, env })
+  } catch {
+    // Host taskkill below still runs; cleanup must never mask the original outcome.
+  }
+}
+
 /** Kill a child and its descendants. Windows uses taskkill /T, POSIX kills the process group. */
 export async function killProcessTree(child: ChildProcess, graceMs = 6000): Promise<void> {
   const pid = child.pid
@@ -595,6 +634,7 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     return
   }
   if (process.platform === "win32") {
+    await cleanupWslTask(child)
     await new Promise<void>((resolve) => {
       let finished = false
       const done = (): void => {
@@ -825,7 +865,7 @@ export function isWslCommand(command: string): boolean {
  * bridge switch is on. wsl.js is imported lazily so this module keeps no
  * load-time cycle with it.
  */
-export async function resolveSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
+export async function resolveSpawnSpec(command: string, args: string[], cwd?: string): Promise<SpawnSpec> {
   if (!isWslCommand(command)) return await buildSpawnSpec(command, args)
   const { featureEnabled } = await import("./features.js")
   if (!featureEnabled("wslCliBridge")) {
@@ -840,9 +880,11 @@ export async function resolveSpawnSpec(command: string, args: string[]): Promise
   const found = await wsl.discoverWslCommand(distro, name)
   if (!found) throw new Error(`WSL 发行版 ${distro} 内未找到可执行文件：${name}`)
   const pathValue = [...found.dirs, wsl.WSL_DEFAULT_PATH].join(":")
+  const marker = randomUUID()
   return {
     file: exe,
-    args: wsl.buildWslArgs(distro, found.path, args, pathValue),
+    args: wsl.buildWslArgs(distro, found.path, args, pathValue, {}, cwd, marker),
+    wsl: true,
     display: `wsl.exe -d ${distro} -- ${found.path} ${args.join(" ")}`.trim(),
   }
 }

@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.15.0`. This document describes the current version only.
+Current version: `0.19.2`. This document describes the current version only.
 
 ## Features
 
@@ -140,6 +140,8 @@ An existing user-local `meetings/` directory is preserved. It is not deleted or 
 
 All switches are independent. Disabling one only degrades its read or assembly path and never opens a second write path. `team_snapshot.features` exposes the effective values.
 
+Decided: the six hot-path switches `health.probeCache`, `store.idleSkipScan`, `event.frameCoalesce`, `capability.negotiation`, `startup.snapshotPrebuild`, and `task.watchdog` stay off by default and must not be enabled early until the real-CLI first-probe p95 and firstSnapshot metrics are met under the original definitions and accepted.
+
 | Switch | Snapshot Field | Off Environment Variable | Deterministic Fallback |
 | --- | --- | --- | --- |
 | `adapter.structuredErrors` | `features.adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS=0` | Basic error text only; no retries or silent model switching |
@@ -149,6 +151,22 @@ All switches are independent. Disabling one only degrades its read or assembly p
 | `avatar.customUpload` | `features.avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD=0` | Built-in animal avatars only; saved custom configuration remains read-only |
 | `antigravity.scopedHeadless` | `features.antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS=0` | No session `--settings`; `--mode`/`--effort`/`--add-dir` and soft-deny diagnostics remain |
 | `antigravity.acpTransport` | `features.antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT=1` (default `false`) | Phase 1 headless by default; ACP failures deterministically fall back to Phase 1 with `acp_fallback` |
+| `health.probeCache` | `features.healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE=1` (default `false`) | When on, probe results carry `live/cache/stale-cache` source and `cachedAt` with exponential backoff after failures; when off, the legacy probe path runs (version/auth/quota still execute concurrently and read-only) |
+| `store.idleSkipScan` | `features.storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN=1` (default `false`) | When on, a single writer skips the full `tasks/` disk scan when nothing changed externally; config/runs always refresh by file mtime; read-only instances still scan fully for multi-process consistency. Known boundary: an external process rewriting an existing `tasks/<id>.json` in place (without changing the directory mtime) is not detected — task files are only written atomically by the single writer, and in-place rewriting is an unsupported external write path |
+| `event.frameCoalesce` | `features.eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE=1` (default `false`) | When on, high-frequency message/raw output is coalesced in 24ms frames; terminal states, approvals, errors, and cancellations are persisted immediately without delay or loss |
+| `capability.negotiation` | `features.capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION=1` (default `false`) | When on, unsupported thinking/context parameters (for example on opencode) are explicitly recorded in `degradedParams`; when off, the legacy parameter path is used |
+| `startup.snapshotPrebuild` | `features.startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD=1` (default `false`) | When on, `initialize` waits for the first startup snapshot build and the first `team_snapshot` returns that cold-built snapshot; when off, `initialize` stays non-blocking. The switch moves build cost to startup and does not reduce end-to-end cold start time |
+| `task.watchdog` | `features.taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG=1` (default `false`) | When on, headless subprocesses that exit abnormally or stay silent for too long get their process group cleaned up and partial output preserved; the idle timer pauses while waiting for authorization and resumes forced termination after approval; Windows subprocesses are always `detached:false`. `team_task_retry` and `team_task_takeover` only declare `_meta.ui.visibility=["app"]`; whether they are hidden from the model depends on the host (not server-side hard isolation). Retry and takeover never switch models, widen permissions, or auto-approve; when off, error text keeps the legacy path |
+| `wsl.cliBridge` | `features.wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE=1` (default `false`) | When on, CLIs inside WSL distros can be probed and executed: only distro-local absolute paths are accepted, and any `readlink -f` result landing under `/mnt` is treated as a false hit and rejected; host `QODER_CONFIG_DIR`/`QODER_PLUGIN_ROOT`/`QODER_NODE_RUNTIME` are never passed into the distro; WSL + worktree combinations are fail-closed; cwd accepts only distro-local absolute paths, is canonicalized with `readlink -f` and checked with `test -d`, and is applied with `wsl.exe --cd`; host paths and `/mnt` cwd values are rejected; cancellation and the watchdog clean up inner processes by a unique env marker; when off, only the host path is used. Default-on after acceptance |
+| `session.t3Layout` | `features.sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT=1` (default `false`) | When on, the chat view switches to a three-column workbench (session rail / conversation / inspector); the inspector is read-only and shows the pending approval count, the last 20 tool events, and the `modifiedFiles` list, without duplicating approval buttons or file-level Git diffs; narrow containers collapse the inspector (≤959px) and the rail (≤719px); the first screen defaults to the chat view. When off, the single-column layout and the original first screen are kept. Default-on after acceptance |
+
+## Standalone Dual Mode and Portable Profile
+
+- **Dual mode**: the same `dist/server.mjs` runs in MCP mode by default (host MCP Apps + postMessage bridge); with `--mode=standalone` it starts a local workbench and prints `http://127.0.0.1:<port>/#token=...`; opening that URL in a browser gives the full console, and scheduling, storage, approvals, and the sandbox all reuse the same chain.
+- **Security locks**: it listens on `127.0.0.1` only (kernel-assigned port); the one-time token travels in the URL fragment, the first `/rpc` exchanges it for an `HttpOnly; SameSite=Strict` session cookie and the token is invalidated immediately, with 30-minute idle expiry; every request validates `Origin`/`Host`, preflight always returns 403, and no CORS headers are returned; static files come only from the dist whitelist and HTML responses carry a CSP.
+- **Transport**: `/rpc` carries the same JSON-RPC as MCP (`ui/initialize`, `tools/call`) and `/events` provides SSE push; when the stream drops it falls back to the existing polling, without adding a second write path.
+- **Avatars**: built-in cats are inlined in `app.js` and identical in both modes; custom avatars prefer MCP `resources/read` and fall back to `team_avatar_read` when the host does not support resources; standalone uses the same resource channel over `/rpc`, with the same fallback chain.
+- **Portable profile**: `CLI_TEAM_PROFILE_DIR=<dir>` packs configuration, runs, tasks, health, and avatars into a single directory for easy copying; an explicit `CLI_TEAM_DATA_DIR` takes precedence.
 
 ## Antigravity Permissions and Sandbox
 

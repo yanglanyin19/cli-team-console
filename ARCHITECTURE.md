@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.17.0）
+# 架构说明（0.19.2）
 
 ## 目标
 
@@ -14,7 +14,7 @@
 ### shared
 
 - `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、主题、成员与头像契约；包含 `CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：13 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`：15 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/cli-error.ts`：`parseCliInvocationError()` 白名单提取与截断、`normalizeCliInvocationError()`、`cliErrorHeadline()`、`describeCliError()` 与 `formatRetryAfter()`。
 - `src/shared/task-dag.ts`：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` 与 `CYCLIC_LANE`。
 - `src/shared/flow-projection.ts`：`dagProjection()`、`legacyStatusProjection()`、`selectFlowProjection()`、`compareFlowProjections()` 与 `legacyStatusRank()`。
@@ -144,6 +144,7 @@
 - 服务端校验格式白名单、魔数、MIME、扩展名、大小与像素上限；SVG 拒绝脚本、事件属性、危险协议、外链与嵌入文档。
 - 文件写入使用受控目录、服务端强制重命名、原子写入与旧文件清理。
 - UI 一律使用 `<img>`，回退链为自定义 → Provider 内置动物 → 全局默认 → 文字徽章。
+- 自定义头像优先通过 MCP `resources/read`（`ui://cli-team-console/avatar/<file>?v=<hash>`）读取；宿主不支持或读取失败时回退 `team_avatar_read`，standalone 的 `/rpc` 复用同一 `resourcesReadResult`。
 - `avatar.customUpload` 关闭时隐藏并拒绝上传，已保存配置只读不动。
 
 ## 能力矩阵、两级参数回退与取消信号
@@ -163,7 +164,7 @@
 
 ## 正交回退开关
 
-14 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
+15 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
 
 | 开关名 | 快照字段 | 环境变量 | 关闭行为 |
 | --- | --- | --- | --- |
@@ -180,6 +181,8 @@
 | `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认关闭；开启后 opencode 等不支持的参数显式记录 degradedParams |
 | `startup.snapshotPrebuild` | `startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD` | 默认关闭；开启后 initialize 等待启动期快照预构建，首个 team_snapshot 返回冷构建快照；构建成本前移到启动，端到端冷启动总时间不降低 |
 | `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认关闭；开启后 headless 异常退出/长时无输出清理进程组并保留半截输出；恢复工具仅声明 appOnly 元数据，模型侧隐藏依赖宿主；不自动换模型/扩权/审批，关闭时错误文案保持旧路径 |
+| `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启后探测并执行 WSL 发行版内 CLI，仅接受发行版本地绝对路径，`/mnt` 命中一律拒绝；WSL + worktree fail-closed |
+| `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | 默认关闭；开启后对话视图为三栏工作台（右栏只读），窄屏折叠；关闭时保持单列布局 |
 
 ## 启动、快照与日志性能
 
@@ -192,6 +195,7 @@
 - **单写者空闲跳扫**：开启 `store.idleSkipScan` 后，单写者仅在 tasks 目录 mtime 未变化时跳过逐文件扫描（本地写入走原子重命名，同样会改变目录 mtime）；config/runs 始终按各自文件 mtime 在任何早退之前刷新。已知边界：外部进程**就地改写**已有 `tasks/<id>.json`（不改目录 mtime）在开关开启时不会被本进程发现；任务文件只由单一写者原子写入，就地改写属不支持的外部写路径，任何新建/删除/重命名仍会被发现，下一次目录 mtime 变化后的全量扫描会重新 stat 并读入该文件。只读实例始终扫描以保持多进程一致。
 - **24ms 事件合帧**：开启 `event.frameCoalesce` 后，CLI stdout 与 ACP message/raw 事件在 24ms 窗口内合并；`status/error/result`、审批、取消与权限事件立即 flush，缓冲区按 128 条/64KB 有界。
 - **并发只读探测**：健康探测的版本、认证、额度命令并发执行；开启 `health.probeCache` 后结果带 `source`/`cachedAt` 并失败退避，缓存命中不冒充实时探测。
+- **健康来源**：宿主探测在 probe cache 关闭时标注 `source: "host"`；WSL 探测为 `wsl:<distro>`；开启缓存后的 `live/cache/stale-cache` 语义不变。
 - **模型缓存合并**：实时模型命令失败（含“未找到可执行文件”）时合并磁盘缓存与本地配置并进入冷却，不再每次请求都 spawn；无 `sourcesKey` 的旧缓存按 TTL 视为有效，不再永久失效。派发校验先查新鲜缓存，未知模型才触发一次实时发现；`force` 会绕过磁盘冷却，因此失败的强制发现在进程内额外冷却 30s。实时不可用时只信任配置/内置发现，不使用可能过期的缓存放行已移除模型。
 
 ## 安装与更新模型
@@ -267,6 +271,15 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 ## WSL 桥接
 
+- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`。
+- **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
+- **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
+- **cwd 分叉**：WSL CLI 的 cwd 先经 `readlink -f` 复核最终落点（`/mnt` 拒绝），再在发行版内用 `/usr/bin/test -d` 校验；宿主路径经 `toWslPath` 给出映射后拒绝，`/mnt` 落点用 `toWindowsPath` 显示对应宿主路径；启动参数使用 `wsl.exe --cd`，宿主 `spawn` 的 cwd 置空，不把 Linux 路径交给 Windows。
+- **内层生命周期**：每次任务生成随机 `CLI_TEAM_WSL_TASK` 标记并显式传入内层 env；`killProcessTree` 从 `wsl.exe` 的 spawnargs 识别发行版与标记，用 `find /proc ... -exec grep -l` 筛选 environ，再由 `/usr/bin/kill -KILL` 精确清理，无 shell；随后仍执行宿主 `taskkill /T /F`。
+- **隔离**：宿主 `QODER_CONFIG_DIR`、`QODER_PLUGIN_ROOT`、`QODER_NODE_RUNTIME` 不传入发行版；内层 env 仅显式设置 PATH/HOME/LANG/TERM 与必要代理。
+- **首期边界**：WSL + `worktree:true` 全路径 fail-closed 拒绝；不开 WSL ACP；不做跨文件系统 worktree。
+- **开关**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭，验收通过后默认开启。
+
 ## standalone 双模与传输桥
 
 - **入口**：`src/server/index.ts` 识别 `--mode=standalone`（缺省 `mcp`）；standalone 分支不注册 stdio 传输，只启动 `src/server/standalone.ts` 的回环 HTTP 服务。
@@ -274,7 +287,9 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 - **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口且 URL fragment 带 `token=` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），其余 UI 代码零改动。
 - **应用外壳**：standalone 把 `app.html` 的 `/* APP_STYLE */`、`/* APP_SCRIPT */` 替换为 `/app.css`、`/app.js` 引用，保持 `script-src 'self'` 严格 CSP，不做内联脚本。
 - **构建**：`scripts/build.mjs` 的服务端打包启用 esbuild `splitting`，懒加载模块拆为独立 chunk，入口仍输出 `dist/server.mjs`；这是 server.mjs 预算余量的关键来源。
+- **chunk 门禁**：`scripts/check.mjs` 解析 `server.mjs`、`app.js` 与全部 chunk 的相对模块引用，断言目标存在、模块非空且从入口可达；缺失、越界与旧构建孤儿 chunk 均失败，无需硬编码内容哈希文件名。
 - **便携口袋**：`CLI_TEAM_PROFILE_DIR` 在 `paths.ts` 中解析为数据目录，`CLI_TEAM_DATA_DIR` 优先；解析结果仍在进程启动时冻结。
+
 ## 对话工作台（t3 三栏）
 
 - **开关**：`session.t3Layout`（`CLI_TEAM_WORKBENCH_LAYOUT`）开发期默认关闭，验收通过后默认开启。
@@ -282,11 +297,3 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 - **增量对话流**：`src/ui/stream-diff.ts` 提供 `eventSignature` 与 `planStreamUpdate`；`syncStream()` 只删除并重绘签名分叉后的尾部，已完成消息的 DOM 保持冻结（500 事件追加 1 条只渲染 1 行）。
 - **只读边界**：右栏只展示待审批计数、工具事件与变更文件清单；审批仍只在吸顶审批条处理，不新增第二条审批写路径。
 - **窄屏**：容器宽度 ≤959px 隐藏右栏，≤719px 隐藏左栏；360px 下无横向溢出。
-
-
-- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`。
-- **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
-- **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
-- **隔离**：宿主 `QODER_CONFIG_DIR`、`QODER_PLUGIN_ROOT`、`QODER_NODE_RUNTIME` 不传入发行版；内层 env 仅显式设置 PATH/HOME/LANG/TERM 与必要代理。
-- **首期边界**：WSL + `worktree:true` 全路径 fail-closed 拒绝；不开 WSL ACP；不做跨文件系统 worktree。
-- **开关**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭，验收通过后默认开启。

@@ -449,8 +449,8 @@ export interface ProviderHealth {
     channelMismatch?: boolean
   }
   checkedAt?: string
-  /** Where this health result came from: live probe, cache, or stale fallback. */
-  source?: "live" | "cache" | "stale-cache" | `wsl:${string}`
+  /** Where this health result came from: host/WSL probe, live cached probe, cache, or stale fallback. */
+  source?: "host" | "live" | "cache" | "stale-cache" | `wsl:${string}`
   /** Original probe time when this is a cache/stale-cache result. */
   cachedAt?: string
   /** Runtime capabilities probed for this provider (e.g. native sandbox). */

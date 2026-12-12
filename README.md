@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.17.0`。本文只描述当前版本的功能与用法。
+当前版本：`0.19.2`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -166,8 +166,7 @@
 | `capability.negotiation` | `features.capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION=1`（默认 `false`） | 开启后 opencode 等不支持的思考/上下文参数显式记录 `degradedParams`；关闭时保持旧参数路径 |
 | `startup.snapshotPrebuild` | `features.startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD=1`（默认 `false`） | 开启后 `initialize` 等待启动期首个快照构建完成，首个 `team_snapshot` 返回该冷构建快照；关闭时保持非阻塞 initialize。该开关把构建成本前移到启动，不降低端到端冷启动总时间 |
 | `task.watchdog` | `features.taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG=1`（默认 `false`） | 开启后 headless 子进程异常退出/长时无输出时清理进程组并保留半截输出；等待授权期间暂停 idle 计时，审批解除后恢复强杀；Windows 子进程始终 `detached:false`，控制台/进程组语义不随开关变化。`team_task_retry` 与 `team_task_takeover` 仅声明 `_meta.ui.visibility=["app"]`，模型侧是否隐藏取决于宿主（非服务端硬隔离）。重试/接盘不自动换模型、不扩大权限、不自动审批；关闭时错误文案保持旧路径 |
-| `wsl.cliBridge` | `features.wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE=1`（默认 `false`） | 开启后允许探测并执行 WSL 发行版内的 CLI：仅接受发行版本地绝对路径，`readlink -f` 落在 `/mnt` 一律判为假命中并拒绝；宿主 `QODER_CONFIG_DIR`/`QODER_PLUGIN_ROOT`/`QODER_NODE_RUNTIME` 不传入发行版；WSL + worktree 组合 fail-closed 拒绝；关闭时只走宿主链路。验收通过后默认开启 |
-
+| `wsl.cliBridge` | `features.wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE=1`（默认 `false`） | 开启后允许探测并执行 WSL 发行版内的 CLI：仅接受发行版本地绝对路径，`readlink -f` 落在 `/mnt` 一律判为假命中并拒绝；宿主 `QODER_CONFIG_DIR`/`QODER_PLUGIN_ROOT`/`QODER_NODE_RUNTIME` 不传入发行版；WSL + worktree 组合 fail-closed 拒绝；cwd 只接受发行版本地绝对路径，启动前 `readlink -f` 复核落点并 `test -d` 校验并经 `wsl.exe --cd` 设置，宿主路径与 `/mnt` cwd 均拒绝；取消/看门狗按唯一 env 标记清理发行版内残留进程；关闭时只走宿主链路。验收通过后默认开启 |
 | `session.t3Layout` | `features.sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT=1`（默认 `false`） | 开启后对话视图切到三栏工作台：左会话栏 / 中对话 / 右检查器；右栏只读展示待审批计数、最近 20 条工具事件与 `modifiedFiles` 清单，不复制审批按钮、不做文件级 Git Diff；窄屏按容器宽度折叠右栏（≤959px）与左栏（≤719px）；首次进入默认落在对话视图。关闭时保持单列布局与原首屏。验收通过后默认开启 |
 
 ## standalone 双模与便携口袋
@@ -175,7 +174,7 @@
 - **双模**：同一份 `dist/server.mjs` 默认以 MCP 模式运行（宿主 MCP Apps + postMessage 桥）；加 `--mode=standalone` 则启动本地工作台，终端打印 `http://127.0.0.1:<port>/#token=...`，浏览器打开即可使用，调度、存储、审批与沙箱全部复用同一条链路。
 - **安全锁**：仅监听 `127.0.0.1`（内核分配端口）；一次性口令经 URL fragment 传递，首次 `/rpc` 换取 `HttpOnly; SameSite=Strict` 会话 cookie 后立即作废，空闲 30 分钟失效；每个请求校验 `Origin`/`Host`，预检一律 403，不返回任何 CORS 头；静态文件只来自 dist 白名单，HTML 响应带 CSP。
 - **传输**：`/rpc` 承载与 MCP 相同的 JSON-RPC（`ui/initialize`、`tools/call`），`/events` 提供 SSE 推送；断流时退回既有轮询，不新增第二条写路径。
-- **头像**：内置猫随 `app.js` 内联，两模一致；自定义头像仍走 `team_avatar_read`，standalone 经 `/rpc` 调用同一工具，回退链不变。
+- **头像**：内置猫随 `app.js` 内联，两模一致；自定义头像优先经 MCP `resources/read` 读取，宿主不支持时回退 `team_avatar_read`；standalone 经 `/rpc` 使用同一资源通道，回退链不变。
 - **便携口袋**：`CLI_TEAM_PROFILE_DIR=<目录>` 把配置、runs、tasks、健康与头像等全部状态收进单一目录，便于整体拷贝迁移；显式 `CLI_TEAM_DATA_DIR` 优先级更高。
 
 ## Antigravity 权限与沙箱

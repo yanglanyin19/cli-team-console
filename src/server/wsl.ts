@@ -88,8 +88,9 @@ export function buildWslHostEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** env KEY=VALUE assignments for the inner process; PATH always comes first. */
-export function buildWslInnerEnvArgs(pathValue: string, base: NodeJS.ProcessEnv = {}): string[] {
+export function buildWslInnerEnvArgs(pathValue: string, base: NodeJS.ProcessEnv = {}, marker = ""): string[] {
   const args = [`PATH=${pathValue}`]
+  if (marker) args.push(`CLI_TEAM_WSL_TASK=${marker}`)
   for (const key of INNER_ENV_KEYS) {
     const value = base[key]
     if (typeof value === "string" && value.length > 0) args.push(`${key}=${value}`)
@@ -104,8 +105,42 @@ export function buildWslArgs(
   args: string[],
   pathValue = WSL_DEFAULT_PATH,
   base: NodeJS.ProcessEnv = {},
+  cwd?: string,
+  marker = "",
 ): string[] {
-  return ["-d", assertDistroName(distro), "--", "env", ...buildWslInnerEnvArgs(pathValue, base), command, ...args]
+  return ["-d", assertDistroName(distro), ...(cwd ? ["--cd", cwd] : []), "--", "env", ...buildWslInnerEnvArgs(pathValue, base, marker), command, ...args]
+}
+
+/** Validate a distro-local cwd; host paths and /mnt mounts are never accepted. */
+export async function validateWslCwd(cwd: string, roots: (string | undefined)[] = [], probe = probeWslDirectory): Promise<string> {
+  const value = cwd.trim()
+  if (!value || value.includes(NUL) || value.length > 1024) throw new Error("WSL cwd 为空、过长或含非法字符")
+  const hostPath = toWslPath(value)
+  if (hostPath) throw new Error(`WSL cwd 不接受宿主路径 ${value}（会映射为 ${hostPath}）；请使用发行版本地绝对路径`)
+  if (isMntLanding(value)) {
+    const windows = toWindowsPath(value) ?? value
+    throw new Error(`WSL cwd 拒绝 /mnt 宿主挂载落点（${windows}）；请使用发行版本地绝对路径`)
+  }
+  if (!value.startsWith("/") || /(?:^|[/])[.][.](?:[/]|$)/.test(value)) throw new Error("WSL cwd 必须是不含 .. 的发行版本地绝对路径")
+  const localRoots = roots.filter((root): root is string => typeof root === "string" && root.startsWith("/") && !isMntLanding(root))
+  if (localRoots.length && !localRoots.some((root) => value === root || value.startsWith(root.endsWith("/") ? root : `${root}/`))) {
+    throw new Error("WSL cwd 超出请求提供的发行版本地目录范围")
+  }
+  await probe(value)
+  return value
+}
+
+async function probeWslDirectory(cwd: string): Promise<void> {
+  const exe = await resolveWslExecutable()
+  if (!exe) throw new Error("未找到 wsl.exe，无法校验 WSL cwd")
+  const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await listDistros())[0]
+  if (!distro) throw new Error("未找到可用的 WSL 发行版")
+  const canonical = await runCommand(exe, ["-d", assertDistroName(distro), "--", WSL_READLINK, "-f", cwd], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
+  const resolved = canonical.stdout.trim()
+  if (canonical.code !== 0 || !resolved.startsWith("/")) throw new Error(`WSL 发行版 ${distro} 内 cwd 无法解析：${cwd}`)
+  if (isMntLanding(resolved)) throw new Error(`WSL cwd 实际落到宿主挂载 ${toWindowsPath(resolved) ?? resolved}，已拒绝`)
+  const result = await runCommand(exe, ["-d", assertDistroName(distro), "--", "/usr/bin/test", "-d", resolved], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
+  if (result.code !== 0) throw new Error(`WSL 发行版 ${distro} 内 cwd 不存在或不是目录：${cwd}`)
 }
 
 export async function resolveWslExecutable(): Promise<string | null> {
