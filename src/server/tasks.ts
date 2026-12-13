@@ -366,9 +366,9 @@ export function buildAcpBaselineKey(input: {
   })
 }
 
-function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], mode: TaskMode): ProviderConfig | null {
+function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], wantWsl = false): ProviderConfig | null {
   const order = ["claude", "codex", "opencode", "qwen", "codebuddy"]
-  const enabled = Object.values(providers).filter((provider) => provider.enabled)
+  const enabled = Object.values(providers).filter((p) => p.enabled && (p.custom?.executable?.trim() || p.executable).startsWith("/") === wantWsl)
   if (!enabled.length) return null
   enabled.sort((a, b) => {
     const indexA = order.indexOf(a.id)
@@ -383,7 +383,6 @@ function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: Te
     if (!isTerminal(task.status)) load.set(task.providerId, (load.get(task.providerId) ?? 0) + 1)
   }
   const least = [...enabled].sort((a, b) => (load.get(a.id) ?? 0) - (load.get(b.id) ?? 0))
-  void mode
   return least[0] ?? enabled[0]
 }
 
@@ -749,8 +748,9 @@ export class TaskManager {
       const resolvedId = member ? member.providerId : requestedId
       if (!resolvedId || resolvedId === "auto") {
         if (config.selectionMode === "manual") throw new Error("selectionMode=manual 时必须显式指定 providerId")
-        provider = chooseAutoProvider(config.providers, allTasks, mode) ?? undefined
-        if (!provider) throw new Error("没有已启用的 provider")
+        const wantWsl = process.platform === "win32" && (input.cwd || context.cwd || process.cwd()).trim().startsWith("/")
+        provider = chooseAutoProvider(config.providers, allTasks, wantWsl) ?? undefined
+        if (!provider) throw new Error(wantWsl ? "没有已启用的 WSL CLI" : "没有已启用的 Windows/本机 CLI")
       } else {
         provider = config.providers[resolvedId]
         if (!provider) throw new Error(`未知 providerId: ${resolvedId}`)

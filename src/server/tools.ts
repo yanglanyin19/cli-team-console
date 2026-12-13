@@ -1139,6 +1139,19 @@ export async function callTool(
         const requestTitle = args.title === undefined ? undefined : assertPlainText(args.title, "title", 1000)
         const executionMode = optionalExecutionMode(args.executionMode, "executionMode")
         const tasks = args.tasks.map(parseDelegateTask)
+        if (process.platform === "win32") {
+          const cfg = deps.store.config
+          for (const item of tasks) {
+            const pid = item.memberId ? cfg.members?.[item.memberId]?.providerId : item.providerId
+            if (!pid || pid === "auto") continue
+            const p = cfg.providers[pid]
+            const exec = p ? (p.custom?.executable?.trim() || p.executable) : ""
+            const rawCwd = (item.cwd ?? context.cwd ?? "").trim()
+            if (p && !exec.startsWith("/") && rawCwd.startsWith("/")) {
+              throw new Error(`Windows CLI（${p.name}）与 WSL 已彻底隔离，不接受 Linux 路径 ${rawCwd}；请改用 WSL CLI 或传入 Windows 目录`)
+            }
+          }
+        }
         const result = await deps.tasks.delegate(
           { title: requestTitle, executionMode, tasks: tasks as DelegateInput["tasks"] },
           context,

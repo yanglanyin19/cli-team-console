@@ -2,6 +2,12 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.19.5] - 2026-12-13
+
+### 优化与新增
+- **Windows 与 WSL 彻底隔离（方案 A）**：设置页主列表拆分为「Windows 本机」与「WSL」独立分组，右侧「WSL 桥接」卡片新增 `WSL 默认工作目录`（拒绝 Windows 路径和 `/mnt` 挂载）；对话页 CLI 下拉按环境 `<optgroup>` 分组，切换 Windows ↔ WSL 自动记忆并切换对应目录，并在误填跨环境路径时显示守卫提示条且禁用发送；后端 `chooseAutoProvider` 按工作目录环境选人，`team_delegate` 双向拒绝跨环境路径混用。
+
+
 ## [0.19.4] - 2026-12-13
 
 ### 优化与新增

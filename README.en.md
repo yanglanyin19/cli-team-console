@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.19.4`. This document describes the current version only.
+Current version: `0.19.5`. This document describes the current version only.
 
 ## Features
 
@@ -16,7 +16,7 @@ Current version: `0.19.4`. This document describes the current version only.
 - **Host-Led Multi-Round Discussion**: Multiple CLIs can analyze a topic through parallel read-only tasks and cross-review through `team_send`; the host synthesizes consensus, disagreements, risks, and recommendations. See [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md).
 - **15 Orthogonal Fallback Switches**: `adapter.structuredErrors`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `antigravity.scopedHeadless`, `antigravity.acpTransport`, `health.probeCache`, `store.idleSkipScan`, `event.frameCoalesce`, `capability.negotiation`, `startup.snapshotPrebuild`, `task.watchdog`, `wsl.cliBridge`, and `session.t3Layout`. Default-off switches are `antigravity.acpTransport`, the six hot-path switches, `wsl.cliBridge`, and `session.t3Layout`; the rest default to on.
 - **Flow · Chat · Settings Navigation**: Three primary destinations separate task orchestration, CLI conversation, and configuration. The Chat tab and Flow page read the same task facts.
-- **Graphical CLI Chat Tab**: Reuses the unified dispatch channel, focuses on chat sessions by default with a toggle for host MCP tasks, merges streaming assistant replies while folding deduplicated status/tool events into compact capsules, supports per-turn overrides plus `@cli` / `/model` quick switching, defaults to `Enter` send with `Shift+Enter` newline and IME guard (switchable to `Ctrl/Cmd+Enter`), labels summary continuation explicitly, pins approvals at the top, and offers one-click retry/takeover when `task.watchdog` is enabled.
+- **Graphical CLI Chat Tab**: Reuses the unified dispatch channel, focuses on chat sessions by default with a toggle for host MCP tasks, groups CLIs into Windows Host vs. WSL with automatic working-directory pairing and cross-environment guards, merges streaming assistant replies while folding deduplicated status/tool events into compact capsules, supports per-turn overrides plus `@cli` / `/model` quick switching, defaults to `Enter` send with `Shift+Enter` newline and IME guard (switchable to `Ctrl/Cmd+Enter`), labels summary continuation explicitly, pins approvals at the top, and offers one-click retry/takeover when `task.watchdog` is enabled.
 - **Per-Session ACP Hot Reuse**: A generation state machine reuses ACP connections for the same session, deterministically rebuilds after baseline changes, and releases resources when the chat closes.
 - **Dual-Source Skills & Read-Only MCP Discovery**: Opt-in host and CLI global skill sources accept only strict `skills/*/SKILL.md` paths. MCP discovery reads allowlisted configs and returns sanitized summaries only.
 
@@ -99,7 +99,7 @@ Built-in provider commands and links come from the catalog. User model, reasonin
 ## Settings and Accessibility
 
 - **Unified debounced auto-save**: global concurrency (`1–32`), per-provider concurrency (`1–16`), WSL bridge config, chat send-key preference, and regular fields such as model, reasoning effort, context window, theme, and colors share a short debounce and save automatically. Auto-save applies **only to newly dispatched tasks**; running and completed tasks retain the configuration frozen at dispatch.
-- **Minimal Settings & Visual WSL Bridge**: Settings displays installed-and-enabled CLIs in the primary list while collapsing inactive/missing CLIs, custom CLI form, members, and skill trust sections by default; the optional CLI dropdown shows names only. The **WSL Bridge** card provides toggle, distro selection, and one-click scan-and-add inside Settings.
+- **Minimal Settings & Strict Windows/WSL Isolation**: Settings displays installed-and-enabled CLIs grouped into **Windows Host** and **WSL** (strictly isolated directories), while collapsing inactive/missing CLIs, custom CLI form, members, and skill trust sections by default; the optional CLI dropdown shows names only. The **WSL Bridge** card provides toggle, distro selection, default Linux cwd (`TeamConfig.wsl.defaultCwd`, rejecting `/mnt`), and collapsible scan-and-add.
 - **Compact provider cards**: each card shows one primary action matching its current state. Secondary actions such as install, update, and detection live in the `…` menu, and the avatar editor is collapsed by default.
 - **Three Antigravity profiles**: `strict` / `scoped` / `unrestricted` use a segmented selector inside the collapsed **Advanced Permissions & ACP** area. `unrestricted` requires explicit confirmation and, like extra allow rules, retains manual saving. ACP rule snippets still require manual merging; the plugin never writes global configuration.
 - **Stable status and numeric layout**: streaming sessions and task cards use static colors, icons, and text instead of continuous pulse animations. Durations, percentages, event counts, token estimates, rounds, and attempts use tabular numerals.

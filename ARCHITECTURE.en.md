@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.19.4`)
+# Architecture Overview (`0.19.5`)
 
 ## Goals
 
@@ -252,7 +252,8 @@ Constraints:
 - **Inner lifecycle**: each task gets a random `CLI_TEAM_WSL_TASK` marker in the explicit inner env; `killProcessTree` reads the distro and marker from `wsl.exe` spawnargs, filters `/proc/*/environ` with shell-free `find ... -exec grep -l`, and kills only those pids with `/usr/bin/kill -KILL` before the usual host `taskkill /T /F`.
 - **Isolation**: host `QODER_CONFIG_DIR`, `QODER_PLUGIN_ROOT`, and `QODER_NODE_RUNTIME` are never passed into the distro; the inner env only sets PATH/HOME/LANG/TERM and required proxies explicitly.
 - **First-phase boundary**: WSL + `worktree:true` is fail-closed on every path; no WSL ACP; no cross-filesystem worktrees.
-- **Switch & Config**: `wsl.cliBridge` (`CLI_TEAM_WSL_CLI_BRIDGE`) is off by default; Settings persists `TeamConfig.wsl` as runtime fallback while environment variables keep highest precedence.
+- **Strict bidirectional isolation**: Host Windows and WSL environments are strictly isolated: `chooseAutoProvider()` filters CLIs by whether `cwd` starts with `/` (on `win32`); `team_delegate` rejects Linux `/` paths passed to host CLIs; `validateWslCwd` rejects host paths and `/mnt` mounts; Settings and Chat UI group CLIs by environment and auto-pair/guard working directories.
+- **Switch & Config**: `wsl.cliBridge` (`CLI_TEAM_WSL_CLI_BRIDGE`) is off by default; Settings persists `TeamConfig.wsl` (`enabled`, `distro`, `defaultCwd`) as runtime fallback while environment variables keep highest precedence.
 
 ## Standalone Dual Mode and Transport Bridge
 

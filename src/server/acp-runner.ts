@@ -694,7 +694,7 @@ export class AcpSessionRunner extends EventEmitter {
       },
       clientInfo: {
         name: "cli-team-console",
-        version: this.opts.clientVersion ?? "0.19.4",
+        version: this.opts.clientVersion ?? "0.19.5",
       },
     })
     if (!isRecord(raw) || raw.protocolVersion !== 1) {

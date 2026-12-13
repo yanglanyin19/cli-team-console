@@ -99,12 +99,21 @@ export function defaultProviders(): Record<string, ProviderConfig> {
 
 const WSL_DISTRO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
+function isValidWslCwdValue(cwd: string): boolean {
+  if (!cwd) return true
+  if (cwd.length > 512 || cwd.includes("\u0000") || !cwd.startsWith("/")) return false
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(cwd)) return false
+  return !/^\/mnt\/[a-z](\/|$)/i.test(cwd)
+}
+
 function normalizeWslConfig(raw: unknown): WslBridgeConfig {
-  if (!isRecord(raw)) return { enabled: false, distro: "" }
+  if (!isRecord(raw)) return { enabled: false, distro: "", defaultCwd: "" }
   const distroRaw = typeof raw.distro === "string" ? raw.distro.trim() : ""
+  const cwdRaw = typeof raw.defaultCwd === "string" ? raw.defaultCwd.trim() : ""
   return {
     enabled: raw.enabled === true,
     distro: WSL_DISTRO_RE.test(distroRaw) ? distroRaw : "",
+    defaultCwd: isValidWslCwdValue(cwdRaw) ? cwdRaw : "",
   }
 }
 
@@ -122,7 +131,7 @@ export function defaultConfig(): TeamConfig {
     defaultView: "flow",
     dialogLayout: "right",
     chatSendKey: "enter",
-    wsl: { enabled: false, distro: "" },
+    wsl: { enabled: false, distro: "", defaultCwd: "" },
     trustedSkillDirectories: [],
     avatar: defaultAvatarConfig(),
     appearance: {
@@ -434,7 +443,7 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   }
   const next: TeamConfig = {
     ...current,
-    wsl: { ...(current.wsl ?? { enabled: false, distro: "" }) },
+    wsl: { ...(current.wsl ?? { enabled: false, distro: "", defaultCwd: "" }) },
     providers: { ...current.providers },
     appearance: { ...current.appearance, catAssets: { ...current.appearance.catAssets } },
     trustedSkillDirectories: [...current.trustedSkillDirectories],
@@ -474,7 +483,7 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   }
   if (patch.wsl !== undefined) {
     if (!isRecord(patch.wsl)) throw new Error("wsl 必须是对象")
-    const curWsl = next.wsl ?? { enabled: false, distro: "" }
+    const curWsl = next.wsl ?? { enabled: false, distro: "", defaultCwd: "" }
     const enabled = patch.wsl.enabled === undefined ? curWsl.enabled : patch.wsl.enabled === true
     let distro = curWsl.distro
     if (patch.wsl.distro !== undefined) {
@@ -483,7 +492,16 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
       if (trimmed && !WSL_DISTRO_RE.test(trimmed)) throw new Error(`wsl.distro 格式无效: ${trimmed}`)
       distro = trimmed
     }
-    next.wsl = { enabled, distro }
+    let defaultCwd = curWsl.defaultCwd ?? ""
+    if (patch.wsl.defaultCwd !== undefined) {
+      if (typeof patch.wsl.defaultCwd !== "string") throw new Error("wsl.defaultCwd 必须是字符串")
+      const trimmedCwd = patch.wsl.defaultCwd.trim()
+      if (!isValidWslCwdValue(trimmedCwd)) {
+        throw new Error("wsl.defaultCwd 必须是 WSL Linux 绝对路径（拒绝 Windows 路径和 /mnt 挂载）")
+      }
+      defaultCwd = trimmedCwd
+    }
+    next.wsl = { enabled, distro, defaultCwd }
   }
   if (patch.trustedSkillDirectories !== undefined) {
     if (!Array.isArray(patch.trustedSkillDirectories)) throw new Error("trustedSkillDirectories 必须是数组")

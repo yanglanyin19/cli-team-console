@@ -233,6 +233,7 @@ export type ChatSendKey = "enter" | "mod-enter"
 export interface WslBridgeConfig {
   enabled: boolean
   distro: string
+  defaultCwd?: string
 }
 
 export interface TeamConfig {

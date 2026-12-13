@@ -54,6 +54,21 @@ function field(l:string,c:HTMLElement){const w=el("label","chat-field");w.append
 function evText(e:TaskEvent){const t=e.text.replace(/\s+/g," ").trim();return t.length>1400?t.slice(0,1400)+"…":t||"（空事件）"}
 function normCmp(t:string){return t.replace(/\s+/g," ").trim()}
 function srcLabel(i:ChatSkillItem){return i.originLabel||(i.source==="builtin"?"内置技能":i.source==="trusted"?"受信目录":i.source||"来源")}
+function isWslProv(p?:ProviderConfig){return Boolean(p&&(p.custom?.executable?.trim()||p.executable).startsWith("/"))}
+function isMntPath(v:string){return /^\/mnt\/[a-z](\/|$)/i.test(v.trim())}
+function isValidLinuxCwd(v:string){const t=v.trim();return t.startsWith("/")&&!isMntPath(t)&&!/(?:^|\/)\.\.(?:\/|$)/.test(t)}
+function fillGroupedCli(s:HTMLSelectElement,sig:string,host:ProviderConfig[],wsl:ProviderConfig[],cur:string){
+  if(s.dataset.signature===sig&&Array.from(s.options).some(i=>i.value===cur)){if(s.value!==cur)s.value=cur;return}
+  const kids:HTMLElement[]=[]
+  const mk=(p:ProviderConfig)=>{const o=document.createElement("option");o.value=p.id;o.textContent=p.name||p.id;return o}
+  if(wsl.length>0){
+    if(host.length>0){const g=document.createElement("optgroup");g.label="Windows 本机";for(const p of host)g.appendChild(mk(p));kids.push(g)}
+    const gw=document.createElement("optgroup");gw.label="WSL（独立环境）";for(const p of wsl)gw.appendChild(mk(p));kids.push(gw)
+  }else{for(const p of host)kids.push(mk(p))}
+  s.replaceChildren(...kids)
+  if(cur&&!Array.from(s.options).some(i=>i.value===cur)){const o=document.createElement("option");o.value=cur;o.textContent=cur;s.appendChild(o)}
+  s.value=cur;s.dataset.signature=sig
+}
 
 type ChatBlock=
   |{kind:"user"|"assistant";sig:string;text:string;at:string;isResult?:boolean}
@@ -129,6 +144,7 @@ export class ChatViewController {
   cwdSelect!:HTMLSelectElement
   cwdInput!:HTMLInputElement
   cwdBanner!:HTMLElement
+  envGuardBanner!:HTMLElement
   cwdCarry!:HTMLInputElement
   providerHint!:HTMLElement
   modelSelect!:HTMLSelectElement
@@ -154,6 +170,9 @@ export class ChatViewController {
   providerId=""
   mode:"read"|"edit"="read"
   cwd=""
+  hostCwd=""
+  wslCwd=""
+  lastEnvWsl:boolean|null=null
   carrySummary=false
   model=""
   effort=""
@@ -225,7 +244,7 @@ export class ChatViewController {
 
     const cg=el("div","chat-group")
     this.providerSelect=el("select","input input-compact");this.providerSelect.id="chat-provider";this.providerSelect.setAttribute("aria-label","CLI")
-    this.providerSelect.addEventListener("change",()=>{this.providerId=this.providerSelect.value;const p=this.app.providers.find(x=>x.id===this.providerId);this.model=p?.model??"";this.effort=p?.reasoningEffort??"";this.context=p?.contextWindow??"";this.resourcesRequestedFor="";this.resourcesSig="";this.loadModels();this.syncCwd();this.syncParams();this.syncResources();this.syncComposer()})
+    this.providerSelect.addEventListener("change",()=>{this.onSwitchProvider(this.providerSelect.value)})
     this.modelSelect=el("select","input input-compact");this.modelSelect.setAttribute("aria-label","模型")
     this.modelSelect.addEventListener("change",()=>{this.model=this.modelSelect.value;this.syncParams()})
     const delWrap=el("label","chat-delegate-toggle")
@@ -246,7 +265,7 @@ export class ChatViewController {
     this.cwdSelect.addEventListener("change",()=>{if(!this.cwdSelect.value){this.cwdInput.focus();return}this.cwd=this.cwdSelect.value;this.cwdInput.value=this.cwd;this.syncCwd();this.syncParams()})
     const listId="chat-cwd-paths",list=el("datalist");list.id=listId
     this.cwdInput=el("input","input input-compact chat-cwd-input");this.cwdInput.type="text";this.cwdInput.setAttribute("list",listId);this.cwdInput.setAttribute("aria-label","工作目录");this.cwdInput.spellcheck=false;this.cwdInput.placeholder="工作目录路径"
-    this.cwdInput.addEventListener("input",()=>{this.cwd=this.cwdInput.value;this.syncCwd();this.syncParams()})
+    this.cwdInput.addEventListener("input",()=>{this.cwd=this.cwdInput.value;this.syncCwd();this.syncParams();this.syncComposer()})
     wg.append(field("模式",this.modeSelect),field("工作目录",this.cwdSelect),this.cwdInput,list)
     const params=el("div","chat-params")
     this.effortSelect=el("select","input input-compact");this.effortSelect.setAttribute("aria-label","思考强度")
@@ -270,6 +289,7 @@ export class ChatViewController {
     this.cwdCarry.addEventListener("change",()=>{this.carrySummary=this.cwdCarry.checked})
     cap.append(this.cwdCarry,document.createTextNode("带入上轮摘要"))
     this.cwdBanner.append(el("span","chat-cwd-text","切换工作目录将开启新会话"),cap);this.root.appendChild(this.cwdBanner)
+    this.envGuardBanner=el("div","chat-cwd-banner");this.envGuardBanner.dataset.wslCwdGuard="";this.envGuardBanner.hidden=true;this.root.appendChild(this.envGuardBanner)
     // 会话状态横幅 / 吸顶审批 / 对话流
     this.banner=el("div","chat-session-banner");this.banner.dataset.sessionBanner="";this.root.appendChild(this.banner)
     this.stickySlot=el("div","chat-sticky-slot");this.root.appendChild(this.stickySlot)
@@ -294,11 +314,45 @@ export class ChatViewController {
     acts.append(btnRow,this.sendKeySelect);comp.append(this.input,acts);this.root.appendChild(comp)
   }
 
+  private curIsWsl():boolean{return isWslProv(this.app.providers.find(p=>p.id===this.providerId))}
+  private defaultWslCwd():string{return this.snap.config.wsl?.defaultCwd?.trim()||"/root"}
+  private defaultHostCwd():string{
+    const roots=(this.app.chatResources?.workspaceRoots??[]).filter(r=>r&&!r.startsWith("/"))
+    return roots[0]??this.scoped().map(t=>t.cwd).find(c=>c&&!c.startsWith("/"))??""
+  }
+  private onSwitchProvider(nextId:string):void{
+    const prevWsl=this.lastEnvWsl??this.curIsWsl()
+    if(prevWsl&&isValidLinuxCwd(this.cwd))this.wslCwd=this.cwd.trim()
+    else if(!prevWsl&&this.cwd.trim()&&!this.cwd.trim().startsWith("/"))this.hostCwd=this.cwd.trim()
+    this.providerId=nextId
+    const p=this.app.providers.find(x=>x.id===nextId)
+    const nextWsl=isWslProv(p)
+    if(nextWsl!==prevWsl){
+      this.cwd=nextWsl?(this.wslCwd||this.defaultWslCwd()):(this.hostCwd||this.defaultHostCwd())
+      if(this.cwdInput)this.cwdInput.value=this.cwd
+    }
+    this.lastEnvWsl=nextWsl
+    this.model=p?.model??"";this.effort=p?.reasoningEffort??"";this.context=p?.contextWindow??""
+    this.resourcesRequestedFor="";this.resourcesSig=""
+    this.loadModels();this.syncCli();this.syncCwd();this.syncParams();this.syncResources();this.syncBanner();this.syncComposer()
+  }
+  private envGuardMsg():string{
+    const wsl=this.curIsWsl(),c=this.cwd.trim()
+    if(wsl){
+      if(!c)return "当前为 WSL CLI（与 Windows 彻底隔离），请展开「更多选项」填写 Linux 目录（如 /root）。"
+      if(!isValidLinuxCwd(c))return "当前为 WSL CLI（已与 Windows 目录隔离），不接受 Windows 或 /mnt 路径，请填写 Linux 路径（如 /root）或切回 Windows CLI。"
+      return ""
+    }
+    if(c.startsWith("/"))return "当前为 Windows CLI（已与 WSL 隔离），不接受 Linux 路径，请填写 Windows 目录或切换为 WSL CLI。"
+    return ""
+  }
+
   private syncSelected():void{
     const t=this.task()
     if(!t){this.syncedTaskKey="";if(!this.providerId)this.providerId=this.fallbackCli();return}
     if(this.syncedTaskKey===t.id)return
     this.syncedTaskKey=t.id;this.providerId=t.providerId||this.providerId;this.mode=t.mode;this.cwd=t.cwd||this.cwd
+    this.lastEnvWsl=this.curIsWsl()
     this.model=t.model||"";this.effort=t.reasoningEffort??"";this.context=t.contextWindow??"";this.carrySummary=false
     this.loadModels();this.requestResources()
   }
@@ -314,22 +368,29 @@ export class ChatViewController {
   private syncCli():void{
     const en=this.app.providers.filter(p=>p.enabled)
     if(!en.some(p=>p.id===this.providerId))this.providerId=en[0]?.id??""
-    sync(this.providerSelect,`cli:${en.map(p=>`${p.id}:${p.name}`).join(",")}`,en.map(p=>({value:p.id,text:p.name||p.id})),this.providerId)
+    const host=en.filter(p=>!isWslProv(p)),wsl=en.filter(p=>isWslProv(p))
+    fillGroupedCli(this.providerSelect,`cli:${en.map(p=>`${p.id}:${p.name}:${isWslProv(p)?1:0}`).join(",")}`,host,wsl,this.providerId)
     this.providerSelect.disabled=en.length===0
     sync(this.modeSelect,"mode",[{value:"read",text:"只读"},{value:"edit",text:"可写"}],this.mode)
     this.providerHint.hidden=en.length>0
+    if(this.lastEnvWsl===null&&this.providerId)this.lastEnvWsl=this.curIsWsl()
   }
 
   private syncCwd():void{
-    const roots=this.app.chatResources?.workspaceRoots?.length?this.app.chatResources.workspaceRoots:[...new Set(this.scoped().map(t=>t.cwd).filter(Boolean))]
-    if(!this.cwd)this.cwd=roots[0]??""
-    const sig=`cwd:${roots.join("|")}`
+    const wsl=this.curIsWsl()
+    const allRoots=this.app.chatResources?.workspaceRoots?.length?this.app.chatResources.workspaceRoots:[...new Set(this.scoped().map(t=>t.cwd).filter(Boolean))]
+    const roots=wsl
+      ?[...new Set([this.snap.config.wsl?.defaultCwd?.trim()??"",this.wslCwd,"/root",...this.scoped().map(t=>t.cwd)].filter(isValidLinuxCwd))]
+      :allRoots.filter(r=>r&&!r.startsWith("/"))
+    if(!this.cwd)this.cwd=wsl?(this.wslCwd||this.defaultWslCwd()):(roots[0]??"")
+    const sig=`cwd:${wsl?"w":"h"}:${roots.join("|")}`
     sync(this.cwdSelect,sig,[{value:"",text:"自定义路径"},...roots.map(r=>({value:r,text:r}))],roots.includes(this.cwd)?this.cwd:"")
     const list=this.cwdInput.list
     if(list&&list.dataset.signature!==sig){list.replaceChildren(...roots.map(r=>{const e=el("option");e.value=r;return e}));list.dataset.signature=sig}
     if(document.activeElement!==this.cwdInput&&this.cwdInput.value!==this.cwd)this.cwdInput.value=this.cwd
     const t=this.task();const dirty=Boolean(t&&t.cwd&&this.cwd&&t.cwd!==this.cwd)
     this.cwdBanner.hidden=!dirty;this.cwdCarry.checked=this.carrySummary
+    const guard=this.envGuardMsg();this.envGuardBanner.hidden=!guard;this.envGuardBanner.textContent=guard
   }
 
   private syncParams():void{
@@ -393,7 +454,8 @@ export class ChatViewController {
 
   private syncBanner():void{
     const t=this.task();this.banner.replaceChildren()
-    if(!t){this.banner.appendChild(el("span","chat-badge is-idle","新对话 · 尚未开始"));this.banner.dataset.resume="none";return}
+    const envLabel=this.curIsWsl()?"WSL 独立环境":"Windows 本机"
+    if(!t){this.banner.appendChild(el("span","chat-badge is-idle",`新对话 · ${envLabel}`));this.banner.dataset.resume="none";return}
     const warm=(t as {acpWarmActive?:boolean}).acpWarmActive===true
     const label=warm?"ACP 热复用":t.resumeMode==="native"?"原生会话 · ID 续接":t.resumeMode==="context"?"非原生会话 · 摘要续接":"新会话"
     const badge=el("span","chat-badge",label);badge.dataset.resume=warm?"acp":t.resumeMode
@@ -534,7 +596,7 @@ export class ChatViewController {
 
   private syncComposer():void{
     const t=this.task();const busy=Boolean(t&&isTaskActive(t))
-    this.sendBtn.disabled=busy||!this.providerId||!this.app.providers.some(p=>p.enabled)
+    this.sendBtn.disabled=busy||!this.providerId||!this.app.providers.some(p=>p.enabled)||Boolean(this.envGuardMsg())
     this.stopBtn.hidden=!busy;this.closeBtn.disabled=!t
     const mode=this.sendKeyMode()
     if(this.sendKeySelect.value!==mode)this.sendKeySelect.value=mode
@@ -558,6 +620,8 @@ export class ChatViewController {
 
   private async submit():Promise<void>{
     let prompt=this.input.value.trim();if(!prompt)return
+    const guard=this.envGuardMsg()
+    if(guard){this.app.notify(guard,"warn");return}
     let t=this.task()
     const mention=prompt.match(/^@([A-Za-z0-9._:-]+)\s+([\s\S]+)$/)
     if(mention){
@@ -565,8 +629,7 @@ export class ChatViewController {
       if(target){
         if(t&&t.providerId!==target.id){this.app.notify(`当前会话已绑定 ${t.providerName||t.providerId}，请点击「新对话」后再用 @${target.id} 发送`,"warn");return}
         if(this.providerId!==target.id){
-          this.providerId=target.id;this.model=target.model??"";this.effort=target.reasoningEffort??"";this.context=target.contextWindow??""
-          this.resourcesRequestedFor="";this.resourcesSig="";this.loadModels();this.syncCli();this.syncCwd();this.syncParams();this.syncResources()
+          this.onSwitchProvider(target.id)
           this.app.notify(`已切换到 ${target.name||target.id}`,"info")
         }
         prompt=mention[2].trim();if(!prompt)return

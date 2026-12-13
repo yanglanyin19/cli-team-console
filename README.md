@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.19.4`。本文只描述当前版本的功能与用法。
+当前版本：`0.19.5`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -16,7 +16,7 @@
 - **宿主主导的多轮讨论**：多个 CLI 可通过并行只读任务与 `team_send` 交叉评审围绕同一议题讨论，由宿主 Agent 综合共识、分歧、风险和最终建议；完整协议见 [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md)。
 - **15 个正交回退开关**：`adapter.structuredErrors`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`antigravity.scopedHeadless`、`antigravity.acpTransport`、`health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation`、`startup.snapshotPrebuild`、`task.watchdog`、`wsl.cliBridge`、`session.t3Layout` 互相独立；除 `antigravity.acpTransport`、六个热路径开关、`wsl.cliBridge` 与 `session.t3Layout` 默认关闭外，其余默认开启。
 - **流程 · 对话 · 设置主导航**：三个一级入口分别承担任务编排、CLI 会话交互与系统配置；对话 Tab 与流程页读取同一份任务事实。
-- **图形化 CLI 对话 Tab**：复用统一派发通道，默认聚焦对话会话并支持切换显示主控 MCP 任务；流式合并正文回复并将去重后的系统状态与工具事件折叠为单行胶囊，避免气泡刷屏；支持单轮覆写模型、思考强度、上下文窗口、技能与模式，以及 `@cli` / `/model` 快捷切换；支持设置 `Enter`（默认）或 `Ctrl/Cmd+Enter` 发送（自动拦截中文输入法选字）；摘要续接明确标注，审批条固定置顶；开启 `task.watchdog` 时支持失败/中断任务的一键原地重试与换人接盘。
+- **图形化 CLI 对话 Tab**：复用统一派发通道，默认聚焦对话会话并支持切换显示主控 MCP 任务；CLI 下拉按「Windows 本机 / WSL（独立环境）」分组并自动配对对应目录与防错拦截；流式合并正文回复并将去重后的系统状态与工具事件折叠为单行胶囊，避免气泡刷屏；支持单轮覆写模型、思考强度、上下文窗口、技能与模式，以及 `@cli` / `/model` 快捷切换；支持设置 `Enter`（默认）或 `Ctrl/Cmd+Enter` 发送（自动拦截中文输入法选字）；摘要续接明确标注，审批条固定置顶；开启 `task.watchdog` 时支持失败/中断任务的一键原地重试与换人接盘。
 - **单会话 ACP 热复用**：同一会话按 generation 状态机复用 ACP 连接；会话基线变化时确定性重建，关闭会话时释放对应资源。
 - **技能双源与 MCP 只读发现**：技能目录支持 opt-in 的宿主与 CLI 全局来源，只接受严格 `skills/*/SKILL.md` 边界；MCP 仅读取白名单配置并输出脱敏清单。
 
@@ -103,7 +103,7 @@
 ## 设置页与可访问性
 
 - **同一设置归并自动保存**：设置页全局并发上限（1–32）、单 CLI 并发上限（1–16）、WSL 桥接配置、对话发送快捷键以及模型、思考强度、上下文窗口、主题、配色等常规字段共用短防抖自动保存，无需逐项点击保存。自动保存只影响**新派发任务**；运行中或已完成任务继续使用派发时冻结的配置。
-- **首屏极简与 WSL 可视化配置**：设置页默认只展示已安装并启用的 CLI；未安装或未启用的 CLI、自定义 CLI、团队成员及技能与信任边界默认折叠；其他 CLI 下拉仅显示简短名称。右侧「WSL 桥接」卡片支持直接开关 WSL 桥接、指定发行版并一键扫描加入 WSL 内 CLI。
+- **首屏极简与 Windows/WSL 彻底隔离**：设置页默认只展示已安装并启用的 CLI 并拆分为「Windows 本机」与「WSL」独立分组（未安装或未启用的 CLI、自定义 CLI、团队成员及技能与信任边界默认折叠；其他 CLI 下拉仅显示简短名称）。右侧「WSL 桥接」卡片支持开关 WSL 桥接、指定发行版、设置 WSL 默认 Linux 目录（拒绝 Windows 路径和 `/mnt`）以及一键扫描并折叠管理 WSL 内 CLI。Windows CLI 与 WSL CLI 的目录彻底隔离、互不混用。
 - **紧凑 Provider 卡片**：每张卡片只显示一个与当前状态匹配的主按钮，安装、更新、检测等次要操作收进 `…` 菜单；头像编辑器默认折叠，需要时展开。
 - **Antigravity 三档选择**：`strict` / `scoped` / `unrestricted` 使用分段选择器，位于默认折叠的「高级权限与 ACP」区域。`unrestricted` 必须明确确认，且与额外放行规则一样保留手动保存；ACP 规则片段仍需用户手动合并，插件不会代写全局配置。
 - **稳定状态与数字排版**：流式会话和任务卡使用静态颜色、图标与文字表达运行状态，不使用持续脉冲动画；耗时、百分比、事件数、Token 估算、轮次与尝试次数统一使用等宽数字（`tabular-nums`）。

@@ -153,7 +153,7 @@ export class HostBridge {
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.19.4" },
+        appInfo: { name: "cli-team-console", version: "0.19.5" },
         appCapabilities: {
           tools: { listChanged: false },
         },

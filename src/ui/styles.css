@@ -4954,6 +4954,8 @@ select.input {
 .settings-fold-summary{display: flex;align-items: center;gap: 7px;cursor: pointer;font-size: var(--fs-sm);font-weight: 600;color: var(--text-2);list-style: none;padding: 2px 0;}
 .settings-fold-summary::-webkit-details-marker{display: none;}
 .settings-fold[open]>.settings-fold-summary{margin-bottom: 8px;}
+.provider-group-head{display: flex;align-items: baseline;justify-content: space-between;gap: 8px;margin: 8px 0 6px;font-size: var(--fs-sm);color: var(--text-2);}
+.provider-group-note{font-size: var(--fs-xs);color: var(--text-4);}
 .wsl-section{min-width: 0;overflow: hidden;}
 .wsl-toggle-row{display: flex;align-items: center;gap: 7px;font-size: var(--fs-sm);color: var(--text-2);cursor: pointer;}
 .wsl-scan-row{display: flex;align-items: center;gap: 8px;flex-wrap: wrap;}

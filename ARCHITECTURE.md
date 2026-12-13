@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.19.4）
+# 架构说明（0.19.5）
 
 ## 目标
 
@@ -278,7 +278,8 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 - **内层生命周期**：每次任务生成随机 `CLI_TEAM_WSL_TASK` 标记并显式传入内层 env；`killProcessTree` 从 `wsl.exe` 的 spawnargs 识别发行版与标记，用 `find /proc ... -exec grep -l` 筛选 environ，再由 `/usr/bin/kill -KILL` 精确清理，无 shell；随后仍执行宿主 `taskkill /T /F`。
 - **隔离**：宿主 `QODER_CONFIG_DIR`、`QODER_PLUGIN_ROOT`、`QODER_NODE_RUNTIME` 不传入发行版；内层 env 仅显式设置 PATH/HOME/LANG/TERM 与必要代理。
 - **首期边界**：WSL + `worktree:true` 全路径 fail-closed 拒绝；不开 WSL ACP；不做跨文件系统 worktree。
-- **开关与配置**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭；设置页可通过 `TeamConfig.wsl` 在运行期持久化开启与指定发行版（环境变量始终具有最高覆盖优先级）。
+- **双向彻底隔离**：Windows 与 WSL 采用方案 A 彻底隔离：`chooseAutoProvider()` 按请求 `cwd` 是否以 `/` 开头严格匹配对应环境 CLI；`team_delegate` 拒绝将 `/` 开头 Linux 路径派给 Windows CLI；`validateWslCwd` 拒绝将 Windows 路径或 `/mnt` 挂载传给 WSL CLI；UI 在设置页与对话页均分组展示并自动切换/守卫对应目录。
+- **开关与配置**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭；设置页可通过 `TeamConfig.wsl`（含 `enabled`、`distro`、`defaultCwd`）在运行期持久化配置（环境变量始终具有最高覆盖优先级）。
 
 ## standalone 双模与传输桥
 

@@ -1721,12 +1721,17 @@ function isActiveCli(provider: ProviderConfig, health: ProviderHealth | undefine
   return provider.enabled && health?.installed !== false && health?.installState !== "missing"
 }
 
+function isWslCli(provider: ProviderConfig, health?: ProviderHealth): boolean {
+  const exec = provider.custom?.executable?.trim() || provider.executable
+  return exec.startsWith("/") || Boolean(health?.source?.startsWith("wsl:"))
+}
+
 function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   const section = el("section", "settings-section wsl-section")
   section.dataset.wslSettings = ""
-  section.appendChild(sectionHead("WSL 桥接", "直接从设置开关与扫描 WSL 发行版内 CLI（拒绝 /mnt 落点）。", "terminal"))
+  section.appendChild(sectionHead("WSL 桥接", "Windows 与 WSL 目录彻底隔离；开关与扫描管理 WSL 内 CLI。", "terminal"))
 
-  const wsl = snapshot.config.wsl ?? { enabled: false, distro: "" }
+  const wsl = snapshot.config.wsl ?? { enabled: false, distro: "", defaultCwd: "" }
   const enabled = snapshot.config.wsl !== undefined ? wsl.enabled : app.features.wslCliBridge
   const distro = wsl.distro || app.wslDiscovery.distro || ""
 
@@ -1761,14 +1766,29 @@ function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   distroField.append(distroLabel, distroInput, distroList)
   section.appendChild(distroField)
 
+  const cwdField = el("div", "field")
+  const cwdLabel = el("label", "field-label")
+  cwdLabel.htmlFor = "setting-wsl-default-cwd"
+  cwdLabel.textContent = "WSL 默认工作目录（Linux 路径，拒绝 /mnt）"
+  const cwdInput = document.createElement("input")
+  cwdInput.type = "text"
+  cwdInput.id = "setting-wsl-default-cwd"
+  cwdInput.className = "input input-compact"
+  cwdInput.placeholder = "例如 /root 或 /home/user/work"
+  cwdInput.spellcheck = false
+  cwdInput.value = wsl.defaultCwd ?? ""
+  cwdField.append(cwdLabel, cwdInput)
+  section.appendChild(cwdField)
+
   const saveWsl = (): void => {
     app.queueConfigPatch(
-      { wsl: { enabled: checkbox.checked, distro: distroInput.value.trim() } },
-      checkbox.checked ? "WSL 桥接已开启" : "WSL 桥接已关闭",
+      { wsl: { enabled: checkbox.checked, distro: distroInput.value.trim(), defaultCwd: cwdInput.value.trim() } },
+      checkbox.checked ? "WSL 设置已保存" : "WSL 桥接已关闭",
     )
   }
   checkbox.addEventListener("change", saveWsl)
   distroInput.addEventListener("change", saveWsl)
+  cwdInput.addEventListener("change", saveWsl)
 
   const scanRow = el("div", "wsl-scan-row")
   const scanBtn = document.createElement("button")
@@ -2523,25 +2543,52 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const layout = el("div", "settings-layout")
   const providers = el("section", "settings-section providers-section")
   const activeProviders = app.providers.filter((provider) => isActiveCli(provider, snapshot.health[provider.id]))
-  const inactiveProviders = app.providers.filter((provider) => !isActiveCli(provider, snapshot.health[provider.id]))
+  const inactiveProviders = app.providers
+    .filter((provider) => !isActiveCli(provider, snapshot.health[provider.id]))
+    .sort((a, b) => Number(isWslCli(a, snapshot.health[a.id])) - Number(isWslCli(b, snapshot.health[b.id])))
+  const activeHost = activeProviders.filter((p) => !isWslCli(p, snapshot.health[p.id]))
+  const activeWsl = activeProviders.filter((p) => isWslCli(p, snapshot.health[p.id]))
   providers.appendChild(
     sectionHead(
       `已启用 CLI（${activeProviders.length}）`,
-      "仅展示已安装并启用的 CLI；其余全部收起，需要时展开管理。",
+      "Windows 本机与 WSL 分组展示且目录彻底隔离；未启用/未安装默认收起。",
       "cpu",
     ),
   )
+  const hostHead = el("div", "provider-group-head")
+  hostHead.append(el("strong", "", `Windows 本机（${activeHost.length}）`), el("span", "provider-group-note", "读写 Windows 工作目录"))
+  providers.appendChild(hostHead)
   const grid = el("div", "provider-grid")
-  for (const provider of activeProviders) {
+  grid.dataset.cliGroup = "host"
+  for (const provider of activeHost) {
     const isOptional = providerCatalogEntry(provider.id)?.group === "optional" || Boolean(provider.custom)
     grid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], isOptional))
   }
-  if (activeProviders.length === 0) {
+  if (activeHost.length === 0) {
     const empty = el("p", "muted-note")
-    empty.textContent = "当前没有已安装并启用的 CLI，可展开下方列表启用或安装。"
+    empty.textContent = "暂无已启用的 Windows CLI，可展开下方列表启用或安装。"
     grid.appendChild(empty)
   }
   providers.appendChild(grid)
+
+  const wslEnabled = snapshot.config.wsl?.enabled ?? app.features.wslCliBridge
+  if (activeWsl.length > 0 || wslEnabled) {
+    const wslHead = el("div", "provider-group-head")
+    wslHead.append(el("strong", "", `WSL（${activeWsl.length}）`), el("span", "provider-group-note", "独立 Linux 目录，与 Windows 隔离"))
+    providers.appendChild(wslHead)
+    const wslGrid = el("div", "provider-grid")
+    wslGrid.dataset.cliGroup = "wsl"
+    for (const provider of activeWsl) {
+      const isOptional = providerCatalogEntry(provider.id)?.group === "optional" || Boolean(provider.custom)
+      wslGrid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], isOptional))
+    }
+    if (activeWsl.length === 0) {
+      const empty = el("p", "muted-note")
+      empty.textContent = "暂无已启用的 WSL CLI，可在右侧「WSL 桥接」扫描并加入。"
+      wslGrid.appendChild(empty)
+    }
+    providers.appendChild(wslGrid)
+  }
 
   const inactiveDrawer = el("details", "settings-fold provider-inactive-drawer")
   inactiveDrawer.dataset.inactiveCliDrawer = ""

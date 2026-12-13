@@ -259,9 +259,11 @@ function normalizeConfig(value: unknown): UiConfig {
   const chatSendKey: ChatSendKey = value.chatSendKey === "mod-enter" ? "mod-enter" : "enter"
   const wslRaw = isRecord(value.wsl) ? value.wsl : {}
   const wslDistro = asString(wslRaw.distro)
+  const wslCwd = asString(wslRaw.defaultCwd)
   const wsl: WslBridgeConfig = {
     enabled: wslRaw.enabled === true,
     distro: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(wslDistro) ? wslDistro : "",
+    defaultCwd: wslCwd.startsWith("/") && !/^\/mnt\/[a-z](\/|$)/i.test(wslCwd) && !/(?:^|\/)\.\.(?:\/|$)/.test(wslCwd) ? wslCwd : "",
   }
   const providerIds = Object.keys(providers)
   const members: Record<string, TeamMember> = {}
