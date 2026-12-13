@@ -1,0 +1,90 @@
+[中文](CHANGELOG.md) | **English**
+
+# Changelog
+
+All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
+
+## [0.19.5] - 2026-12-13
+
+### Added & Improved
+- **Strict Windows & WSL Isolation (Plan A)**: Settings splits active CLIs into **Windows Host** and **WSL** groups and adds a `WSL Default Working Directory` field (rejecting Windows paths and `/mnt` mounts). Chat groups the CLI selector with `<optgroup>`, remembers and switches host vs. WSL working directories automatically, and shows a guard banner while disabling send on cross-environment path mismatches. Backend `chooseAutoProvider` filters candidates by working directory environment, and `team_delegate` rejects cross-environment paths in both directions.
+
+## [0.19.4] - 2026-12-13
+
+### Added & Improved
+- **Minimal Settings & Visual WSL Bridge**: The main Settings list shows only installed and enabled CLIs; inactive/uninstalled CLIs, custom CLI forms, team members, and skill trust boundaries are collapsed by default. The "Other CLI Tools" selector shows tool names only. Added a right-side **WSL Bridge** card (toggle, distro, `team_wsl_discover` scan & collapsible list, persisted in `TeamConfig.wsl` with env-var precedence).
+- **Clean Streaming Chat UI**: Chat focuses on direct chat sessions by default with an optional toggle to include delegated MCP tasks. Consecutive streaming `assistant` chunks merge cleanly, duplicate `result` events are suppressed, and repetitive system/tool logs collapse into compact status lines/capsules. Slimmed top bar with a "More Options" drawer and fixed bottom composer clipping.
+- **Configurable Send Shortcut (Default `Enter`)**: Chat sends on `Enter` and inserts a newline on `Shift+Enter` by default (with IME composition guard), switchable to `Ctrl/Cmd+Enter` from either the composer or Settings (`TeamConfig.chatSendKey`).
+- **Bundle Size Optimization**: Parameterized and inlined remaining built-in cat SVG templates in `src/ui/assets.ts` to keep `dist` under the hard budget.
+
+## [0.19.3] - 2026-12-13
+
+### Added & Improved
+- **WSL Symlink Discovery & Watchdog Inner Cleanup**: `wsl.ts` uses `find -L` to discover symlinked CLIs while still rejecting `/mnt` targets via `readlink -f`; `watchdog.ts` cleans up WSL inner tagged processes before `taskkill`; Settings displays `WSL · <distro>` badges.
+- **Portable Avatar Hot-Reload, GIF Support & Standalone `/avatars/`**: Added PNG/JPEG/WebP/SVG/GIF validation and `profile/avatars/<cli>.<ext>` hot-reload without storing Base64 in state files; added session-protected `GET /avatars/<file>` in standalone mode and stripped `#token=` after cookie exchange.
+- **t3 Workbench & Recovery UI**: Marked the right inspector explicitly as tool/change events (not file-level diff), collapsed tool/long status events into capsules, added `@cli` / `/model` shortcuts, and added in-place retry / takeover actions when `task.watchdog` is enabled.
+- **Build & Gate Hardening**: Inlined 10 template animal SVGs, added hard line-count gates (`tasks.ts <= 2,944`, `wsl.ts <= 250`) in `scripts/check.mjs`, and parallelized `Store.init()` reads.
+
+## [0.19.2] - 2026-12-13
+
+### Fixed & Polished
+- Added MCP `resources/read` primary channel and `team_avatar_read` fallback for custom avatars; kept entry icons for host tool metadata.
+- Completed WSL `cwd` fork (`readlink -f` + `test -d` + `wsl.exe --cd`), `CLI_TEAM_WSL_TASK` inner orphan cleanup, `health.source: host`, and module-graph chunk gate.
+
+## [0.19.1] - 2026-12-11
+
+### Improved
+- Replaced 272 paired `document.createElement` + `className` calls with `el()`, reducing `app.js` by 9.3 KB.
+- Added standalone single-directory sandbox (`CLI_TEAM_STANDALONE_ROOT`) matching MCP `validateCwd` boundaries.
+
+## [0.19.0] - 2026-12-11
+
+### Added
+- **Standalone Mode (`--mode=standalone`)**: Loopback HTTP workbench (`127.0.0.1`, one-time fragment token exchanged for `HttpOnly; SameSite=Strict` session cookie, Origin/Host checks, no CORS, 30-min idle expiry, strict CSP).
+- **HTTP Transport Bridge**: `HostBridge` switches to `fetch /rpc` + `EventSource /events` in standalone mode with polling fallback.
+- **Portable Profile**: `CLI_TEAM_PROFILE_DIR` consolidates state into one directory (`CLI_TEAM_DATA_DIR` takes precedence).
+- Enabled esbuild `splitting` for server bundles to reduce main `server.mjs` size.
+
+## [0.18.0] - 2026-12-11
+
+### Added
+- **Three-Column Chat Workbench (Opt-In)**: Added `session.t3Layout` (`CLI_TEAM_WORKBENCH_LAYOUT`) with a read-only right inspector and narrow-screen collapse.
+- **Incremental Chat Stream Diffing**: `syncStream()` performs prefix signature diffing so completed messages remain frozen in DOM.
+
+## [0.15.0] - 2026-12-08
+
+### Added
+- **Single-Session ACP Warm Reuse**: Generation-based `AcpSessionRunner` with deterministic rebuild on baseline changes and cleanup on close.
+- **Dedicated Chat Tab & 3-Tab Navigation**: Added Flow · Chat · Settings navigation reusing the single underlying task/approval pipeline.
+- **Dual-Source Opt-In Skills & Read-Only MCP Discovery**: Strict `<skills-root>/<single-subdir>/SKILL.md` boundary and zero-credential redacted MCP summaries.
+
+## [0.14.0] - 2026-12-07
+
+### Added
+- **MCP Cancellation (`notifications/cancelled`)** for in-flight `team_wait`, health probes, and update checks.
+- **Capability Matrix & Two-Stage Explicit Fallback**: Unified `reasoningEfforts` and `contextWindows` with explicit `degradedParams`.
+- **Workspace Scoped Edit & Tiered Approvals**: Fail-closed risk classification, independent `<data>/audit/approvals.jsonl` write-ahead audit log, unbypassable high-risk fence, and sticky approval bar.
+- **Controlled Same-CLI Concurrency**: Global limit 1–32, per-CLI limit 1–16 (default 2), `writer.lock.json` single-writer guard, and `scopePaths` / `crossModifiedFiles` overlap warnings.
+
+## [0.13.0] - 2026-12-07
+
+### Changed & Optimized
+- Removed built-in meeting UI/state machine in favor of host-led multi-round discussion in `skills/cli-team/SKILL.md` (preserving existing local `meetings/` directories).
+- Upgraded UI theme contrast (WCAG AA), tabular numerals, unified autosave, and non-blocking MCP startup with `sinceRevision` conditional polling.
+- Added streaming adapters for `qoder` and `doubao` and fixed prompt flag ordering.
+
+## [0.12.1] - 2026-12-07
+
+### Added & Fixed
+- Added GPL-3.0 `LICENSE`, lazy `.jsonl` log loading, SWR model cache, and stripped `QODER_CONFIG_DIR` for `qodercli`.
+
+## [0.12.0] - 2026-12-06
+
+### Added
+- Multi-host support (Qoder, Antigravity, Claude Code, Codex), Antigravity Phase 1 scoped headless & Phase 2 ACP real-time approval, and bilingual documentation.
+
+[0.15.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.1...v0.13.0
+[0.12.1]: https://github.com/yanglanyin19/cli-team-console/compare/v0.12.0...v0.12.1
+[0.12.0]: https://github.com/yanglanyin19/cli-team-console/releases/tag/v0.12.0

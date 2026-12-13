@@ -1,4 +1,4 @@
-**中文** | [English](ARCHITECTURE.en.md)
+> 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
 # 架构说明（0.19.5）
 

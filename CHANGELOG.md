@@ -1,3 +1,5 @@
+**中文** | [English](CHANGELOG.en.md)
+
 # 更新日志
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
