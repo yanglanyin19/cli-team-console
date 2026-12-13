@@ -20,7 +20,7 @@ import {
 } from "../shared/task-dag.js"
 import { isPidAlive } from "./concurrency-guard.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
-import { featureEnabled } from "./features.js"
+import { featureEnabled, setWslRuntimeConfig } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
@@ -461,6 +461,7 @@ export class Store {
       )
     }
     this.config = migration.config
+    setWslRuntimeConfig(this.config.wsl)
     // 配置加载完成后判定写锁归属，必须在恢复中断任务之前完成。
     await this.acquireWriterLock()
     const [rawRuns, rawHealth] = await Promise.all([runsPromise, healthPromise])
@@ -653,6 +654,7 @@ export class Store {
       const { value: rawConfig, stamp: readStamp } = await readJsonFileWithStamp<unknown>(this.paths.config)
       if (readStamp > this.configStamp) {
         this.config = normalizeConfig(rawConfig)
+        setWslRuntimeConfig(this.config.wsl)
         this.configStamp = readStamp
         changed = true
       }
@@ -760,6 +762,7 @@ export class Store {
 
   async setConfig(next: TeamConfig): Promise<TeamConfig> {
     this.config = normalizeConfig(next)
+    setWslRuntimeConfig(this.config.wsl)
     this.revision += 1
     await this.atomicPersistConfig()
     return this.config

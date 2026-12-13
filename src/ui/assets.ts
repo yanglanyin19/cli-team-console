@@ -3,14 +3,6 @@ import type { AvatarConfig, ProviderConfig, TeamConfig, TeamSnapshot } from "../
 import { BUILTIN_AVATAR_IDS, DEFAULT_BUILTIN_AVATAR_ID } from "../shared/avatars.js"
 import { PROVIDER_CATALOG } from "../shared/providers.js"
 
-import catClaude from "../../assets/cats/claude.svg"
-import catCodebuddy from "../../assets/cats/codebuddy.svg"
-import catCodex from "../../assets/cats/codex.svg"
-import catCustom from "../../assets/cats/custom.svg"
-import catKimi from "../../assets/cats/kimi.svg"
-import catOpencode from "../../assets/cats/opencode.svg"
-import catQwen from "../../assets/cats/qwen.svg"
-import catStepcode from "../../assets/cats/stepcode.svg"
 import entryDark from "../../assets/icons/entry-dark.svg"
 import entryLight from "../../assets/icons/entry-light.svg"
 
@@ -68,15 +60,15 @@ function animalIcon(kind: string, fur: [string, string, string], muzzle: string,
 }
 
 export const BUILTIN_CATS: Record<string, string> = {
-  claude: catClaude,
+  claude: animalIcon("cat", ["#fde2d1", "#d97757", "#9a3412"], "#fff3ec", "glasses"),
   doubao: animalIcon("redpanda", ["#ffd6cc", "#e05252", "#9f1239"], "#ffe9e4", "none"),
   antigravity: animalIcon("jaguar", ["#dbeafe", "#4285f4", "#1e3a8a"], "#eff6ff", "visor"),
-  codex: catCodex,
-  codebuddy: catCodebuddy,
-  qwen: catQwen,
-  kimi: catKimi,
-  stepcode: catStepcode,
-  opencode: catOpencode,
+  codex: animalIcon("cat", ["#d1fae5", "#10a37f", "#065f46"], "#ecfdf5", "visor"),
+  codebuddy: animalIcon("cat", ["#dbeafe", "#2563eb", "#1e3a8a"], "#eff6ff", "headset"),
+  qwen: animalIcon("cat", ["#e0e7ff", "#615ced", "#3730a3"], "#eef2ff", "glasses"),
+  kimi: animalIcon("cat", ["#ede9fe", "#8b5cf6", "#5b21b6"], "#f5f3ff", "none"),
+  stepcode: animalIcon("cat", ["#ccfbf1", "#14b8a6", "#115e59"], "#f0fdfa", "scarf"),
+  opencode: animalIcon("cat", ["#e2e8f0", "#64748b", "#334155"], "#f8fafc", "headset"),
   minimax: animalIcon("redpanda", ["#ffd6cc", "#f23f5d", "#9f1239"], "#ffe9e4", "headset"),
   mimo: animalIcon("fox", ["#ffd9a8", "#ff6900", "#b33c00"], "#fff4e0", "glasses"),
   aider: animalIcon("beaver", ["#e7c9a4", "#a16207", "#713f12"], "#f5e6cf", "none"),
@@ -87,7 +79,7 @@ export const BUILTIN_CATS: Record<string, string> = {
   qoder: animalIcon("owl", ["#d9fbe5", "#27bd51", "#166534"], "#f0fdf4", "glasses"),
 }
 
-export const GENERIC_CAT = catCustom
+export const GENERIC_CAT = animalIcon("cat", ["#e5e7eb", "#9ca3af", "#4b5563"], "#f9fafb", "none")
 export const ENTRY_ICONS = { light: entryLight, dark: entryDark }
 export const BUILTIN_PROVIDER_ORDER = PROVIDER_CATALOG.map((entry) => entry.id)
 

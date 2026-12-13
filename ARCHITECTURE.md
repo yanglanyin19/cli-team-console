@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.19.3）
+# 架构说明（0.19.4）
 
 ## 目标
 
@@ -13,7 +13,7 @@
 
 ### shared
 
-- `src/shared/types.ts`：Server/UI 共用的配置、任务、事件、审批、安装任务、主题、成员与头像契约；包含 `CliInvocationError` 与 `FeatureFlags`。
+- `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
 - `src/shared/features.ts`：15 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/cli-error.ts`：`parseCliInvocationError()` 白名单提取与截断、`normalizeCliInvocationError()`、`cliErrorHeadline()`、`describeCliError()` 与 `formatRetryAfter()`。
 - `src/shared/task-dag.ts`：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` 与 `CYCLIC_LANE`。
@@ -271,14 +271,14 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 ## WSL 桥接
 
-- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find -L` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`（跟随符号链接 CLI 如 `qodercli`/`codebuddy`/`doubao`/`opencode`）。
+- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find -L` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`（跟随符号链接 CLI 如 `qodercli`/`codebuddy`/`doubao`/`opencode`）。`team_wsl_discover` 只读工具将可用结果暴露给设置页一键加入。
 - **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
 - **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
 - **cwd 分叉**：WSL CLI 的 cwd 先经 `readlink -f` 复核最终落点（`/mnt` 拒绝），再在发行版内用 `/usr/bin/test -d` 校验；宿主路径经 `toWslPath` 给出映射后拒绝，`/mnt` 落点用 `toWindowsPath` 显示对应宿主路径；启动参数使用 `wsl.exe --cd`，宿主 `spawn` 的 cwd 置空，不把 Linux 路径交给 Windows。
 - **内层生命周期**：每次任务生成随机 `CLI_TEAM_WSL_TASK` 标记并显式传入内层 env；`killProcessTree` 从 `wsl.exe` 的 spawnargs 识别发行版与标记，用 `find /proc ... -exec grep -l` 筛选 environ，再由 `/usr/bin/kill -KILL` 精确清理，无 shell；随后仍执行宿主 `taskkill /T /F`。
 - **隔离**：宿主 `QODER_CONFIG_DIR`、`QODER_PLUGIN_ROOT`、`QODER_NODE_RUNTIME` 不传入发行版；内层 env 仅显式设置 PATH/HOME/LANG/TERM 与必要代理。
 - **首期边界**：WSL + `worktree:true` 全路径 fail-closed 拒绝；不开 WSL ACP；不做跨文件系统 worktree。
-- **开关**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭，验收通过后默认开启。
+- **开关与配置**：`wsl.cliBridge`（`CLI_TEAM_WSL_CLI_BRIDGE`）开发期默认关闭；设置页可通过 `TeamConfig.wsl` 在运行期持久化开启与指定发行版（环境变量始终具有最高覆盖优先级）。
 
 ## standalone 双模与传输桥
 

@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.19.3`)
+# Architecture Overview (`0.19.4`)
 
 ## Goals
 
@@ -13,7 +13,7 @@
 
 ### `src/shared/` — Pure Contracts and Projections
 
-- `types.ts`: Shared config, task, event, approval, install-job, theme, member, and avatar contracts, including `CliInvocationError` and `FeatureFlags`.
+- `types.ts`: Shared config, task, event, approval, install-job, theme, member, and avatar contracts, including `ChatSendKey`, `WslBridgeConfig`, `CliInvocationError`, and `FeatureFlags`.
 - `features.ts`: The single registry of fifteen orthogonal fallback switches, plus `switchEnabled()`, `normalizeFeatureFlags()`, and `DEFAULT_FEATURE_FLAGS`.
 - `cli-error.ts`: Allowlisted parsing and truncation, normalization, headlines, descriptions, and retry-after formatting.
 - `task-dag.ts`: Deterministic DAG layering, cycle detection, `IMPLICIT_ROOT_LANE`, and `CYCLIC_LANE`.
@@ -245,14 +245,14 @@ Constraints:
 
 ## WSL Bridge
 
-- **Discovery**: `src/server/wsl.ts` first checks that the host `wsl.exe` is visible and falls back to the system-directory absolute path when it is not; `wsl --list --quiet` is decoded as UTF-16LE to enumerate distros; a single `find -L` scans `/usr/local/bin`, `~/.local/bin`, and `~/.nvm/versions/node/*/bin` so symlinked CLIs are discovered before `readlink -f` validation.
+- **Discovery**: `src/server/wsl.ts` first checks that the host `wsl.exe` is visible and falls back to the system-directory absolute path when it is not; `wsl --list --quiet` is decoded as UTF-16LE to enumerate distros; a single `find -L` scans `/usr/local/bin`, `~/.local/bin`, and `~/.nvm/versions/node/*/bin` so symlinked CLIs are discovered before `readlink -f` validation. `team_wsl_discover` exposes discovered candidates to Settings.
 - **No shell**: every call looks like `wsl.exe -d <distro> -- env PATH=... <absolute path> <args>`; distro names and executable names are validated before entering argv. `wsl.exe` re-parses the command line, so no `sh -c` scripts are used.
 - **False-hit protection**: a hit path must be re-checked with `readlink -f`, and anything landing under `/mnt` is rejected; `health.source` is `host | wsl:<distro> | cache`.
 - **Cwd fork**: a WSL CLI cwd is canonicalized with `readlink -f` (rejecting a final `/mnt` landing) and validated inside the distro with `/usr/bin/test -d`; a host path is rejected with its `toWslPath` mapping, while a `/mnt` landing is rejected with the corresponding `toWindowsPath`; launch uses `wsl.exe --cd`, and the host `spawn` cwd is left undefined instead of passing a Linux path to Windows.
 - **Inner lifecycle**: each task gets a random `CLI_TEAM_WSL_TASK` marker in the explicit inner env; `killProcessTree` reads the distro and marker from `wsl.exe` spawnargs, filters `/proc/*/environ` with shell-free `find ... -exec grep -l`, and kills only those pids with `/usr/bin/kill -KILL` before the usual host `taskkill /T /F`.
 - **Isolation**: host `QODER_CONFIG_DIR`, `QODER_PLUGIN_ROOT`, and `QODER_NODE_RUNTIME` are never passed into the distro; the inner env only sets PATH/HOME/LANG/TERM and required proxies explicitly.
 - **First-phase boundary**: WSL + `worktree:true` is fail-closed on every path; no WSL ACP; no cross-filesystem worktrees.
-- **Switch**: `wsl.cliBridge` (`CLI_TEAM_WSL_CLI_BRIDGE`) is off by default during development and turns on by default after acceptance.
+- **Switch & Config**: `wsl.cliBridge` (`CLI_TEAM_WSL_CLI_BRIDGE`) is off by default; Settings persists `TeamConfig.wsl` as runtime fallback while environment variables keep highest precedence.
 
 ## Standalone Dual Mode and Transport Bridge
 

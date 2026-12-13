@@ -1,5 +1,6 @@
 import type {
   AntigravityPermissionProfile,
+  ChatSendKey,
   ProviderConfig,
   ProviderHealth,
   ProviderInstallJob,
@@ -8,7 +9,7 @@ import type {
   TeamMember,
   TeamSnapshot,
 } from "../../shared/types.js"
-import { CORE_PROVIDER_IDS, PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
+import { PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
 import { canonicalContextWindowValue, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
@@ -1716,6 +1717,107 @@ function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement 
   return section
 }
 
+function isActiveCli(provider: ProviderConfig, health: ProviderHealth | undefined): boolean {
+  return provider.enabled && health?.installed !== false && health?.installState !== "missing"
+}
+
+function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = el("section", "settings-section wsl-section")
+  section.dataset.wslSettings = ""
+  section.appendChild(sectionHead("WSL 桥接", "直接从设置开关与扫描 WSL 发行版内 CLI（拒绝 /mnt 落点）。", "terminal"))
+
+  const wsl = snapshot.config.wsl ?? { enabled: false, distro: "" }
+  const enabled = snapshot.config.wsl !== undefined ? wsl.enabled : app.features.wslCliBridge
+  const distro = wsl.distro || app.wslDiscovery.distro || ""
+
+  const toggleRow = el("label", "wsl-toggle-row")
+  const checkbox = document.createElement("input")
+  checkbox.type = "checkbox"
+  checkbox.id = "setting-wsl-enabled"
+  checkbox.checked = enabled
+  const toggleText = document.createElement("span")
+  toggleText.textContent = "启用 WSL CLI 桥接"
+  toggleRow.append(checkbox, toggleText)
+  section.appendChild(toggleRow)
+
+  const distroField = el("div", "field")
+  const distroLabel = el("label", "field-label")
+  distroLabel.htmlFor = "setting-wsl-distro"
+  distroLabel.textContent = "WSL 发行版（留空自动取默认）"
+  const distroInput = document.createElement("input")
+  distroInput.type = "text"
+  distroInput.id = "setting-wsl-distro"
+  distroInput.className = "input input-compact"
+  distroInput.placeholder = "例如 Ubuntu-24.04"
+  distroInput.value = wsl.distro
+  distroInput.setAttribute("list", "wsl-distro-options")
+  const distroList = document.createElement("datalist")
+  distroList.id = "wsl-distro-options"
+  for (const name of app.wslDiscovery.distros) {
+    const opt = document.createElement("option")
+    opt.value = name
+    distroList.appendChild(opt)
+  }
+  distroField.append(distroLabel, distroInput, distroList)
+  section.appendChild(distroField)
+
+  const saveWsl = (): void => {
+    app.queueConfigPatch(
+      { wsl: { enabled: checkbox.checked, distro: distroInput.value.trim() } },
+      checkbox.checked ? "WSL 桥接已开启" : "WSL 桥接已关闭",
+    )
+  }
+  checkbox.addEventListener("change", saveWsl)
+  distroInput.addEventListener("change", saveWsl)
+
+  const scanRow = el("div", "wsl-scan-row")
+  const scanBtn = document.createElement("button")
+  scanBtn.type = "button"
+  scanBtn.className = "btn btn-quiet btn-small"
+  scanBtn.dataset.wslScan = ""
+  scanBtn.disabled = app.wslDiscovery.loading
+  scanBtn.append(icon("search", 12), document.createTextNode(app.wslDiscovery.loading ? "扫描中…" : "扫描 WSL 内 CLI"))
+  scanBtn.addEventListener("click", () => void app.discoverWsl(distroInput.value.trim() || undefined))
+  scanRow.appendChild(scanBtn)
+  if (app.wslDiscovery.distro) {
+    const badge = el("span", "muted-note")
+    badge.textContent = `发行版：${app.wslDiscovery.distro}`
+    scanRow.appendChild(badge)
+  }
+  section.appendChild(scanRow)
+
+  if (app.wslDiscovery.error) {
+    statusLine(section, app.wslDiscovery.error, "warn")
+  } else if (app.wslDiscovery.available) {
+    const list = el("div", "wsl-discover-list")
+    if (app.wslDiscovery.commands.length === 0) {
+      const empty = el("p", "muted-note")
+      empty.textContent = `${app.wslDiscovery.distro} 内未发现支持的 CLI。`
+      list.appendChild(empty)
+    } else {
+      for (const cmd of app.wslDiscovery.commands) {
+        const row = el("div", "wsl-discover-item")
+        const meta = el("div", "wsl-discover-meta")
+        const name = document.createElement("strong")
+        name.textContent = cmd.name
+        const pathEl = el("span", "mono muted-note")
+        pathEl.textContent = cmd.path
+        meta.append(name, pathEl)
+        const addBtn = document.createElement("button")
+        addBtn.type = "button"
+        addBtn.className = "btn btn-quiet btn-small"
+        addBtn.disabled = cmd.alreadyAdded || app.configBusy
+        addBtn.textContent = cmd.alreadyAdded ? "已加入" : "加入团队"
+        addBtn.addEventListener("click", () => void app.addWslCli(cmd, distro || app.wslDiscovery.distro))
+        row.append(meta, addBtn)
+        list.appendChild(row)
+      }
+    }
+    section.appendChild(list)
+  }
+  return section
+}
+
 function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const section = el("section", "settings-section appearance-section")
   section.appendChild(sectionHead("外观与视图", "这些偏好写入 TeamConfig，不改变 CLI 权限。", "branch"))
@@ -1800,6 +1902,30 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const note = el("p", "settings-note")
   note.textContent = "主题与配色立即生效。自定义颜色留空时使用当前主题预设。"
   section.appendChild(note)
+
+  const sendField = el("div", "field")
+  const sendLabel = el("label", "field-label")
+  sendLabel.htmlFor = "setting-chat-send-key"
+  sendLabel.textContent = "对话发送快捷键"
+  const sendSelect = el("select", "input")
+  sendSelect.id = "setting-chat-send-key"
+  const sendOpts: Array<{ value: ChatSendKey; text: string }> = [
+    { value: "enter", text: "Enter 发送 · Shift+Enter 换行（默认）" },
+    { value: "mod-enter", text: "Ctrl/Cmd+Enter 发送 · Enter 换行" },
+  ]
+  const currentSendKey: ChatSendKey = snapshot.config.chatSendKey === "mod-enter" ? "mod-enter" : "enter"
+  for (const opt of sendOpts) {
+    const o = document.createElement("option")
+    o.value = opt.value
+    o.textContent = opt.text
+    o.selected = currentSendKey === opt.value
+    sendSelect.appendChild(o)
+  }
+  sendSelect.addEventListener("change", () => {
+    app.setChatSendKey(sendSelect.value === "mod-enter" ? "mod-enter" : "enter")
+  })
+  sendField.append(sendLabel, sendSelect)
+  section.appendChild(sendField)
 
   const cats = el("div", "asset-block")
   const catHead = el("div", "asset-head")
@@ -1896,9 +2022,14 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
 }
 
 function buildCustomForm(app: App): HTMLElement {
+  const details = el("details", "settings-fold settings-custom-fold")
+  const summary = document.createElement("summary")
+  summary.className = "settings-fold-summary"
+  summary.append(icon("terminal", 13), document.createTextNode("添加自定义 CLI"))
+  details.appendChild(summary)
   const section = el("section", "settings-section custom-section")
   section.appendChild(
-    sectionHead("添加自定义 CLI", "仅添加本机可执行文件；不读取凭证，不自动绕过 CLI 权限。", "terminal"),
+    sectionHead("添加自定义 CLI", "添加本机或 WSL 可执行文件（/ 开头走 WSL）；不读取凭证。", "terminal"),
   )
   const form = el("form", "custom-form")
   form.noValidate = true
@@ -2106,7 +2237,8 @@ function buildCustomForm(app: App): HTMLElement {
 
   form.append(fields, error, actions)
   section.appendChild(form)
-  return section
+  details.appendChild(section)
+  return details
 }
 
 const CONTEXT_SCOPE_LABEL: Record<TeamContextScope, string> = {
@@ -2191,12 +2323,22 @@ function buildMemberCard(app: App, member: TeamMember, provider: ProviderConfig 
 }
 
 function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = el("section", "settings-section members-section")
-  const members = Object.values(snapshot.config.members ?? {})
+  const allMembers = Object.values(snapshot.config.members ?? {})
+  const activeMembers = allMembers.filter((m) => {
+    const provider = app.providers.find((p) => p.id === m.providerId)
+    return provider ? isActiveCli(provider, snapshot.health[provider.id]) : false
+  })
+  const details = el("details", "settings-fold members-section")
+  const summary = document.createElement("summary")
+  summary.className = "settings-fold-summary"
+  summary.append(icon("users", 13), document.createTextNode(`团队成员（${activeMembers.length}）`))
+  details.appendChild(summary)
+
+  const section = el("section", "settings-section")
   section.appendChild(
     sectionHead(
-      `团队成员（${members.length}）`,
-      "成员只是 CLI 的只读投影：角色、能力与推荐技能不会扩大工具审批或沙箱范围，宿主指派入口保持不变。",
+      `团队成员（${activeMembers.length}）`,
+      "成员只是已安装并启用 CLI 的只读投影；不会扩大审批或沙箱范围。",
       "users",
     ),
   )
@@ -2207,24 +2349,32 @@ function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
     off.dataset.memberView = "off"
     off.textContent = "团队成员视图已关闭（team.memberView）：这里回退为 Provider 基础视图，任务派发不再装配成员 brief 与协作上下文。"
     section.appendChild(off)
-    return section
+    details.appendChild(section)
+    return details
   }
-  if (members.length === 0) {
+  if (activeMembers.length === 0) {
     const empty = el("p", "muted-note")
-    empty.textContent = "尚未生成团队成员。"
+    empty.textContent = "当前没有已安装并启用的成员。"
     section.appendChild(empty)
-    return section
+    details.appendChild(section)
+    return details
   }
   const grid = el("div", "member-grid")
-  for (const member of members) {
+  for (const member of activeMembers) {
     grid.appendChild(buildMemberCard(app, member, app.providers.find((provider) => provider.id === member.providerId)))
   }
   section.appendChild(grid)
-  return section
+  details.appendChild(section)
+  return details
 }
 
 function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
-  const section = el("section", "settings-section trust-section")
+  const details = el("details", "settings-fold trust-section")
+  const summary = document.createElement("summary")
+  summary.className = "settings-fold-summary"
+  summary.append(icon("shield", 13), document.createTextNode(`技能与信任边界（${snapshot.skillCatalog.length}）`))
+  details.appendChild(summary)
+  const section = el("section", "settings-section")
   section.appendChild(
     sectionHead(
       "技能与信任边界",
@@ -2334,7 +2484,8 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
     }
     section.appendChild(list)
   }
-  return section
+  details.appendChild(section)
+  return details
 }
 
 export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
@@ -2362,42 +2513,49 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   const layout = el("div", "settings-layout")
   const providers = el("section", "settings-section providers-section")
-  const coreIds = new Set<string>(CORE_PROVIDER_IDS)
-  const coreProviders = app.providers.filter((provider) => coreIds.has(provider.id))
-  const optionalProviders = app.providers.filter((provider) => !coreIds.has(provider.id))
+  const activeProviders = app.providers.filter((provider) => isActiveCli(provider, snapshot.health[provider.id]))
+  const inactiveProviders = app.providers.filter((provider) => !isActiveCli(provider, snapshot.health[provider.id]))
   providers.appendChild(
     sectionHead(
-      `主 CLI（${coreProviders.length}）`,
-      "常驻主列表。检测只运行配置的只读命令；安装和更新由按钮直接触发。",
+      `已启用 CLI（${activeProviders.length}）`,
+      "仅展示已安装并启用的 CLI；其余全部收起，需要时展开管理。",
       "cpu",
     ),
   )
   const grid = el("div", "provider-grid")
-  for (const provider of coreProviders) {
-    grid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id]))
+  for (const provider of activeProviders) {
+    const isOptional = providerCatalogEntry(provider.id)?.group === "optional" || Boolean(provider.custom)
+    grid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], isOptional))
+  }
+  if (activeProviders.length === 0) {
+    const empty = el("p", "muted-note")
+    empty.textContent = "当前没有已安装并启用的 CLI，可展开下方列表启用或安装。"
+    grid.appendChild(empty)
   }
   providers.appendChild(grid)
 
-  const optionalHead = sectionHead(
-    `其他 CLI 工具（${optionalProviders.length}）`,
-    "按需添加 MiniMax Code、小米 MiMo Code、Aider、Copilot、Goose、Droid、Cline；添加后可启用、配置或移除。",
-    "plus",
-  )
-  providers.appendChild(optionalHead)
-  const optionalGrid = el("div", "provider-grid provider-grid-optional")
-  for (const provider of optionalProviders) {
-    optionalGrid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], true))
+  const inactiveDrawer = el("details", "settings-fold provider-inactive-drawer")
+  inactiveDrawer.dataset.inactiveCliDrawer = ""
+  const inactiveSummary = document.createElement("summary")
+  inactiveSummary.className = "settings-fold-summary"
+  inactiveSummary.append(icon("plus", 12), document.createTextNode(`未启用 / 未安装 CLI（${inactiveProviders.length}）`))
+  inactiveDrawer.appendChild(inactiveSummary)
+  const inactiveGrid = el("div", "provider-grid provider-grid-inactive")
+  for (const provider of inactiveProviders) {
+    const isOptional = providerCatalogEntry(provider.id)?.group === "optional" || Boolean(provider.custom)
+    inactiveGrid.appendChild(buildProviderCard(app, provider, snapshot.health[provider.id], isOptional))
   }
-  if (optionalProviders.length === 0) {
+  if (inactiveProviders.length === 0) {
     const empty = el("p", "muted-note")
-    empty.textContent = "尚未添加其他 CLI 工具。"
-    optionalGrid.appendChild(empty)
+    empty.textContent = "全部 CLI 均已安装并启用。"
+    inactiveGrid.appendChild(empty)
   }
-  providers.appendChild(optionalGrid)
+  inactiveDrawer.appendChild(inactiveGrid)
+  providers.appendChild(inactiveDrawer)
 
   const updateRow = el("div", "provider-update-row")
   const updateHint = el("span", "settings-note")
-  updateHint.textContent = "启动时自动做一次轻量版本检测；离线或查询失败只降级提示，不阻断使用。"
+  updateHint.textContent = "启动时轻量检测版本；离线或查询失败仅降级提示。"
   const checkAll = document.createElement("button")
   checkAll.type = "button"
   checkAll.className = "btn btn-quiet btn-small"
@@ -2417,8 +2575,8 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     for (const entry of available) {
       const option = document.createElement("option")
       option.value = entry.id
-      const status = entry.integration === "unverified" ? " · 未联调" : entry.integration === "deprecated" ? " · 已停服" : ""
-      option.textContent = `${entry.name} · ${entry.description}${status}`
+      option.textContent = entry.name
+      option.title = entry.description
       select.appendChild(option)
     }
     const add = document.createElement("button")
@@ -2433,7 +2591,9 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
         if (!ok) add.disabled = false
       })
     })
-    addRow.append(select, add)
+    const addLabel = el("span", "settings-note")
+    addLabel.textContent = "其他 CLI 工具"
+    addRow.append(addLabel, select, add)
   } else {
     const done = el("span", "muted-note")
     done.textContent = "所有内置可选 CLI 都已添加。"
@@ -2444,6 +2604,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   const side = el("div", "settings-side")
   side.appendChild(buildConcurrencySection(app, snapshot))
+  side.appendChild(buildWslSection(app, snapshot))
   side.appendChild(buildAppearance(app, snapshot))
   side.appendChild(buildCustomForm(app))
   layout.appendChild(side)

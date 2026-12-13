@@ -4,12 +4,14 @@ import type {
   AntigravityPermissionProfile,
   AvatarConfig,
   BuiltinProviderId,
+  ChatSendKey,
   CustomProviderConfig,
   ProviderCommands,
   ProviderConfig,
   ProviderPermissionPolicy,
   TeamConfig,
   ThemePreset,
+  WslBridgeConfig,
 } from "../shared/types.js"
 import { defaultAvatarConfig, normalizeAvatarConfig } from "../shared/avatars.js"
 import { findMemberPrivilegeFields, normalizeTeamMember, normalizeTeamMembers } from "../shared/team-members.js"
@@ -95,6 +97,21 @@ export function defaultProviders(): Record<string, ProviderConfig> {
   return providers
 }
 
+const WSL_DISTRO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+function normalizeWslConfig(raw: unknown): WslBridgeConfig {
+  if (!isRecord(raw)) return { enabled: false, distro: "" }
+  const distroRaw = typeof raw.distro === "string" ? raw.distro.trim() : ""
+  return {
+    enabled: raw.enabled === true,
+    distro: WSL_DISTRO_RE.test(distroRaw) ? distroRaw : "",
+  }
+}
+
+function normalizeChatSendKey(raw: unknown): ChatSendKey {
+  return raw === "mod-enter" ? "mod-enter" : "enter"
+}
+
 export function defaultConfig(): TeamConfig {
   const providers = defaultProviders()
   return {
@@ -104,6 +121,8 @@ export function defaultConfig(): TeamConfig {
     maxParallelPerProvider: DEFAULT_PER_PROVIDER_PARALLEL,
     defaultView: "flow",
     dialogLayout: "right",
+    chatSendKey: "enter",
+    wsl: { enabled: false, distro: "" },
     trustedSkillDirectories: [],
     avatar: defaultAvatarConfig(),
     appearance: {
@@ -337,6 +356,8 @@ export function normalizeConfig(raw: unknown): TeamConfig {
     maxParallelPerProvider,
     defaultView: "flow",
     dialogLayout: raw.dialogLayout === "bottom" ? "bottom" : "right",
+    chatSendKey: normalizeChatSendKey(raw.chatSendKey),
+    wsl: normalizeWslConfig(raw.wsl),
     trustedSkillDirectories: normalizeStringArray(raw.trustedSkillDirectories, 32, 1024)
       .map((dir) => path.resolve(resolveHome(dir))),
     avatar: normalizeAvatarConfig(raw.avatar, defaults.avatar),
@@ -397,6 +418,8 @@ const configPatchKeys = new Set([
   "maxParallelPerProvider",
   "defaultView",
   "dialogLayout",
+  "chatSendKey",
+  "wsl",
   "trustedSkillDirectories",
   "appearance",
   "providers",
@@ -411,6 +434,7 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   }
   const next: TeamConfig = {
     ...current,
+    wsl: { ...(current.wsl ?? { enabled: false, distro: "" }) },
     providers: { ...current.providers },
     appearance: { ...current.appearance, catAssets: { ...current.appearance.catAssets } },
     trustedSkillDirectories: [...current.trustedSkillDirectories],
@@ -443,6 +467,23 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   if (patch.dialogLayout !== undefined) {
     if (patch.dialogLayout !== "right" && patch.dialogLayout !== "bottom") throw new Error("dialogLayout 只能是 right 或 bottom")
     next.dialogLayout = patch.dialogLayout
+  }
+  if (patch.chatSendKey !== undefined) {
+    if (patch.chatSendKey !== "enter" && patch.chatSendKey !== "mod-enter") throw new Error("chatSendKey 只能是 enter 或 mod-enter")
+    next.chatSendKey = patch.chatSendKey
+  }
+  if (patch.wsl !== undefined) {
+    if (!isRecord(patch.wsl)) throw new Error("wsl 必须是对象")
+    const curWsl = next.wsl ?? { enabled: false, distro: "" }
+    const enabled = patch.wsl.enabled === undefined ? curWsl.enabled : patch.wsl.enabled === true
+    let distro = curWsl.distro
+    if (patch.wsl.distro !== undefined) {
+      if (typeof patch.wsl.distro !== "string") throw new Error("wsl.distro 必须是字符串")
+      const trimmed = patch.wsl.distro.trim()
+      if (trimmed && !WSL_DISTRO_RE.test(trimmed)) throw new Error(`wsl.distro 格式无效: ${trimmed}`)
+      distro = trimmed
+    }
+    next.wsl = { enabled, distro }
   }
   if (patch.trustedSkillDirectories !== undefined) {
     if (!Array.isArray(patch.trustedSkillDirectories)) throw new Error("trustedSkillDirectories 必须是数组")

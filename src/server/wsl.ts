@@ -7,6 +7,7 @@
  * wsl.exe re-parses its command line, so complex shell scripts are avoided;
  * directory scans and command lookups use find with plain tokens instead.
  */
+import { getWslDistroConfig } from "./features.js"
 import { isFilePath, runCommand, which } from "./process.js"
 
 /** Backslash is built from a char code so the source stays escape-free. */
@@ -133,7 +134,7 @@ export async function validateWslCwd(cwd: string, roots: (string | undefined)[] 
 async function probeWslDirectory(cwd: string): Promise<void> {
   const exe = await resolveWslExecutable()
   if (!exe) throw new Error("未找到 wsl.exe，无法校验 WSL cwd")
-  const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await listDistros())[0]
+  const distro = getWslDistroConfig() || (await listDistros())[0]
   if (!distro) throw new Error("未找到可用的 WSL 发行版")
   const canonical = await runCommand(exe, ["-d", assertDistroName(distro), "--", WSL_READLINK, "-f", cwd], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
   const resolved = canonical.stdout.trim()

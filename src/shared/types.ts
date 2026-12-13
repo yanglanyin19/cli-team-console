@@ -228,6 +228,13 @@ export interface ProviderConfig {
   custom?: CustomProviderConfig
 }
 
+export type ChatSendKey = "enter" | "mod-enter"
+
+export interface WslBridgeConfig {
+  enabled: boolean
+  distro: string
+}
+
 export interface TeamConfig {
   version: 1
   selectionMode: "auto" | "manual"
@@ -235,6 +242,8 @@ export interface TeamConfig {
   maxParallelPerProvider?: number
   defaultView: TeamView
   dialogLayout: DialogLayout
+  chatSendKey?: ChatSendKey
+  wsl?: WslBridgeConfig
   trustedSkillDirectories: string[]
   /** Team-wide default avatar used when a CLI has no usable avatar of its own. */
   avatar?: AvatarConfig

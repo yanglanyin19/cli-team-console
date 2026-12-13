@@ -867,14 +867,14 @@ export function isWslCommand(command: string): boolean {
  */
 export async function resolveSpawnSpec(command: string, args: string[], cwd?: string): Promise<SpawnSpec> {
   if (!isWslCommand(command)) return await buildSpawnSpec(command, args)
-  const { featureEnabled } = await import("./features.js")
+  const { featureEnabled, getWslDistroConfig } = await import("./features.js")
   if (!featureEnabled("wslCliBridge")) {
     throw new Error("该 CLI 位于 WSL 发行版内，需开启「WSL CLI 桥接」开关后才能执行。")
   }
   const wsl = await import("./wsl.js")
   const exe = await wsl.resolveWslExecutable()
   if (!exe) throw new Error("未找到 wsl.exe：宿主 PATH 不可见，且系统目录兜底路径不存在。")
-  const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await wsl.listDistros())[0]
+  const distro = getWslDistroConfig() || (await wsl.listDistros())[0]
   if (!distro) throw new Error("未找到可用的 WSL 发行版。")
   const name = command.split("/").filter(Boolean).at(-1) ?? command
   const found = await wsl.discoverWslCommand(distro, name)

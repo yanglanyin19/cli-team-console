@@ -1,6 +1,7 @@
 import type {
   AntigravityPermissionProfile,
   AvatarConfig,
+  ChatSendKey,
   CustomProviderConfig,
   DataDirSource,
   DialogLayout,
@@ -27,6 +28,7 @@ import type {
   TeamSnapshot,
   TeamTask,
   TeamView,
+  WslBridgeConfig,
 } from "../shared/types.js"
 import { extractCallToolError, unwrapStructured } from "./bridge.js"
 import { BUILTIN_PROVIDER_ORDER } from "./assets.js"
@@ -254,6 +256,13 @@ function normalizeConfig(value: unknown): UiConfig {
   }
   const defaultView: TeamView = value.defaultView === "chat" ? "chat" : "flow"
   const dialogLayout: DialogLayout = value.dialogLayout === "right" ? "right" : "bottom"
+  const chatSendKey: ChatSendKey = value.chatSendKey === "mod-enter" ? "mod-enter" : "enter"
+  const wslRaw = isRecord(value.wsl) ? value.wsl : {}
+  const wslDistro = asString(wslRaw.distro)
+  const wsl: WslBridgeConfig = {
+    enabled: wslRaw.enabled === true,
+    distro: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(wslDistro) ? wslDistro : "",
+  }
   const providerIds = Object.keys(providers)
   const members: Record<string, TeamMember> = {}
   if (isRecord(value.members)) {
@@ -273,6 +282,8 @@ function normalizeConfig(value: unknown): UiConfig {
     ),
     defaultView,
     dialogLayout,
+    chatSendKey,
+    wsl,
     trustedSkillDirectories: stringArray(value.trustedSkillDirectories),
     avatar: normalizeAvatar(value.avatar),
     appearance: {

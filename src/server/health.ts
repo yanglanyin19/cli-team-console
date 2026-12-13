@@ -5,7 +5,8 @@ import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
-import { featureEnabled } from "./features.js"
+import { PROVIDER_CATALOG } from "../shared/providers.js"
+import { featureEnabled, getWslDistroConfig } from "./features.js"
 import { clearWhichCache, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
@@ -444,7 +445,7 @@ export class HealthService {
   ): Promise<ProviderHealth> {
     const wsl = await import("./wsl.js")
     const exe = await wsl.resolveWslExecutable()
-    const distro = (process.env.CLI_TEAM_WSL_DISTRO ?? "").trim() || (await wsl.listDistros())[0]
+    const distro = getWslDistroConfig() || (await wsl.listDistros())[0]
     const name = executable.split("/").filter(Boolean).at(-1) ?? executable
     const found = exe && distro ? await wsl.discoverWslCommand(distro, name) : null
     const base = {
@@ -819,5 +820,59 @@ export class HealthService {
       this.installInflight.delete(providerId)
       this.store.bumpRevision()
     }
+  }
+}
+
+export interface WslDiscoveredCli {
+  id: string
+  name: string
+  executable: string
+  path: string
+  alreadyAdded: boolean
+}
+
+export interface WslDiscoveryResult {
+  available: boolean
+  distros: string[]
+  distro: string
+  commands: WslDiscoveredCli[]
+  note?: string
+}
+
+/** Read-only discovery of known CLIs inside a WSL distro (rejects /mnt paths). */
+export async function discoverWslClis(store: Store, requestedDistro?: string): Promise<WslDiscoveryResult> {
+  const wsl = await import("./wsl.js")
+  const exe = await wsl.resolveWslExecutable()
+  if (!exe) return { available: false, distros: [], distro: "", commands: [], note: "未检测到 wsl.exe" }
+  const distros = await wsl.listDistros()
+  if (distros.length === 0) return { available: false, distros: [], distro: "", commands: [], note: "未检测到已安装的 WSL 发行版" }
+  const picked = requestedDistro?.trim() ? wsl.assertDistroName(requestedDistro.trim()) : getWslDistroConfig() || distros[0]
+  const distro = distros.includes(picked) ? picked : distros[0]
+  const dirs = await wsl.listDistroBinDirs(distro)
+  if (dirs.length === 0) return { available: true, distros, distro, commands: [], note: `${distro} 内未发现可用 bin 目录` }
+  const existing = Object.values(store.config.providers)
+  const seenExec = new Set<string>()
+  const candidates = PROVIDER_CATALOG.filter((entry) => {
+    if (seenExec.has(entry.executable)) return false
+    seenExec.add(entry.executable)
+    return true
+  })
+  const resolved = await Promise.all(
+    candidates.map(async (entry): Promise<WslDiscoveredCli | null> => {
+      const candidate = await wsl.resolveWslCommandPath(distro, entry.executable, dirs)
+      if (!candidate) return null
+      const realPath = await wsl.verifyWslBinary(distro, candidate)
+      if (!realPath) return null
+      const alreadyAdded = existing.some(
+        (p) => p.id === `wsl-${entry.id}` || (p.custom?.executable?.trim() || p.executable) === realPath,
+      )
+      return { id: entry.id, name: entry.name, executable: entry.executable, path: realPath, alreadyAdded }
+    }),
+  )
+  return {
+    available: true,
+    distros,
+    distro,
+    commands: resolved.filter((item): item is WslDiscoveredCli => item !== null),
   }
 }

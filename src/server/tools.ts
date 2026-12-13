@@ -32,7 +32,7 @@ import { computeApprovalBatchDigest } from "./approval-policy.js"
 import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureFlags } from "./features.js"
-import type { HealthService } from "./health.js"
+import { discoverWslClis, type HealthService } from "./health.js"
 import { discoverProviderModels } from "./models.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
@@ -513,7 +513,7 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_config_set",
       title: "更新配置",
-      description: "按补丁更新配置：selectionMode、maxParallel、defaultView、dialogLayout、trustedSkillDirectories、appearance、providers。App 页面使用。",
+      description: "按补丁更新配置：selectionMode、maxParallel、defaultView、dialogLayout、chatSendKey、wsl、trustedSkillDirectories、appearance、providers。App 页面使用。",
       inputSchema: {
         type: "object",
         properties: {
@@ -523,6 +523,20 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_wsl_discover",
+      title: "扫描 WSL 内 CLI",
+      description: "只读扫描本机 WSL 发行版内已安装的内置目录 CLI（自动拒绝 /mnt 落点）。App 页面使用。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          distro: { type: "string", maxLength: 64, description: "可选：指定要扫描的 WSL 发行版名。" },
+        },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
       _meta: appOnlyMeta,
     },
     {
@@ -1378,6 +1392,15 @@ export async function callTool(
           `配置已更新：selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，maxParallelPerProvider=${config.maxParallelPerProvider ?? 2}，defaultView=${config.defaultView}。`,
           { config },
         )
+      }
+      case "team_wsl_discover": {
+        assertKeys(args, ["distro"], name)
+        const distro = args.distro === undefined ? undefined : assertPlainText(args.distro, "distro", 64)
+        const result = await discoverWslClis(deps.store, distro)
+        const summary = !result.available
+          ? result.note || "WSL 不可用"
+          : `WSL ${result.distro} 扫描完成，发现 ${result.commands.length} 个 CLI。`
+        return ok(summary, result as unknown as Record<string, unknown>)
       }
       case "team_skill_catalog": {
         assertKeys(args, [], name)

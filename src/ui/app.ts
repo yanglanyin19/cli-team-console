@@ -1,7 +1,8 @@
-import type { FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
+import type { ChatSendKey, FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
 import { DEFAULT_FEATURE_FLAGS } from "../shared/features.js"
 import { avatarResourceUri } from "../shared/avatars.js"
 import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
+import { providerCatalogEntry } from "../shared/providers.js"
 import { HostBridge, errorIsTimeout, errorText, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
 import { ENTRY_ICONS } from "./assets.js"
 import {
@@ -35,8 +36,17 @@ type ToastTone = "success" | "warn" | "error" | "info"
 type AppView = "flow" | "chat"
 type AutoSaveState = "idle" | "dirty" | "saving" | "saved" | "error"
 
-const AUTOSAVE_SCOPE_HINT = "仅对新派发任务生效，不追溯运行中任务"
+const AUTOSAVE_SCOPE_HINT = "仅新任务生效"
 const AUTOSAVE_DEBOUNCE_MS = 450
+
+export interface WslDiscoveryState {
+  loading: boolean
+  error?: string
+  available?: boolean
+  distros: string[]
+  distro: string
+  commands: Array<{ id: string; name: string; executable: string; path: string; alreadyAdded: boolean }>
+}
 
 function mergeConfigPatch(
   base: Record<string, unknown> | null,
@@ -220,7 +230,8 @@ export class App implements ChatHost {
   private hostTheme: "light" | "dark" | null = null
   private configBusyFlag = false
   configAutoSaveState: AutoSaveState = "idle"
-  configAutoSaveText = `常规修改自动保存 · ${AUTOSAVE_SCOPE_HINT}`
+  configAutoSaveText = "自动保存已就绪"
+  wslDiscovery: WslDiscoveryState = { loading: false, distros: [], distro: "", commands: [] }
   private pendingConfigPatch: Record<string, unknown> | null = null
   private pendingConfigLabel = "设置已自动保存"
   private autoSaveTimer: number | null = null
@@ -1150,6 +1161,88 @@ export class App implements ChatHost {
     }
   }
 
+  get chatSendKey(): ChatSendKey {
+    return this.snapshot?.config.chatSendKey === "mod-enter" ? "mod-enter" : "enter"
+  }
+
+  setChatSendKey(mode: ChatSendKey): void {
+    this.queueConfigPatch({ chatSendKey: mode }, mode === "enter" ? "Enter 发送已保存" : "Ctrl/Cmd+Enter 发送已保存")
+  }
+
+  async discoverWsl(distro?: string): Promise<void> {
+    if (this.disposed || this.wslDiscovery.loading) return
+    this.wslDiscovery = { ...this.wslDiscovery, loading: true, error: undefined }
+    if (this.settingsOpen) this.render()
+    try {
+      const result = await this.tool<unknown>("team_wsl_discover", distro ? { distro } : {}, "read")
+      const structured = unwrapStructured(result)
+      const data = isRecord(structured) ? structured : {}
+      const distros = Array.isArray(data.distros) ? data.distros.filter((d): d is string => typeof d === "string") : []
+      const commands = Array.isArray(data.commands)
+        ? data.commands.filter(isRecord).map((c) => ({
+            id: asString(c.id),
+            name: asString(c.name),
+            executable: asString(c.executable),
+            path: asString(c.path),
+            alreadyAdded: c.alreadyAdded === true,
+          }))
+        : []
+      this.wslDiscovery = {
+        loading: false,
+        available: data.available === true,
+        distros,
+        distro: asString(data.distro),
+        commands,
+        error: asString(data.note) || undefined,
+      }
+    } catch (error) {
+      this.wslDiscovery = { ...this.wslDiscovery, loading: false, error: errorText(error) }
+      this.notify(`扫描 WSL 失败：${errorText(error)}`, "warn")
+    }
+    if (this.settingsOpen) this.render()
+  }
+
+  async addWslCli(item: { id: string; name: string; executable: string; path: string }, distro: string): Promise<boolean> {
+    const providerId = `wsl-${item.id}`
+    const catalog = providerCatalogEntry(item.id)
+    const args = catalog?.promptArgs?.length ? catalog.promptArgs : ["-p"]
+    const ok = await this.saveConfig(
+      {
+        wsl: { enabled: true, distro },
+        providers: {
+          [providerId]: {
+            id: providerId,
+            name: `${item.name} (WSL)`,
+            executable: item.path,
+            enabled: true,
+            color: catalog?.color ?? "#6b7280",
+            commands: { version: catalog?.commands.version ?? ["--version"] },
+            custom: {
+              id: providerId,
+              name: `${item.name} (WSL)`,
+              executable: item.path,
+              args,
+              promptMode: "arg",
+              outputFormat: "text",
+              color: catalog?.color ?? "#6b7280",
+            },
+          },
+        },
+      },
+      `已加入 ${item.name} (WSL)`,
+    )
+    if (ok) {
+      this.wslDiscovery = {
+        ...this.wslDiscovery,
+        commands: this.wslDiscovery.commands.map((c) => (c.path === item.path ? { ...c, alreadyAdded: true } : c)),
+      }
+      void this.tool("team_provider_probe", { providerId, checkUpdate: false }, "read")
+        .then(() => this.refreshNow(false))
+        .catch(() => undefined)
+    }
+    return ok
+  }
+
   private setAutoSaveStatus(state: AutoSaveState, text: string): void {
     this.configAutoSaveState = state
     this.configAutoSaveText = text
@@ -1159,11 +1252,11 @@ export class App implements ChatHost {
     })
   }
 
-  queueConfigPatch(patch: Record<string, unknown>, label = "设置已自动保存"): void {
+  queueConfigPatch(patch: Record<string, unknown>, label = "已自动保存"): void {
     if (this.disposed) return
     this.pendingConfigPatch = mergeConfigPatch(this.pendingConfigPatch, patch)
     this.pendingConfigLabel = label
-    this.setAutoSaveStatus("dirty", `待自动保存 · ${AUTOSAVE_SCOPE_HINT}`)
+    this.setAutoSaveStatus("dirty", "待保存…")
     if (this.autoSaveTimer !== null) {
       window.clearTimeout(this.autoSaveTimer)
     }
@@ -1189,14 +1282,14 @@ export class App implements ChatHost {
         const patch = this.pendingConfigPatch
         const label = this.pendingConfigLabel
         this.pendingConfigPatch = null
-        this.setAutoSaveStatus("saving", `正在自动保存… · ${AUTOSAVE_SCOPE_HINT}`)
+        this.setAutoSaveStatus("saving", "保存中…")
         this.configBusyFlag = true
         try {
           const result = await this.tool<unknown>("team_config_set", { patch }, "write")
           this.configBusyFlag = false
           this.applyConfigResult(result)
           if (!this.pendingConfigPatch) {
-            this.setAutoSaveStatus("saved", `${label} · ${AUTOSAVE_SCOPE_HINT}`)
+            this.setAutoSaveStatus("saved", label)
           }
           if (!this.shouldDeferSettingsRender()) this.render()
         } catch (error) {
