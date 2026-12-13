@@ -1,6 +1,6 @@
 **中文** | [English](ARCHITECTURE.en.md)
 
-# 架构说明（0.19.2）
+# 架构说明（0.19.3）
 
 ## 目标
 
@@ -37,7 +37,7 @@
 - `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；复用 `buildTeamContext` 白名单/脱敏/只读数据块，不自动换模型或扩权。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
 - `src/server/adapters.ts`：CLI 参数构建与输出解析；通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
-- `src/server/avatars.ts`：自定义头像受控存储与服务端安全校验，受 `avatar.customUpload` 门控。
+- `src/server/avatars.ts`：自定义头像受控存储、便携口袋（`avatars/<cli>.<ext>`）按戳缓存热加载、PNG/JPEG/WebP/SVG/GIF 服务端安全校验，受 `avatar.customUpload` 门控。
 - `src/server/health.ts`：版本、认证、额度与更新探测（三者并发只读执行）；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析；`health.probeCache` 开启时带来源/时间戳与失败退避。
 - `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫；实时失败时合并缓存与本地配置，派发校验缓存优先、未知模型才实时发现。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验与目录外 provider 过滤。
@@ -271,7 +271,7 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 ## WSL 桥接
 
-- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`。
+- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find -L` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`（跟随符号链接 CLI 如 `qodercli`/`codebuddy`/`doubao`/`opencode`）。
 - **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
 - **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
 - **cwd 分叉**：WSL CLI 的 cwd 先经 `readlink -f` 复核最终落点（`/mnt` 拒绝），再在发行版内用 `/usr/bin/test -d` 校验；宿主路径经 `toWslPath` 给出映射后拒绝，`/mnt` 落点用 `toWindowsPath` 显示对应宿主路径；启动参数使用 `wsl.exe --cd`，宿主 `spawn` 的 cwd 置空，不把 Linux 路径交给 Windows。
@@ -284,7 +284,8 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 - **入口**：`src/server/index.ts` 识别 `--mode=standalone`（缺省 `mcp`）；standalone 分支不注册 stdio 传输，只启动 `src/server/standalone.ts` 的回环 HTTP 服务。
 - **响应路由**：`writeMessage` 按请求 id 查 `responseSinks`，命中则回写给对应 HTTP 请求；无 id 的通知在 standalone 下经 SSE 广播，MCP 模式仍写 stdout。
-- **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口且 URL fragment 带 `token=` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），其余 UI 代码零改动。
+- **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口带 `#token=` 或 `<meta name="cli-team-standalone" content="1">` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），首次换取 `HttpOnly` 会话 Cookie 后剥离 URL `#token=`，刷新页面仍可续用会话。
+- **头像微服务端**：standalone 提供受会话 Cookie 与路径白名单保护的 `GET /avatars/<file>` 路由，携带 `AVATAR_SECURITY_HEADERS` 返回自定义与口袋头像。
 - **应用外壳**：standalone 把 `app.html` 的 `/* APP_STYLE */`、`/* APP_SCRIPT */` 替换为 `/app.css`、`/app.js` 引用，保持 `script-src 'self'` 严格 CSP，不做内联脚本。
 - **构建**：`scripts/build.mjs` 的服务端打包启用 esbuild `splitting`，懒加载模块拆为独立 chunk，入口仍输出 `dist/server.mjs`；这是 server.mjs 预算余量的关键来源。
 - **chunk 门禁**：`scripts/check.mjs` 解析 `server.mjs`、`app.js` 与全部 chunk 的相对模块引用，断言目标存在、模块非空且从入口可达；缺失、越界与旧构建孤儿 chunk 均失败，无需硬编码内容哈希文件名。
@@ -295,5 +296,5 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 - **开关**：`session.t3Layout`（`CLI_TEAM_WORKBENCH_LAYOUT`）开发期默认关闭，验收通过后默认开启。
 - **结构**：`chat-view[data-layout="t3"]` 为 `auto / minmax(0,1fr) / auto` 三列网格；`build()` 产出的节点整体移入 `.chat-center`，左右两栏是只读容器，轮询不重建。
 - **增量对话流**：`src/ui/stream-diff.ts` 提供 `eventSignature` 与 `planStreamUpdate`；`syncStream()` 只删除并重绘签名分叉后的尾部，已完成消息的 DOM 保持冻结（500 事件追加 1 条只渲染 1 行）。
-- **只读边界**：右栏只展示待审批计数、工具事件与变更文件清单；审批仍只在吸顶审批条处理，不新增第二条审批写路径。
+- **只读边界**：右栏顶部明确标注「工具事件与变更记录（非文件级 Diff）」，只展示待审批计数、工具事件与变更文件清单；审批仍只在吸顶审批条处理，不新增第二条审批写路径。工具与长状态事件默认收为单行可折叠胶囊，Composer 支持 `@cli` 与 `/model` 快捷切换。
 - **窄屏**：容器宽度 ≤959px 隐藏右栏，≤719px 隐藏左栏；360px 下无横向溢出。

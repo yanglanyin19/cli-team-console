@@ -20,6 +20,7 @@ export interface StandaloneOptions {
   hostInfo: Record<string, unknown>
   hostContext: Record<string, unknown>
   idleTimeoutMs?: number
+  readAvatar?: (fileName: string) => Promise<{ mime: string; bytes: Buffer; headers: Record<string, string> }>
 }
 
 export interface StandaloneHandle {
@@ -135,6 +136,31 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
       return
     }
 
+    if (url.pathname.startsWith("/avatars/")) {
+      if (request.method !== "GET") return deny(response, 405)
+      if (!session || sessionOf(request) !== session) return deny(response)
+      if (!options.readAvatar) return deny(response, 404)
+      lastActivity = Date.now()
+      let rawName: string
+      try {
+        rawName = decodeURIComponent(url.pathname.slice("/avatars/".length))
+      } catch {
+        return deny(response, 400)
+      }
+      if (!rawName || rawName.includes("/") || rawName.includes(String.fromCharCode(92)) || rawName.includes("..")) {
+        return deny(response)
+      }
+      try {
+        const avatar = await options.readAvatar(rawName)
+        response.writeHead(200, { ...avatar.headers, "Content-Type": avatar.mime })
+        response.end(avatar.bytes)
+      } catch (error) {
+        const status = typeof (error as { status?: unknown })?.status === "number" ? (error as { status: number }).status : 404
+        return deny(response, status)
+      }
+      return
+    }
+
     if (request.method !== "GET") return deny(response, 405)
     const staticName = STATIC_FILES[url.pathname]
     let file = ""
@@ -153,7 +179,7 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
         // The MCP host inlines the placeholders itself; standalone references the
         // same two dist files instead, so script-src 'self' stays strict.
         body = Buffer.from((await readFile(file, "utf8"))
-          .replace("/* APP_STYLE */", () => '<link rel="stylesheet" href="/app.css">')
+          .replace("/* APP_STYLE */", () => '<meta name="cli-team-standalone" content="1">\n  <link rel="stylesheet" href="/app.css">')
           .replace("/* APP_SCRIPT */", () => '<script src="/app.js"></script>'), "utf8")
       } else {
         body = await readFile(file)

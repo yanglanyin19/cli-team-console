@@ -960,6 +960,15 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   installBadge.textContent = state.text
   installBadge.title = state.title
   nameRow.appendChild(installBadge)
+  if (health?.source?.startsWith("wsl:")) {
+    const distro = health.source.slice(4)
+    const wslPill = document.createElement("span")
+    wslPill.className = "wsl-source-pill"
+    wslPill.dataset.wslSource = distro
+    wslPill.textContent = `WSL · ${distro}`
+    wslPill.title = `CLI 运行于 WSL 发行版：${distro}`
+    nameRow.appendChild(wslPill)
+  }
   if (health?.update?.status === "available") {
     const updateBadge = el("span", "mini-badge is-update")
     updateBadge.textContent = health.update.latest ? `可更新 v${health.update.latest}` : "可更新"
@@ -2451,7 +2460,9 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     `空闲跳扫=${onOff(app.features.storeIdleSkipScan)}，24ms 合帧=${onOff(app.features.eventFrameCoalesce)}，` +
     `扩展能力协商=${onOff(app.features.capabilityNegotiation)}，` +
     `启动快照预构建=${onOff(app.features.startupSnapshotPrebuild)}，` +
-    `任务看门狗=${onOff(app.features.taskWatchdog)}。默认关闭，独立验收后统一切默认开启。`
+    `任务看门狗=${onOff(app.features.taskWatchdog)}，` +
+    `WSL 桥接=${onOff(app.features.wslCliBridge)}，` +
+    `三栏工作台=${onOff(app.features.sessionT3Layout)}。默认关闭，独立验收后统一切默认开启。`
   view.appendChild(phase1a)
 
   const foot = el("p", "settings-footnote")

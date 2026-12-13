@@ -234,6 +234,49 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   return panel
 }
 
+export function buildTaskRecoveryBar(
+  host: {
+    providers: ProviderConfig[]
+    retryTask?(task: TeamTask, opener?: HTMLButtonElement): Promise<boolean>
+    takeoverTask?(task: TeamTask, providerId: string, opener?: HTMLButtonElement): Promise<boolean>
+  },
+  task: TeamTask,
+): HTMLElement {
+  const bar = el("div", "chat-recovery-bar")
+  bar.dataset.taskRecovery = ""
+  const retry = document.createElement("button")
+  retry.type = "button"
+  retry.className = "btn btn-quiet btn-small"
+  retry.dataset.taskRetry = task.id
+  retry.append(icon("refresh", 11), document.createTextNode("原地重试"))
+  retry.addEventListener("click", () => {
+    if (host.retryTask) void host.retryTask(task, retry)
+  })
+  bar.appendChild(retry)
+
+  const others = host.providers.filter((p) => p.enabled && p.id !== task.providerId)
+  if (others.length > 0) {
+    const select = el("select", "input input-compact")
+    select.setAttribute("aria-label", "选择接盘 CLI")
+    for (const p of others) {
+      const opt = document.createElement("option")
+      opt.value = p.id
+      opt.textContent = p.name || p.id
+      select.appendChild(opt)
+    }
+    const takeover = document.createElement("button")
+    takeover.type = "button"
+    takeover.className = "btn btn-quiet btn-small"
+    takeover.dataset.taskTakeover = task.id
+    takeover.append(icon("users", 11), document.createTextNode("换人接盘"))
+    takeover.addEventListener("click", () => {
+      if (host.takeoverTask && select.value) void host.takeoverTask(task, select.value, takeover)
+    })
+    bar.append(select, takeover)
+  }
+  return bar
+}
+
 export function renderTaskSession(
   app: App,
   task: TeamTask,
@@ -282,6 +325,10 @@ export function renderTaskSession(
   }
   head.appendChild(meta)
   section.appendChild(head)
+
+  if ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog) {
+    section.appendChild(buildTaskRecoveryBar(app, task))
+  }
 
   if (downgrade) {
     const from =

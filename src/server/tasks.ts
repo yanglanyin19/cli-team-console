@@ -757,7 +757,7 @@ export class TaskManager {
         if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
       }
 
-      const cwd = provider.executable?.startsWith("/") ? await (await import("./wsl.js")).validateWslCwd(input.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]) : await validateCwd(input.cwd || context.cwd || process.cwd(), context)
+      const cwd = (provider.custom?.executable?.trim() || provider.executable)?.startsWith("/") ? await (await import("./wsl.js")).validateWslCwd(input.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]) : await validateCwd(input.cwd || context.cwd || process.cwd(), context)
       const requestedModel = typeof input.model === "string"
         ? assertPlainText(input.model, `tasks[${index}].model`, 200).trim()
         : ""
@@ -2100,7 +2100,7 @@ export class TaskManager {
         if (git) {
           // WSL CLI + worktree is fail-closed in the first phase: a host worktree
           // must never be handed to a distro-local binary.
-          if (wslWorktreeBlocked(provider?.executable)) {
+          if (wslWorktreeBlocked(provider?.custom?.executable?.trim() || provider?.executable)) {
             throw new Error("WSL CLI 不支持 worktree 隔离（首期 fail-closed 拒绝）")
           }
           const created = await createTaskWorktree(task.cwd, this.store.paths.data, task.id)

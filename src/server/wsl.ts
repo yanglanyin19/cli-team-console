@@ -190,28 +190,18 @@ export async function listDistroBinDirs(distro: string): Promise<string[]> {
   return [...new Set(stdoutLines(result))]
 }
 
+/** find -L follows symlinks so shim CLIs (qodercli/codebuddy/doubao/opencode) are found. */
+export function wslFindBinaryArgs(name: string, dirs: string[]): string[] {
+  return ["-L", ...dirs, "-maxdepth", "1", "-type", "f", "-name", assertCommandName(name), "-perm", "-u+x", "-print"]
+}
+
 /** One find pass over the known bin dirs; only executable files match. */
 export async function resolveWslCommandPath(distro: string, name: string, dirs: string[]): Promise<string | null> {
   const exe = await resolveWslExecutable()
   if (!exe || dirs.length === 0) return null
   const result = await runCommand(
     exe,
-    [
-      "-d",
-      assertDistroName(distro),
-      "--",
-      WSL_FIND,
-      ...dirs,
-      "-maxdepth",
-      "1",
-      "-type",
-      "f",
-      "-name",
-      assertCommandName(name),
-      "-perm",
-      "-u+x",
-      "-print",
-    ],
+    ["-d", assertDistroName(distro), "--", WSL_FIND, ...wslFindBinaryArgs(name, dirs)],
     { timeoutMs: 20_000, env: buildWslHostEnv(process.env) },
   )
   return stdoutLines(result)[0] ?? null

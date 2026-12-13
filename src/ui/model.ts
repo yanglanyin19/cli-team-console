@@ -501,6 +501,11 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
       },
     }
   }
+  const sourceRaw = asString(record.source)
+  const source: ProviderHealth["source"] =
+    sourceRaw === "host" || sourceRaw === "live" || sourceRaw === "cache" || sourceRaw === "stale-cache" || sourceRaw.startsWith("wsl:")
+      ? (sourceRaw as ProviderHealth["source"])
+      : undefined
   return {
     providerId,
     installed: record.installed === true,
@@ -519,6 +524,8 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
     update,
     capabilities,
     checkedAt: asString(record.checkedAt) || undefined,
+    ...(source ? { source } : {}),
+    ...(asString(record.cachedAt) ? { cachedAt: asString(record.cachedAt) } : {}),
   }
 }
 

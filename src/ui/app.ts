@@ -117,21 +117,31 @@ export class App implements ChatHost {
    * A failed load is remembered so the built-in animal stays visible.
    */
   customAvatarSource(providerId: string): string | null {
-    const avatar = this.snapshot?.config.providers[providerId]?.avatar
-    if (!avatar || avatar.source !== "custom" || !avatar.customFile || !avatar.contentHash) {
+    const avatar = this.snapshot?.config.providers[providerId]?.avatar ?? this.snapshot?.assets?.avatars?.[providerId]
+    if (!avatar || avatar.source !== "custom" || !avatar.customFile) {
       this.avatarSources.delete(providerId)
       return null
     }
     if (this.snapshot?.features?.avatarCustomUpload === false) return null
+    if (this.bridge.isStandalone) {
+      return `/avatars/${encodeURIComponent(avatar.customFile)}${avatar.contentHash ? `?v=${avatar.contentHash}` : ""}`
+    }
+    if (!avatar.contentHash) {
+      this.avatarSources.delete(providerId)
+      return null
+    }
     const cached = this.avatarSources.get(providerId)
     if (cached && cached.hash === avatar.contentHash) return cached.src
     if (this.avatarFailed.has(`${providerId}:${avatar.contentHash}`)) return null
-    void this.loadCustomAvatar(providerId, avatar.contentHash)
+    void this.loadCustomAvatar(providerId, avatar.contentHash, avatar.customFile)
     return null
   }
 
-  private async readAvatarResource(providerId: string, contentHash: string): Promise<{ mime: string; base64: string } | null> {
-    const customFile = this.snapshot?.config.providers[providerId]?.avatar?.customFile
+  private async readAvatarResource(providerId: string, contentHash: string, fileOverride?: string): Promise<{ mime: string; base64: string } | null> {
+    const customFile =
+      fileOverride ??
+      this.snapshot?.config.providers[providerId]?.avatar?.customFile ??
+      this.snapshot?.assets?.avatars?.[providerId]?.customFile
     if (!customFile) return null
     try {
       const uri = avatarResourceUri(customFile, contentHash)
@@ -145,12 +155,12 @@ export class App implements ChatHost {
     }
   }
 
-  private async loadCustomAvatar(providerId: string, contentHash: string): Promise<void> {
+  private async loadCustomAvatar(providerId: string, contentHash: string, customFile?: string): Promise<void> {
     const key = `${providerId}:${contentHash}`
     if (this.avatarLoading.has(key)) return
     this.avatarLoading.add(key)
     try {
-      const resource = await this.readAvatarResource(providerId, contentHash)
+      const resource = await this.readAvatarResource(providerId, contentHash, customFile)
       let mime = resource?.mime ?? ""
       let base64 = resource?.base64 ?? ""
       if (!base64) {
@@ -160,7 +170,7 @@ export class App implements ChatHost {
         mime = asString(data.mime)
         base64 = asString(data.dataBase64)
       }
-      if (!/^image\/(?:png|jpeg|webp|svg\+xml)$/.test(mime) || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
+      if (!/^image\/(?:png|jpeg|webp|gif|svg\+xml)$/.test(mime) || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
         throw new Error("头像响应无效")
       }
       if (this.disposed) return
@@ -224,6 +234,8 @@ export class App implements ChatHost {
   private readonly toastTimers = new Set<number>()
   private readonly cancelPending = new Set<string>()
   private readonly approvalPending = new Set<string>()
+  private readonly recoveryPending = new Set<string>()
+  flowRenderCount = 0
   private readonly sessionScrollStates = new Map<string, { top: number; atBottom: boolean }>()
   private lastTaskFingerprint = ""
   private announceTimer: number | null = null
@@ -293,6 +305,7 @@ export class App implements ChatHost {
 
     this.mainEl = el("main", "main-view")
     this.mainEl.id = "view-panel"
+    this.mainEl.dataset.flowRenders = "0"
     this.mainEl.setAttribute("role", "main")
     this.mainEl.tabIndex = -1
     shell.appendChild(this.mainEl)
@@ -985,6 +998,50 @@ export class App implements ChatHost {
     }
   }
 
+  async retryTask(task: TeamTask, opener?: HTMLButtonElement): Promise<boolean> {
+    if (this.disposed || this.recoveryPending.has(task.id)) return false
+    this.recoveryPending.add(task.id)
+    if (opener) opener.disabled = true
+    try {
+      const result = await this.tool<unknown>("team_task_retry", { taskId: task.id, reason: "控制台用户原地重试" }, "write")
+      const updated = taskDetailFromResult(result, task)
+      if (updated) this.mergeTaskIntoSnapshot(updated)
+      this.notify("已原地重试并重新排队", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`原地重试失败：${errorText(error)}`, "warn")
+      return false
+    } finally {
+      this.recoveryPending.delete(task.id)
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async takeoverTask(task: TeamTask, providerId: string, opener?: HTMLButtonElement): Promise<boolean> {
+    if (this.disposed || !providerId || this.recoveryPending.has(task.id)) return false
+    this.recoveryPending.add(task.id)
+    if (opener) opener.disabled = true
+    try {
+      const result = await this.tool<unknown>(
+        "team_task_takeover",
+        { taskId: task.id, providerId, reason: `控制台用户改派 ${providerId} 接盘` },
+        "write",
+      )
+      const updated = taskDetailFromResult(result, task)
+      if (updated) this.mergeTaskIntoSnapshot(updated)
+      this.notify(`已切换由 ${providerId} 接盘并重新排队`, "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`换人接盘失败：${errorText(error)}`, "warn")
+      return false
+    } finally {
+      this.recoveryPending.delete(task.id)
+      if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
   async respondApproval(
     task: TeamTask,
     decision: "allow" | "deny",
@@ -1328,6 +1385,8 @@ export class App implements ChatHost {
       this.chatController = renderChat(this, this.snapshot, this.mainEl)
     } else {
       this.mainEl.setAttribute("aria-label", "任务流程")
+      this.flowRenderCount += 1
+      this.mainEl.dataset.flowRenders = String(this.flowRenderCount)
       renderFlow(this, this.snapshot, this.mainEl)
     }
     this.mainEl.scrollTop = scrollTop

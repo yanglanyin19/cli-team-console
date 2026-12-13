@@ -14,6 +14,7 @@ import {
   detectRasterAvatar,
   isAvatarFileName,
   isBuiltinAvatarId,
+  isPocketAvatarFileName,
   parseSafeSvg,
   validateAvatarUpload,
 } from "../shared/avatars.js"
@@ -147,7 +148,7 @@ export async function uploadProviderAvatar(store: Store, input: AvatarUploadInpu
   const bytes = decodeBase64(input.dataBase64)
   const declaredMime = declaredMimeOf(input.dataBase64, input.mime)
   if (declaredMime && !AVATAR_ALLOWED_CONTENT_TYPES.includes(declaredMime)) {
-    throw new AvatarValidationError("仅接受 PNG/JPEG/WebP/SVG 图片", 415)
+    throw new AvatarValidationError("仅接受 PNG/JPEG/WebP/SVG/GIF 图片", 415)
   }
   const validated = validateAvatarUpload({ bytes, fileName: input.fileName, declaredMime })
   const contentHash = sha16(validated.bytes)
@@ -207,7 +208,9 @@ export async function selectBuiltinAvatar(
  * and still pass content validation; otherwise the caller falls back.
  */
 export async function readAvatarFile(paths: ServerPaths, fileName: string): Promise<AvatarReadResult> {
-  if (!isAvatarFileName(fileName)) throw new AvatarValidationError("头像文件名无效", 400)
+  if (!isAvatarFileName(fileName) && !isPocketAvatarFileName(fileName)) {
+    throw new AvatarValidationError("头像文件名无效", 400)
+  }
   const dir = await assertRealDirectory(paths.avatars, paths.data)
   const target = path.resolve(dir, fileName)
   if (!isPathInside(dir, target)) throw new AvatarValidationError("头像路径越界", 400)
@@ -252,4 +255,74 @@ export function buildSnapshotAvatars(config: TeamConfig): Record<string, AvatarC
     }
   }
   return avatars
+}
+
+const POCKET_EXT_ORDER = ["png", "webp", "svg", "gif", "jpg", "jpeg"]
+const pocketCache = new Map<string, { stamp: string; avatar: AvatarConfig | null }>()
+
+/**
+ * 扫描便携口袋目录（profile/avatars/<cli>.{png,webp,svg,gif,jpg,jpeg}），
+ * 按文件 mtime:size 缓存校验结果，不将 Base64 写入状态文件；损坏文件静默忽略。
+ */
+export async function buildSnapshotAvatarsWithPocket(store: Store): Promise<Record<string, AvatarConfig>> {
+  if (!avatarCustomUploadEnabled()) return {}
+  const avatars = buildSnapshotAvatars(store.config)
+  let entries: string[]
+  try {
+    entries = await readdir(store.paths.avatars)
+  } catch {
+    return avatars
+  }
+  const pocketFiles = new Set(entries.filter((entry) => isPocketAvatarFileName(entry)))
+  if (!pocketFiles.size) return avatars
+  for (const providerId of Object.keys(store.config.providers)) {
+    if (avatars[providerId]) continue
+    let prefix: string
+    try {
+      prefix = avatarFilePrefix(providerId).toLowerCase()
+    } catch {
+      continue
+    }
+    for (const ext of POCKET_EXT_ORDER) {
+      const candidate = [...pocketFiles].find((file) => file.toLowerCase() === `${prefix}.${ext}`)
+      if (!candidate) continue
+      const fullPath = path.join(store.paths.avatars, candidate)
+      const info = await lstat(fullPath).catch(() => null)
+      if (!info || info.isSymbolicLink() || !info.isFile()) continue
+      const stamp = `${info.mtimeMs}:${info.size}`
+      const cached = pocketCache.get(fullPath)
+      if (cached && cached.stamp === stamp) {
+        if (cached.avatar) {
+          avatars[providerId] = cached.avatar
+          break
+        }
+        continue
+      }
+      try {
+        const read = await readAvatarFile(store.paths, candidate)
+        const contentHash = sha16(read.bytes)
+        const avatar: AvatarConfig = {
+          source: "custom",
+          customFile: candidate,
+          contentHash,
+          updatedAt: Math.trunc(info.mtimeMs) || Date.now(),
+        }
+        if (pocketCache.size > 256) pocketCache.clear()
+        pocketCache.set(fullPath, { stamp, avatar })
+        avatars[providerId] = avatar
+        break
+      } catch {
+        if (pocketCache.size > 256) pocketCache.clear()
+        pocketCache.set(fullPath, { stamp, avatar: null })
+      }
+    }
+  }
+  return avatars
+}
+
+export async function resolveCustomAvatarFile(store: Store, providerId: string): Promise<string | null> {
+  const configured = store.config.providers[providerId]?.avatar
+  if (configured?.source === "custom" && configured.customFile) return configured.customFile
+  const resolved = (await buildSnapshotAvatarsWithPocket(store))[providerId]
+  return resolved?.customFile ?? null
 }

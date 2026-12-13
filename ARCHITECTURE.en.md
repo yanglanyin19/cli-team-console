@@ -1,6 +1,6 @@
 [中文](ARCHITECTURE.md) | **English**
 
-# Architecture Overview (`0.19.2`)
+# Architecture Overview (`0.19.3`)
 
 ## Goals
 
@@ -35,7 +35,7 @@
 - `tasks.ts`: Task queue (global `1–32`, per-provider `1–16` default `2`), concurrent `preferContinue` disabling, `scopePaths` overlap and post-run cross-modification alerts, process startup, event streaming, approvals, DAG validation, member brief/context assembly, worktree management, and cross-process disk synchronization.
 - `concurrency-guard.ts`: Pure helpers for process liveness checks, edit `scopePaths` overlap detection, and `modifiedFiles` cross-modification matching.
 - `adapters.ts`: CLI argument construction and output parsing. Generic text CLIs reuse catalog `promptArgs`; structured error parsing is gated by `adapter.structuredErrors`.
-- `avatars.ts`: Controlled custom-avatar storage and server-side safety validation, gated by `avatar.customUpload`.
+- `avatars.ts`: Controlled custom-avatar storage, mtime-cached portable pocket (`avatars/<cli>.<ext>`) hot loading, and PNG/JPEG/WebP/SVG/GIF server-side safety validation, gated by `avatar.customUpload`.
 - `health.ts`: Version, authentication, quota, and update probes; install/update job state and streamed lines; broken-launcher detection; Python interpreter resolution.
 - `models.ts`: Read-only model discovery with an in-memory + disk SWR cache, `cachedOnly` fast path, and `force` rescan.
 - `config.ts`: Defaults, provider catalog mapping, patch validation, and filtering of providers outside the catalog.
@@ -245,7 +245,7 @@ Constraints:
 
 ## WSL Bridge
 
-- **Discovery**: `src/server/wsl.ts` first checks that the host `wsl.exe` is visible and falls back to the system-directory absolute path when it is not; `wsl --list --quiet` is decoded as UTF-16LE to enumerate distros; a single `find` scans `/usr/local/bin`, `~/.local/bin`, and `~/.nvm/versions/node/*/bin`.
+- **Discovery**: `src/server/wsl.ts` first checks that the host `wsl.exe` is visible and falls back to the system-directory absolute path when it is not; `wsl --list --quiet` is decoded as UTF-16LE to enumerate distros; a single `find -L` scans `/usr/local/bin`, `~/.local/bin`, and `~/.nvm/versions/node/*/bin` so symlinked CLIs are discovered before `readlink -f` validation.
 - **No shell**: every call looks like `wsl.exe -d <distro> -- env PATH=... <absolute path> <args>`; distro names and executable names are validated before entering argv. `wsl.exe` re-parses the command line, so no `sh -c` scripts are used.
 - **False-hit protection**: a hit path must be re-checked with `readlink -f`, and anything landing under `/mnt` is rejected; `health.source` is `host | wsl:<distro> | cache`.
 - **Cwd fork**: a WSL CLI cwd is canonicalized with `readlink -f` (rejecting a final `/mnt` landing) and validated inside the distro with `/usr/bin/test -d`; a host path is rejected with its `toWslPath` mapping, while a `/mnt` landing is rejected with the corresponding `toWindowsPath`; launch uses `wsl.exe --cd`, and the host `spawn` cwd is left undefined instead of passing a Linux path to Windows.
@@ -258,7 +258,8 @@ Constraints:
 
 - **Entry**: `src/server/index.ts` recognizes `--mode=standalone` (default `mcp`); the standalone branch does not register the stdio transport and only starts the loopback HTTP service in `src/server/standalone.ts`.
 - **Response routing**: `writeMessage` looks up `responseSinks` by request id and writes back to the matching HTTP request; notifications without an id are broadcast over SSE in standalone mode and still written to stdout in MCP mode.
-- **Client**: `HostBridge` in `src/ui/bridge.ts` switches to HTTP transport (`fetch /rpc` + `EventSource /events`) when it runs in a top-level window whose URL fragment contains `token=`; all other UI code is unchanged.
+- **Client**: `HostBridge` in `src/ui/bridge.ts` switches to HTTP transport (`fetch /rpc` + `EventSource /events`) in top-level standalone pages (`#token=` or `<meta name="cli-team-standalone" content="1">`), exchanges the one-time token for the `HttpOnly` session cookie, and clears `#token=` from the URL via `history.replaceState` so refreshes continue seamlessly.
+- **Avatar micro-endpoint**: standalone exposes a session-authenticated `GET /avatars/<file>` route returning validated custom and pocket avatars with `AVATAR_SECURITY_HEADERS`.
 - **App shell**: standalone replaces the `/* APP_STYLE */` and `/* APP_SCRIPT */` placeholders in `app.html` with `/app.css` and `/app.js` references, keeping the strict `script-src 'self'` CSP with no inline scripts.
 - **Build**: server bundling in `scripts/build.mjs` enables esbuild `splitting`, so lazily loaded modules become separate chunks while the entry still emits `dist/server.mjs`; this is the main source of server.mjs budget headroom.
 - **Chunk gate**: `scripts/check.mjs` resolves relative module references in `server.mjs`, `app.js`, and every chunk, asserting that targets exist, modules are non-empty, and every chunk is reachable from an entry; missing, escaping, and stale orphan chunks fail without hard-coding content-hashed names.
@@ -269,7 +270,7 @@ Constraints:
 - **Switch**: `session.t3Layout` (`CLI_TEAM_WORKBENCH_LAYOUT`) is off by default during development and turns on by default after acceptance.
 - **Structure**: `chat-view[data-layout="t3"]` is an `auto / minmax(0,1fr) / auto` three-column grid; nodes produced by `build()` move into `.chat-center`, and both side columns are read-only containers that are not rebuilt on polling.
 - **Incremental stream**: `src/ui/stream-diff.ts` provides `eventSignature` and `planStreamUpdate`; `syncStream()` only deletes and redraws the tail after a signature divergence, so the DOM of finished messages stays frozen (appending 1 event to 500 renders 1 row).
-- **Read-only boundary**: the inspector only shows the pending approval count, tool events, and changed-file lists; approvals are still handled exclusively by the sticky approval bar, with no second approval write path.
+- **Read-only boundary**: the inspector header explicitly states “工具事件与变更记录（非文件级 Diff）” and shows only pending approval counts, tool events, and changed-file lists; approvals remain exclusively on the sticky approval bar, tool/status events fold into single-line `<details>` capsules, and the composer supports `@cli` / `/model` shortcuts.
 - **Narrow screens**: container width ≤959px hides the inspector and ≤719px hides the rail; no horizontal overflow at 360px.
 
 ## Verification Commands

@@ -4,7 +4,7 @@
 
 让主控 Agent 保持当前对话，把任务分派给本机多个编程 CLI，并在一个轻量侧栏中查看任务流程、流式会话、授权请求、安装/更新日志和 CLI 健康状态。
 
-当前版本：`0.19.2`。本文只描述当前版本的功能与用法。
+当前版本：`0.19.3`。本文只描述当前版本的功能与用法。
 
 ## 当前版本功能
 
@@ -14,9 +14,9 @@
 - **每 CLI 自定义头像**：内置动物形象作为默认兜底，每个 CLI 可切换内置形象或上传自定义头像；服务端校验格式、大小、魔数与 SVG 安全，使用受控目录、原子写入和旧文件清理。
 - **结构化 CLI 错误**：`CliInvocationError` 按白名单提取 `message` / `type` / `status` / `retryAfterMs` 并换算 `retryAt`；429 与免费额度耗尽归类为 `quota_exhausted` 且不可立即重试；适配器零自动重试，严禁静默更换用户配置的模型。
 - **宿主主导的多轮讨论**：多个 CLI 可通过并行只读任务与 `team_send` 交叉评审围绕同一议题讨论，由宿主 Agent 综合共识、分歧、风险和最终建议；完整协议见 [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md)。
-- **13 个正交回退开关**：`adapter.structuredErrors`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`antigravity.scopedHeadless`、`antigravity.acpTransport`、`health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation`、`startup.snapshotPrebuild`、`task.watchdog` 互相独立；除 `antigravity.acpTransport` 与六个热路径开关默认关闭外，其余默认开启。
+- **15 个正交回退开关**：`adapter.structuredErrors`、`flow.dataSource`、`flow.canvas`、`team.memberView`、`avatar.customUpload`、`antigravity.scopedHeadless`、`antigravity.acpTransport`、`health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation`、`startup.snapshotPrebuild`、`task.watchdog`、`wsl.cliBridge`、`session.t3Layout` 互相独立；除 `antigravity.acpTransport`、六个热路径开关、`wsl.cliBridge` 与 `session.t3Layout` 默认关闭外，其余默认开启。
 - **流程 · 对话 · 设置主导航**：三个一级入口分别承担任务编排、CLI 会话交互与系统配置；对话 Tab 与流程页读取同一份任务事实。
-- **图形化 CLI 对话 Tab**：复用统一派发通道，支持单轮覆写模型、思考强度、上下文窗口、技能与模式；摘要续接会明确标注，审批条固定置顶。
+- **图形化 CLI 对话 Tab**：复用统一派发通道，支持单轮覆写模型、思考强度、上下文窗口、技能与模式，以及 `@cli` / `/model` 快捷切换；摘要续接会明确标注，审批条固定置顶；长系统/工具事件收成可折叠胶囊；开启 `task.watchdog` 时支持失败/中断任务的一键原地重试与换人接盘。
 - **单会话 ACP 热复用**：同一会话按 generation 状态机复用 ACP 连接；会话基线变化时确定性重建，关闭会话时释放对应资源。
 - **技能双源与 MCP 只读发现**：技能目录支持 opt-in 的宿主与 CLI 全局来源，只接受严格 `skills/*/SKILL.md` 边界；MCP 仅读取白名单配置并输出脱敏清单。
 
@@ -174,7 +174,7 @@
 - **双模**：同一份 `dist/server.mjs` 默认以 MCP 模式运行（宿主 MCP Apps + postMessage 桥）；加 `--mode=standalone` 则启动本地工作台，终端打印 `http://127.0.0.1:<port>/#token=...`，浏览器打开即可使用，调度、存储、审批与沙箱全部复用同一条链路。
 - **安全锁**：仅监听 `127.0.0.1`（内核分配端口）；一次性口令经 URL fragment 传递，首次 `/rpc` 换取 `HttpOnly; SameSite=Strict` 会话 cookie 后立即作废，空闲 30 分钟失效；每个请求校验 `Origin`/`Host`，预检一律 403，不返回任何 CORS 头；静态文件只来自 dist 白名单，HTML 响应带 CSP。
 - **传输**：`/rpc` 承载与 MCP 相同的 JSON-RPC（`ui/initialize`、`tools/call`），`/events` 提供 SSE 推送；断流时退回既有轮询，不新增第二条写路径。
-- **头像**：内置猫随 `app.js` 内联，两模一致；自定义头像优先经 MCP `resources/read` 读取，宿主不支持时回退 `team_avatar_read`；standalone 经 `/rpc` 使用同一资源通道，回退链不变。
+- **头像**：内置动物形象随 `app.js` 内联（含模板参数化生成），两模一致；自定义头像支持上传与便携口袋目录 `avatars/<cli>.{png,jpg,jpeg,webp,svg,gif}` 热加载（不将 Base64 写入状态文件）；MCP 宿主模式优先经 `resources/read` 读取并可回退 `team_avatar_read`，standalone 模式经受会话保护的本地 `/avatars/` 微服务端提供字节流，回退链不变。
 - **便携口袋**：`CLI_TEAM_PROFILE_DIR=<目录>` 把配置、runs、tasks、健康与头像等全部状态收进单一目录，便于整体拷贝迁移；显式 `CLI_TEAM_DATA_DIR` 优先级更高。
 
 ## Antigravity 权限与沙箱

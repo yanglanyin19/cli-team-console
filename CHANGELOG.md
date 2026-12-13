@@ -2,6 +2,22 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.19.3] - 2026-12-13
+
+### 新增与完善
+- **WSL 符号链接探测与看门狗内层清理**：`wsl.ts` 使用 `find -L` 发现符号链接 CLI（`qodercli`/`codebuddy`/`doubao`/`opencode` 等）并仍由 `readlink -f` 拒绝 `/mnt` 落点；`tasks.ts` 同步识别 `custom.executable`；`watchdog.ts` 在超时/异常退出时先清理 WSL 内层标记进程再执行 `taskkill`；设置页卡片展示 `WSL · <distro>` 来源徽章。
+- **便携口袋头像热加载、GIF 支持与 standalone 微服务端**：支持 PNG/JPEG/WebP/SVG/GIF（魔数/尺寸校验）与 `profile/avatars/<cli>.<ext>` 直放热加载（按戳缓存，不将 Base64 写入状态文件）；standalone 新增受会话与 `AVATAR_SECURITY_HEADERS` 保护的 `GET /avatars/<file>` 路由，并在首次换取 Cookie 后剥离 URL `#token=` 以支持刷新续用。
+- **t3code 工作台与看门狗恢复 UI 补齐**：右栏检查器明确标注「工具事件与变更记录（非文件级 Diff）」；工具/长状态事件收为单行可折叠胶囊；Composer 支持 `@cli` 与 `/model` 快捷切换；对话页与完整会话弹窗在开启 `taskWatchdog` 时为失败/中断任务提供原地重试与换人接盘操作。
+- **门禁与构建瘦身**：10 个模板动物 SVG 在 `src/ui/assets.ts` 参数化内联（外观不变，`app.js` 降约 6.6KB）；`scripts/check.mjs` 增加 `tasks.ts <= 2,944` 与 `wsl.ts <= 250` 行数硬断言；`Store.init()` 减少重复启动扫描以改善冷启动首包。
+
+
+## [0.19.2] - 2026-12-13
+
+### 修复与收口
+- 补齐自定义头像 MCP `resources/read` 优先通道与 `team_avatar_read` 工具兜底；保留入口图标供宿主工具 metadata 读取。
+- 补齐 WSL cwd 分叉（`readlink -f` + `test -d` + `wsl.exe --cd`）、`CLI_TEAM_WSL_TASK` 内层孤儿清理、`health.source: host` 与模块图 chunk 门禁。
+
+
 ## [0.19.1] - 2026-12-11
 
 ### 优化与清理

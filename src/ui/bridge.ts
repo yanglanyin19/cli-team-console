@@ -74,6 +74,11 @@ function standaloneToken(): string {
   return new URLSearchParams(window.location.hash.slice(1)).get("token") ?? ""
 }
 
+function hasStandaloneMeta(): boolean {
+  if (typeof document === "undefined") return false
+  return document.querySelector('meta[name="cli-team-standalone"]')?.getAttribute("content") === "1"
+}
+
 export class HostBridge {
   private readonly callbacks: BridgeCallbacks
   private readonly pending = new Map<string | number, PendingRequest>()
@@ -86,13 +91,17 @@ export class HostBridge {
   private capabilities: HostCapabilities = {}
   private context: HostContext = {}
   private stateDetail = ""
-  private readonly httpToken = standaloneToken()
+  private httpToken = standaloneToken()
   private events: EventSource | null = null
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
     this.listener = (event: MessageEvent) => this.receive(event)
-    if (!this.httpToken) window.addEventListener("message", this.listener)
+    if (!this.isStandalone) window.addEventListener("message", this.listener)
+  }
+
+  get isStandalone(): boolean {
+    return Boolean(this.httpToken) || hasStandaloneMeta()
   }
 
   get connectionState(): ConnectionState {
@@ -135,7 +144,7 @@ export class HostBridge {
     if (this.disposed) {
       throw new BridgeError("页面已拆除", "teardown")
     }
-    if (window.parent === window && !this.httpToken) {
+    if (window.parent === window && !this.isStandalone) {
       this.setConnection("disconnected", "当前页面不在宿主 iframe 中")
       throw new BridgeError("当前页面不在宿主 iframe 中，无法连接 MCP Apps 桥接", "no_parent")
     }
@@ -144,7 +153,7 @@ export class HostBridge {
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.12.1" },
+        appInfo: { name: "cli-team-console", version: "0.19.3" },
         appCapabilities: {
           tools: { listChanged: false },
         },
@@ -165,13 +174,13 @@ export class HostBridge {
     if (isRecord(result.hostContext)) this.context = { ...result.hostContext }
     this.notify("ui/notifications/initialized", {})
     this.setConnection("connected", "桥接已连接")
-    if (this.httpToken) this.startEvents()
+    if (this.isStandalone) this.startEvents()
     if (Object.keys(this.context).length > 0) this.callbacks.onHostContext?.(this.context)
     return result
   }
 
   request<T = unknown>(method: string, params: unknown, options: RequestOptions = {}): Promise<T> {
-    if (this.httpToken) return this.httpRequest<T>(method, params, options)
+    if (this.isStandalone) return this.httpRequest<T>(method, params, options)
     if (this.disposed) {
       return Promise.reject(new BridgeError("页面已拆除，无法继续调用", "teardown"))
     }
@@ -248,7 +257,7 @@ export class HostBridge {
   }
 
   notify(method: string, params: unknown): void {
-    if (this.httpToken) return
+    if (this.isStandalone) return
     if (this.disposed) return
     try {
       this.post({ jsonrpc: "2.0", method, params })
@@ -287,13 +296,23 @@ export class HostBridge {
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), timeoutMs)
     try {
+      const headers: Record<string, string> = { "content-type": "application/json" }
+      if (this.httpToken) headers["x-cli-team-token"] = this.httpToken
       const response = await fetch(`${window.location.origin}/rpc`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-cli-team-token": this.httpToken },
+        headers,
         body: JSON.stringify({ jsonrpc: "2.0", id: `app-${++this.sequence}`, method, params }),
         signal: controller.signal,
       })
       if (response.status !== 200) throw new BridgeError(`${label} 被 standalone 拒绝（HTTP ${response.status}）`, "http_status")
+      if (this.httpToken) {
+        this.httpToken = ""
+        try {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search)
+        } catch {
+          /* ignore history restriction */
+        }
+      }
       const data: unknown = await response.json()
       if (!isRecord(data)) throw new BridgeError(`${label} 返回无效响应`, "bad_response")
       if (isRecord(data.error)) throw new BridgeError(asString(data.error.message) || `${label} 失败`, "rpc_error", false, data.error)

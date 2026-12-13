@@ -6,6 +6,7 @@ import {isTaskActive,sessionScope} from "../model.js"
 import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
 import {eventSignature,planStreamUpdate} from "../stream-diff.js"
 import {cliErrorNote,providerAvatar} from "./shared.js"
+import {buildTaskRecoveryBar} from "./task-session.js"
 
 export interface ChatSkillItem { id:string; name:string; description:string; source:string; originLabel?:string; providerId?:string }
 export interface ChatMcpItem { name:string; transport:string; source:string; snippet:string }
@@ -24,6 +25,8 @@ export interface ChatHost {
   sendChatTurn?(taskId:string,prompt:string,overrides?:{model?:string;reasoningEffort?:string;contextWindow?:string;skillIds?:string[];mode?:"read"|"edit"}):Promise<void>
   closeChatSession?(taskId:string):Promise<void>
   confirmCancelTask(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
+  retryTask?(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
+  takeoverTask?(task:TeamTask,providerId:string,opener?:HTMLButtonElement):Promise<boolean>
   respondApproval(task:TeamTask,decision:"allow"|"deny",opener?:HTMLButtonElement,command?:string,approvalId?:string):Promise<boolean>
   respondApprovalBatch?(input:{items:Array<{taskId:string;approvalId:string;command?:string}>;decision:"allow"|"deny";batchDigest:string;note?:string}):Promise<boolean>
   copyText(text:string,label:string):Promise<void>
@@ -182,7 +185,7 @@ export class ChatViewController {
     this.stream=el("div","chat-stream");this.stream.setAttribute("role","log");this.stream.setAttribute("aria-live","polite");this.stream.setAttribute("aria-label","对话内容");this.root.appendChild(this.stream)
     // 底栏
     const comp=el("div","chat-composer")
-    this.input=el("textarea","input textarea chat-input");this.input.dataset.chatInput="";this.input.rows=2;this.input.spellcheck=false;this.input.setAttribute("aria-label","输入消息");this.input.placeholder="输入消息，Ctrl/Cmd+Enter 发送"
+    this.input=el("textarea","input textarea chat-input");this.input.dataset.chatInput="";this.input.rows=2;this.input.spellcheck=false;this.input.setAttribute("aria-label","输入消息");this.input.placeholder="输入消息，Ctrl/Cmd+Enter 发送（支持 @cli 与 /model）"
     this.input.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();void this.submit()}})
     const acts=el("div","chat-actions")
     this.sendBtn=el("button","btn btn-primary btn-small");this.sendBtn.type="button";this.sendBtn.append(icon("send",12),document.createTextNode("发送"));this.sendBtn.addEventListener("click",()=>void this.submit())
@@ -294,6 +297,7 @@ export class ChatViewController {
     const badge=el("span","chat-badge",label);badge.dataset.resume=warm?"acp":t.resumeMode
     this.banner.append(badge,el("span","chat-banner-meta is-tabular",`${t.providerName||t.providerId} · ${t.mode==="edit"?"可写":"只读"} · ${t.model||"CLI 默认模型"}`))
     this.banner.dataset.resume=warm?"acp":t.resumeMode
+    if((t.status==="failed"||t.status==="interrupted")&&this.snap.features?.taskWatchdog===true){this.banner.appendChild(buildTaskRecoveryBar(this.app,t))}
   }
 
   private syncApprovals():void{
@@ -377,7 +381,8 @@ export class ChatViewController {
 
   private renderInspector(t:TeamTask|undefined,tools:TaskEvent[],approvals:number,files:string[]):void{
     if(!this.inspector)return
-    const kids:HTMLElement[]=[]
+    const disc=el("p","chat-insp-disclaimer","工具事件与变更记录（非文件级 Diff）");disc.dataset.inspectorDisclaimer=""
+    const kids:HTMLElement[]=[disc]
     const sec=(title:string,body:HTMLElement[])=>{const s=el("section","chat-insp-section");s.append(el("h3","chat-insp-title",title),...body);kids.push(s)}
     sec("审批",[el("p","chat-insp-note",approvals>0?`${approvals} 项待审批，请在对话区处理`:"当前没有待审批项")])
     sec("工具事件",tools.length?tools.map(e=>{const r=el("div","chat-insp-tool");r.textContent=evText(e).slice(0,160);return r}):[el("p","chat-insp-note","暂无工具事件")])
@@ -394,10 +399,18 @@ export class ChatViewController {
   }
 
   private eventRow(task:TeamTask,e:TaskEvent):HTMLElement{
-    if(e.type==="tool"){const r=el("div","chat-tool");r.append(icon("terminal",11),el("span","chat-tool-text",evText(e)));return r}
-    if(e.type==="error"){const r=el("article","chat-msg is-error");const h=el("div","chat-msg-head");h.append(icon("alert",12),el("span","chat-msg-role","错误"));r.append(h,el("p","chat-msg-text",evText(e)));const n=cliErrorNote(e.cliError,"chat-error-note");if(n)r.appendChild(n);return r}
+    const text=evText(e)
+    if(e.type==="tool"||((e.type==="status"||e.type==="raw")&&text.length>120)){
+      const d=document.createElement("details");d.className="chat-capsule";d.dataset.eventType=e.type
+      const sum=el("summary","chat-capsule-summary");sum.append(icon(e.type==="tool"?"terminal":"clock",11))
+      const preview=text.length>90?text.slice(0,89)+"…":text
+      sum.appendChild(el("span","chat-capsule-text",preview))
+      d.append(sum,el("pre","chat-capsule-body",e.text.trim()||"（空事件）"))
+      return d
+    }
+    if(e.type==="error"){const r=el("article","chat-msg is-error");const h=el("div","chat-msg-head");h.append(icon("alert",12),el("span","chat-msg-role","错误"));r.append(h,el("p","chat-msg-text",text));const n=cliErrorNote(e.cliError,"chat-error-note");if(n)r.appendChild(n);return r}
     const role=e.role==="user"?"user":e.role==="system"?"system":"assistant"
-    const r=this.row(task,evText(e),role==="user"?"user":"assistant",role==="user"?"用户":role==="system"?"系统":"CLI",e.at)
+    const r=this.row(task,text,role==="user"?"user":"assistant",role==="user"?"用户":role==="system"?"系统":"CLI",e.at)
     if(e.type==="result")r.classList.add("is-result")
     return r
   }
@@ -424,8 +437,32 @@ export class ChatViewController {
   }
 
   private async submit():Promise<void>{
-    const prompt=this.input.value.trim();if(!prompt)return
-    const t=this.task();const skillIds=[...this.skillIds]
+    let prompt=this.input.value.trim();if(!prompt)return
+    let t=this.task()
+    const mention=prompt.match(/^@([A-Za-z0-9._:-]+)\s+([\s\S]+)$/)
+    if(mention){
+      const target=this.app.providers.find(p=>p.enabled&&p.id.toLowerCase()===mention[1].toLowerCase())
+      if(target){
+        if(t&&t.providerId!==target.id){this.app.notify(`当前会话已绑定 ${t.providerName||t.providerId}，请点击「新对话」后再用 @${target.id} 发送`,"warn");return}
+        if(this.providerId!==target.id){
+          this.providerId=target.id;this.model=target.model??"";this.effort=target.reasoningEffort??"";this.context=target.contextWindow??""
+          this.resourcesRequestedFor="";this.resourcesSig="";this.loadModels();this.syncCli();this.syncCwd();this.syncParams();this.syncResources()
+          this.app.notify(`已切换到 ${target.name||target.id}`,"info")
+        }
+        prompt=mention[2].trim();if(!prompt)return
+      }
+    }
+    const modelCmd=prompt.match(/^\/model\s+([^\s]+)(?:\s+([\s\S]*))?$/)
+    if(modelCmd){
+      const arg=modelCmd[1]
+      const models=this.app.providerModels[this.providerId]?.models??[]
+      const matched=models.find(m=>m.id===arg)??models.find(m=>m.id.toLowerCase()===arg.toLowerCase()||(m.name&&m.name.toLowerCase()===arg.toLowerCase()))
+      this.model=matched?matched.id:arg;this.syncParams();this.app.notify(`已切换模型为 ${this.model}`,"info")
+      const rest=(modelCmd[2]??"").trim()
+      if(!rest){this.input.value="";return}
+      prompt=rest
+    }
+    const skillIds=[...this.skillIds]
     const nextCwd=this.cwd.trim()
     const cwdChanged=Boolean(t&&t.cwd&&nextCwd&&nextCwd!==t.cwd)
     try{

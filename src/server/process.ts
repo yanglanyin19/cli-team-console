@@ -610,7 +610,7 @@ export function wslCleanupArgv(distro: string, marker: string, pids: string[] = 
   return ["-d", distro, "--", "/usr/bin/find", "/proc", "-maxdepth", "2", "-name", "environ", "-exec", "/usr/bin/grep", "-l", WSL_TASK_ENV + marker, "{}", "+"]
 }
 
-async function cleanupWslTask(child: ChildProcess): Promise<void> {
+export async function cleanupWslTask(child: ChildProcess): Promise<void> {
   const target = wslCleanupTarget(child)
   if (!target) return
   try {

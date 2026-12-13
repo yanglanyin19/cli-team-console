@@ -20,6 +20,7 @@ export const AVATAR_MIME_EXTENSIONS: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/webp": "webp",
   "image/svg+xml": "svg",
+  "image/gif": "gif",
 }
 
 /** Content types the controlled static route is allowed to emit. */
@@ -56,7 +57,8 @@ export const DEFAULT_BUILTIN_AVATAR_ID = "custom"
 export const AVATAR_RESOURCE_PREFIX = "ui://cli-team-console/avatar/"
 
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/
-const AVATAR_FILE = /^[A-Za-z0-9_-]{1,80}_[0-9a-f]{16}\.(?:png|jpg|webp|svg)$/
+const AVATAR_FILE = /^[A-Za-z0-9_-]{1,80}_[0-9a-f]{16}\.(?:png|jpg|webp|svg|gif)$/
+const POCKET_AVATAR_FILE = /^[A-Za-z0-9_-]{1,60}\.(?:png|jpg|jpeg|webp|svg|gif)$/i
 const CONTENT_HASH = /^[0-9a-f]{16}$/
 
 export class AvatarValidationError extends Error {
@@ -99,6 +101,11 @@ export function isAvatarFileName(value: unknown): value is string {
   return typeof value === "string" && !value.includes("\u0000") && AVATAR_FILE.test(value)
 }
 
+/** Direct pocket drop-in avatar `<providerPrefix>.<ext>` inside profile/avatars/. */
+export function isPocketAvatarFileName(value: unknown): value is string {
+  return typeof value === "string" && !value.includes("\u0000") && POCKET_AVATAR_FILE.test(value)
+}
+
 /** `<prefix>_<sha256前16位>.<ext>` — the user's original name is never used. */
 export function avatarFileName(providerId: string, contentHash: string, mime: string): string {
   const ext = AVATAR_MIME_EXTENSIONS[mime]
@@ -109,7 +116,9 @@ export function avatarFileName(providerId: string, contentHash: string, mime: st
 
 /** Versioned URL of a stored avatar; `?v=` defeats stale browser caches. */
 export function avatarResourceUri(fileName: string, contentHash?: string): string {
-  if (!isAvatarFileName(fileName)) throw new AvatarValidationError("头像文件名无效")
+  if (!isAvatarFileName(fileName) && !isPocketAvatarFileName(fileName)) {
+    throw new AvatarValidationError("头像文件名无效")
+  }
   const version = contentHash && CONTENT_HASH.test(contentHash) ? contentHash : ""
   return `${AVATAR_RESOURCE_PREFIX}${fileName}${version ? `?v=${version}` : ""}`
 }
@@ -119,7 +128,7 @@ export function parseAvatarResourceUri(uri: string): string | null {
   if (typeof uri !== "string" || !uri.startsWith(AVATAR_RESOURCE_PREFIX)) return null
   const rest = uri.slice(AVATAR_RESOURCE_PREFIX.length)
   const [fileName] = rest.split("?")
-  return isAvatarFileName(fileName) ? fileName : null
+  return isAvatarFileName(fileName) || isPocketAvatarFileName(fileName) ? fileName : null
 }
 
 export function normalizeAvatarConfig(raw: unknown, fallback?: AvatarConfig): AvatarConfig {
@@ -152,7 +161,7 @@ export function normalizeAvatarConfig(raw: unknown, fallback?: AvatarConfig): Av
 
 export type DetectedRasterAvatar = {
   kind: "raster"
-  mime: "image/png" | "image/jpeg" | "image/webp"
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif"
   width: number
   height: number
 }
@@ -207,7 +216,15 @@ function readWebpSize(bytes: Uint8Array): { width: number; height: number } | nu
   return null
 }
 
-/** Magic-byte detection for the three accepted raster formats. */
+function readGifSize(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 10) return null
+  return {
+    width: bytes[6] | (bytes[7] << 8),
+    height: bytes[8] | (bytes[9] << 8),
+  }
+}
+
+/** Magic-byte detection for the four accepted raster formats. */
 export function detectRasterAvatar(bytes: Uint8Array): DetectedRasterAvatar | null {
   if (
     bytes.length >= 8 &&
@@ -234,6 +251,13 @@ export function detectRasterAvatar(bytes: Uint8Array): DetectedRasterAvatar | nu
   ) {
     const size = readWebpSize(bytes)
     return size ? { kind: "raster", mime: "image/webp", ...size } : null
+  }
+  if (bytes.length >= 10) {
+    const header = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5])
+    if (header === "GIF87a" || header === "GIF89a") {
+      const size = readGifSize(bytes)
+      return size ? { kind: "raster", mime: "image/gif", ...size } : null
+    }
   }
   return null
 }
@@ -448,6 +472,7 @@ function extensionMime(fileName: string | undefined): string | null {
     case "jpeg": return "image/jpeg"
     case "webp": return "image/webp"
     case "svg": return "image/svg+xml"
+    case "gif": return "image/gif"
     default: return null
   }
 }

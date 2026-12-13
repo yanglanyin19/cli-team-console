@@ -445,7 +445,12 @@ export class Store {
     await ensureServerDirs(this.paths)
     // Member migration is idempotent: a config that already covers every
     // provider is returned unchanged and never triggers a second backup.
-    const { value: rawConfig, stamp: configStampAtRead } = await readJsonFileWithStamp<unknown>(this.paths.config)
+    // Config/runs/health reads are lock-free, so all three start together;
+    // configStampAtRead stays bound to the config read before loadTasks().
+    const configPromise = readJsonFileWithStamp<unknown>(this.paths.config)
+    const runsPromise = readJsonFile<unknown>(this.paths.runs)
+    const healthPromise = readJsonFile<unknown>(this.paths.health)
+    const { value: rawConfig, stamp: configStampAtRead } = await configPromise
     const configExists = rawConfig !== null
     const migration = migrateConfigMembers(rawConfig)
     if (migration.migrated) {
@@ -458,10 +463,7 @@ export class Store {
     this.config = migration.config
     // 配置加载完成后判定写锁归属，必须在恢复中断任务之前完成。
     await this.acquireWriterLock()
-    const [rawRuns, rawHealth] = await Promise.all([
-      readJsonFile<unknown>(this.paths.runs),
-      readJsonFile<unknown>(this.paths.health),
-    ])
+    const [rawRuns, rawHealth] = await Promise.all([runsPromise, healthPromise])
     this.runs = Array.isArray(rawRuns) ? rawRuns.map(normalizeRun).filter((run): run is TeamRun => !!run) : []
     this.health = isRecord(rawHealth) ? (rawHealth as Record<string, ProviderHealth>) : {}
     // Migrate away health entries for providers that no longer exist in config
@@ -476,19 +478,24 @@ export class Store {
     if (healthPruned && !this.readOnlyMode) {
       await atomicWriteJson(this.paths.health, this.health)
     }
-    await this.loadTasks()
-    this.tasksDirStamp = await mtimeOf(this.paths.tasks)
+    const [tasksDirStamp] = await Promise.all([
+      mtimeOf(this.paths.tasks),
+      this.loadTasks(),
+      this.readOnlyMode ? Promise.resolve() : this.cleanupStaleAgySettings(),
+    ])
+    this.tasksDirStamp = tasksDirStamp
     // 只读实例绝不回收任务，避免误杀另一进程正在执行的任务。
-    if (!this.readOnlyMode) await this.recoverInterruptedTasks()
-    if (!this.readOnlyMode) await this.cleanupStaleAgySettings()
-    if (!this.readOnlyMode && (migration.migrated || !configExists)) {
-      await this.atomicPersistConfig()
+    if (!this.readOnlyMode) {
+      await this.recoverInterruptedTasks()
+      if (migration.migrated || !configExists) await this.atomicPersistConfig()
+      else this.configStamp = configStampAtRead
     } else {
       // Stamp the config we actually read. If another process replaced it
       // while init() was running, the next refresh must see a newer mtime.
       this.configStamp = configStampAtRead
     }
     this.runsStamp = await mtimeOf(this.paths.runs)
+    if (!this.readOnlyMode) this.lastRefreshAt = Date.now()
     this.loaded = true
   }
 

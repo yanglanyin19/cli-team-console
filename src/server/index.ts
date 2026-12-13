@@ -10,6 +10,7 @@ import { callTool, createSnapshotPrebuilder, resourcesListResult, resourcesReadR
 import { UI_RESOURCE_URI } from "./ui.js"
 import { CAT_ASSET_RESOURCE_PREFIX } from "./assets.js"
 import { featureEnabled } from "./features.js"
+import { readAvatarFile } from "./avatars.js"
 import { startStandalone } from "./standalone.js"
 import { AVATAR_RESOURCE_PREFIX } from "../shared/avatars.js"
 import { isRecord, nowIso } from "./util.js"
@@ -31,7 +32,7 @@ function readServerVersion(): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.19.2"
+  return "0.19.3"
 }
 
 // Resolve and freeze the data directory at the earliest possible moment: every
@@ -409,6 +410,7 @@ async function main(): Promise<void> {
       distDir: distDir(),
       hostInfo,
       hostContext,
+      readAvatar: (fileName) => readAvatarFile(paths, fileName),
       dispatch: (request, respond) => {
         if (isRecord(request) && request.method === "ui/initialize") {
           respond({ id: request.id as string | number, result: { protocolVersion: "2026-01-26", hostInfo, hostCapabilities: {}, hostContext } })

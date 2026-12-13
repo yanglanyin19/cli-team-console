@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { featureEnabled } from "./features.js"
+import { cleanupWslTask } from "./process.js"
 
 export interface ProcessOutcome {
   code: number | null
@@ -20,6 +21,8 @@ export interface WatchdogOptions {
   platform?: NodeJS.Platform
   clock?: WatchdogClock
   kill?: (pid: number, platform: NodeJS.Platform) => Promise<string | undefined>
+  /** WSL inner-process sweep before the host tree kill; injectable for unit tests. */
+  wslCleanup?: (child: ChildProcess) => Promise<void>
   /**
    * While this returns true the idle timer never fires: a headless CLI that is
    * blocked waiting for a stdin approval (or a long silent tool call surfaced
@@ -102,7 +105,6 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   const clock = options.clock ?? realClock
   const platform = options.platform ?? process.platform
   const idleTimeoutMs = options.idleTimeoutMs ?? watchdogIdleTimeoutMs()
-  const kill = options.kill ?? ((pid, target) => cleanupProcessGroup(pid, target))
   const groupPid = child.pid ?? 0
   let lastOutputAt = clock.now()
   let timer: unknown
@@ -110,7 +112,14 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   let onIdle: (() => void) | undefined
   let exitCleanup: Promise<string | undefined> | undefined
 
-  const cleanup = (): Promise<string | undefined> => groupPid ? kill(groupPid, platform) : Promise.resolve(undefined)
+  // Default production path: wsl.exe hides its distro children from taskkill,
+  // so sweep the marked inner processes first; a custom kill owns its policy.
+  const cleanup = async (): Promise<string | undefined> => {
+    if (!groupPid) return undefined
+    if (options.kill) return await options.kill(groupPid, platform)
+    if (platform === "win32") await (options.wslCleanup ?? cleanupWslTask)(child)
+    return await cleanupProcessGroup(groupPid, platform)
+  }
   child.once?.("exit", (code, signal) => {
     if (code !== 0 || signal) exitCleanup = cleanup()
   })

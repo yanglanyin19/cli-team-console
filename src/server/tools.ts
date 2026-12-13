@@ -21,8 +21,9 @@ import {
 } from "./assets.js"
 import {
   avatarCustomUploadEnabled,
-  buildSnapshotAvatars,
+  buildSnapshotAvatarsWithPocket,
   readAvatarFile,
+  resolveCustomAvatarFile,
   selectBuiltinAvatar,
   uploadProviderAvatar,
 } from "./avatars.js"
@@ -799,9 +800,10 @@ async function buildSnapshot(
       }
     }
   }
-  const [skillCatalog, snapshotAssets] = await Promise.all([
+  const [skillCatalog, snapshotAssets, snapshotAvatars] = await Promise.all([
     skillCatalogEntries(deps.store.config),
     buildSnapshotAssets(deps.store, false),
+    buildSnapshotAvatarsWithPocket(deps.store),
   ])
   const snapshot = {
     revision: deps.store.revision,
@@ -822,7 +824,7 @@ async function buildSnapshot(
     ...(workspaceRoots?.length ? { workspaceRoots } : {}),
     assets: {
       ...snapshotAssets,
-      avatars: buildSnapshotAvatars(deps.store.config),
+      avatars: snapshotAvatars,
     },
     features: { ...featureFlags(), avatarCustomUpload: avatarCustomUploadEnabled() },
     // Always present: process identity is a read-only diagnostic and is not
@@ -1455,11 +1457,11 @@ export async function callTool(
       case "team_avatar_read": {
         assertKeys(args, ["providerId"], name)
         const providerId = assertPlainText(args.providerId, "providerId", 80)
-        const avatar = deps.store.config.providers[providerId]?.avatar
-        if (!avatar || avatar.source !== "custom" || !avatar.customFile) {
+        const customFile = await resolveCustomAvatarFile(deps.store, providerId)
+        if (!customFile) {
           return fail(`${name}: ${providerId} 没有自定义头像`)
         }
-        const file = await readAvatarFile(deps.store.paths, avatar.customFile)
+        const file = await readAvatarFile(deps.store.paths, customFile)
         return ok(`已读取 ${providerId} 的自定义头像（${file.mime}，${file.bytes.length} 字节）。`, {
           providerId,
           mime: file.mime,

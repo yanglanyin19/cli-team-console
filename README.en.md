@@ -4,7 +4,7 @@
 
 Keep your lead agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming sessions, approval prompts, install/update logs, and CLI health in a lightweight single-page console.
 
-Current version: `0.19.2`. This document describes the current version only.
+Current version: `0.19.3`. This document describes the current version only.
 
 ## Features
 
@@ -14,9 +14,9 @@ Current version: `0.19.2`. This document describes the current version only.
 - **Per-CLI Custom Avatars**: Built-in animal avatars are defaults. Each CLI can select a built-in or upload a custom avatar with server-side format, size, magic-byte, and SVG safety validation, controlled naming, atomic writes, and old-file cleanup.
 - **Structured CLI Errors**: `CliInvocationError` extracts allowlisted fields and derives `retryAt`. HTTP 429 and free-limit failures map to `quota_exhausted` with no automatic retry and no silent model switching.
 - **Host-Led Multi-Round Discussion**: Multiple CLIs can analyze a topic through parallel read-only tasks and cross-review through `team_send`; the host synthesizes consensus, disagreements, risks, and recommendations. See [`skills/cli-team/SKILL.md`](skills/cli-team/SKILL.md).
-- **7 Orthogonal Fallback Switches**: `adapter.structuredErrors`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `antigravity.scopedHeadless`, and `antigravity.acpTransport`. All are enabled by default except `antigravity.acpTransport`.
+- **15 Orthogonal Fallback Switches**: `adapter.structuredErrors`, `flow.dataSource`, `flow.canvas`, `team.memberView`, `avatar.customUpload`, `antigravity.scopedHeadless`, `antigravity.acpTransport`, `health.probeCache`, `store.idleSkipScan`, `event.frameCoalesce`, `capability.negotiation`, `startup.snapshotPrebuild`, `task.watchdog`, `wsl.cliBridge`, and `session.t3Layout`. Default-off switches are `antigravity.acpTransport`, the six hot-path switches, `wsl.cliBridge`, and `session.t3Layout`; the rest default to on.
 - **Flow · Chat · Settings Navigation**: Three primary destinations separate task orchestration, CLI conversation, and configuration. The Chat tab and Flow page read the same task facts.
-- **Graphical CLI Chat Tab**: Reuses the unified dispatch channel and supports per-turn overrides for model, reasoning effort, context window, skills, and mode. Summary continuation is labeled explicitly, and approvals stay pinned at the top.
+- **Graphical CLI Chat Tab**: Reuses the unified dispatch channel and supports per-turn overrides for model, reasoning effort, context window, skills, and mode, plus `@cli` and `/model` quick switching. Summary continuation is labeled explicitly, approvals stay pinned at the top, long tool/status events collapse into single-line capsules, and failed/interrupted tasks offer one-click retry/takeover when `task.watchdog` is enabled.
 - **Per-Session ACP Hot Reuse**: A generation state machine reuses ACP connections for the same session, deterministically rebuilds after baseline changes, and releases resources when the chat closes.
 - **Dual-Source Skills & Read-Only MCP Discovery**: Opt-in host and CLI global skill sources accept only strict `skills/*/SKILL.md` paths. MCP discovery reads allowlisted configs and returns sanitized summaries only.
 
@@ -165,7 +165,7 @@ Decided: the six hot-path switches `health.probeCache`, `store.idleSkipScan`, `e
 - **Dual mode**: the same `dist/server.mjs` runs in MCP mode by default (host MCP Apps + postMessage bridge); with `--mode=standalone` it starts a local workbench and prints `http://127.0.0.1:<port>/#token=...`; opening that URL in a browser gives the full console, and scheduling, storage, approvals, and the sandbox all reuse the same chain.
 - **Security locks**: it listens on `127.0.0.1` only (kernel-assigned port); the one-time token travels in the URL fragment, the first `/rpc` exchanges it for an `HttpOnly; SameSite=Strict` session cookie and the token is invalidated immediately, with 30-minute idle expiry; every request validates `Origin`/`Host`, preflight always returns 403, and no CORS headers are returned; static files come only from the dist whitelist and HTML responses carry a CSP.
 - **Transport**: `/rpc` carries the same JSON-RPC as MCP (`ui/initialize`, `tools/call`) and `/events` provides SSE push; when the stream drops it falls back to the existing polling, without adding a second write path.
-- **Avatars**: built-in cats are inlined in `app.js` and identical in both modes; custom avatars prefer MCP `resources/read` and fall back to `team_avatar_read` when the host does not support resources; standalone uses the same resource channel over `/rpc`, with the same fallback chain.
+- **Avatars**: built-in animal portraits are inlined in `app.js` (including parameterized generation) and identical in both modes; custom avatars support both upload and drop-in hot loading from `<profile>/avatars/<cli>.{png,jpg,jpeg,webp,svg,gif}` without writing Base64 into state files; MCP host mode prefers `resources/read` with `team_avatar_read` fallback, while standalone serves validated files via the session-protected `/avatars/` endpoint with the same fallback chain.
 - **Portable profile**: `CLI_TEAM_PROFILE_DIR=<dir>` packs configuration, runs, tasks, health, and avatars into a single directory for easy copying; an explicit `CLI_TEAM_DATA_DIR` takes precedence.
 
 ## Antigravity Permissions and Sandbox
