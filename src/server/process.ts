@@ -876,9 +876,8 @@ export async function resolveSpawnSpec(command: string, args: string[], cwd?: st
   if (!exe) throw new Error("未找到 wsl.exe：宿主 PATH 不可见，且系统目录兜底路径不存在。")
   const distro = getWslDistroConfig() || (await wsl.listDistros())[0]
   if (!distro) throw new Error("未找到可用的 WSL 发行版。")
-  const name = command.split("/").filter(Boolean).at(-1) ?? command
-  const found = await wsl.discoverWslCommand(distro, name)
-  if (!found) throw new Error(`WSL 发行版 ${distro} 内未找到可执行文件：${name}`)
+  const found = await wsl.discoverWslCommand(distro, command)
+  if (!found) throw new Error(`WSL 发行版 ${distro} 内未找到可执行文件：${command}`)
   const pathValue = [...found.dirs, wsl.WSL_DEFAULT_PATH].join(":")
   const marker = randomUUID()
   return {

@@ -1789,6 +1789,13 @@ function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   if (app.wslDiscovery.error) {
     statusLine(section, app.wslDiscovery.error, "warn")
   } else if (app.wslDiscovery.available) {
+    const fold = el("details", "settings-fold wsl-discover-fold")
+    fold.dataset.wslDiscoverFold = ""
+    fold.open = true
+    const foldSum = document.createElement("summary")
+    foldSum.className = "settings-fold-summary"
+    foldSum.textContent = `已发现 CLI（${app.wslDiscovery.commands.length}）`
+    fold.appendChild(foldSum)
     const list = el("div", "wsl-discover-list")
     if (app.wslDiscovery.commands.length === 0) {
       const empty = el("p", "muted-note")
@@ -1800,8 +1807,9 @@ function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
         const meta = el("div", "wsl-discover-meta")
         const name = document.createElement("strong")
         name.textContent = cmd.name
-        const pathEl = el("span", "mono muted-note")
+        const pathEl = el("span", "mono muted-note wsl-discover-path")
         pathEl.textContent = cmd.path
+        pathEl.title = cmd.path
         meta.append(name, pathEl)
         const addBtn = document.createElement("button")
         addBtn.type = "button"
@@ -1813,7 +1821,8 @@ function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
         list.appendChild(row)
       }
     }
-    section.appendChild(list)
+    fold.appendChild(list)
+    section.appendChild(fold)
   }
   return section
 }

@@ -222,13 +222,22 @@ export async function verifyWslBinary(distro: string, candidate: string): Promis
   return resolved
 }
 
-/** Full discovery for one command inside one distro; null means not a WSL CLI. */
-export async function discoverWslCommand(distro: string, name: string): Promise<{ path: string; dirs: string[] } | null> {
+/** Full discovery for one command or absolute path inside one distro; null means not a WSL CLI. */
+export async function discoverWslCommand(distro: string, commandOrPath: string): Promise<{ path: string; dirs: string[] } | null> {
   const dirs = await listDistroBinDirs(distro)
-  if (dirs.length === 0) return null
+  const trimmed = commandOrPath.trim()
+  if (trimmed.startsWith("/") && trimmed.indexOf("/", 1) > 0 && !trimmed.includes(NUL) && !/(?:^|[/])[.][.](?:[/]|$)/.test(trimmed)) {
+    const resolved = await verifyWslBinary(distro, trimmed)
+    const exe = resolved ? await resolveWslExecutable() : null
+    if (resolved && exe) {
+      const ok = await runCommand(exe, ["-d", assertDistroName(distro), "--", "/usr/bin/test", "-x", resolved], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
+      if (ok.code === 0) return { path: resolved, dirs }
+    }
+  }
+  const name = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed
+  if (dirs.length === 0 || !name) return null
   const candidate = await resolveWslCommandPath(distro, name, dirs)
   if (!candidate) return null
   const resolved = await verifyWslBinary(distro, candidate)
-  if (!resolved) return null
-  return { path: resolved, dirs }
+  return resolved ? { path: resolved, dirs } : null
 }

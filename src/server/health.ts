@@ -446,8 +446,7 @@ export class HealthService {
     const wsl = await import("./wsl.js")
     const exe = await wsl.resolveWslExecutable()
     const distro = getWslDistroConfig() || (await wsl.listDistros())[0]
-    const name = executable.split("/").filter(Boolean).at(-1) ?? executable
-    const found = exe && distro ? await wsl.discoverWslCommand(distro, name) : null
+    const found = exe && distro ? await wsl.discoverWslCommand(distro, executable) : null
     const base = {
       providerId,
       quota: this.localQuota(providerId),
@@ -463,7 +462,7 @@ export class HealthService {
         installState: "missing",
         auth: "unsupported",
         authDetail: "未检测到可执行文件，未读取任何凭证",
-        detectionNote: found ? `WSL 发行版 ${distro} 内未找到可执行文件：${name}` : "未找到可用的 wsl.exe 或 WSL 发行版",
+        detectionNote: exe && distro ? `WSL 发行版 ${distro} 内未找到可执行文件：${executable}` : "未找到可用的 wsl.exe 或 WSL 发行版",
       }
       this.lastProbe.set(providerId, Date.now())
       return this.store.updateHealth(providerId, missing)
@@ -863,10 +862,11 @@ export async function discoverWslClis(store: Store, requestedDistro?: string): P
       if (!candidate) return null
       const realPath = await wsl.verifyWslBinary(distro, candidate)
       if (!realPath) return null
-      const alreadyAdded = existing.some(
-        (p) => p.id === `wsl-${entry.id}` || (p.custom?.executable?.trim() || p.executable) === realPath,
-      )
-      return { id: entry.id, name: entry.name, executable: entry.executable, path: realPath, alreadyAdded }
+      const alreadyAdded = existing.some((p) => {
+        const exec = p.custom?.executable?.trim() || p.executable
+        return p.id === `wsl-${entry.id}` || exec === candidate || exec === realPath
+      })
+      return { id: entry.id, name: entry.name, executable: entry.executable, path: candidate, alreadyAdded }
     }),
   )
   return {
