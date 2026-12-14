@@ -318,6 +318,17 @@ export function renderTaskSession(
   const meta = el("span", "task-session-meta is-tabular")
   meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
   head.append(left)
+  if (task.worktreePath) {
+    const diffBtn = document.createElement("button")
+    diffBtn.type = "button"
+    diffBtn.className = "btn btn-quiet btn-small"
+    diffBtn.dataset.openDiff = task.id
+    diffBtn.textContent = "查看 Diff"
+    diffBtn.addEventListener("click", () => {
+      void app.openWorktreeDiff(task, diffBtn)
+    })
+    head.appendChild(diffBtn)
+  }
   if (sessionInit) {
     const permission = el("span", "task-session-permission")
     permission.textContent = `权限模式：${String(sessionInit.data?.permissionMode)}`
@@ -457,6 +468,21 @@ export function renderTaskSession(
   scroller.appendChild(promptRow)
 
   for (const event of task.events) {
+    if (event.data?.internalNoise === true) {
+      const row = el("article", "session-row session-row-raw session-row-noise")
+      row.dataset.internalNoise = String(event.data.noiseGroup ?? "internal")
+      const rowHead = el("div", "session-row-head")
+      const type = el("span", "session-row-type")
+      type.textContent = "内部状态"
+      const time = el("span", "is-tabular")
+      time.textContent = fmtTime(event.at)
+      rowHead.append(type, time)
+      const text = el("p", "session-row-text")
+      text.textContent = eventText(event)
+      row.append(rowHead, text)
+      scroller.appendChild(row)
+      continue
+    }
     const row = document.createElement("article")
     row.className = eventClass(event)
     if (event.data?.kind === "unrestricted_enabled") {

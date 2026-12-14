@@ -115,12 +115,60 @@ function compareVersions(a: number[], b: number[]): number {
   return 0
 }
 
-function parseAuth(provider: ProviderConfig, stdout: string, stderr: string, code: number | null): {
+function redactInlinePii(text: string): string {
+  return text
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+    .replace(/(?:bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})/gi, "[REDACTED_TOKEN]")
+}
+
+export function parseAuth(provider: ProviderConfig, stdout: string, stderr: string, code: number | null): {
   auth: ProviderHealth["auth"]
   detail: string
 } {
   const output = stripAnsi(`${stdout}\n${stderr}`).trim()
   const lower = output.toLowerCase()
+  if (provider.id === "qoder") {
+    if (
+      /not logged in|logged out|not authenticated|sign in|login required|token expired|session expired|auth expired|未登录|请登录|登录已过期|authentication required/i.test(lower) ||
+      /auth\s*source\s*:\s*(none|empty|null|-)/i.test(lower)
+    ) {
+      return { auth: "logged_out", detail: "Qoder CLI 未登录或登录已过期，请运行 qodercli login 重新登录" }
+    }
+    if (code === 0 && output) {
+      const authSource = redactInlinePii(/^auth\s*source\s*:\s*(.+)$/im.exec(output)?.[1]?.trim() ?? "")
+      const loginMethod = redactInlinePii(/^login\s*method\s*:\s*(.+)$/im.exec(output)?.[1]?.trim() ?? "")
+      const userType = redactInlinePii(/^user\s*type\s*:\s*(.+)$/im.exec(output)?.[1]?.trim() ?? "")
+      if (authSource || loginMethod || userType) {
+        const parts = [
+          authSource ? `来源: ${authSource}` : "",
+          loginMethod ? `方式: ${loginMethod}` : "",
+          userType ? `类型: ${userType}` : "",
+        ].filter(Boolean)
+        return { auth: "logged_in", detail: `Qoder CLI 已登录（${parts.join("，")}）` }
+      }
+      const sanitized = output
+        .split(/\r?\n/)
+        .filter((line) => !/^\s*(username|email|avatar|token|cookie|secret)\s*:/i.test(line))
+        .map((line) => redactInlinePii(line))
+        .join(" ")
+        .trim()
+      return { auth: "logged_in", detail: oneLine(sanitized || "Qoder CLI 已登录", 240) }
+    }
+    if (code === 0 && !output) {
+      return { auth: "unknown", detail: "qodercli status 返回成功但无输出，无法核实登录状态" }
+    }
+    return {
+      auth: "unknown",
+      detail: oneLine(
+        output
+          .split(/\r?\n/)
+          .filter((line) => !/^\s*(username|email|avatar|token|cookie|secret)\s*:/i.test(line))
+          .map((line) => redactInlinePii(line))
+          .join(" ") || `qodercli status 退出码 ${code ?? "null"}`,
+        240,
+      ),
+    }
+  }
   if (output) {
     try {
       const parsed = JSON.parse(stdout)

@@ -452,6 +452,18 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
     app.openTaskSession(task.id)
   })
   actions.appendChild(open)
+  if (task.worktreePath) {
+    const diffBtn = document.createElement("button")
+    diffBtn.type = "button"
+    diffBtn.className = "btn btn-quiet btn-small"
+    diffBtn.dataset.openDiff = task.id
+    diffBtn.appendChild(document.createTextNode("查看 Diff"))
+    diffBtn.addEventListener("click", (event) => {
+      event.stopPropagation()
+      void app.openWorktreeDiff(task, diffBtn)
+    })
+    actions.appendChild(diffBtn)
+  }
   if (isTaskActive(task)) {
     const stop = document.createElement("button")
     stop.type = "button"

@@ -4,6 +4,15 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.20.0] - 2026-12-14
+
+### 优化与新增
+- **Worktree Unified Diff 审查与安全本地合并闭环**：新增 `team_review_changes`（基于 `git merge-base` 覆盖已提交与未跟踪变更）与 `team_merge_preview`（基于 `git merge-tree --write-tree` 零副作用预检冲突和主工作区脏状态）以及 Diff 抽屉；在 `mergeWorktreeReview` 开关启用时提供 `team_merge_apply` / `team_merge_undo` 闭环（一次性 5 分钟 `confirmToken` 绑定内容树 `treeOid` 防 TOCTOU、脏工作区拒绝且绝不自动 stash、单仓并发合并锁、`refs/cli-team-backup/<taskId>` 本地备份、先写 `<data>/audit/merges.jsonl` 审计后 `--no-ff` 合并、24 小时默认 `git revert -m 1` 撤销与二次确认后清理 worktree）。
+- **任务可靠性、审批唤醒与 Qoder / 能力矩阵修复**：新增 Qoder CLI `status` 登录态探测与账号邮箱/用户名/头像/内联 Token 严格脱敏（通过本地 MCP 实机探针、连续 3 次真实调用与 `team_doctor` 验证）；`team_wait` 遇到未升级 `waiting_approval` 立即唤醒宿主并直出待审摘要（消除 60–120s 空等超时）；修复 `stream-json` 闭 stdin 进程源码误触假审批弹窗与全局 `empty_output_exit_zero`；折叠豆包 `[cli-chat]` 内部噪音并支持 `team_task_detail` 安全 UTF-8 分页与正文全文直出（512 KB 结果保留）；设置页拆分为「基础 / 高级」双页签，统一 Qoder `400K`/`1M` 上下文展示，解锁 OpenCode 思考强度（`#variant` + `--thinking` + `--standalone`），屏蔽/标注不支持参数并按 `providerId` 隔离自动保存提示。
+- **安全与权限加固**：对全部 `appOnly` 写工具（审批、重试/接盘、合并/撤销）强制启用运行期 256-bit `sessionNonce` 与 `sessionId` 任务归属校验；`validateCwd` 与 worktree 边界强制 `realpath` 校验拦截 symlink/junction 逃逸；对话页精简为「CLI / 模式 / 目录」3-Chip 工具栏并增加首次切换可写模式确认条（仅本次 / 本会话 / 始终）。
+- **Playbooks 协作模板、Doubao ACP 预留与环境诊断**：新增 `team_playbook_list` / `team_playbook_run`（代码审查评审席、方案 PK、DAG 串行流水线）与实时刷新结论卡；泛化 ACP 支持 `doubao acp serve`（`doubaoAcpTransport` 默认关闭）；新增 `team_doctor` 及设置高级页一键脱敏环境诊断。
+- **微内核拆分与 CSP 兼容预算治理**：`src/server/tasks.ts` 拆分为 5 个核心模块与 thin facade（`<= 1,200` 行），服务端启用 ESM 动态分片（`<= 350 KiB`）并保持单文件 IIFE UI（`<= 310 KiB`）直接内联以兼容 Antigravity/Qoder 严格沙箱 CSP，收敛 5 个热路径开关默认开启并移除 `startupSnapshotPrebuild`。
+
 ## [0.19.5] - 2026-12-13
 
 ### 优化与新增

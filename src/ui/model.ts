@@ -28,6 +28,7 @@ import type {
   TeamSnapshot,
   TeamTask,
   TeamView,
+  WorktreeMergeState,
   WslBridgeConfig,
 } from "../shared/types.js"
 import { extractCallToolError, unwrapStructured } from "./bridge.js"
@@ -434,6 +435,11 @@ function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
     ...(crossModifiedFiles.length ? { crossModifiedFiles } : {}),
     ...(value.origin === "chat" || value.origin === "delegate" ? { origin: value.origin } : fallback?.origin ? { origin: fallback.origin } : {}),
     ...(typeof value.acpWarmActive === "boolean" ? { acpWarmActive: value.acpWarmActive } : typeof (fallback as { acpWarmActive?: unknown } | undefined)?.acpWarmActive === "boolean" ? { acpWarmActive: (fallback as { acpWarmActive?: boolean }).acpWarmActive } : {}),
+    ...(isRecord(value.mergeState) && (value.mergeState.status === "merged" || value.mergeState.status === "reverted")
+      ? { mergeState: value.mergeState as unknown as WorktreeMergeState }
+      : fallback?.mergeState
+        ? { mergeState: fallback.mergeState }
+        : {}),
   }
 }
 

@@ -74,7 +74,8 @@ const CAPABILITY_MATRIX: Record<string, CapabilityEntry> = {
     supportsContinue: true,
   },
   opencode: {
-    reasoningEfforts: EMPTY_LIST,
+    // opencode v2.4.5 支持 --model provider/model#variant + --thinking + --standalone
+    reasoningEfforts: ["minimal", "low", "medium", "high", "max"],
     contextWindows: EMPTY_LIST,
     supportsNativeResume: true,
     supportsContinue: true,
@@ -185,6 +186,14 @@ export function canonicalContextWindowValue(providerId: string, value: string): 
   const trimmed = value.trim()
   if (providerId !== "qoder") return trimmed
   return canonicalQoderContextWindow(trimmed.toLowerCase())
+}
+
+/** 统一 UI 展示的上下文窗口标签（Qoder 内部值 400000/1000000 与 400k/1m 均显示为 400K/1M）。 */
+export const CONTEXT_WINDOW_LABELS: Record<string, string> = {
+  "400k": "400K",
+  "400000": "400K",
+  "1m": "1M",
+  "1000000": "1M",
 }
 
 /**

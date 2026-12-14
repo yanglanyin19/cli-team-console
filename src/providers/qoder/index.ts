@@ -23,6 +23,7 @@ export const qoderEntry: ProviderCatalogEntry = {
   promptArgs: ["-p"],
   headless: true,
   commands: commands({
+    auth: ["status"],
     install: [POWERSHELL, ...PS_FLAGS, "irm https://qoder.com/install.ps1 | iex"],
     update: ["qodercli", "update"],
     checkUpdate: ["npm", "view", "@qoder-ai/qodercli", "version"],

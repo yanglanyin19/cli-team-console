@@ -36,6 +36,7 @@ import { discoverWslClis, type HealthService } from "./health.js"
 import { discoverProviderModels } from "./models.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
+import { assertValidAppNonce } from "./runtime-auth.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { dualSourceSkillCatalog, invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
 import { discoverHostMcpServers } from "./mcp-discovery.js"
@@ -59,16 +60,10 @@ export interface ToolCallResult {
   isError?: boolean
 }
 
-export interface SnapshotPrebuilder {
-  prepare: () => Promise<void>
-  take: () => Promise<TeamSnapshot>
-}
-
 export interface ToolDependencies {
   store: Store
   tasks: TaskManager
   health: HealthService
-  snapshotPrebuilder?: SnapshotPrebuilder
 }
 
 type JsonSchema = Record<string, unknown>
@@ -151,12 +146,16 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_task_detail",
       title: "任务详情",
-      description: "读取单个任务的完整状态、会话 ID、注入技能与有界事件日志（最多 2000 条）。",
+      description: "读取单个任务的完整状态、会话 ID、注入技能、结果正文与分页事件日志（支持完整结果读取与显式截断元数据）。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
-          eventLimit: { type: "integer", minimum: 1, maximum: 2000, description: "最近事件条数，默认 200。" },
+          eventLimit: { type: "integer", minimum: 1, maximum: 2000, description: "事件条数上限，默认 200。" },
+          eventOffset: { type: "integer", minimum: 0, description: "事件分页偏移（0-based）；省略时返回尾部最新事件。" },
+          resultOffset: { type: "integer", minimum: 0, description: "结果正文读取起始字节偏移，默认 0。" },
+          resultLimit: { type: "integer", minimum: 1024, maximum: 524288, description: "结果正文单次读取字节上限，默认 65536。" },
+          fullResult: { type: "boolean", description: "为 true 时尽量返回完整结果正文（最高 512KB）。" },
         },
         required: ["taskId"],
         additionalProperties: false,
@@ -671,6 +670,114 @@ export function toolDefinitions(): ToolDefinition[] {
       _meta: uiMeta("thread"),
     },
     {
+      name: "team_review_changes",
+      title: "审查 Worktree 变更",
+      description: "只读获取任务隔离 Worktree 的变更文件列表与 Unified Diff（不修改任何文件或 Git 引用）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          filePath: { type: "string", description: "可选相对文件路径，仅查看单文件 Diff。" },
+          maxDiffBytes: { type: "integer", minimum: 4096, maximum: 524288, description: "最大 Diff 字节数，默认 131072。" },
+        },
+        required: ["taskId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: {},
+    },
+    {
+      name: "team_merge_preview",
+      title: "Worktree 合并预检",
+      description: "零副作用预览 Worktree 合并结果（含主工作区脏区检查、未提交改动临时树与 git merge-tree 冲突检测）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+        },
+        required: ["taskId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: {},
+    },
+    {
+      name: "team_merge_apply",
+      title: "本地安全合并 Worktree",
+      description: "将已预检通过的 Worktree 变更安全合并到当前主分支（--no-ff + 备份分支 + merges.jsonl 审计），仅限 App 页面触发。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          confirmToken: { type: "string", description: "team_merge_preview 返回的一次性合并令牌。" },
+          commitMessage: { type: "string" },
+          removeWorktree: { type: "boolean" },
+          confirmRemoveWorktree: { type: "boolean" },
+        },
+        required: ["taskId", "confirmToken"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_merge_undo",
+      title: "撤销本地 Worktree 合并",
+      description: "在 24 小时安全窗口内撤销已合并的 Worktree 变更（默认 git revert -m 1），仅限 App 页面触发。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          preferFastReset: { type: "boolean" },
+        },
+        required: ["taskId"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: "team_playbook_list",
+      title: "列出协作模板",
+      description: "获取内置多 CLI Playbook 模板清单（code-review-panel / plan-pk / pipeline）。",
+      inputSchema: emptySchema,
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: {},
+    },
+    {
+      name: "team_playbook_run",
+      title: "启动协作模板",
+      description: "基于 Playbook 模板自动装配并行/串行 DAG 任务并派发执行。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          playbookId: { type: "string", enum: ["code-review-panel", "plan-pk", "pipeline"] },
+          prompt: { type: "string" },
+          cwd: { type: "string" },
+          providerIds: { type: "array", items: { type: "string" } },
+          title: { type: "string" },
+        },
+        required: ["playbookId", "prompt"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: {},
+    },
+    {
+      name: "team_doctor",
+      title: "环境诊断",
+      description: "一键检测 Node/Git/数据写锁/WSL 与各 CLI 健康认证状态，返回脱敏诊断报告与修复建议。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          providerId: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: {},
+    },
+    {
       name: "team_settings",
       title: "团队设置",
       description: "打开 CLI 团队设置页（设置入口），读取当前配置、provider 与素材。",
@@ -752,6 +859,14 @@ function taskStatusSummary(task: TeamTask): string {
   const result = task.result ? `\n结果: ${truncateBytes(task.result, 1200)}` : ""
   const error = task.error ? `\n错误: ${truncateBytes(task.error, 800)}` : ""
   return `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${result}${error}`
+}
+
+function assertTaskOwner(store: Store, taskId: string, context: RequestContext, toolName: string): void {
+  const task = store.getTask(taskId)
+  if (!task) return
+  if (context.sessionId && task.sessionId && task.sessionId !== context.sessionId) {
+    throw new Error(`${toolName} 任务归属校验失败：仅允许创建该任务的宿主会话执行`)
+  }
 }
 
 function workspaceRootsFromContext(context?: RequestContext): string[] {
@@ -853,41 +968,6 @@ async function buildSnapshot(
     taskCount: taskList.length,
   }
   return { ...snapshot, _perf: perf }
-}
-
-/**
- * Development-isolation prebuilder for the first snapshot. The work is done
- * during startup (and is therefore included in initialize time when the
- * switch is on); the first team_snapshot still consumes a single cold-built
- * snapshot, never a warm/sinceRevision response.
- */
-export function createSnapshotPrebuilder(deps: ToolDependencies): SnapshotPrebuilder {
-  let cached: { revision: number; snapshot: TeamSnapshot } | null = null
-  let preparing: Promise<void> | null = null
-  const prepare = (): Promise<void> => {
-    if (cached && cached.revision === deps.store.revision) return Promise.resolve()
-    if (!preparing) {
-      preparing = (async () => {
-        const refreshStart = performance.now()
-        await deps.store.refreshFromDisk(true)
-        const refreshMs = performance.now() - refreshStart
-        const snapshot = await buildSnapshot(deps, 80, undefined, refreshMs, undefined)
-        cached = { revision: deps.store.revision, snapshot }
-      })().finally(() => {
-        preparing = null
-      })
-    }
-    return preparing
-  }
-  return {
-    prepare,
-    take: async () => {
-      if (!cached || cached.revision !== deps.store.revision) await prepare()
-      const snapshot = cached!.snapshot
-      cached = null
-      return snapshot
-    },
-  }
 }
 
 function snapshotText(snapshot: TeamSnapshot): string {
@@ -1065,18 +1145,6 @@ export async function callTool(
             },
           })
         }
-        if (
-          deps.snapshotPrebuilder &&
-          !args.refreshHealth &&
-          sinceRevision === undefined &&
-          !requestedSession &&
-          !context.sessionId &&
-          eventLimit === 80 &&
-          workspaceRootsFromContext(context).length === 0
-        ) {
-          const snapshot = await deps.snapshotPrebuilder.take()
-          return ok(snapshotText(snapshot), { ...snapshot })
-        }
         if (args.refreshHealth) {
           const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
           await deps.health.probeMany(enabled, { checkUpdate: false, signal: context.signal })
@@ -1091,15 +1159,35 @@ export async function callTool(
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
-        assertKeys(args, ["taskId", "eventLimit"], name)
+        assertKeys(args, ["taskId", "eventLimit", "eventOffset", "resultOffset", "resultLimit", "fullResult"], name)
         const taskId = assertId(args.taskId, "taskId")
         const eventLimit = args.eventLimit === undefined ? 200 : Number(args.eventLimit)
         if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 2000) throw new Error("eventLimit 必须是 1..2000 的整数")
-        const task = await deps.tasks.detail(taskId, eventLimit)
-        if (!task) return fail(`任务不存在: ${taskId}`)
+        const eventOffset = args.eventOffset === undefined ? undefined : Number(args.eventOffset)
+        if (eventOffset !== undefined && (!Number.isInteger(eventOffset) || eventOffset < 0)) throw new Error("eventOffset 必须是非负整数")
+        const resultOffset = args.resultOffset === undefined ? undefined : Number(args.resultOffset)
+        if (resultOffset !== undefined && (!Number.isInteger(resultOffset) || resultOffset < 0)) throw new Error("resultOffset 必须是非负整数")
+        const resultLimit = args.resultLimit === undefined ? undefined : Number(args.resultLimit)
+        if (resultLimit !== undefined && (!Number.isInteger(resultLimit) || resultLimit < 1024 || resultLimit > 524288)) {
+          throw new Error("resultLimit 必须是 1024..524288 的整数")
+        }
+        const fullResult = args.fullResult === true
+        const page = await deps.tasks.detailPage(taskId, { eventLimit, eventOffset, resultOffset, resultLimit, fullResult })
+        if (!page) return fail(`任务不存在: ${taskId}`)
+        const { task, truncation } = page
         const run = deps.store.getRun(task.runId) ?? null
         const tail = task.events.slice(-6).map((event) => `[${event.type}] ${truncateBytes(event.text, 800)}`).join("\n")
-        return ok(`${taskStatusSummary(task)}${tail ? `\n最近事件：\n${tail}` : ""}`, { task, run })
+        const pendingNote = task.pendingApprovals?.length
+          ? `\n待审队列(${task.pendingApprovals.length})：${task.pendingApprovals.map((a) => `${a.id}[${a.riskLevel ?? "low"}] ${oneLine(a.question, 160)}`).join("；")}`
+          : ""
+        const truncNote = truncation.hasMoreResult || truncation.hasMoreEvents
+          ? `\n分页元数据：result ${truncation.resultReturnedBytes}/${truncation.resultTotalBytes}B (offset=${truncation.resultOffset}, hasMore=${truncation.hasMoreResult})；events ${truncation.eventsReturned}/${truncation.eventsTotal} (offset=${truncation.eventOffset}, hasMore=${truncation.hasMoreEvents})`
+          : ""
+        const explicitSlice = fullResult || resultOffset !== undefined || resultLimit !== undefined
+        const header = explicitSlice
+          ? `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${task.result ? `\n结果: ${task.result}` : ""}${task.error ? `\n错误: ${truncateBytes(task.error, 800)}` : ""}`
+          : taskStatusSummary(task)
+        return ok(`${header}${pendingNote}${tail ? `\n最近事件：\n${tail}` : ""}${truncNote}`, { task, run, truncation })
       }
       case "team_wait": {
         assertKeys(args, ["taskIds", "runId", "timeoutMs", "waitFor", "sinceSeq"], name)
@@ -1123,15 +1211,35 @@ export async function callTool(
           const events = task.events.filter((event) => event.seq > since).slice(-200)
           return { ...taskSummary(task), events }
         })
+        const approvalLines = waited.tasks.flatMap((task) => {
+          if (task.status !== "waiting_approval") return []
+          const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
+          return queue
+            .filter((item) => item.status === "pending")
+            .slice(0, 4)
+            .map(
+              (item) =>
+                `  [待审 ${item.id} | ${item.riskLevel ?? "high_risk"}${item.escalatedToUser ? " | 已升级用户" : ""}] ${item.command ? `cmd=${oneLine(item.command, 120)} ` : ""}${oneLine(item.question, 160)}`,
+            )
+        })
         const text = [
           waited.cancelled
             ? `等待已取消（${waited.waitedMs}ms）`
-            : waited.timedOut
-              ? `等待超时（${waited.waitedMs}ms）`
-              : `等待完成（${waited.waitedMs}ms）`,
+            : waited.waitingApproval
+              ? `等待宿主审批（${waited.waitedMs}ms）：请立即调用 team_host_review_approval 一审（低危 allow / 偏离 deny / 高危 escalate）`
+              : waited.timedOut
+                ? `等待超时（${waited.waitedMs}ms）`
+                : `等待完成（${waited.waitedMs}ms）`,
           ...waited.tasks.map(taskStatusSummary),
+          ...approvalLines,
         ].join("\n")
-        return ok(text, { timedOut: waited.timedOut, cancelled: waited.cancelled === true, waitedMs: waited.waitedMs, tasks })
+        return ok(text, {
+          timedOut: waited.timedOut,
+          cancelled: waited.cancelled === true,
+          waitingApproval: waited.waitingApproval === true,
+          waitedMs: waited.waitedMs,
+          tasks,
+        })
       }
       case "team_delegate": {
         assertKeys(args, ["title", "tasks", "executionMode"], name)
@@ -1187,15 +1295,21 @@ export async function callTool(
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_task_retry": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
         assertKeys(args, ["taskId", "reason"], name)
         const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
         const reason = optionalString(args.reason, "reason", 500)
         const task = await deps.tasks.retry(taskId, reason)
         return ok(`已原地重试并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_task_takeover": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
         assertKeys(args, ["taskId", "providerId", "reason"], name)
         const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
         const providerId = assertPlainText(args.providerId, "providerId", 80).trim() as TeamTask["providerId"]
         const reason = optionalString(args.reason, "reason", 500)
         const result = await deps.tasks.takeover(taskId, providerId, reason)
@@ -1205,8 +1319,11 @@ export async function callTool(
         })
       }
       case "team_approve": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
         assertKeys(args, ["taskId", "approvalId", "decision", "note", "command"], name)
         const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
         const approvalId = args.approvalId === undefined ? undefined : assertId(args.approvalId, "approvalId")
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
@@ -1222,6 +1339,8 @@ export async function callTool(
         return ok(`已回传授权决定：${decision}\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
       }
       case "team_approve_batch": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
         assertKeys(args, ["decision", "batchDigest", "items", "note"], name)
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
@@ -1234,6 +1353,7 @@ export async function callTool(
           if (!isRecord(rawItem)) throw new Error(`items[${index}] 必须是对象`)
           assertKeys(rawItem, ["taskId", "approvalId", "command"], `items[${index}]`)
           const taskId = assertId(rawItem.taskId, `items[${index}].taskId`)
+          assertTaskOwner(deps.store, taskId, context, name)
           const approvalId = assertId(rawItem.approvalId, `items[${index}].approvalId`)
           const command = optionalString(rawItem.command, `items[${index}].command`, 4000)
           return { taskId, approvalId, ...(command ? { command } : {}) }
@@ -1516,6 +1636,111 @@ export async function callTool(
       case "open_team_thread":
         assertKeys(args, [], name)
         return await openSnapshot(deps, "已打开会话团队视图", context)
+      case "team_review_changes": {
+        assertKeys(args, ["taskId", "filePath", "maxDiffBytes"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const filePath = optionalString(args.filePath, "filePath", 512)
+        const maxDiffBytes = args.maxDiffBytes === undefined ? undefined : Number(args.maxDiffBytes)
+        if (maxDiffBytes !== undefined && (!Number.isInteger(maxDiffBytes) || maxDiffBytes < 4096 || maxDiffBytes > 524288)) {
+          throw new Error("maxDiffBytes 必须是 4096..524288 的整数")
+        }
+        const { reviewWorktreeChanges } = await import("./worktree-merge.js")
+        const review = await reviewWorktreeChanges(deps.store, { taskId, filePath, maxDiffBytes })
+        return ok(
+          `Worktree ${review.branch ?? review.taskId} 共 ${review.files.length} 个变更文件（Diff ${review.totalDiffBytes}B${review.diffTruncated ? "，已截断" : ""}）。`,
+          { ...review },
+        )
+      }
+      case "team_merge_preview": {
+        assertKeys(args, ["taskId"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        const { previewWorktreeMerge } = await import("./worktree-merge.js")
+        const preview = await previewWorktreeMerge(deps.store, { taskId })
+        return ok(
+          preview.canMerge
+            ? `合并预检通过：${preview.changedFiles.length} 个变更文件无冲突，主工作区干净。`
+            : `合并预检未就绪：${preview.reason ?? "存在阻塞项"}`,
+          { ...preview },
+        )
+      }
+      case "team_merge_apply": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
+        assertKeys(args, ["taskId", "confirmToken", "commitMessage", "removeWorktree", "confirmRemoveWorktree"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
+        const confirmToken = assertPlainText(args.confirmToken, "confirmToken", 200).trim()
+        const commitMessage = optionalString(args.commitMessage, "commitMessage", 500)
+        const removeWorktree = args.removeWorktree === true
+        const confirmRemoveWorktree = args.confirmRemoveWorktree === true
+        const { applyWorktreeMerge } = await import("./worktree-merge.js")
+        const merged = await applyWorktreeMerge(deps.store, {
+          taskId,
+          confirmToken,
+          commitMessage,
+          removeWorktree,
+          confirmRemoveWorktree,
+        })
+        return ok(
+          `已安全合并到主分支（commit ${merged.mergeCommit.slice(0, 7)}，备份 ${merged.backupRef}${merged.worktreeRemoved ? "，worktree 已清理" : ""}）。`,
+          { ...merged },
+        )
+      }
+      case "team_merge_undo": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
+        assertKeys(args, ["taskId", "preferFastReset"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
+        const preferFastReset = args.preferFastReset === true
+        const { undoWorktreeMerge } = await import("./worktree-merge.js")
+        const undone = await undoWorktreeMerge(deps.store, { taskId, preferFastReset })
+        return ok(
+          `已撤销合并（${undone.method === "reset_merge" ? "git reset --merge" : "git revert -m 1"}，提交 ${undone.revertCommit.slice(0, 7)}）。`,
+          { ...undone },
+        )
+      }
+      case "team_playbook_list": {
+        assertKeys(args, [], name)
+        const { listPlaybooks } = await import("../shared/playbooks.js")
+        const playbooks = listPlaybooks()
+        return ok(
+          `内置 Playbooks（共 ${playbooks.length} 套）：${playbooks.map((p) => `${p.id}（${p.title}）`).join("、")}`,
+          { playbooks },
+        )
+      }
+      case "team_playbook_run": {
+        assertKeys(args, ["playbookId", "prompt", "cwd", "providerIds", "title"], name)
+        const playbookId = assertPlainText(args.playbookId, "playbookId", 80).trim()
+        const prompt = assertPlainText(args.prompt, "prompt", 40_000)
+        const cwd = optionalString(args.cwd, "cwd", 2048)
+        const title = optionalString(args.title, "title", 120)
+        const requestedIds = Array.isArray(args.providerIds)
+          ? args.providerIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+          : []
+        const enabledIds = Object.values(deps.store.config.providers)
+          .filter((provider) => provider.enabled)
+          .map((provider) => provider.id)
+        const providerIds = requestedIds.length ? requestedIds : enabledIds
+        const { buildPlaybookDelegateInput } = await import("../shared/playbooks.js")
+        const delegateInput = buildPlaybookDelegateInput(playbookId, { prompt, cwd, providerIds, title })
+        const delegated = await deps.tasks.delegate(delegateInput, context)
+        return ok(
+          `已按模板 ${playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`,
+          { playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) },
+        )
+      }
+      case "team_doctor": {
+        assertKeys(args, ["providerId"], name)
+        const providerId = optionalString(args.providerId, "providerId", 80)
+        const { runDoctorDiagnostics } = await import("./doctor.js")
+        const report = await runDoctorDiagnostics({
+          store: deps.store,
+          health: deps.health,
+          ...(providerId ? { providerId } : {}),
+        })
+        return ok(report.sanitizedTextSummary, { ...report })
+      }
       case "team_settings":
         assertKeys(args, [], name)
         return await openSnapshot(deps, "已打开团队设置", context)

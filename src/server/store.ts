@@ -10,6 +10,7 @@ import type {
   TeamConfig,
   TeamRun,
   TeamTask,
+  WorktreeMergeState,
 } from "../shared/types.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { normalizeMemberSnapshot } from "../shared/team-members.js"
@@ -35,6 +36,7 @@ import {
 const MAX_EVENTS = 2000
 const MAX_EVENT_BYTES = 64 * 1024
 const MAX_TASK_RESULT_BYTES = 64 * 1024
+export const MAX_STORED_RESULT_BYTES = 512 * 1024
 const LOG_ROTATE_BYTES = 16 * 1024 * 1024
 const MAX_LOG_ROTATIONS = 4
 
@@ -163,6 +165,9 @@ function normalizeTask(raw: unknown): TeamTask | null {
   if (scopePaths) task.scopePaths = scopePaths
   if (modifiedFiles) task.modifiedFiles = modifiedFiles
   if (crossModifiedFiles) task.crossModifiedFiles = crossModifiedFiles
+  if (isRecord(raw.mergeState) && (raw.mergeState.status === "merged" || raw.mergeState.status === "reverted")) {
+    task.mergeState = raw.mergeState as unknown as WorktreeMergeState
+  }
   return task
 }
 
@@ -273,9 +278,12 @@ export function publicTask(task: TeamTask, eventLimit = 80, options?: PublicTask
   const compact = resolveCompact(options)
   const events = task.events.slice(-Math.max(0, eventLimit))
   if (!compact) {
+    const rawResult = task.result
+    const resultExceeded = Boolean(rawResult && Buffer.byteLength(rawResult, "utf8") > MAX_TASK_RESULT_BYTES)
     return {
       ...task,
-      result: task.result ? truncateBytes(task.result, MAX_TASK_RESULT_BYTES) : task.result,
+      result: rawResult ? truncateBytes(rawResult, MAX_TASK_RESULT_BYTES) : rawResult,
+      ...(resultExceeded ? { resultTruncated: true } : {}),
       events,
     }
   }
@@ -367,6 +375,8 @@ export class Store {
   private configWriteQueue: Promise<void> = Promise.resolve()
   /** 审批审计串行写链：保证先审核后落盘严格有序，且不吞掉单笔错误。 */
   private approvalAuditQueue: Promise<void> = Promise.resolve()
+  /** 本地合并与撤销审计串行写链：先落盘后执行 Git 写入，写失败拒绝放行。 */
+  private mergeAuditQueue: Promise<void> = Promise.resolve()
   private configStamp = 0
   private runsStamp = 0
   private taskStamps = new Map<string, number>()
@@ -841,7 +851,8 @@ export class Store {
     this.schedulePersist(taskId)
     void this.appendLog(taskId, full)
     if (event.type === "result" && event.text) {
-      task.result = truncateBytes(event.text, MAX_TASK_RESULT_BYTES)
+      task.result = truncateBytes(event.text, MAX_STORED_RESULT_BYTES)
+      if (Buffer.byteLength(event.text, "utf8") > MAX_STORED_RESULT_BYTES) task.resultTruncated = true
     }
     if (event.type === "error" && event.text && !task.error) {
       task.error = truncateBytes(event.text, 8000)
@@ -1087,6 +1098,46 @@ export class Store {
         if (isRecord(parsed)) records.push(parsed)
       } catch {
         // 忽略崩溃后可能残留的截断行或无效 JSON 行。
+      }
+    }
+    return records.slice(-limit)
+  }
+
+  private mergeAuditFile(): string {
+    return this.paths.mergeAudit || path.join(this.paths.data, "audit", "merges.jsonl")
+  }
+
+  /**
+   * 合并/撤销/worktree 清理前写审计（write-ahead）：串行排队并 await 完成，写失败抛错阻断操作。
+   */
+  async appendMergeAudit(record: Record<string, unknown>): Promise<void> {
+    const auditFile = this.mergeAuditFile()
+    const line = `${JSON.stringify(record)}\n`
+    const previous = this.mergeAuditQueue
+    const write = previous.then(async () => {
+      await mkdir(path.dirname(auditFile), { recursive: true })
+      await appendFile(auditFile, line, { encoding: "utf8", mode: 0o600 })
+    })
+    this.mergeAuditQueue = write.catch(() => undefined)
+    await write
+  }
+
+  async listMergeAudits(limit = 200): Promise<Array<Record<string, unknown>>> {
+    if (limit <= 0) return []
+    let text: string
+    try {
+      text = await readFile(this.mergeAuditFile(), "utf8")
+    } catch {
+      return []
+    }
+    const records: Array<Record<string, unknown>> = []
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue
+      try {
+        const parsed: unknown = JSON.parse(line)
+        if (isRecord(parsed)) records.push(parsed)
+      } catch {
+        // 忽略截断行。
       }
     }
     return records.slice(-limit)

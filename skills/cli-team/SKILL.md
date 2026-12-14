@@ -21,13 +21,14 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 8. 为每个任务选择 `snapshot.skillCatalog` 中的技能。只注入当前任务需要的技能，不把所有技能塞给每个 CLI。全局宿主/CLI 技能仅在双源目录中可见，并且只接受严格 `skills/*/SKILL.md` 路径。
 9. 修改类任务优先使用独立 Git worktree；只读任务可共享目录。非 Git 目录的写任务必须串行。
 10. 调用 `team_delegate`，每个任务包含：providerId、标题、提示词、验收标准、mode、skillIds、cwd、worktree；并发 `edit` 任务可附带可选 `scopePaths`（相对路径/目录前缀），重叠时自动发出预警。提示词必须说明产出文件、验证方式和禁止事项。
-11. 调用 `team_wait` 等待阶段性结果，或用 `team_snapshot` 查看进度。不要虚构百分比；以真实阶段和事件为准。
+11. 调用 `team_wait` 等待阶段性结果，或用 `team_snapshot` 查看进度。不要虚构百分比；以真实阶段和事件为准。当任务进入未升级用户的 `waiting_approval` 时，`team_wait` 会立即唤醒并返回 `waitingApproval=true` 及待审明细，无需空等超时。
 12. 若任务进入 `waiting_approval` 授权等待：可先调用 `team_host_review_approval` 进行宿主一审——工作区内常规构建、只读检查与单测等低风险请求可调 `action="allow"`；明显偏离任务可直接 `action="deny"`；**任何高危或权限外操作（工作区外路径、`git push`/强改历史、`rm -rf`、全局安装、敏感凭证）严禁放行（服务端硬栅栏也会拦截），必须调 `action="escalate"` 附中文风险研判升级由用户在控制台人工确认**。
 13. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
 14. `team_send` 支持单轮覆写 `model`、`reasoningEffort`、`contextWindow`、`skillIds` 与 `mode`。这些字段只作用于当前追加轮；未提供的字段沿用任务或设置页默认值。`model` 必须来自 `team_provider_models`，`skillIds` 必须来自可见技能目录，`mode` 只能为 `read` 或 `edit`，不得借单轮覆写绕过权限、审批或 scope 边界。
-15. 若 CLI 未安装或未登录，给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
-16. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
-17. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
+15. 若 CLI 未安装或未登录，可先调用 `team_doctor` 汇总脱敏环境健康与认证诊断，并给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
+16. **Playbooks 与 Worktree 审查**：需要多 CLI 并行评审、方案对比或「规划→实现→审查」流水线时，可调用 `team_playbook_list` 与 `team_playbook_run`。写任务完成后，可调用 `team_review_changes` 与 `team_merge_preview` 做只读 Diff 与冲突预检；真实本地合并（`team_merge_apply`）与撤销（`team_merge_undo`）仅限用户在控制台 UI 抽屉触发，禁止由模型侧擅自代执行。
+17. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
+18. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
 
 ## 宿主主导的多轮讨论与总结协议
 

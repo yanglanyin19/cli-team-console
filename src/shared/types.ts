@@ -225,7 +225,87 @@ export interface ProviderConfig {
   orphanImages?: string[]
   /** Antigravity permission profile and extra allow rules (optional). */
   permissionPolicy?: ProviderPermissionPolicy
+  /** OpenCode 启用 --standalone 私密独立服务模式。 */
+  opencodeStandalone?: boolean
+  /** 显式运行环境声明（Windows 本机或特定 WSL 发行版）。 */
+  env?: ProviderEnv
   custom?: CustomProviderConfig
+}
+
+export type ProviderEnv =
+  | { host: "windows" }
+  | { host: "wsl"; distro: string }
+
+export interface WorktreeChangedFile {
+  path: string
+  status: "M" | "A" | "D" | "R" | "U" | string
+  added?: number
+  deleted?: number
+}
+
+export interface WorktreeDiffReview {
+  taskId: string
+  worktreePath: string
+  branch?: string
+  repoRoot: string
+  files: WorktreeChangedFile[]
+  diff: string
+  diffTruncated: boolean
+  totalDiffBytes: number
+}
+
+export interface WorktreeMergePreview {
+  taskId: string
+  worktreePath: string
+  branch?: string
+  repoRoot: string
+  beforeHead: string
+  worktreeHead: string
+  hasUncommittedChanges: boolean
+  dirtyWorkspace: boolean
+  dirtyFiles: string[]
+  hasConflicts: boolean
+  conflictFiles: string[]
+  canMerge: boolean
+  changedFiles: WorktreeChangedFile[]
+  confirmToken?: string
+  reason?: string
+}
+
+export interface WorktreeMergeState {
+  status: "merged" | "reverted"
+  mergedAt: string
+  repoRoot?: string
+  branch?: string
+  beforeHead: string
+  worktreeHead: string
+  mergeCommit: string
+  backupRef: string
+  worktreeRemoved?: boolean
+  revertedAt?: string
+  revertCommit?: string
+  undoMethod?: "revert" | "reset_merge"
+}
+
+export interface WorktreeMergeApplyResult {
+  taskId: string
+  status: "merged"
+  repoRoot: string
+  beforeHead: string
+  worktreeHead: string
+  mergeCommit: string
+  backupRef: string
+  mergedAt: string
+  worktreeRemoved: boolean
+}
+
+export interface WorktreeMergeUndoResult {
+  taskId: string
+  status: "reverted"
+  method: "revert" | "reset_merge"
+  mergeCommit: string
+  revertCommit: string
+  revertedAt: string
 }
 
 export type ChatSendKey = "enter" | "mod-enter"
@@ -399,6 +479,8 @@ export interface TeamTask {
   origin?: "delegate" | "chat"
   /** True when a single-session warm ACP process is alive for follow-up turns. */
   acpWarmActive?: boolean
+  /** Local merge & 24h undo metadata for worktree edit tasks. */
+  mergeState?: WorktreeMergeState
 }
 
 export interface TeamRun {
@@ -540,6 +622,8 @@ export interface FeatureFlags {
   antigravityScopedHeadless: boolean
   /** Antigravity ACP 通道：灰度预留，关闭时任务走 headless。 */
   antigravityAcpTransport: boolean
+  /** 豆包 ACP 通道（`doubao acp serve`）：灰度预留，关闭时任务走 headless。 */
+  doubaoAcpTransport: boolean
   /** Health probe memory cache, source labels and failure backoff. */
   healthProbeCache: boolean
   /** Single-writer idle refresh skips the full tasks-directory scan. */
@@ -548,14 +632,14 @@ export interface FeatureFlags {
   eventFrameCoalesce: boolean
   /** Extended capability negotiation/degradation for new CLI params. */
   capabilityNegotiation: boolean
-  /** Build the first snapshot during startup (development isolation). */
-  startupSnapshotPrebuild: boolean
   /** Headless process watchdog and user-triggered recovery tools. */
   taskWatchdog: boolean
   /** Probe and run CLIs that live inside a WSL distro. */
   wslCliBridge: boolean
   /** Three-column chat workbench (rail / conversation / inspector). */
   sessionT3Layout: boolean
+  /** Worktree visual diff review and safe local merge loop. */
+  mergeWorktreeReview: boolean
 }
 
 export interface SnapshotPerf {

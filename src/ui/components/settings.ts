@@ -10,7 +10,7 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
-import { canonicalContextWindowValue, resolveProviderCapabilities } from "../../shared/capabilities.js"
+import { canonicalContextWindowValue, CONTEXT_WINDOW_LABELS, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
   builtinDenyRules,
@@ -43,10 +43,7 @@ const EFFORT_OPTION_LABEL: Record<string, string> = {
   max: "最大",
 }
 
-const CONTEXT_OPTION_LABEL: Record<string, string> = {
-  "400k": "400K",
-  "1m": "1M",
-}
+const CONTEXT_OPTION_LABEL: Record<string, string> = CONTEXT_WINDOW_LABELS
 
 function capabilityOptionLabel(value: string, labels: Record<string, string>): string {
   return labels[value] ?? value
@@ -155,11 +152,13 @@ const AUTOSAVE_TEXT: Record<ConfigAutoSaveState, string> = {
   error: "保存失败",
 }
 
-function autosavePill(app: App): HTMLElement {
+function autosavePill(app: App, scope = "global"): HTMLElement {
   const pill = el("span", "autosave-pill")
-  pill.dataset.autosaveState = app.configAutoSaveState
+  const current = app.getAutoSaveStatus(scope)
+  pill.dataset.autosaveScope = scope
+  pill.dataset.autosaveState = current.state
   pill.setAttribute("role", "status")
-  pill.textContent = app.configAutoSaveText || AUTOSAVE_TEXT[app.configAutoSaveState]
+  pill.textContent = current.text || AUTOSAVE_TEXT[current.state]
   startAutosaveSync(app)
   return pill
 }
@@ -188,9 +187,10 @@ function startAutosaveSync(app: App): void {
       return
     }
     for (const pill of Array.from(pills)) {
-      const state = app.configAutoSaveState
-      const text = app.configAutoSaveText || AUTOSAVE_TEXT[state]
-      if (pill.dataset.autosaveState !== state) pill.dataset.autosaveState = state
+      const scope = pill.dataset.autosaveScope || "global"
+      const current = app.getAutoSaveStatus(scope)
+      const text = current.text || AUTOSAVE_TEXT[current.state]
+      if (pill.dataset.autosaveState !== current.state) pill.dataset.autosaveState = current.state
       if (pill.textContent !== text) pill.textContent = text
     }
   }, 500)
@@ -1085,7 +1085,15 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     EFFORT_OPTION_LABEL,
   )
   effortField.append(effortLabel, effortSelect)
-  if (effortInvalid) effortField.appendChild(fieldInvalidWarning("思考强度", effortInvalid))
+  if (capabilities.reasoningEfforts.length === 0 && !effortInvalid) {
+    effortSelect.hidden = true
+    const note = el("span", "field-unsupported-note", "CLI 自动管理（无外部覆盖参数）")
+    note.dataset.unsupportedParam = "reasoningEffort"
+    effortField.appendChild(note)
+  }
+  if (effortInvalid) {
+    effortField.appendChild(fieldInvalidWarning("思考强度", effortInvalid))
+  }
 
   const contextField = el("div", "field")
   const contextLabel = el("label", "field-label")
@@ -1101,10 +1109,34 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     (value) => canonicalContextWindowValue(provider.id, value),
   )
   contextField.append(contextLabel, contextSelect)
-  if (contextInvalid) contextField.appendChild(fieldInvalidWarning("上下文长度", contextInvalid))
+  if (capabilities.contextWindows.length === 0 && !contextInvalid) {
+    contextSelect.hidden = true
+    const note = el("span", "field-unsupported-note", "CLI 自动管理（不支持覆盖）")
+    note.dataset.unsupportedParam = "contextWindow"
+    contextField.appendChild(note)
+  }
+  if (contextInvalid) {
+    contextField.appendChild(fieldInvalidWarning("上下文长度", contextInvalid))
+  }
 
   const advancedRow = el("div", "provider-advanced")
   advancedRow.append(effortField, contextField)
+  if (provider.id === "opencode") {
+    const standaloneWrap = el("label", "provider-standalone-toggle")
+    const standaloneBox = document.createElement("input")
+    standaloneBox.type = "checkbox"
+    standaloneBox.id = "opencode-standalone"
+    standaloneBox.checked = provider.opencodeStandalone === true
+    standaloneBox.addEventListener("change", () => {
+      app.queueConfigPatch(
+        { providers: { [provider.id]: { opencodeStandalone: standaloneBox.checked } } },
+        `OpenCode --standalone 已${standaloneBox.checked ? "开启" : "关闭"}`,
+        `provider:${provider.id}`,
+      )
+    })
+    standaloneWrap.append(standaloneBox, document.createTextNode("独立私密服务（--standalone）"))
+    advancedRow.appendChild(standaloneWrap)
+  }
 
   const modelWarning = el("p", "settings-status tone-warn model-warning")
   modelWarning.setAttribute("role", "status")
@@ -1122,6 +1154,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
         },
       },
       `${provider.name} 模型设置已保存`,
+      `provider:${provider.id}`,
     )
   }
   const syncModelWarning = (): void => {
@@ -1302,7 +1335,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   const policy = el("p", "settings-note model-policy")
   policy.textContent = "设置页模型优先：主控任务参数里的旧 model 不会覆盖这里保存的值。"
   const autosaveMeta = el("div", "model-autosave")
-  autosaveMeta.append(autosavePill(app), scopeNote())
+  autosaveMeta.append(autosavePill(app, `provider:${provider.id}`), scopeNote())
   modelForm.append(modelLabel, autosaveMeta, combobox, modelHint, reloadModels, advancedRow, modelWarning, policy)
   syncModelWarning()
   body.appendChild(modelForm)
@@ -2536,9 +2569,24 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   sub.textContent = "管理 CLI 健康、会话布局与素材信任边界。常规设置自动保存；权限策略等高风险改动仍需显式确认。"
   titleBlock.append(eyebrow, h1, sub)
   const headerMeta = el("div", "settings-autosave")
-  headerMeta.append(autosavePill(app), scopeNote())
+  headerMeta.append(autosavePill(app, "global"), scopeNote())
   header.append(back, titleBlock, headerMeta)
   view.appendChild(header)
+
+  const tabs = el("div", "settings-tabs")
+  tabs.setAttribute("role", "tablist")
+  const basicTab = document.createElement("button")
+  basicTab.type = "button"
+  basicTab.className = `btn btn-small settings-tab${app.settingsTab === "basic" ? " is-active" : ""}`
+  basicTab.dataset.settingsTab = "basic"
+  basicTab.textContent = "基础设置"
+  const advTab = document.createElement("button")
+  advTab.type = "button"
+  advTab.className = `btn btn-small settings-tab${app.settingsTab === "advanced" ? " is-active" : ""}`
+  advTab.dataset.settingsTab = "advanced"
+  advTab.textContent = "高级设置"
+  tabs.append(basicTab, advTab)
+  view.appendChild(tabs)
 
   const layout = el("div", "settings-layout")
   const providers = el("section", "settings-section providers-section")
@@ -2659,15 +2707,66 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   layout.appendChild(providers)
 
   const side = el("div", "settings-side")
-  side.appendChild(buildConcurrencySection(app, snapshot))
-  side.appendChild(buildWslSection(app, snapshot))
-  side.appendChild(buildAppearance(app, snapshot))
-  side.appendChild(buildCustomForm(app))
+  const appearanceSec = buildAppearance(app, snapshot)
+  const concurrencySec = buildConcurrencySection(app, snapshot)
+  const wslSec = buildWslSection(app, snapshot)
+  const customSec = buildCustomForm(app)
+  const membersSec = buildMembers(app, snapshot)
+  const trustSec = buildTrust(app, snapshot)
+  const doctorSec = el("section", "settings-section")
+  doctorSec.dataset.doctorSection = ""
+  const doctorHead = el("div", "settings-section-head")
+  doctorHead.append(el("h3", "", "环境诊断（Doctor）"), el("p", "settings-note", "一键检查 Node/Git/写锁与 CLI 认证健康，输出严格脱敏（不含邮箱、用户名或令牌）。"))
+  const doctorActions = el("div", "provider-actions")
+  const runDoctorBtn = document.createElement("button")
+  runDoctorBtn.type = "button"
+  runDoctorBtn.className = "btn btn-small btn-primary"
+  runDoctorBtn.dataset.doctorRun = ""
+  runDoctorBtn.textContent = "运行环境诊断"
+  const copyDoctorBtn = document.createElement("button")
+  copyDoctorBtn.type = "button"
+  copyDoctorBtn.className = "btn btn-small btn-quiet"
+  copyDoctorBtn.dataset.doctorCopy = ""
+  copyDoctorBtn.textContent = "复制脱敏摘要"
+  copyDoctorBtn.hidden = true
+  const doctorOut = el("pre", "doctor-output")
+  doctorOut.dataset.doctorOutput = ""
+  doctorOut.textContent = "点击“运行环境诊断”获取当前环境健康检查摘要。"
+  let lastDoctorSummary = ""
+  runDoctorBtn.addEventListener("click", () => {
+    runDoctorBtn.disabled = true
+    runDoctorBtn.textContent = "诊断中…"
+    void (async () => {
+      try {
+        const res = await app.tool<unknown>("team_doctor", {}, "read")
+        const rec = (res && typeof res === "object" ? res : {}) as Record<string, unknown>
+        const sc = (rec.structuredContent && typeof rec.structuredContent === "object"
+          ? rec.structuredContent
+          : rec) as Record<string, unknown>
+        lastDoctorSummary = typeof sc.sanitizedTextSummary === "string" ? sc.sanitizedTextSummary : JSON.stringify(sc, null, 2)
+        doctorOut.textContent = lastDoctorSummary
+        copyDoctorBtn.hidden = !lastDoctorSummary
+      } catch (error) {
+        doctorOut.textContent = `诊断失败：${error instanceof Error ? error.message : String(error)}`
+      } finally {
+        runDoctorBtn.disabled = false
+        runDoctorBtn.textContent = "运行环境诊断"
+      }
+    })()
+  })
+  copyDoctorBtn.addEventListener("click", () => {
+    if (lastDoctorSummary) void app.copyText(lastDoctorSummary, "脱敏诊断摘要")
+  })
+  doctorActions.append(runDoctorBtn, copyDoctorBtn)
+  doctorSec.append(doctorHead, doctorActions, doctorOut)
+
+  side.append(appearanceSec, concurrencySec, wslSec, customSec)
   layout.appendChild(side)
 
   view.appendChild(layout)
-  view.appendChild(buildMembers(app, snapshot))
-  view.appendChild(buildTrust(app, snapshot))
+  view.appendChild(membersSec)
+  view.appendChild(trustSec)
+  view.appendChild(doctorSec)
 
   const phase1a = el("p", "settings-note")
   phase1a.dataset.phase1aSwitches = ""
@@ -2676,11 +2775,30 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     `热路径开关（开发隔离）：健康缓存=${onOff(app.features.healthProbeCache)}，` +
     `空闲跳扫=${onOff(app.features.storeIdleSkipScan)}，24ms 合帧=${onOff(app.features.eventFrameCoalesce)}，` +
     `扩展能力协商=${onOff(app.features.capabilityNegotiation)}，` +
-    `启动快照预构建=${onOff(app.features.startupSnapshotPrebuild)}，` +
     `任务看门狗=${onOff(app.features.taskWatchdog)}，` +
     `WSL 桥接=${onOff(app.features.wslCliBridge)}，` +
-    `三栏工作台=${onOff(app.features.sessionT3Layout)}。默认关闭，独立验收后统一切默认开启。`
+    `豆包 ACP=${onOff(app.features.doubaoAcpTransport)}，` +
+    `三栏工作台=${onOff(app.features.sessionT3Layout)}。`
   view.appendChild(phase1a)
+
+  const applySettingsTab = (tab: "basic" | "advanced"): void => {
+    app.settingsTab = tab
+    basicTab.classList.toggle("is-active", tab === "basic")
+    advTab.classList.toggle("is-active", tab === "advanced")
+    const isBasic = tab === "basic"
+    providers.hidden = !isBasic
+    appearanceSec.hidden = !isBasic
+    concurrencySec.hidden = isBasic
+    wslSec.hidden = isBasic
+    customSec.hidden = isBasic
+    membersSec.hidden = isBasic
+    trustSec.hidden = isBasic
+    doctorSec.hidden = isBasic
+    phase1a.hidden = isBasic
+  }
+  basicTab.addEventListener("click", () => applySettingsTab("basic"))
+  advTab.addEventListener("click", () => applySettingsTab("advanced"))
+  applySettingsTab(app.settingsTab)
 
   const foot = el("p", "settings-footnote")
   foot.textContent =

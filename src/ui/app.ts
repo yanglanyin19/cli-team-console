@@ -231,9 +231,14 @@ export class App implements ChatHost {
   private configBusyFlag = false
   configAutoSaveState: AutoSaveState = "idle"
   configAutoSaveText = "自动保存已就绪"
+  private readonly autosaveByScope = new Map<string, { state: AutoSaveState; text: string }>()
+  settingsTab: "basic" | "advanced" = "basic"
   wslDiscovery: WslDiscoveryState = { loading: false, distros: [], distro: "", commands: [] }
   private pendingConfigPatch: Record<string, unknown> | null = null
   private pendingConfigLabel = "设置已自动保存"
+  private pendingConfigScope = "global"
+  private readonly pendingConfigScopes = new Set<string>()
+  private readonly snapshotListeners = new Set<(snapshot: TeamSnapshot) => void>()
   private autoSaveTimer: number | null = null
   private autoSavePromise: Promise<boolean> | null = null
   private modelsAllLoading = false
@@ -488,6 +493,7 @@ export class App implements ChatHost {
       this.lastSyncAt = new Date()
       this.snapshotError = ""
       this.loading = false
+      for (const listener of this.snapshotListeners) listener(snapshot)
       const defer = this.shouldDeferRender(reason)
       this.renderNotice()
       if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
@@ -665,6 +671,33 @@ export class App implements ChatHost {
     this.render()
     void this.loadTaskDetail(taskId)
     this.announce("已打开完整任务会话")
+  }
+
+  async openWorktreeDiff(task: TeamTask, opener?: HTMLElement): Promise<void> {
+    if (this.disposed) return
+    try {
+      const { openDiffDrawer } = await import("./components/diff-drawer.js")
+      await openDiffDrawer(this, task, opener)
+    } catch (error) {
+      this.notify(`无法打开 Diff 抽屉：${errorText(error)}`, "error")
+    }
+  }
+
+  onSnapshot(listener: (snapshot: TeamSnapshot) => void): () => void {
+    this.snapshotListeners.add(listener)
+    return () => {
+      this.snapshotListeners.delete(listener)
+    }
+  }
+
+  async openPlaybooks(opener?: HTMLElement): Promise<void> {
+    if (this.disposed) return
+    try {
+      const { openPlaybooksDrawer } = await import("./components/playbooks.js")
+      await openPlaybooksDrawer(this, opener)
+    } catch (error) {
+      this.notify(`无法打开 Playbooks 面板：${errorText(error)}`, "error")
+    }
   }
 
   async loadTaskDetail(taskId: string): Promise<void> {
@@ -1243,20 +1276,42 @@ export class App implements ChatHost {
     return ok
   }
 
-  private setAutoSaveStatus(state: AutoSaveState, text: string): void {
-    this.configAutoSaveState = state
-    this.configAutoSaveText = text
+  getAutoSaveStatus(scope = "global"): { state: AutoSaveState; text: string } {
+    return this.autosaveByScope.get(scope) ?? { state: "idle", text: "自动保存已就绪" }
+  }
+
+  private setAutoSaveStatus(state: AutoSaveState, text: string, scope = "global"): void {
+    this.autosaveByScope.set(scope, { state, text })
+    if (scope === "global") {
+      this.configAutoSaveState = state
+      this.configAutoSaveText = text
+    }
     this.root.querySelectorAll<HTMLElement>(".autosave-pill").forEach((pill) => {
+      const pillScope = pill.dataset.autosaveScope || "global"
+      if (pillScope !== scope) return
       pill.dataset.autosaveState = state
       pill.textContent = text
     })
   }
 
-  queueConfigPatch(patch: Record<string, unknown>, label = "已自动保存"): void {
+  private inferPatchScope(patch: Record<string, unknown>, explicitScope?: string): string {
+    if (explicitScope) return explicitScope
+    const providers = patch.providers
+    if (isRecord(providers)) {
+      const keys = Object.keys(providers)
+      if (keys.length === 1) return `provider:${keys[0]}`
+    }
+    return "global"
+  }
+
+  queueConfigPatch(patch: Record<string, unknown>, label = "已自动保存", scope?: string): void {
     if (this.disposed) return
+    const nextScope = this.inferPatchScope(patch, scope)
+    this.pendingConfigScopes.add(nextScope)
+    this.pendingConfigScope = this.pendingConfigScopes.size > 1 ? "global" : nextScope
     this.pendingConfigPatch = mergeConfigPatch(this.pendingConfigPatch, patch)
     this.pendingConfigLabel = label
-    this.setAutoSaveStatus("dirty", "待保存…")
+    this.setAutoSaveStatus("dirty", "待保存…", nextScope)
     if (this.autoSaveTimer !== null) {
       window.clearTimeout(this.autoSaveTimer)
     }
@@ -1281,22 +1336,25 @@ export class App implements ChatHost {
         }
         const patch = this.pendingConfigPatch
         const label = this.pendingConfigLabel
+        const scopes = [...this.pendingConfigScopes]
+        if (!scopes.length) scopes.push(this.pendingConfigScope)
         this.pendingConfigPatch = null
-        this.setAutoSaveStatus("saving", "保存中…")
+        this.pendingConfigScopes.clear()
+        for (const s of scopes) this.setAutoSaveStatus("saving", "保存中…", s)
         this.configBusyFlag = true
         try {
           const result = await this.tool<unknown>("team_config_set", { patch }, "write")
           this.configBusyFlag = false
           this.applyConfigResult(result)
           if (!this.pendingConfigPatch) {
-            this.setAutoSaveStatus("saved", label)
+            for (const s of scopes) this.setAutoSaveStatus("saved", label, s)
           }
           if (!this.shouldDeferSettingsRender()) this.render()
         } catch (error) {
           this.configBusyFlag = false
           ok = false
           const msg = `${label}失败：${errorText(error)}`
-          this.setAutoSaveStatus("error", msg)
+          for (const s of scopes) this.setAutoSaveStatus("error", msg, s)
           this.notify(msg, errorIsTimeout(error) ? "warn" : "error")
           break
         }
@@ -1616,6 +1674,17 @@ export class App implements ChatHost {
       })
       this.viewTabsEl.appendChild(button)
     }
+    const playbookBtn = el("button", "btn btn-quiet btn-small view-playbook-btn")
+    playbookBtn.type = "button"
+    playbookBtn.dataset.openPlaybooks = ""
+    playbookBtn.disabled = !this.snapshot
+    playbookBtn.title = "多 CLI Playbooks 协作模板"
+    playbookBtn.appendChild(icon("book", 13))
+    playbookBtn.appendChild(document.createTextNode("模板"))
+    playbookBtn.addEventListener("click", () => {
+      if (this.snapshot) void this.openPlaybooks(playbookBtn)
+    })
+    this.viewTabsEl.appendChild(playbookBtn)
   }
 
   private renderLoading(): HTMLElement {
@@ -1793,6 +1862,7 @@ export class App implements ChatHost {
         this.snapshotError = ""
         this.loading = false
         this.initialized = true
+        for (const listener of this.snapshotListeners) listener(snapshot)
         if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
           if (changed) {
             this.chatController.patch(snapshot)

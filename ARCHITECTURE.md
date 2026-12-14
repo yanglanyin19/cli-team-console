@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.19.5）
+# 架构说明（0.20.0）
 
 ## 目标
 
@@ -13,8 +13,10 @@
 
 ### shared
 
-- `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：15 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、Worktree Diff/Merge、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
+- `src/shared/features.ts`：16 个正交回退开关的单一注册表 `FEATURE_SWITCHES`，以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。
+- `src/shared/playbooks.ts`：内置 3 套多 CLI 协作模板（`code-review-panel`、`plan-pk`、`pipeline`）。
 - `src/shared/cli-error.ts`：`parseCliInvocationError()` 白名单提取与截断、`normalizeCliInvocationError()`、`cliErrorHeadline()`、`describeCliError()` 与 `formatRetryAfter()`。
 - `src/shared/task-dag.ts`：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` 与 `CYCLIC_LANE`。
 - `src/shared/flow-projection.ts`：`dagProjection()`、`legacyStatusProjection()`、`selectFlowProjection()`、`compareFlowProjections()` 与 `legacyStatusRank()`。
@@ -30,9 +32,12 @@
 - `src/server/process-identity.ts`：当前 Server 进程身份与最近请求的会话 ID，用于诊断与日志。
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
 - `src/server/antigravity-policy.ts`：纯函数权限策略装配，包括沙箱能力探测、会话级 `--settings`、内置 Deny、额外放行规则校验、`unrestricted` 门禁与只读全局规则片段。
-- `src/server/acp-runner.ts`：`agy acp --stdio` NDJSON 客户端，维护 generation 与单会话热复用状态机，处理握手、会话更新、实时审批、取消、基线变更重建与进程树清理；失败时由任务层确定性回退 headless。
-- `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应与事件截断、任务详情、Provider 模型发现、素材读取、UI 资源清单，以及 `team_chat_resources` / `team_chat_close` 会话资源工具。
-- `src/server/tasks.ts`：任务队列（全局 1–32、单 Provider 1–16 默认 2）、并发期间禁用 `preferContinue`、`scopePaths` 重叠与终态交叉修改预警、进程启动、事件流、审批、DAG 环检测、成员 brief/上下文装配、worktree 管理与跨进程磁盘同步；看门狗与恢复投影拆到独立模块，禁净增长。
+- `src/server/acp-runner.ts`：通用 ACP v1 NDJSON 客户端（支持 `antigravity` `acp --stdio` 与 `doubao` `acp serve` 两类 Profile，永不自动绕过权限），维护 generation 与单会话热复用状态机，失败时确定性回退 headless。
+- `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应、`team_task_detail` 分页读取、Worktree 审查/预览/安全合并/24h 撤销（动态加载 `worktree-merge.ts`）、Playbooks（动态加载 `playbooks.ts`）、`team_doctor`（动态加载 `doctor.ts`），以及运行期 `sessionNonce` 对 `appOnlyMeta` 工具的防混淆代理校验。
+- `src/server/tasks.ts`：薄编排门面（`<= 1,200` 行硬预算），将调度（`task-scheduler.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
+- `src/server/worktree-merge.ts`：按需加载的 Worktree Unified Diff 审查、`git merge-tree --write-tree` 零副作用预检、5 分钟一次性 `confirmToken`、`--no-ff` 安全合并、备份引用 `refs/cli-team-backup/<taskId>`、先写 `<data>/audit/merges.jsonl` 审计、24 小时 `git revert -m 1` 撤销与二次确认清理。
+- `src/server/runtime-auth.ts`：运行期每进程 256-bit `sessionNonce` 生成、UI HTML `<meta name="cli-team-nonce">` 注入追踪与恒定时间校验。
+- `src/server/doctor.ts`：按需加载的只读环境与 CLI 健康诊断（严格剥离邮箱/用户名/头像/Token）。
 - `src/server/watchdog.ts`：headless 子进程 idle 超时、异常退出进程组清理、Windows `taskkill /T /F` 与 doubao `0xC000013A` 终态诊断；异常退出在 `exit` 早于 `close` 时清理，保留半截输出，开关关闭时保持旧错误文案。
 - `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；复用 `buildTeamContext` 白名单/脱敏/只读数据块，不自动换模型或扩权。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
@@ -53,10 +58,12 @@
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
 - `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、防抖刷新、`sinceRevision` 条件轮询、`eventLimit=20`、任务详情懒加载、设置页模型缓存、审批动作与主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态。
-- `src/ui/components/chat.ts`：独立对话 Tab 的增量控制层，校验并提交单轮覆写、标注会话续接状态、复用置顶审批条与唯一底层任务通道，并在轮询刷新时保持输入区焦点稳定。
+- `src/ui/components/chat.ts`：3-Chip 顶栏（CLI / 模式 / 目录+选择器）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护。
 - `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
-- `src/ui/components/settings.ts`：Provider、安装/更新日志、模型、主题、素材、自定义 CLI、团队成员与 Antigravity 权限编辑器；常规字段统一防抖自动保存，Provider 卡片与高级权限区域按需展开。
+- `src/ui/components/settings.ts`：基础/高级页签分栏、按 `providerId` 隔离的防抖自动保存、不支持参数折叠或明确提示、OpenCode `--standalone` 与 Qoder `400K`/`1M` 标签、高级页 Doctor 环境诊断卡。
+- `src/ui/components/diff-drawer.ts`：按需打开抽屉（单文件安全内联，兼容 MCP App 沙箱 CSP），展示 Worktree Unified Diff、`merge-tree` 冲突预检、脏工作区引导（禁自动 stash）、一键 `--no-ff` 合并、二次确认清理 worktree 与 24h 撤销合并。
+- `src/ui/components/playbooks.ts`：协作模板抽屉组件，提供 3 套内置协作模板启动器与共享结论卡（Conclusion Card）。
 - `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务归一化、结构化错误与开关归一化。
 - `src/ui/theme.ts` / `src/ui/assets.ts`：主题预设、自定义颜色、内置动物头像与安全素材解析。
 
@@ -164,31 +171,32 @@
 
 ## 正交回退开关
 
-15 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。六个热路径开关默认关闭；已拍板：在真实 CLI 首次探测 p95 与 firstSnapshot 两项指标按原口径补齐并通过验收前，保持默认关闭，不得提前开启。
+16 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。已收敛 `health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation` 与 `task.watchdog` 为默认开启（保留环境变量置 `0` 紧急回退），移除 `startup.snapshotPrebuild`；高风险或灰度开关 `merge.worktreeReview`、`doubao.acpTransport`、`antigravity.acpTransport`、`wsl.cliBridge` 与 `session.t3Layout` 默认关闭。
 
-| 开关名 | 快照字段 | 环境变量 | 关闭行为 |
+| 开关名 | 快照字段 | 环境变量 | 说明 / 默认值 |
 | --- | --- | --- | --- |
-| `adapter.structuredErrors` | `adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS` | 退回基础错误文本；保留零重试与禁静默换模型 |
-| `flow.dataSource` | `flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE` | 读路径切回旧状态投影；写路径与增量字段不变 |
-| `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | 退回静态分层泳道；交互渲染停用，不回退 `flow.dataSource` |
-| `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 回退 Provider 基础视图；不冻结成员快照、不装配 brief/上下文 |
-| `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 隐藏并拒绝上传，全部回退内置动物形象 |
-| `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | 不生成会话级 `--settings`；保留 `--mode`/`--effort`/`--add-dir` 与 soft-deny 诊断 |
-| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；任务走 headless，开启后使用 ACP，失败确定性回退 headless |
-| `health.probeCache` | `healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE` | 默认关闭；开启后健康结果带 live/cache/stale-cache 与 cachedAt，失败指数退避 |
-| `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | 默认关闭；开启后单写者无外部变更时跳过 tasks 全量盘扫，只读实例仍扫描 |
-| `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | 默认关闭；开启后 message/raw 24ms 合帧，终态/审批/错误/取消立即落盘 |
-| `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认关闭；开启后 opencode 等不支持的参数显式记录 degradedParams |
-| `startup.snapshotPrebuild` | `startupSnapshotPrebuild` | `CLI_TEAM_STARTUP_SNAPSHOT_PREBUILD` | 默认关闭；开启后 initialize 等待启动期快照预构建，首个 team_snapshot 返回冷构建快照；构建成本前移到启动，端到端冷启动总时间不降低 |
-| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认关闭；开启后 headless 异常退出/长时无输出清理进程组并保留半截输出；恢复工具仅声明 appOnly 元数据，模型侧隐藏依赖宿主；不自动换模型/扩权/审批，关闭时错误文案保持旧路径 |
-| `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启后探测并执行 WSL 发行版内 CLI，仅接受发行版本地绝对路径，`/mnt` 命中一律拒绝；WSL + worktree fail-closed |
-| `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | 默认关闭；开启后对话视图为三栏工作台（右栏只读），窄屏折叠；关闭时保持单列布局 |
+| `adapter.structuredErrors` | `adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS` | 默认开启；关闭退回基础错误文本，零重试且禁静默换模型 |
+| `flow.dataSource` | `flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE` | 默认开启；关闭切回旧状态读投影 |
+| `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | 默认开启；关闭退回静态分层泳道 |
+| `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 默认开启；关闭回退基础视图且不装配 brief |
+| `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 默认开启；关闭拒绝自定义头像上传并回退内置形象 |
+| `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | 默认开启；关闭不生成会话级 `--settings` |
+| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；开启使用 Antigravity ACP，失败确定性回退 headless |
+| `doubao.acpTransport` | `doubaoAcpTransport` | `CLI_TEAM_DOUBAO_ACP_TRANSPORT` | 默认关闭；开启使用 `doubao acp serve` 热复用，失败回退 headless |
+| `health.probeCache` | `healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE` | 默认开启；关闭回退无退避旧探测路径 |
+| `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | 默认开启；单写者目录未变跳过盘扫，只读实例仍全扫 |
+| `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | 默认开启；高频 `message`/`raw` 24ms 合帧，终态/审批即时落盘 |
+| `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认开启；记录 `degradedParams`，关闭保持旧路径 |
+| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用恢复动作 |
+| `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启探测并执行 WSL 本地路径 CLI（禁 `/mnt`） |
+| `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | 默认关闭；开启对话三栏工作台 |
+| `merge.worktreeReview` | `mergeWorktreeReview` | `CLI_TEAM_MERGE_WORKTREE_REVIEW` | 默认关闭；仅开放只读 Diff 审查，开启后允许 UI 安全 `--no-ff` 合并与 24h 撤销 |
 
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按需读取，最多 2000 条。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
-- **启动期快照预构建**：`startup.snapshotPrebuild` 开启时，`initialize` 等待一次启动期 `refreshFromDisk(true)` + 快照构建；首个 `team_snapshot` 消费该快照，revision 变化则重建。该模式降低首包延迟，但把成本前移到 initialize，端到端冷启动总时间不降低；默认关闭以保留非阻塞握手。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 1,200` 行、`server.mjs <= 350 KiB`、`app.js <= 310 KiB`、`app.css <= 95 KiB` 与总 `dist <= 920 KB`。
+- **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。
 - **批量日志 flush**：任务 JSON 与 `.jsonl` 分别使用按任务串行队列；短时间内的状态变更合并持久化，终态与关闭时等待在途队列完成。

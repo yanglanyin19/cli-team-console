@@ -1,5 +1,5 @@
 import type {ChatSendKey,ProviderConfig,ProviderModels,TaskEvent,TeamSnapshot,TeamTask} from "../../shared/types.js"
-import {resolveProviderCapabilities} from "../../shared/capabilities.js"
+import {CONTEXT_WINDOW_LABELS,resolveProviderCapabilities} from "../../shared/capabilities.js"
 import type {App} from "../app.js"
 import {el,icon} from "../dom.js"
 import {isTaskActive,sessionScope} from "../model.js"
@@ -37,7 +37,7 @@ export interface ChatHost {
 }
 
 const EFF:Record<string,string>={none:"无",minimal:"最小",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最大"}
-const CTX:Record<string,string>={"400k":"400K","1m":"1M"}
+const CTX:Record<string,string>=CONTEXT_WINDOW_LABELS
 type Opt={value:string;text:string;disabled?:boolean;title?:string}
 
 function fill(s:HTMLSelectElement,o:Opt[],cur:string){
@@ -150,6 +150,8 @@ export class ChatViewController {
   modelSelect!:HTMLSelectElement
   effortSelect!:HTMLSelectElement
   contextSelect!:HTMLSelectElement
+  effortWrap!:HTMLElement
+  contextWrap!:HTMLElement
   nextHint!:HTMLElement
   resourcesDetails!:HTMLDetailsElement
   resourcesBody!:HTMLElement
@@ -164,8 +166,11 @@ export class ChatViewController {
   delegateToggle!:HTMLInputElement
   moreBtn!:HTMLButtonElement
   morePanel!:HTMLElement
+  editConfirmBanner!:HTMLElement
   showDelegateTasks=false
   moreOpen=false
+  onceEditAllowed=false
+  sessionEditAllowed=false
   pendingSendKey:ChatSendKey|null=null
   providerId=""
   mode:"read"|"edit"="read"
@@ -237,14 +242,32 @@ export class ChatViewController {
     this.sessionSelect=el("select","input input-compact");this.sessionSelect.id="chat-session";this.sessionSelect.setAttribute("aria-label","对话会话")
     this.sessionSelect.addEventListener("change",()=>{this.selectedTaskId=this.sessionSelect.value||null;this.syncedTaskKey="";this.app.setActiveChatTask?.(this.selectedTaskId);this.patch(this.snap)})
     const nbtn=el("button","btn btn-quiet btn-small");nbtn.type="button";nbtn.append(icon("plus",11),document.createTextNode("新对话"))
-    nbtn.addEventListener("click",()=>{this.selectedTaskId=null;this.syncedTaskKey="";this.input.value="";this.skillIds.clear();this.app.setActiveChatTask?.(null);this.patch(this.snap)})
+    nbtn.addEventListener("click",()=>{this.selectedTaskId=null;this.syncedTaskKey="";this.input.value="";this.skillIds.clear();this.onceEditAllowed=false;this.app.setActiveChatTask?.(null);this.patch(this.snap)})
     this.closeBtn=el("button","btn btn-danger-quiet btn-small");this.closeBtn.type="button";this.closeBtn.append(icon("close",11),document.createTextNode("关闭"))
     this.closeBtn.addEventListener("click",()=>void this.closeSession())
     sg.append(field("会话",this.sessionSelect),nbtn,this.closeBtn);bar.appendChild(sg)
 
-    const cg=el("div","chat-group")
+    // 3-Chip 主入口栏：CLI / 模式 / 目录（含预设目录与手填路径）
+    const chips=el("div","chat-chip-bar");chips.dataset.chatChips=""
     this.providerSelect=el("select","input input-compact");this.providerSelect.id="chat-provider";this.providerSelect.setAttribute("aria-label","CLI")
     this.providerSelect.addEventListener("change",()=>{this.onSwitchProvider(this.providerSelect.value)})
+    const cliChip=el("div","chat-chip");cliChip.append(field("CLI",this.providerSelect))
+
+    this.modeSelect=el("select","input input-compact");this.modeSelect.id="chat-mode";this.modeSelect.setAttribute("aria-label","模式")
+    this.modeSelect.addEventListener("change",()=>this.onModeSelectChange())
+    const modeChip=el("div","chat-chip");modeChip.append(field("模式",this.modeSelect))
+
+    this.cwdSelect=el("select","input input-compact");this.cwdSelect.id="chat-cwd-root";this.cwdSelect.setAttribute("aria-label","工作目录预设")
+    this.cwdSelect.addEventListener("change",()=>{if(!this.cwdSelect.value){this.cwdInput.focus();return}this.cwd=this.cwdSelect.value;this.cwdInput.value=this.cwd;this.syncCwd();this.syncParams();this.syncComposer()})
+    const listId="chat-cwd-paths",list=el("datalist");list.id=listId
+    this.cwdInput=el("input","input input-compact chat-cwd-input");this.cwdInput.type="text";this.cwdInput.setAttribute("list",listId);this.cwdInput.setAttribute("aria-label","工作目录");this.cwdInput.spellcheck=false;this.cwdInput.placeholder="工作目录路径"
+    this.cwdInput.addEventListener("input",()=>{this.cwd=this.cwdInput.value;this.syncCwd();this.syncParams();this.syncComposer()})
+    const pickBtn=el("button","btn btn-quiet btn-small chat-cwd-pick");pickBtn.type="button";pickBtn.dataset.cwdPick="";pickBtn.title="切换预设目录或编辑路径";pickBtn.textContent="目录"
+    pickBtn.addEventListener("click",()=>{if(this.cwdSelect.options.length>1&&document.activeElement!==this.cwdSelect)this.cwdSelect.focus();else this.cwdInput.focus()})
+    const cwdChip=el("div","chat-chip is-cwd");cwdChip.append(field("目录",this.cwdSelect),this.cwdInput,pickBtn,list)
+    chips.append(cliChip,modeChip,cwdChip);bar.appendChild(chips)
+
+    const cg=el("div","chat-group")
     this.modelSelect=el("select","input input-compact");this.modelSelect.setAttribute("aria-label","模型")
     this.modelSelect.addEventListener("change",()=>{this.model=this.modelSelect.value;this.syncParams()})
     const delWrap=el("label","chat-delegate-toggle")
@@ -253,31 +276,35 @@ export class ChatViewController {
     delWrap.append(this.delegateToggle,document.createTextNode("含 MCP 任务"))
     this.moreBtn=el("button","btn btn-quiet btn-small");this.moreBtn.type="button";this.moreBtn.dataset.chatMoreToggle="";this.moreBtn.textContent="更多选项"
     this.moreBtn.addEventListener("click",()=>{this.moreOpen=!this.moreOpen;this.morePanel.hidden=!this.moreOpen;this.moreBtn.classList.toggle("is-active",this.moreOpen)})
-    cg.append(field("CLI",this.providerSelect),field("模型",this.modelSelect),delWrap,this.moreBtn);bar.appendChild(cg)
+    cg.append(field("模型",this.modelSelect),delWrap,this.moreBtn);bar.appendChild(cg)
     this.root.appendChild(bar)
 
-    // 可折叠高级参数面板（模式/目录/思考强度/上下文/技能与 MCP）
+    // 首次切换到可写（edit）模式确认条
+    this.editConfirmBanner=el("div","chat-edit-confirm");this.editConfirmBanner.dataset.editConfirmBanner="";this.editConfirmBanner.hidden=true
+    const confirmActs=el("div","chat-edit-confirm-actions")
+    const mkConfirm=(label:string,kind:"once"|"session"|"always"|"cancel")=>{
+      const btn=el("button",kind==="cancel"?"btn btn-quiet btn-small":"btn btn-small");btn.type="button";btn.dataset.editConfirm=kind;btn.textContent=label
+      btn.addEventListener("click",()=>this.resolveEditConfirm(kind));return btn
+    }
+    confirmActs.append(mkConfirm("仅本次","once"),mkConfirm("本会话允许","session"),mkConfirm("始终允许","always"),mkConfirm("取消","cancel"))
+    this.editConfirmBanner.append(el("span","chat-edit-confirm-text","确认开启可写（edit）模式？将允许 CLI 修改当前目录或隔离 worktree 文件。"),confirmActs)
+    this.root.appendChild(this.editConfirmBanner)
+
+    // 可折叠高级参数面板（思考强度/上下文/技能与 MCP）
     this.morePanel=el("div","chat-more-panel");this.morePanel.hidden=true
-    const wg=el("div","chat-group is-cwd")
-    this.modeSelect=el("select","input input-compact");this.modeSelect.id="chat-mode";this.modeSelect.setAttribute("aria-label","模式")
-    this.modeSelect.addEventListener("change",()=>{this.mode=this.modeSelect.value==="edit"?"edit":"read";this.syncParams()})
-    this.cwdSelect=el("select","input input-compact");this.cwdSelect.id="chat-cwd-root";this.cwdSelect.setAttribute("aria-label","工作目录预设")
-    this.cwdSelect.addEventListener("change",()=>{if(!this.cwdSelect.value){this.cwdInput.focus();return}this.cwd=this.cwdSelect.value;this.cwdInput.value=this.cwd;this.syncCwd();this.syncParams()})
-    const listId="chat-cwd-paths",list=el("datalist");list.id=listId
-    this.cwdInput=el("input","input input-compact chat-cwd-input");this.cwdInput.type="text";this.cwdInput.setAttribute("list",listId);this.cwdInput.setAttribute("aria-label","工作目录");this.cwdInput.spellcheck=false;this.cwdInput.placeholder="工作目录路径"
-    this.cwdInput.addEventListener("input",()=>{this.cwd=this.cwdInput.value;this.syncCwd();this.syncParams();this.syncComposer()})
-    wg.append(field("模式",this.modeSelect),field("工作目录",this.cwdSelect),this.cwdInput,list)
     const params=el("div","chat-params")
     this.effortSelect=el("select","input input-compact");this.effortSelect.setAttribute("aria-label","思考强度")
     this.effortSelect.addEventListener("change",()=>{this.effort=this.effortSelect.value;this.syncParams()})
     this.contextSelect=el("select","input input-compact");this.contextSelect.setAttribute("aria-label","上下文窗口")
     this.contextSelect.addEventListener("change",()=>{this.context=this.contextSelect.value;this.syncParams()})
     this.nextHint=el("span","chat-next-hint","下一条消息生效");this.nextHint.dataset.nextTurnHint="";this.nextHint.title="参数修改将在下一条消息生效";this.nextHint.hidden=true
-    params.append(field("思考强度",this.effortSelect),field("上下文",this.contextSelect),this.nextHint)
+    this.effortWrap=field("思考强度",this.effortSelect)
+    this.contextWrap=field("上下文",this.contextSelect)
+    params.append(this.effortWrap,this.contextWrap,this.nextHint)
     this.resourcesDetails=el("details","chat-resources-drawer")
     const sum=el("summary","chat-resources-summary");sum.append(icon("book",12),document.createTextNode("技能与 MCP"))
     this.resourcesBody=el("div","chat-resources-body");this.resourcesDetails.append(sum,this.resourcesBody)
-    this.morePanel.append(wg,params,this.resourcesDetails)
+    this.morePanel.append(params,this.resourcesDetails)
     this.root.appendChild(this.morePanel)
 
     // 无可用 CLI 提示 / 切换目录提示
@@ -314,6 +341,25 @@ export class ChatViewController {
     acts.append(btnRow,this.sendKeySelect);comp.append(this.input,acts);this.root.appendChild(comp)
   }
 
+  private alwaysAllowEdit():boolean{try{return localStorage.getItem("cli_team_edit_confirm")==="always"}catch{return false}}
+  private onModeSelectChange():void{
+    const next=this.modeSelect.value==="edit"?"edit":"read"
+    if(next==="read"){
+      this.mode="read";this.onceEditAllowed=false;this.editConfirmBanner.hidden=true;this.syncParams();return
+    }
+    if(this.alwaysAllowEdit()||this.sessionEditAllowed||this.onceEditAllowed){
+      this.mode="edit";this.editConfirmBanner.hidden=true;this.syncParams();return
+    }
+    this.mode="read";this.modeSelect.value="read";this.editConfirmBanner.hidden=false;this.syncParams()
+  }
+  private resolveEditConfirm(kind:"once"|"session"|"always"|"cancel"):void{
+    this.editConfirmBanner.hidden=true
+    if(kind==="cancel"){this.mode="read";this.modeSelect.value="read";this.syncParams();return}
+    if(kind==="once")this.onceEditAllowed=true
+    else if(kind==="session")this.sessionEditAllowed=true
+    else if(kind==="always"){this.sessionEditAllowed=true;try{localStorage.setItem("cli_team_edit_confirm","always")}catch{}}
+    this.mode="edit";this.modeSelect.value="edit";this.syncParams()
+  }
   private curIsWsl():boolean{return isWslProv(this.app.providers.find(p=>p.id===this.providerId))}
   private defaultWslCwd():string{return this.snap.config.wsl?.defaultCwd?.trim()||"/root"}
   private defaultHostCwd():string{
@@ -401,10 +447,12 @@ export class ChatViewController {
     sync(this.effortSelect,`effort:${this.providerId}:${caps.reasoningEfforts.join(",")}`,eff,this.effort)
     this.effortSelect.disabled=caps.reasoningEfforts.length===0
     this.effortSelect.title=caps.reasoningEfforts.length?"":`${this.providerId||"该 CLI"} 不支持思考强度参数`
+    this.effortWrap.hidden=caps.reasoningEfforts.length===0&&!this.effort
     const ctx:Opt[]=caps.contextWindows.length?[{value:"",text:"默认"},...caps.contextWindows.map(v=>({value:v,text:CTX[v]??v}))]:[{value:"",text:"当前 CLI 不支持上下文窗口"}]
     sync(this.contextSelect,`context:${this.providerId}:${caps.contextWindows.join(",")}`,ctx,this.context)
     this.contextSelect.disabled=caps.contextWindows.length===0
     this.contextSelect.title=caps.contextWindows.length?"":`${this.providerId||"该 CLI"} 不支持上下文窗口参数`
+    this.contextWrap.hidden=caps.contextWindows.length===0&&!this.context
     const t=this.task()
     this.nextHint.hidden=!(t&&(this.model!==(t.model||"")||this.effort!==(t.reasoningEffort??"")||this.context!==(t.contextWindow??"")||this.mode!==t.mode))
   }
@@ -664,6 +712,7 @@ export class ChatViewController {
         await this.app.startChatTurn({providerId:this.providerId,cwd:nextCwd||t?.cwd||"",mode:this.mode,model:this.model||undefined,reasoningEffort:this.effort||undefined,contextWindow:this.context||undefined,skillIds,prompt:finalPrompt})
       }
       this.input.value=""
+      if(this.onceEditAllowed){this.onceEditAllowed=false;this.mode="read";this.syncCli();this.syncParams()}
     }catch(err){this.app.notify(`发送失败：${err instanceof Error?err.message:String(err)}`,"error")}
   }
 }

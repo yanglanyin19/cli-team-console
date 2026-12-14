@@ -746,15 +746,25 @@ function buildCodex(input: InvocationInput): Invocation {
 
 function buildOpenCode(input: InvocationInput): Invocation {
   const args = ["run", "--format", "json"]
-  if (input.model) args.push("--model", input.model)
-  if (input.resumeSessionId) args.push("--session", input.resumeSessionId)
-  else if (input.preferContinue) args.push("--continue")
-  args.push(input.prompt)
+  if (input.provider.opencodeStandalone === true) args.push("--standalone")
   const degradations: ParamDegradation[] = []
+  let resolvedModel = input.model?.trim() ?? ""
+  let thinkingEnabled = false
   if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.reasoningEffort) {
     const effort = resolveEffortDegradation("opencode", input.reasoningEffort, input.providerVersion)
     if (effort.degraded) degradations.push(effort.degraded)
+    if (effort.effective) {
+      thinkingEnabled = true
+      if (resolvedModel && !resolvedModel.includes("#")) {
+        resolvedModel = `${resolvedModel}#${effort.effective}`
+      }
+    }
   }
+  if (resolvedModel) args.push("--model", resolvedModel)
+  if (thinkingEnabled) args.push("--thinking")
+  if (input.resumeSessionId) args.push("--session", input.resumeSessionId)
+  else if (input.preferContinue) args.push("--continue")
+  args.push(input.prompt)
   if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.contextWindow) {
     const context = resolveContextDegradation("opencode", input.contextWindow, input.providerVersion)
     if (context.degraded) degradations.push(context.degraded)

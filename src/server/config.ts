@@ -217,6 +217,16 @@ function normalizeExtraAllow(value: unknown): string[] {
   return validateExtraAllowCommands(list).accepted
 }
 
+function normalizeProviderEnv(raw: unknown, fallback?: ProviderConfig["env"]): ProviderConfig["env"] {
+  if (!isRecord(raw)) return fallback
+  if (raw.host === "wsl") {
+    const distro = asString(raw.distro, "").trim().slice(0, 120)
+    return { host: "wsl", distro }
+  }
+  if (raw.host === "windows") return { host: "windows" }
+  return fallback
+}
+
 function normalizePermissionPolicy(raw: unknown): ProviderPermissionPolicy | undefined {
   if (!isRecord(raw)) return undefined
   const profileRaw = asString(raw.profile, "").trim()
@@ -290,8 +300,12 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     updateCheckNote: catalogEntry?.updateCheckNote,
     orphanSweep: catalogEntry ? catalogEntry.orphanSweep : (custom?.orphanSweep ?? base.orphanSweep ?? false),
     orphanImages: catalogEntry ? catalogEntry.orphanImages : (custom?.orphanImages ?? base.orphanImages),
+    env: normalizeProviderEnv(raw.env, base.env),
     permissionPolicy:
       raw.permissionPolicy !== undefined ? normalizePermissionPolicy(raw.permissionPolicy) : base.permissionPolicy,
+    ...(id === "opencode" && (raw.opencodeStandalone !== undefined || base.opencodeStandalone !== undefined)
+      ? { opencodeStandalone: raw.opencodeStandalone !== undefined ? raw.opencodeStandalone === true : base.opencodeStandalone === true }
+      : {}),
   }
   if (custom) provider.custom = custom
   // Legacy configs stored an asset source string in `avatar`; keep it under

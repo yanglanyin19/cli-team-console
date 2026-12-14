@@ -222,9 +222,12 @@ export class HostBridge {
     mode: "read" | "write" = "read",
   ): Promise<T> {
     const timeoutMs = mode === "write" ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS
+    const nonce = typeof document !== "undefined"
+      ? document.querySelector('meta[name="cli-team-nonce"]')?.getAttribute("content")?.trim() || ""
+      : ""
     return this.request<T>(
       "tools/call",
-      { name, arguments: args },
+      { name, arguments: args, ...(nonce ? { _meta: { sessionNonce: nonce } } : {}) },
       { timeoutMs, label: `tools/call ${name}` },
     )
   }

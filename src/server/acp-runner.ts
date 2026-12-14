@@ -76,12 +76,17 @@ export interface AcpPromptResult {
   usage?: Record<string, unknown>
 }
 
+export type AcpProviderProfile = "antigravity" | "doubao"
+
 export interface AcpRunnerOptions {
+  providerProfile?: AcpProviderProfile
   executable: string
   cwd: string
   addDirs?: string[]
   sandboxAvailable?: boolean | "probe"
   mode?: "read" | "edit"
+  model?: string
+  reasoningEffort?: string
   unrestricted?: boolean
   env?: Record<string, string | undefined>
   idleTimeoutMs?: number
@@ -105,13 +110,25 @@ export interface GlobalAcpRuleDiagnosis {
   matchedDenyRules: string[]
 }
 
-/** Build `agy acp` CLI flags. Never appends `--dangerously-skip-permissions` unless explicitly gated `true`. */
+/** Build ACP CLI flags for `antigravity` or `doubao`. Never enables bypass flags automatically. */
 export function buildAcpArgs(opts: {
+  providerProfile?: AcpProviderProfile
+  cwd?: string
+  model?: string
+  reasoningEffort?: string
   addDirs?: string[]
   sandboxAvailable?: boolean | "probe"
   mode?: "read" | "edit"
   unrestricted?: boolean
 }): string[] {
+  if (opts.providerProfile === "doubao") {
+    const args = ["acp", "serve"]
+    if (opts.cwd) args.push("-C", opts.cwd)
+    if (opts.model?.trim()) args.push("--model", opts.model.trim())
+    if (opts.reasoningEffort?.trim()) args.push("--effort", opts.reasoningEffort.trim())
+    args.push("--permission-mode", opts.mode === "edit" ? "auto" : "plan")
+    return args
+  }
   const args = ["acp", "--stdio"]
   const seen = new Set<string>()
   for (const dir of opts.addDirs ?? []) {
@@ -642,6 +659,10 @@ export class AcpSessionRunner extends EventEmitter {
   async start(): Promise<AcpHandshake> {
     if (this.handshake) return this.handshake
     const args = buildAcpArgs({
+      providerProfile: this.opts.providerProfile,
+      cwd: this.opts.cwd,
+      model: this.opts.model,
+      reasoningEffort: this.opts.reasoningEffort,
       addDirs: this.opts.addDirs,
       sandboxAvailable: this.opts.sandboxAvailable,
       mode: this.opts.mode,

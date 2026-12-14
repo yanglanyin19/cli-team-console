@@ -4,6 +4,15 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.20.0] - 2026-12-14
+
+### Added & Improved
+- **Worktree Diff Review & Safe Local Merge Loop**: Added `team_review_changes` (`git merge-base` diff covering committed + untracked changes) and `team_merge_preview` (`git merge-tree --write-tree` + temp `GIT_INDEX_FILE` conflict and dirty-tree preflight) plus a Unified Diff drawer. When `mergeWorktreeReview` is enabled, `team_merge_apply` / `team_merge_undo` provide a guarded `--no-ff` merge loop with 5-minute single-use `confirmToken` bound to `treeOid` (TOCTOU guard), per-repo merge locking, dirty-workspace refusal (never auto-stashes), `refs/cli-team-backup/<taskId>` backup ref, write-ahead `<data>/audit/merges.jsonl` audit logging, 24h `git revert -m 1` undo, and double-confirmed worktree cleanup.
+- **Execution Trust, Instant Approval Wakeup, Qoder Auth & Capability Polish**: Fixed Qoder CLI `status` login probing with strict PII/token sanitization (verified via probe, 3 consecutive live `team_delegate` calls, and `team_doctor`); updated `team_wait` to wake immediately on un-escalated `waiting_approval` with inline approval details; fixed false approval prompts on closed-stdin `stream-json` streams and global `empty_output_exit_zero`; collapsed Doubao `[cli-chat]` internal noise; retained 512 KB results with UTF-8-safe paginated `team_task_detail`; split Settings into **Basic / Advanced** tabs with `400K`/`1M` Qoder labels, OpenCode `#variant` / `--thinking` / `--standalone`, hidden/annotated unsupported params, and provider-scoped autosave notices.
+- **Runtime Nonce Auth & Boundary Hardening**: Bound all `appOnly` write actions (approvals, retry/takeover, merge apply/undo) to a strict per-process 256-bit runtime `sessionNonce` and `sessionId` task-owner verification, enforced `realpath` boundary checks against symlink/junction escapes on `cwd` and worktrees, and introduced a clean Chat 3-chip bar (CLI / mode / cwd) with a first-time edit confirmation prompt (`once` / `session` / `always`).
+- **Playbooks, Generalized ACP & Diagnostics**: Added `team_playbook_list` / `team_playbook_run` (`code-review-panel`, `plan-pk`, `pipeline`) with a live-updating Conclusion Card drawer, generalized ACP for `doubao acp serve` (`doubaoAcpTransport` off by default), and redacted `team_doctor` diagnostics in MCP + Settings Advanced.
+- **Microkernel Split & CSP-Safe Budgets**: Split `src/server/tasks.ts` into 5 focused modules (`<= 1,200` lines), enabled server ESM code splitting (`<= 350 KiB`) while keeping CSP-safe single-file IIFE UI inlining (`<= 310 KiB`), converged 5 hot-path flags to default ON, and removed `startupSnapshotPrebuild`.
+
 ## [0.19.5] - 2026-12-13
 
 ### Added & Improved

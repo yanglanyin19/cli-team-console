@@ -4,15 +4,16 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.19.5`.
+Current version: `0.20.0`.
 
 ## Core Features
 
-- **Task Flow Orchestration**: Dispatch serial, parallel, and DAG-dependent tasks with a pan/zoom flow canvas and live progress tracking.
-- **Clean Streaming Chat**: Multi-turn graphical chat with per-turn model/mode overrides, configurable send shortcut (`Enter` to send / `Shift+Enter` for newline by default), and auto-collapsed system/tool logs.
+- **Task Flow Orchestration & Playbooks**: Dispatch serial, parallel, and DAG-dependent tasks on a pan/zoom flow canvas, or launch built-in multi-CLI Playbook templates (Code Review Panel, Plan PK, Pipeline) with a shared Conclusion Card.
+- **Clean Streaming Chat**: Lightweight 3-chip toolbar (`CLI` / `mode` / `cwd`) with first-time edit confirmation, per-turn model/mode overrides, configurable send shortcut (`Enter` to send / `Shift+Enter` for newline by default), and auto-collapsed system/tool logs.
+- **Worktree Diff Review & Safe Local Merge**: Inspect read-only file-level Unified Diffs and conflict preflight (`merge-tree`) for edit worktrees; when opted in, supports guarded local `--no-ff` merge with backup refs, 24h revert undo, and confirmed worktree cleanup.
 - **Strict Windows & WSL Isolation**: Enable and scan CLIs inside a WSL distro directly from Settings. Windows and WSL tools are grouped separately across Settings and Chat, with automatic working-directory pairing and cross-environment guards.
-- **Minimal Settings & Health Management**: Shows only installed and enabled CLIs by default while keeping secondary sections collapsed; supports health checks, updates, custom avatars, themes, concurrency limits, and custom CLIs.
-- **Tiered Approvals & Safety**: Pinned approval bar for user confirmation, independent audit logging before execution, and isolated Git worktrees by default for edit tasks (never auto-commits or pushes).
+- **Basic/Advanced Settings & Diagnostics**: Minimal Basic tab for installed/enabled CLIs and appearance, plus Advanced diagnostics (`team_doctor` with strict PII/credential redaction), updates, custom avatars, concurrency limits, and custom CLIs.
+- **Tiered Approvals & Safety**: Pinned approval bar and sensitive console actions protected by a runtime session nonce, independent write-ahead audit logs, and isolated Git worktrees by default (never auto-stashes, commits, or pushes).
 - **Multi-Host & Standalone Mode**: One MCP server works across Qoder, Antigravity, Claude Code, Codex, any standard MCP client, or directly in a local browser via `--mode=standalone`.
 
 ## Installation
