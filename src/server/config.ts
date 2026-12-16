@@ -11,6 +11,7 @@ import type {
   ProviderPermissionPolicy,
   TeamConfig,
   ThemePreset,
+  WatchdogConfig,
   WslBridgeConfig,
 } from "../shared/types.js"
 import { defaultAvatarConfig, normalizeAvatarConfig } from "../shared/avatars.js"
@@ -121,6 +122,46 @@ function normalizeChatSendKey(raw: unknown): ChatSendKey {
   return raw === "mod-enter" ? "mod-enter" : "enter"
 }
 
+function normalizeModelContextOverrides(raw: unknown, fallback?: Record<string, number>): Record<string, number> | undefined {
+  const source = raw === undefined ? fallback : raw
+  if (!isRecord(source)) return undefined
+  const result: Record<string, number> = {}
+  let count = 0
+  for (const [modelId, value] of Object.entries(source)) {
+    if (count >= 64) break
+    const id = modelId.trim().slice(0, 200)
+    const tokens = typeof value === "number" ? value : Number(value)
+    if (!id || !Number.isFinite(tokens)) continue
+    const rounded = Math.round(tokens)
+    if (rounded < 1024 || rounded > 4_000_000) continue
+    result[id] = rounded
+    count += 1
+  }
+  return count > 0 ? result : undefined
+}
+
+export const DEFAULT_WATCHDOG_IDLE_MS = 120_000
+export const DEFAULT_WATCHDOG_ACP_IDLE_MS = 300_000
+
+function optionalPositiveMs(value: unknown, fallback: number, min = 50, max = 24 * 60 * 60_000): number {
+  const num = typeof value === "number" ? value : Number(value)
+  if (!Number.isFinite(num) || num <= 0) return fallback
+  return Math.min(max, Math.max(min, Math.round(num)))
+}
+
+export function normalizeWatchdogConfig(raw: unknown): WatchdogConfig {
+  if (!isRecord(raw)) return { mode: "notify", idleTimeoutMs: DEFAULT_WATCHDOG_IDLE_MS, autoKillAfterMs: 0, acpIdleTimeoutMs: DEFAULT_WATCHDOG_ACP_IDLE_MS }
+  return {
+    mode: raw.mode === "auto" ? "auto" : "notify",
+    idleTimeoutMs: optionalPositiveMs(raw.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS),
+    // 0 / 缺省 = 自动硬上限关闭；只有显式正数才开启。
+    autoKillAfterMs: raw.autoKillAfterMs === undefined || Number(raw.autoKillAfterMs) <= 0
+      ? 0
+      : optionalPositiveMs(raw.autoKillAfterMs, 0),
+    acpIdleTimeoutMs: optionalPositiveMs(raw.acpIdleTimeoutMs, DEFAULT_WATCHDOG_ACP_IDLE_MS),
+  }
+}
+
 export function defaultConfig(): TeamConfig {
   const providers = defaultProviders()
   return {
@@ -131,6 +172,7 @@ export function defaultConfig(): TeamConfig {
     defaultView: "flow",
     dialogLayout: "right",
     chatSendKey: "enter",
+    watchdog: normalizeWatchdogConfig(null),
     wsl: { enabled: false, distro: "", defaultCwd: "" },
     trustedSkillDirectories: [],
     avatar: defaultAvatarConfig(),
@@ -306,6 +348,9 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     ...(id === "opencode" && (raw.opencodeStandalone !== undefined || base.opencodeStandalone !== undefined)
       ? { opencodeStandalone: raw.opencodeStandalone !== undefined ? raw.opencodeStandalone === true : base.opencodeStandalone === true }
       : {}),
+    ...(normalizeModelContextOverrides(raw.modelContextOverrides, base.modelContextOverrides)
+      ? { modelContextOverrides: normalizeModelContextOverrides(raw.modelContextOverrides, base.modelContextOverrides) }
+      : {}),
   }
   if (custom) provider.custom = custom
   // Legacy configs stored an asset source string in `avatar`; keep it under
@@ -380,6 +425,7 @@ export function normalizeConfig(raw: unknown): TeamConfig {
     defaultView: "flow",
     dialogLayout: raw.dialogLayout === "bottom" ? "bottom" : "right",
     chatSendKey: normalizeChatSendKey(raw.chatSendKey),
+    watchdog: normalizeWatchdogConfig(raw.watchdog),
     wsl: normalizeWslConfig(raw.wsl),
     trustedSkillDirectories: normalizeStringArray(raw.trustedSkillDirectories, 32, 1024)
       .map((dir) => path.resolve(resolveHome(dir))),
@@ -442,6 +488,7 @@ const configPatchKeys = new Set([
   "defaultView",
   "dialogLayout",
   "chatSendKey",
+  "watchdog",
   "wsl",
   "trustedSkillDirectories",
   "appearance",
@@ -494,6 +541,22 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   if (patch.chatSendKey !== undefined) {
     if (patch.chatSendKey !== "enter" && patch.chatSendKey !== "mod-enter") throw new Error("chatSendKey 只能是 enter 或 mod-enter")
     next.chatSendKey = patch.chatSendKey
+  }
+  if (patch.watchdog !== undefined) {
+    if (!isRecord(patch.watchdog)) throw new Error("watchdog 必须是对象")
+    const cur = normalizeWatchdogConfig(next.watchdog)
+    const merged: Record<string, unknown> = { ...cur }
+    if (patch.watchdog.mode !== undefined) {
+      if (patch.watchdog.mode !== "notify" && patch.watchdog.mode !== "auto") throw new Error("watchdog.mode 只能是 notify 或 auto")
+      merged.mode = patch.watchdog.mode
+    }
+    for (const key of ["idleTimeoutMs", "autoKillAfterMs", "acpIdleTimeoutMs"] as const) {
+      const value = patch.watchdog[key]
+      if (value === undefined) continue
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`watchdog.${key} 必须是非负数字`)
+      merged[key] = value
+    }
+    next.watchdog = normalizeWatchdogConfig(merged)
   }
   if (patch.wsl !== undefined) {
     if (!isRecord(patch.wsl)) throw new Error("wsl 必须是对象")

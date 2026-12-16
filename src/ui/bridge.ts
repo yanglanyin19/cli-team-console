@@ -32,6 +32,7 @@ export interface BridgeCallbacks {
   onHostContext?: (context: HostContext) => void
   onToolResult?: (result: unknown) => void
   onToolCancelled?: (params: unknown) => void
+  onTeamChanged?: (revision: number) => void
   onTeardown?: () => void
 }
 
@@ -406,6 +407,11 @@ export class HostBridge {
       case "ui/notifications/tool-cancelled":
         this.callbacks.onToolCancelled?.(params)
         return
+      case "ui/notifications/cli-team-changed": {
+        const revision = isRecord(params) && typeof params.revision === "number" ? params.revision : 0
+        this.callbacks.onTeamChanged?.(revision)
+        return
+      }
       case "ui/notifications/host-context-changed": {
         const patch = isRecord(params) ? params : {}
         this.context = { ...this.context, ...patch }

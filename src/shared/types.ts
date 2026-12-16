@@ -227,6 +227,8 @@ export interface ProviderConfig {
   permissionPolicy?: ProviderPermissionPolicy
   /** OpenCode 启用 --standalone 私密独立服务模式。 */
   opencodeStandalone?: boolean
+  /** 任务级自定义模型上下文档位覆盖（modelId → tokens），优先于 CLI 配置文件。 */
+  modelContextOverrides?: Record<string, number>
   /** 显式运行环境声明（Windows 本机或特定 WSL 发行版）。 */
   env?: ProviderEnv
   custom?: CustomProviderConfig
@@ -316,6 +318,70 @@ export interface WslBridgeConfig {
   defaultCwd?: string
 }
 
+export type WatchdogMode = "notify" | "auto"
+
+export interface WatchdogConfig {
+  /** notify（默认）= 只提示并等待用户决定；auto = 旧版到达阈值即终止（显式开启才生效）。 */
+  mode?: WatchdogMode
+  /** 无输出多久后提示/判定（默认 120000ms，可配）。 */
+  idleTimeoutMs?: number
+  /** 自动硬上限（从开始无输出累计超过该值才自动终止）；0 或缺省表示关闭。 */
+  autoKillAfterMs?: number
+  /** ACP 热会话空闲提示/回收阈值（默认 300000ms）。 */
+  acpIdleTimeoutMs?: number
+}
+
+export interface WatchdogLivenessSignals {
+  alive: boolean
+  outputBytes: number
+  outputChanged: boolean
+  cpuMsDelta: number
+  childCount: number
+  childSetChanged: boolean
+  logMtimeChanged: boolean
+  taskFileMtimeChanged: boolean
+  /** 多信号判活影子结论：进程存活本身永远不足以判为活跃。 */
+  shadowActive: boolean
+  shadowReasons: string[]
+}
+
+export interface WatchdogSignalSnapshot {
+  capturedAt: string
+  lastOutputAt: string
+  idleMs: number
+  childPid: number
+  childPids: number[]
+  alive: boolean
+  cpuMs: number
+  outputBytes: number
+  logFile?: string
+  logMtimeMs?: number
+  taskFile?: string
+  taskFileMtimeMs?: number
+  signals: WatchdogLivenessSignals
+}
+
+export interface WatchdogPrompt {
+  id: string
+  requestedAt: string
+  idleMs: number
+  idleTimeoutMs: number
+  autoKillAfterMs: number
+  mode: WatchdogMode
+  snapshot: WatchdogSignalSnapshot
+}
+
+export interface TaskModelSnapshot {
+  model: string
+  billing?: "free" | "paid" | "unknown"
+  billingSource?: string
+  contextMax?: number
+  contextSource?: "user" | "config" | "unknown"
+  /** 冻结时 CLI/配置来源说明，用于 UI 可核验展示。 */
+  source?: string
+  frozenAt?: string
+}
+
 export interface TeamConfig {
   version: 1
   selectionMode: "auto" | "manual"
@@ -324,6 +390,8 @@ export interface TeamConfig {
   defaultView: TeamView
   dialogLayout: DialogLayout
   chatSendKey?: ChatSendKey
+  /** 看门狗阈值与模式（旧配置缺省时使用 notify-only 默认值）。 */
+  watchdog?: WatchdogConfig
   wsl?: WslBridgeConfig
   trustedSkillDirectories: string[]
   /** Team-wide default avatar used when a CLI has no usable avatar of its own. */
@@ -481,6 +549,12 @@ export interface TeamTask {
   acpWarmActive?: boolean
   /** Local merge & 24h undo metadata for worktree edit tasks. */
   mergeState?: WorktreeMergeState
+  /** 看门狗"只提示不自动杀"的待决提示；用户选择后清除。 */
+  watchdogPrompt?: WatchdogPrompt
+  /** 由看门狗/用户确认终止的任务标记，便于恢复界面提示保留现场。 */
+  watchdogTerminated?: boolean
+  /** 派发时冻结的模型元数据（计费/上下文上限/来源），不改变默认模型。 */
+  modelSnapshot?: TaskModelSnapshot
 }
 
 export interface TeamRun {
@@ -555,6 +629,13 @@ export interface ProviderModelOption {
   source: string
   origin?: "vendor" | "user" | "configured"
   isDefault?: boolean
+  /** 计费分类：free/paid 必须有可核验来源；无法核验保持 unknown，不猜测。 */
+  billing?: "free" | "paid" | "unknown"
+  billingSource?: string
+  /** 模型上下文上限（tokens）；未知时不填。 */
+  contextMax?: number
+  /** 上下文来源优先级：user 覆盖 > config（OpenCode limit.context）> unknown。 */
+  contextSource?: "user" | "config" | "unknown"
 }
 
 export interface ProviderInstallJob {
@@ -640,6 +721,24 @@ export interface FeatureFlags {
   sessionT3Layout: boolean
   /** Worktree visual diff review and safe local merge loop. */
   mergeWorktreeReview: boolean
+  /** 首屏磁盘快照缓存：先返回上次快照，后台刷新探活/模型。 */
+  snapshotDiskCache: boolean
+  /** team_snapshot 增量任务增量与前端合并（失败自动全量对账）。 */
+  incrementalSnapshot: boolean
+  /** 事件驱动刷新（standalone SSE）；关闭回退 1s/4s 轮询。 */
+  eventDrivenRefresh: boolean
+  /** UI 流式更新按 rAF 合帧；关闭逐条渲染。 */
+  uiStreamFrameCoalesce: boolean
+  /** 写盘 debounce + 原子写 + 崩溃时同步 flush。 */
+  storeCrashFlush: boolean
+  /** 看门狗多信号判活影子模式（只记录，不改变判定）。 */
+  watchdogMultiSignalShadow: boolean
+  /** 看门狗多信号判活强制执行（默认关，灰度验证后再开）。 */
+  watchdogMultiSignalEnforce: boolean
+  /** 会话/进程复用灰度开关（默认关；仅同任务同模型基线允许复用）。 */
+  sessionProcessReuse: boolean
+  /** OpenCode standalone 会话上下文注入（已技术验证；关闭回退只展示+自填）。 */
+  opencodeContextInjection: boolean
 }
 
 export interface SnapshotPerf {
@@ -690,6 +789,18 @@ export interface TeamSnapshot {
   serverIdentity?: ServerIdentity
   /** Lightweight timing diagnostics for snapshot building. */
   _perf?: SnapshotPerf
+  /** 本快照直接来自首屏磁盘缓存（后台仍在刷新）。 */
+  cached?: boolean
+  cachedAt?: string
+  /** 增量快照元数据（incrementalSnapshot）：任务只含变更项，前端按 order 合并。 */
+  delta?: {
+    incremental: true
+    baseRevision: number
+    revision: number
+    order: string[]
+    changedTaskIds: string[]
+    full: boolean
+  }
 }
 
 export interface DelegateTaskInput {

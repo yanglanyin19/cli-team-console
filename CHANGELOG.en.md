@@ -4,6 +4,16 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.21.0] - 2026-12-16
+
+### Added & Improved
+- **Notify-only watchdog by default**: the 120s idle auto-kill is removed by default. At the configurable threshold the watchdog records a signal snapshot (last output time, child process, CPU, mtime, output delta) and prompts Continue / Extend / Terminate (new appOnly tool `team_watchdog_decision`); the auto hard cap (`autoKillAfterMs`) is off unless explicitly configured; the ACP 5-minute warm-session idle joins the unified signal log. Multi-signal liveness runs in shadow mode first (enforcement switch off by default). Terminated tasks keep full logs and scene; no checkpoint/resume is promised.
+- **Adaptive chat & slash palette**: the parameter bar shows only active chips (model/context/mode/effort/skills) with the rest folded into More Options; model and context are merged and grouped (free / custom / other); typing `/` opens a grouped slash palette (console built-ins, pass-through CLI native commands, skill attach) with fuzzy filter, arrow/Tab/Enter/Esc and IME guard; paths like `/usr/...` are not intercepted, unmatched input is sent raw, and Enter only selects while the palette is open.
+- **OpenCode model metadata & context tiers**: `ProviderModelOption` gains `billing` (free/paid/unknown, never guessed, with verifiable source), `contextMax` and `contextSource`. Free and custom models are separated; custom models can pick context tiers with precedence user override > `limit.context` > unknown; dispatch freezes a task-level model snapshot without changing defaults; standalone sessions inject merged context through `OPENCODE_CONFIG_CONTENT` (verified; never modifies `opencode.json`), falling back to display + manual input otherwise.
+- **Three-tier Settings with search**: Common / Intermediate / Advanced tabs plus search, debug switch row removed, duplicate send-key control removed, avatar entries merged, destructive actions confirmed, empty-state guidance, and lossless legacy config migration.
+- **First-screen & runtime performance**: tiny entry `index.ts` + lazy `core.ts`, disk snapshot cache served first with background refresh, incremental `team_snapshot` delta with full-reconcile fallback, SSE event-driven standalone refresh with polling fallback, rAF stream coalescing, crash-safe synchronous flush, legacy task JSON compatibility.
+- **Stability & rollback switches**: 9 new feature switches (snapshot cache, incremental snapshot, event-driven refresh, UI frame coalesce, crash flush, watchdog shadow/enforce, session process reuse, OpenCode context injection), session/process reuse default off with no cross-task/cross-model reuse; added watchdog false-kill probe, A/B benchmark, soak and fault-injection tests.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added & Improved

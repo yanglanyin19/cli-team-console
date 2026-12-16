@@ -32,6 +32,8 @@ export interface InvocationInput {
   providerVersion?: string
   /** 为 true 时跳过可选增强参数（启动参数被拒后的两级回退重试轮次）。 */
   stripOptionalParams?: boolean
+  /** OpenCode standalone 已通过 OPENCODE_CONFIG_CONTENT 注入任务级上下文，不记降级。 */
+  opencodeContextInjected?: boolean
 }
 
 export interface Invocation {
@@ -765,7 +767,12 @@ function buildOpenCode(input: InvocationInput): Invocation {
   if (input.resumeSessionId) args.push("--session", input.resumeSessionId)
   else if (input.preferContinue) args.push("--continue")
   args.push(input.prompt)
-  if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.contextWindow) {
+  if (
+    featureEnabled("capabilityNegotiation") &&
+    !input.stripOptionalParams &&
+    input.contextWindow &&
+    !input.opencodeContextInjected
+  ) {
     const context = resolveContextDegradation("opencode", input.contextWindow, input.providerVersion)
     if (context.degraded) degradations.push(context.degraded)
   }

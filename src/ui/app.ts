@@ -3,7 +3,7 @@ import { DEFAULT_FEATURE_FLAGS } from "../shared/features.js"
 import { avatarResourceUri } from "../shared/avatars.js"
 import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
 import { providerCatalogEntry } from "../shared/providers.js"
-import { HostBridge, errorIsTimeout, errorText, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
+import { HostBridge, errorIsTimeout, errorText, extractCallToolError, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
 import { ENTRY_ICONS } from "./assets.js"
 import {
   copyText as copyToClipboard,
@@ -17,6 +17,7 @@ import {
 } from "./dom.js"
 import {
   DataError,
+  applySnapshotDelta,
   normalizeSnapshot,
   providerList,
   providerModelsFromToolResult,
@@ -81,7 +82,12 @@ interface StatRef {
 
 const POLL_ACTIVE_INTERVAL_MS = 1000
 const POLL_IDLE_INTERVAL_MS = 4000
+const EVENT_POLL_ACTIVE_INTERVAL_MS = 5000
+const EVENT_POLL_IDLE_INTERVAL_MS = 15000
+const EVENT_CHANGE_DEBOUNCE_MS = 60
 const SNAPSHOT_POLL_EVENT_LIMIT = 20
+const CLIENT_SNAPSHOT_CACHE_KEY = "cli_team_snapshot_cache_v1"
+const CLIENT_SNAPSHOT_CACHE_MAX_BYTES = 600_000
 
 export class App implements ChatHost {
   readonly root: HTMLElement
@@ -232,7 +238,7 @@ export class App implements ChatHost {
   configAutoSaveState: AutoSaveState = "idle"
   configAutoSaveText = "自动保存已就绪"
   private readonly autosaveByScope = new Map<string, { state: AutoSaveState; text: string }>()
-  settingsTab: "basic" | "advanced" = "basic"
+  settingsTab: "basic" | "intermediate" | "advanced" = "basic"
   wslDiscovery: WslDiscoveryState = { loading: false, distros: [], distro: "", commands: [] }
   private pendingConfigPatch: Record<string, unknown> | null = null
   private pendingConfigLabel = "设置已自动保存"
@@ -255,6 +261,11 @@ export class App implements ChatHost {
   private readonly sessionScrollStates = new Map<string, { top: number; atBottom: boolean }>()
   private lastTaskFingerprint = ""
   private announceTimer: number | null = null
+  private eventChangeTimer: number | null = null
+  private chatPatchFrame: number | null = null
+  private pendingChatSnapshot: TeamSnapshot | null = null
+  private fullReconcileNeeded = false
+  private clientCacheWriteTimer: number | null = null
 
   constructor(root: HTMLElement) {
     this.root = root
@@ -366,6 +377,7 @@ export class App implements ChatHost {
       onHostContext: (context) => this.handleHostContext(context),
       onToolResult: (params) => this.handleToolResult(params),
       onToolCancelled: () => this.handleToolCancelled(),
+      onTeamChanged: () => this.handleTeamChanged(),
       onTeardown: () => this.teardown(),
     })
     this.applyTheme()
@@ -416,6 +428,7 @@ export class App implements ChatHost {
     this.bootstrapping = true
     this.loading = true
     this.snapshotError = ""
+    this.hydrateClientSnapshotCache()
     this.render()
     try {
       if (!this.bridgeReady) {
@@ -451,13 +464,20 @@ export class App implements ChatHost {
     try {
       const args: Record<string, unknown> = { eventLimit: SNAPSHOT_POLL_EVENT_LIMIT }
       if (this.bridge.sessionId) args.sessionId = this.bridge.sessionId
-      if (reason === "poll" && this.snapshot) args.sinceRevision = this.snapshot.revision
+      if (reason === "poll" && this.snapshot) {
+        args.sinceRevision = this.snapshot.revision
+        if (this.features.incrementalSnapshot !== false) args.incremental = true
+      }
       const result = await this.bridge.callTool<unknown>("team_snapshot", args, "read")
       if (this.disposed) return false
       const structured = unwrapStructured(result)
       if (isRecord(structured) && structured.unchanged === true && this.snapshot) {
         const rev = typeof structured.revision === "number" ? structured.revision : this.snapshot.revision
         this.snapshot.revision = rev
+        if (this.snapshot.cached) {
+          this.snapshot.cached = undefined
+          this.snapshot.cachedAt = undefined
+        }
         this.lastSyncAt = new Date()
         this.snapshotError = ""
         this.loading = false
@@ -466,8 +486,14 @@ export class App implements ChatHost {
         this.bridge.markConnected("快照无变化")
         return true
       }
-      const snapshot = snapshotFromToolResult(result)
+      let snapshot = snapshotFromToolResult(result)
       if (!snapshot) throw new DataError("team_snapshot 返回中没有可识别的快照")
+      const previousForDelta = this.snapshot
+      if (snapshot.delta) {
+        const merged = applySnapshotDelta(previousForDelta, snapshot)
+        if (merged) snapshot = merged
+        else this.fullReconcileNeeded = true
+      }
       let activeDetailNeedsRefresh = false
       for (let index = 0; index < snapshot.tasks.length; index += 1) {
         const task = snapshot.tasks[index]
@@ -483,8 +509,9 @@ export class App implements ChatHost {
         }
       }
       const previous = this.snapshot
-      if (!previous && !this.viewSelectedByUser && (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true)) {
-        this.view = "chat"
+      if ((!previous || previous.cached || previous.delta !== undefined) && !this.viewSelectedByUser) {
+        if (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true) this.view = "chat"
+        else if (!previous || previous.cached) this.view = "flow"
       }
       const fingerprint = this.taskFingerprint(snapshot)
       const changed = !previous || previous.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
@@ -496,9 +523,10 @@ export class App implements ChatHost {
       for (const listener of this.snapshotListeners) listener(snapshot)
       const defer = this.shouldDeferRender(reason)
       this.renderNotice()
-      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
+      if (changed || forceRender) this.persistClientSnapshot(snapshot)
+      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
         if (changed || forceRender) {
-          this.chatController.patch(snapshot)
+          this.scheduleChatPatch(snapshot)
           this.renderHeader()
         }
         this.renderStatusbar()
@@ -536,7 +564,12 @@ export class App implements ChatHost {
     } finally {
       this.pollInFlight = false
       if (this.pollingActive && !this.disposed && !document.hidden) {
-        this.scheduleNextPoll()
+        if (this.fullReconcileNeeded) {
+          this.fullReconcileNeeded = false
+          this.scheduleNextPoll(0, "action")
+        } else {
+          this.scheduleNextPoll()
+        }
       }
     }
   }
@@ -566,27 +599,39 @@ export class App implements ChatHost {
     )
   }
 
+  private eventDrivenActive(): boolean {
+    return this.features.eventDrivenRefresh !== false &&
+      this.bridge.isStandalone &&
+      this.bridge.connectionState === "connected"
+  }
+
   private computePollIntervalMs(): number {
     const snap = this.snapshot
     if (!snap) return POLL_ACTIVE_INTERVAL_MS
+    const eventDriven = this.eventDrivenActive()
+    const activeInterval = eventDriven ? EVENT_POLL_ACTIVE_INTERVAL_MS : POLL_ACTIVE_INTERVAL_MS
+    const idleInterval = eventDriven ? EVENT_POLL_IDLE_INTERVAL_MS : POLL_IDLE_INTERVAL_MS
     const hasActiveTask = snap.tasks.some(
       (task) => task.status === "queued" || task.status === "running" || task.status === "waiting_approval",
     )
-    if (hasActiveTask) return POLL_ACTIVE_INTERVAL_MS
+    if (hasActiveTask) return activeInterval
     const hasActiveInstall = snap.installJobs.some((job) => job.status === "running")
-    return hasActiveInstall ? POLL_ACTIVE_INTERVAL_MS : POLL_IDLE_INTERVAL_MS
+    return hasActiveInstall ? activeInterval : idleInterval
   }
 
-  private scheduleNextPoll(): void {
+  private scheduleNextPoll(delayOverrideMs?: number, reasonOverride?: "poll" | "action"): void {
     if (this.pollTimer !== null) {
       window.clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
     if (!this.pollingActive || this.disposed || document.hidden) return
-    const intervalMs = this.computePollIntervalMs()
-    this.pollEl.textContent = intervalMs <= POLL_ACTIVE_INTERVAL_MS
-      ? "活跃 1s 轮询 · 隐藏时暂停"
-      : "空闲 4s 轮询 · 隐藏时暂停"
+    const intervalMs = delayOverrideMs !== undefined ? delayOverrideMs : this.computePollIntervalMs()
+    const eventDriven = this.eventDrivenActive()
+    this.pollEl.textContent = eventDriven
+      ? `事件驱动 · ${Math.round(this.computePollIntervalMs() / 1000)}s 兜底校验 · 隐藏时暂停`
+      : intervalMs <= POLL_ACTIVE_INTERVAL_MS
+        ? "活跃 1s 轮询 · 隐藏时暂停"
+        : "空闲 4s 轮询 · 隐藏时暂停"
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null
       if (!this.pollingActive || this.disposed || document.hidden) return
@@ -594,8 +639,20 @@ export class App implements ChatHost {
         this.scheduleNextPoll()
         return
       }
-      void this.fetchSnapshot("poll", false)
+      void this.fetchSnapshot(reasonOverride ?? "poll", false)
     }, intervalMs)
+  }
+
+  private handleTeamChanged(): void {
+    if (this.disposed || !this.initialized || document.hidden) return
+    if (this.features.eventDrivenRefresh === false) return
+    if (this.eventChangeTimer !== null) window.clearTimeout(this.eventChangeTimer)
+    this.eventChangeTimer = window.setTimeout(() => {
+      this.eventChangeTimer = null
+      if (this.disposed || document.hidden || this.pollInFlight) return
+      if (!this.pollingActive) this.startPolling()
+      void this.fetchSnapshot("poll", false)
+    }, EVENT_CHANGE_DEBOUNCE_MS)
   }
 
   private startPolling(): void {
@@ -609,6 +666,62 @@ export class App implements ChatHost {
       window.clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
+  }
+
+  private scheduleChatPatch(snapshot: TeamSnapshot): void {
+    if (this.features.uiStreamFrameCoalesce === false || typeof window.requestAnimationFrame !== "function") {
+      this.chatController?.patch(snapshot)
+      return
+    }
+    this.pendingChatSnapshot = snapshot
+    if (this.chatPatchFrame !== null) return
+    this.chatPatchFrame = window.requestAnimationFrame(() => {
+      this.chatPatchFrame = null
+      const next = this.pendingChatSnapshot
+      this.pendingChatSnapshot = null
+      if (this.disposed || !next) return
+      this.chatController?.patch(next)
+      this.renderHeader()
+      this.renderStatusbar()
+    })
+  }
+
+  private hydrateClientSnapshotCache(): void {
+    if (this.snapshot || typeof localStorage === "undefined") return
+    try {
+      const raw = localStorage.getItem(CLIENT_SNAPSHOT_CACHE_KEY)
+      if (!raw) return
+      const parsed: unknown = JSON.parse(raw)
+      const snapshot = normalizeSnapshot(parsed)
+      if (snapshot.features?.snapshotDiskCache === false) return
+      this.snapshot = { ...snapshot, cached: true, cachedAt: snapshot.cachedAt ?? new Date().toISOString() }
+      this.loading = false
+      if (!this.viewSelectedByUser && snapshot.config.defaultView === "chat") this.view = "chat"
+      this.lastSyncAt = snapshot.cachedAt ? new Date(snapshot.cachedAt) : null
+    } catch {
+      // Ignore corrupt or unavailable local caches; the server snapshot follows.
+    }
+  }
+
+  private persistClientSnapshot(snapshot: TeamSnapshot): void {
+    if (snapshot.cached || typeof localStorage === "undefined") return
+    if (this.clientCacheWriteTimer !== null) window.clearTimeout(this.clientCacheWriteTimer)
+    this.clientCacheWriteTimer = window.setTimeout(() => {
+      this.clientCacheWriteTimer = null
+      try {
+        const compact = {
+          ...snapshot,
+          _perf: undefined,
+          serverIdentity: undefined,
+          delta: undefined,
+          tasks: snapshot.tasks.slice(-50).map((task) => ({ ...task, events: task.events.slice(-20) })),
+        }
+        const text = JSON.stringify(compact)
+        if (text.length <= CLIENT_SNAPSHOT_CACHE_MAX_BYTES) localStorage.setItem(CLIENT_SNAPSHOT_CACHE_KEY, text)
+      } catch {
+        // localStorage may be disabled or full; caching is best-effort.
+      }
+    }, 30)
   }
 
   private handleVisibility(): void {
@@ -1039,6 +1152,23 @@ export class App implements ChatHost {
     } finally {
       this.cancelPending.delete(task.id)
       if (opener?.isConnected) opener.disabled = false
+    }
+  }
+
+  async decideWatchdog(taskId: string, action: "continue" | "extend" | "terminate", extendMs?: number): Promise<boolean> {
+    try {
+      const result = await this.tool<unknown>(
+        "team_watchdog_decision",
+        { taskId, action, ...(extendMs !== undefined ? { extendMs } : {}) },
+        "write",
+      )
+      if (extractCallToolError(result)) throw new Error(extractCallToolError(result) ?? "看门狗决定失败")
+      this.notify(action === "terminate" ? "已确认终止任务并保留现场" : action === "extend" ? "已延长看门狗等待阈值" : "已继续等待", "success")
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`看门狗决定失败：${errorText(error)}`, "error")
+      return false
     }
   }
 
@@ -1510,7 +1640,7 @@ export class App implements ChatHost {
     this.renderStatusbar()
     this.renderNotice()
     this.renderViewTabs()
-    if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected) {
+    if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (this.snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
       this.chatController.patch(this.snapshot)
       this.renderFullTaskDialog()
       return
@@ -1795,8 +1925,9 @@ export class App implements ChatHost {
     if (this.disposed) return
     const parts: string[] = []
     if (this.snapshot) parts.push(`revision ${this.snapshot.revision}`)
+    if (this.snapshot?.cached) parts.push("缓存快照 · 后台刷新中")
     if (this.lastSyncAt) parts.push(`上次同步 ${fmtTime(this.lastSyncAt.toISOString())}`)
-    parts.push("页面隐藏时暂停轮询")
+    parts.push(this.eventDrivenActive() ? "事件驱动刷新" : "页面隐藏时暂停轮询")
     this.statusbarEl.textContent = parts.join(" · ")
   }
 
@@ -1851,8 +1982,9 @@ export class App implements ChatHost {
         if (!snapshot) continue
         if (this.snapshot && snapshot.revision < this.snapshot.revision) return
         const previous = this.snapshot
-        if (!previous && !this.viewSelectedByUser && (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true)) {
-          this.view = "chat"
+        if ((!previous || previous.cached || previous.delta !== undefined) && !this.viewSelectedByUser) {
+          if (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true) this.view = "chat"
+          else if (!previous || previous.cached) this.view = "flow"
         }
         const fingerprint = this.taskFingerprint(snapshot)
         const changed = !this.snapshot || this.snapshot.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
@@ -1863,9 +1995,10 @@ export class App implements ChatHost {
         this.loading = false
         this.initialized = true
         for (const listener of this.snapshotListeners) listener(snapshot)
-        if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
+        if (changed) this.persistClientSnapshot(snapshot)
+        if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
           if (changed) {
-            this.chatController.patch(snapshot)
+            this.scheduleChatPatch(snapshot)
             this.renderHeader()
           }
           this.renderStatusbar()
@@ -1895,6 +2028,18 @@ export class App implements ChatHost {
     if (this.disposed) return
     this.disposed = true
     this.stopPolling()
+    if (this.eventChangeTimer !== null) {
+      window.clearTimeout(this.eventChangeTimer)
+      this.eventChangeTimer = null
+    }
+    if (this.chatPatchFrame !== null && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(this.chatPatchFrame)
+      this.chatPatchFrame = null
+    }
+    if (this.clientCacheWriteTimer !== null) {
+      window.clearTimeout(this.clientCacheWriteTimer)
+      this.clientCacheWriteTimer = null
+    }
     document.removeEventListener("visibilitychange", this.onVisibility)
     document.removeEventListener("keydown", this.onKeydown)
     this.themeQuery?.removeEventListener?.("change", this.onThemeChange)

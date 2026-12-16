@@ -6,7 +6,8 @@ import {isTaskActive,sessionScope} from "../model.js"
 import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
 import {planStreamUpdate} from "../stream-diff.js"
 import {cliErrorNote,providerAvatar} from "./shared.js"
-import {buildTaskRecoveryBar} from "./task-session.js"
+import {buildTaskRecoveryBar,buildWatchdogPromptBar} from "./task-session.js"
+import {detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView} from "../slash.js"
 
 export interface ChatSkillItem { id:string; name:string; description:string; source:string; originLabel?:string; providerId?:string }
 export interface ChatMcpItem { name:string; transport:string; source:string; snippet:string }
@@ -28,6 +29,7 @@ export interface ChatHost {
   closeChatSession?(taskId:string):Promise<void>
   confirmCancelTask(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
   retryTask?(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
+  decideWatchdog?(taskId:string,action:"continue"|"extend"|"terminate",extendMs?:number):Promise<boolean>
   takeoverTask?(task:TeamTask,providerId:string,opener?:HTMLButtonElement):Promise<boolean>
   respondApproval(task:TeamTask,decision:"allow"|"deny",opener?:HTMLButtonElement,command?:string,approvalId?:string):Promise<boolean>
   respondApprovalBatch?(input:{items:Array<{taskId:string;approvalId:string;command?:string}>;decision:"allow"|"deny";batchDigest:string;note?:string}):Promise<boolean>
@@ -38,6 +40,7 @@ export interface ChatHost {
 
 const EFF:Record<string,string>={none:"无",minimal:"最小",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最大"}
 const CTX:Record<string,string>=CONTEXT_WINDOW_LABELS
+function fmtTokens(n:number):string{const tiers:[number,string][]=[[1048576,"1M"],[524288,"512K"],[262144,"256K"],[204800,"200K"],[131072,"128K"],[65536,"64K"],[32768,"32K"]];for(const [v,t] of tiers){if(Math.abs(n-v)<=v*0.01)return t}return n>=1_000_000?`${Math.round(n/100_000)/10}M`:`${Math.round(n/1000)}K`}
 type Opt={value:string;text:string;disabled?:boolean;title?:string}
 
 function fill(s:HTMLSelectElement,o:Opt[],cur:string){
@@ -166,6 +169,13 @@ export class ChatViewController {
   delegateToggle!:HTMLInputElement
   moreBtn!:HTMLButtonElement
   morePanel!:HTMLElement
+  paramChips!:HTMLElement
+  slashPanel!:HTMLElement
+  slashItems:SlashItemView[]=[]
+  slashActive=-1
+  slashOpen=false
+  slashStart=-1
+  private paramChipsSig=""
   editConfirmBanner!:HTMLElement
   showDelegateTasks=false
   moreOpen=false
@@ -203,7 +213,7 @@ export class ChatViewController {
     this.app=app;this.snap=snapshot
     this.selectedTaskId=typeof app.activeChatTaskId==="string"?app.activeChatTaskId:null
     this.root=el("section","chat-view")
-    this.root.dataset.layout=snapshot.features?.sessionT3Layout?"t3":"legacy"
+    this.root.dataset.layout=snapshot.features?.sessionT3Layout?"t3":"adaptive"
     this.build()
     if(this.root.dataset.layout==="t3")this.buildT3()
     container.appendChild(this.root)
@@ -242,7 +252,7 @@ export class ChatViewController {
     this.sessionSelect=el("select","input input-compact");this.sessionSelect.id="chat-session";this.sessionSelect.setAttribute("aria-label","对话会话")
     this.sessionSelect.addEventListener("change",()=>{this.selectedTaskId=this.sessionSelect.value||null;this.syncedTaskKey="";this.app.setActiveChatTask?.(this.selectedTaskId);this.patch(this.snap)})
     const nbtn=el("button","btn btn-quiet btn-small");nbtn.type="button";nbtn.append(icon("plus",11),document.createTextNode("新对话"))
-    nbtn.addEventListener("click",()=>{this.selectedTaskId=null;this.syncedTaskKey="";this.input.value="";this.skillIds.clear();this.onceEditAllowed=false;this.app.setActiveChatTask?.(null);this.patch(this.snap)})
+    nbtn.addEventListener("click",()=>this.resetNewChat())
     this.closeBtn=el("button","btn btn-danger-quiet btn-small");this.closeBtn.type="button";this.closeBtn.append(icon("close",11),document.createTextNode("关闭"))
     this.closeBtn.addEventListener("click",()=>void this.closeSession())
     sg.append(field("会话",this.sessionSelect),nbtn,this.closeBtn);bar.appendChild(sg)
@@ -268,16 +278,22 @@ export class ChatViewController {
     chips.append(cliChip,modeChip,cwdChip);bar.appendChild(chips)
 
     const cg=el("div","chat-group")
-    this.modelSelect=el("select","input input-compact");this.modelSelect.setAttribute("aria-label","模型")
-    this.modelSelect.addEventListener("change",()=>{this.model=this.modelSelect.value;this.syncParams()})
-    const delWrap=el("label","chat-delegate-toggle")
-    this.delegateToggle=document.createElement("input");this.delegateToggle.type="checkbox";this.delegateToggle.dataset.chatShowDelegates=""
-    this.delegateToggle.addEventListener("change",()=>{this.showDelegateTasks=this.delegateToggle.checked;this.syncSessions();this.syncT3()})
-    delWrap.append(this.delegateToggle,document.createTextNode("含 MCP 任务"))
     this.moreBtn=el("button","btn btn-quiet btn-small");this.moreBtn.type="button";this.moreBtn.dataset.chatMoreToggle="";this.moreBtn.textContent="更多选项"
     this.moreBtn.addEventListener("click",()=>{this.moreOpen=!this.moreOpen;this.morePanel.hidden=!this.moreOpen;this.moreBtn.classList.toggle("is-active",this.moreOpen)})
-    cg.append(field("模型",this.modelSelect),delWrap,this.moreBtn);bar.appendChild(cg)
+    cg.append(this.moreBtn);bar.appendChild(cg)
     this.root.appendChild(bar)
+
+    // 单套自适应参数条：只显示当前生效 chips（模型/上下文/模式），其余折进「更多选项」。
+    const paramBar=el("div","chat-param-bar");paramBar.dataset.chatParams=""
+    this.modelSelect=el("select","input input-compact");this.modelSelect.id="chat-model";this.modelSelect.setAttribute("aria-label","模型")
+    this.modelSelect.addEventListener("change",()=>{this.model=this.modelSelect.value;this.syncParams()})
+    this.contextSelect=el("select","input input-compact");this.contextSelect.id="chat-context";this.contextSelect.setAttribute("aria-label","上下文窗口")
+    this.contextSelect.addEventListener("change",()=>{this.context=this.contextSelect.value;this.syncParams()})
+    this.contextWrap=field("上下文",this.contextSelect)
+    const modelChip=el("div","chat-chip is-model-context");modelChip.append(field("模型",this.modelSelect),this.contextWrap)
+    this.paramChips=el("div","chat-active-chips");this.paramChips.dataset.chatActiveChips=""
+    paramBar.append(modelChip,this.paramChips)
+    this.root.appendChild(paramBar)
 
     // 首次切换到可写（edit）模式确认条
     this.editConfirmBanner=el("div","chat-edit-confirm");this.editConfirmBanner.dataset.editConfirmBanner="";this.editConfirmBanner.hidden=true
@@ -290,17 +306,18 @@ export class ChatViewController {
     this.editConfirmBanner.append(el("span","chat-edit-confirm-text","确认开启可写（edit）模式？将允许 CLI 修改当前目录或隔离 worktree 文件。"),confirmActs)
     this.root.appendChild(this.editConfirmBanner)
 
-    // 可折叠高级参数面板（思考强度/上下文/技能与 MCP）
+    // 更多选项：思考强度 / 任务过滤 / 技能与 MCP（仅当前生效值显示在参数条 chips）
     this.morePanel=el("div","chat-more-panel");this.morePanel.hidden=true
+    const delWrap=el("label","chat-delegate-toggle")
+    this.delegateToggle=document.createElement("input");this.delegateToggle.type="checkbox";this.delegateToggle.dataset.chatShowDelegates=""
+    this.delegateToggle.addEventListener("change",()=>{this.showDelegateTasks=this.delegateToggle.checked;this.syncSessions();this.syncT3()})
+    delWrap.append(this.delegateToggle,document.createTextNode("会话列表含 MCP 任务"))
     const params=el("div","chat-params")
     this.effortSelect=el("select","input input-compact");this.effortSelect.setAttribute("aria-label","思考强度")
     this.effortSelect.addEventListener("change",()=>{this.effort=this.effortSelect.value;this.syncParams()})
-    this.contextSelect=el("select","input input-compact");this.contextSelect.setAttribute("aria-label","上下文窗口")
-    this.contextSelect.addEventListener("change",()=>{this.context=this.contextSelect.value;this.syncParams()})
     this.nextHint=el("span","chat-next-hint","下一条消息生效");this.nextHint.dataset.nextTurnHint="";this.nextHint.title="参数修改将在下一条消息生效";this.nextHint.hidden=true
     this.effortWrap=field("思考强度",this.effortSelect)
-    this.contextWrap=field("上下文",this.contextSelect)
-    params.append(this.effortWrap,this.contextWrap,this.nextHint)
+    params.append(delWrap,this.effortWrap,this.nextHint)
     this.resourcesDetails=el("details","chat-resources-drawer")
     const sum=el("summary","chat-resources-summary");sum.append(icon("book",12),document.createTextNode("技能与 MCP"))
     this.resourcesBody=el("div","chat-resources-body");this.resourcesDetails.append(sum,this.resourcesBody)
@@ -323,9 +340,18 @@ export class ChatViewController {
     this.stream=el("div","chat-stream");this.stream.setAttribute("role","log");this.stream.setAttribute("aria-live","polite");this.stream.setAttribute("aria-label","对话内容");this.root.appendChild(this.stream)
     // 底栏
     const comp=el("div","chat-composer")
-    this.input=el("textarea","input textarea chat-input");this.input.dataset.chatInput="";this.input.rows=2;this.input.spellcheck=false;this.input.setAttribute("aria-label","输入消息")
+    this.slashPanel=el("div","chat-slash-panel");this.slashPanel.id="chat-slash-panel";this.slashPanel.hidden=true;this.slashPanel.setAttribute("role","listbox");this.slashPanel.setAttribute("aria-label","斜杠命令")
+    this.input=el("textarea","input textarea chat-input");this.input.dataset.chatInput="";this.input.rows=2;this.input.spellcheck=false;this.input.setAttribute("aria-label","输入消息");this.input.setAttribute("aria-controls","chat-slash-panel");this.input.setAttribute("aria-autocomplete","list")
+    this.input.addEventListener("input",()=>{this.updateSlash()})
+    this.input.addEventListener("keyup",e=>{if(["ArrowLeft","ArrowRight","Home","End"].includes(e.key)&&!e.isComposing)this.updateSlash()})
     this.input.addEventListener("keydown",e=>{
       if(e.isComposing||e.keyCode===229)return
+      if(this.slashOpen){
+        if(e.key==="ArrowDown"){e.preventDefault();this.moveSlash(1);return}
+        if(e.key==="ArrowUp"){e.preventDefault();this.moveSlash(-1);return}
+        if(e.key==="Tab"||e.key==="Enter"){e.preventDefault();this.selectSlash();return}
+        if(e.key==="Escape"){e.preventDefault();this.closeSlash();return}
+      }
       const mode=this.sendKeyMode()
       const hit=mode==="enter"?(e.key==="Enter"&&!e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey):(e.key==="Enter"&&(e.ctrlKey||e.metaKey))
       if(hit){e.preventDefault();void this.submit()}
@@ -338,7 +364,7 @@ export class ChatViewController {
     this.sendKeySelect=el("select","input input-compact chat-send-key");this.sendKeySelect.dataset.chatSendKey="";this.sendKeySelect.setAttribute("aria-label","发送快捷键")
     this.sendKeySelect.append(new Option("Enter 发送","enter"),new Option("Ctrl/Cmd+Enter","mod-enter"))
     this.sendKeySelect.addEventListener("change",()=>{const next:ChatSendKey=this.sendKeySelect.value==="mod-enter"?"mod-enter":"enter";this.pendingSendKey=next;this.syncComposer();this.app.setChatSendKey?.(next)})
-    acts.append(btnRow,this.sendKeySelect);comp.append(this.input,acts);this.root.appendChild(comp)
+    acts.append(btnRow,this.sendKeySelect);comp.append(this.slashPanel,this.input,acts);this.root.appendChild(comp)
   }
 
   private alwaysAllowEdit():boolean{try{return localStorage.getItem("cli_team_edit_confirm")==="always"}catch{return false}}
@@ -441,20 +467,148 @@ export class ChatViewController {
 
   private syncParams():void{
     const models=this.app.providerModels[this.providerId]?.models??[]
-    sync(this.modelSelect,`model:${this.providerId}:${models.map(m=>m.id).join(",")}`,[{value:"",text:"默认模型"},...models.map(m=>({value:m.id,text:m.name||m.id}))],this.model)
+    this.syncModelSelect(models)
     const caps=resolveProviderCapabilities(this.providerId,this.snap.health[this.providerId]?.version)
     const eff:Opt[]=caps.reasoningEfforts.length?[{value:"",text:"默认"},...caps.reasoningEfforts.map(v=>({value:v,text:EFF[v]??v}))]:[{value:"",text:"当前 CLI 不支持思考强度"}]
     sync(this.effortSelect,`effort:${this.providerId}:${caps.reasoningEfforts.join(",")}`,eff,this.effort)
     this.effortSelect.disabled=caps.reasoningEfforts.length===0
     this.effortSelect.title=caps.reasoningEfforts.length?"":`${this.providerId||"该 CLI"} 不支持思考强度参数`
     this.effortWrap.hidden=caps.reasoningEfforts.length===0&&!this.effort
-    const ctx:Opt[]=caps.contextWindows.length?[{value:"",text:"默认"},...caps.contextWindows.map(v=>({value:v,text:CTX[v]??v}))]:[{value:"",text:"当前 CLI 不支持上下文窗口"}]
-    sync(this.contextSelect,`context:${this.providerId}:${caps.contextWindows.join(",")}`,ctx,this.context)
-    this.contextSelect.disabled=caps.contextWindows.length===0
-    this.contextSelect.title=caps.contextWindows.length?"":`${this.providerId||"该 CLI"} 不支持上下文窗口参数`
-    this.contextWrap.hidden=caps.contextWindows.length===0&&!this.context
+    const selectedModel=models.find(m=>m.id===this.model)
+    const opencodeMax=this.providerId==="opencode"?selectedModel?.contextMax:undefined
+    const ctx:Opt[]=caps.contextWindows.length?[{value:"",text:"默认"},...caps.contextWindows.map(v=>({value:v,text:CTX[v]??v}))]:opencodeMax?[{value:"",text:`自动（${fmtTokens(opencodeMax)}）`}]:[{value:"",text:"当前 CLI 不支持上下文窗口"}]
+    const ctxSig=`context:${this.providerId}:${caps.contextWindows.join(",")}:${opencodeMax??""}`
+    sync(this.contextSelect,ctxSig,ctx,this.context)
+    this.contextSelect.disabled=caps.contextWindows.length===0&&!opencodeMax
+    this.contextSelect.title=caps.contextWindows.length?"":opencodeMax?`OpenCode 模型上下文上限 ${fmtTokens(opencodeMax)}（${selectedModel?.contextSource==="user"?"用户覆盖":selectedModel?.contextSource==="config"?"opencode.json limit.context":"未知来源"}）`:`${this.providerId||"该 CLI"} 不支持上下文窗口参数`
+    this.contextWrap.hidden=caps.contextWindows.length===0&&!opencodeMax&&!this.context
     const t=this.task()
     this.nextHint.hidden=!(t&&(this.model!==(t.model||"")||this.effort!==(t.reasoningEffort??"")||this.context!==(t.contextWindow??"")||this.mode!==t.mode))
+    this.syncActiveChips(models,caps.reasoningEfforts.length>0,opencodeMax)
+  }
+
+  private syncModelSelect(models:import("../../shared/types.js").ProviderModelOption[]):void{
+    const sig=`model:${this.providerId}:${models.map(m=>`${m.id}:${m.billing??""}:${m.contextMax??""}`).join(",")}`
+    const label=(m:import("../../shared/types.js").ProviderModelOption)=>[m.name||m.id,m.billing==="free"?"免费":m.billing==="paid"?"付费":"",m.contextMax?`${fmtTokens(m.contextMax)} 上下文`:""].filter(Boolean).join(" · ")
+    if(this.modelSelect.dataset.signature!==sig||!Array.from(this.modelSelect.options).some(o=>o.value===this.model)){
+      const nodes:HTMLElement[]=[]
+      const addOpt=(value:string,text:string,title?:string)=>{const o=document.createElement("option");o.value=value;o.textContent=text;if(title)o.title=title;return o}
+      const mtitle=(m:import("../../shared/types.js").ProviderModelOption)=>[m.source,m.billingSource,m.contextSource?`上下文来源:${m.contextSource}`:""].filter(Boolean).join(" · ")
+      nodes.push(addOpt("","默认模型"))
+      if(this.providerId==="opencode"){
+        const free=models.filter(m=>m.billing==="free")
+        const custom=models.filter(m=>m.billing!=="free"&&(m.origin==="configured"||/TeamConfig|用户|opencode\.json/i.test(m.source)||m.id.startsWith("custom-")))
+        const rest=models.filter(m=>m.billing!=="free"&&!custom.includes(m))
+        const group=(label:string,list:typeof models)=>{if(!list.length)return;const g=document.createElement("optgroup");g.label=label;for(const m of list)g.appendChild(addOpt(m.id,label_(m),mtitle(m)));nodes.push(g)}
+        const label_=label
+        group("自带免费模型",free)
+        group("自定义 / 配置模型",custom)
+        group("其他模型（计费未知）",rest)
+      }else{
+        for(const m of models)nodes.push(addOpt(m.id,label(m),mtitle(m)))
+      }
+      if(this.model&&!nodes.some(n=>n instanceof HTMLOptionElement&&n.value===this.model))nodes.push(addOpt(this.model,this.model))
+      this.modelSelect.replaceChildren(...nodes)
+      this.modelSelect.dataset.signature=sig
+    }
+    if(this.modelSelect.value!==this.model)this.modelSelect.value=this.model
+  }
+
+  private syncActiveChips(models:Array<{id:string;name?:string;billing?:string;contextMax?:number;contextSource?:string}>,hasEffort:boolean,opencodeMax?:number):void{
+    const selected=models.find(m=>m.id===this.model)
+    const ctxText=this.context||(opencodeMax?fmtTokens(opencodeMax):"")
+    const parts={
+      model:this.model?(selected?.name||this.model):"默认模型",
+      context:ctxText?ctxText:"默认上下文",
+      mode:this.mode==="edit"?"可写":"只读",
+      effort:this.effort?(`思考 ${EFF[this.effort]??this.effort}`):"",
+      skills:this.skillIds.size?`技能 ${this.skillIds.size}`:"",
+    }
+    const sig=JSON.stringify(parts)+":"+String(hasEffort)
+    if(sig===this.paramChipsSig)return
+    this.paramChipsSig=sig
+    this.paramChips.replaceChildren()
+    const add=(text:string,cls:string,onClick?:()=>void)=>{const b=el("button",`chat-param-chip ${cls}`);b.type="button";b.textContent=text;if(onClick)b.addEventListener("click",onClick);this.paramChips.appendChild(b)}
+    add(`模型 ${parts.model}`,"is-model")
+    if(parts.context)add(`上下文 ${parts.context}`,"is-context",()=>this.openMore())
+    add(`模式 ${parts.mode}`,"is-mode")
+    if(parts.effort)add(parts.effort,"is-effort",()=>this.openMore())
+    if(parts.skills)add(parts.skills,"is-skills",()=>this.openMore())
+  }
+
+  private openMore():void{this.moreOpen=true;this.morePanel.hidden=false;this.moreBtn.classList.add("is-active")}
+
+  private resetNewChat():void{
+    this.selectedTaskId=null;this.syncedTaskKey="";this.input.value="";this.skillIds.clear();this.onceEditAllowed=false;this.closeSlash();this.app.setActiveChatTask?.(null);this.patch(this.snap)
+  }
+
+  private updateSlash():void{
+    const caret=this.input.selectionStart??this.input.value.length
+    const det=detectSlashToken(this.input.value,caret)
+    if(!det){this.closeSlash();return}
+    const skills=this.app.chatResources?.skills??[]
+    const items=filterSlashItems(det.query,slashSkillItems(skills))
+    if(items.length===0){this.closeSlash();return}
+    this.slashStart=det.start;this.slashItems=items;this.slashOpen=true
+    if(this.slashActive<0||this.slashActive>=items.length)this.slashActive=0
+    this.renderSlash()
+    this.slashPanel.hidden=false;this.input.setAttribute("aria-expanded","true")
+  }
+
+  private renderSlash():void{
+    this.slashPanel.replaceChildren()
+    const labels:Record<string,string>={console:"控制台内置",cli:"CLI 原生 · 透传不拦截",skill:"技能 · 挂载注入"}
+    let lastGroup=""
+    this.slashItems.forEach((item,index)=>{
+      if(item.group!==lastGroup){lastGroup=item.group;this.slashPanel.appendChild(el("div","chat-slash-group",labels[item.group]??item.group))}
+      const row=el("button",`chat-slash-item${index===this.slashActive?" is-active":""}`);row.type="button";row.dataset.slashIndex=String(index);row.setAttribute("role","option");row.setAttribute("aria-selected",String(index===this.slashActive))
+      row.append(el("span","chat-slash-label",item.label),el("span","chat-slash-desc",item.description))
+      row.addEventListener("mousedown",e=>{e.preventDefault();this.slashActive=index;this.selectSlash()})
+      this.slashPanel.appendChild(row)
+    })
+    this.slashPanel.appendChild(el("div","chat-slash-hint","↑↓ 选择 · Tab/Enter 选中 · Esc 关闭 · 无匹配按原文发送"))
+    const active=this.slashPanel.querySelector<HTMLElement>(".chat-slash-item.is-active");active?.scrollIntoView({block:"nearest"})
+  }
+
+  private moveSlash(delta:number):void{
+    if(!this.slashItems.length)return
+    this.slashActive=(this.slashActive+delta+this.slashItems.length)%this.slashItems.length
+    this.renderSlash()
+  }
+
+  private closeSlash():void{
+    if(!this.slashOpen&&this.slashPanel.hidden)return
+    this.slashOpen=false;this.slashItems=[];this.slashActive=-1;this.slashStart=-1
+    this.slashPanel.hidden=true;this.slashPanel.replaceChildren();this.input.setAttribute("aria-expanded","false")
+  }
+
+  private selectSlash():void{
+    const item=this.slashItems[this.slashActive]
+    if(!item){this.closeSlash();return}
+    const caret=this.input.selectionStart??this.input.value.length
+    const value=this.input.value
+    const start=this.slashStart<0?caret-1:this.slashStart
+    const before=value.slice(0,start),after=value.slice(caret)
+    if(item.group==="skill"&&item.skillId){
+      this.input.value=before+after
+      if(this.skillIds.has(item.skillId))this.skillIds.delete(item.skillId);else this.skillIds.add(item.skillId)
+      const box=this.resourcesBody.querySelector<HTMLInputElement>(`input[data-skill-id="${CSS.escape(item.skillId)}"]`);if(box)box.checked=this.skillIds.has(item.skillId)
+      this.closeSlash();this.syncParams();this.input.focus();return
+    }
+    if(item.group==="console"){
+      const id=item.id
+      if(id==="new"){this.closeSlash();this.resetNewChat();return}
+      if(id==="stop"){this.closeSlash();this.input.value=value;void this.stop(this.stopBtn);return}
+      if(id==="clear"){this.input.value="";this.closeSlash();this.input.focus();return}
+      if(id==="settings"){this.closeSlash();this.app.openSettings();return}
+      if(id==="help"){this.closeSlash();this.input.value=before+after;this.app.notify("斜杠命令：/model <id> /new /stop /clear /settings /help；CLI 原生命令原样透传；/usr/... 路径不拦截","info");this.input.focus();return}
+    }
+    const insert=item.insertText??""
+    this.input.value=before+insert+after
+    this.closeSlash()
+    const nextCaret=before.length+insert.length
+    try{this.input.setSelectionRange(nextCaret,nextCaret)}catch{}
+    this.input.focus()
   }
 
   private loadModels():void{void this.app.loadProviderModels(this.providerId).then(()=>this.syncParams()).catch(()=>undefined)}
@@ -513,10 +667,12 @@ export class ChatViewController {
   }
 
   private syncApprovals():void{
-    const items=collectStickyApprovalItems(this.scoped());const key=items.map(i=>`${i.id}:${i.riskLevel??""}:${i.hostAssessment??""}`).join("|")
+    const items=collectStickyApprovalItems(this.scoped());const wd=this.scoped().filter(t=>t.watchdogPrompt)
+    const key=items.map(i=>`${i.id}:${i.riskLevel??""}:${i.hostAssessment??""}`).join("|")+"|wd:"+wd.map(t=>`${t.id}:${t.watchdogPrompt?.id}`).join(",")
     if(key===this.approvalKey)return
     this.approvalKey=key;this.stickySlot.replaceChildren()
     if(items.length>0)this.stickySlot.appendChild(buildStickyApprovalBar(this.app as unknown as App,items))
+    for(const t of wd){const bar=buildWatchdogPromptBar(this.app as unknown as App,t);if(bar)this.stickySlot.appendChild(bar)}
   }
 
   private syncStream():void{

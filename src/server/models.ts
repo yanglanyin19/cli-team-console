@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
 import { gunzipSync } from "node:zlib"
-import type { BuiltinProviderId, ProviderConfig, ProviderModelOption, ProviderModels } from "../shared/types.js"
+import type { BuiltinProviderId, ProviderConfig, ProviderModelOption, ProviderModels, TaskModelSnapshot } from "../shared/types.js"
 import { refreshWindowsPath, runCommand, which } from "./process.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { VENDOR_MODEL_CATALOG } from "./vendor-catalog.js"
@@ -12,7 +12,35 @@ import { isRecord, readJsonFile, resolveHome, atomicWriteJson } from "./util.js"
 type ModelOrigin = NonNullable<ProviderModelOption["origin"]>
 
 interface ModelSink {
-  add: (id: unknown, name: unknown, source: string, isDefault?: boolean, origin?: ModelOrigin) => void
+  add: (
+    id: unknown,
+    name: unknown,
+    source: string,
+    isDefault?: boolean,
+    origin?: ModelOrigin,
+    meta?: Pick<ProviderModelOption, "billing" | "billingSource" | "contextMax" | "contextSource">,
+  ) => void
+}
+
+/** OpenCode Zen 免费模型的可核验来源（官方定价页与模型 ID 规则）。 */
+export const OPENCODE_FREE_BILLING_SOURCE = "OpenCode Zen 定价页 https://opencode.ai/docs/zen/（*-free 后缀与 big-pickle 为免费模型）"
+
+export function classifyOpenCodeBilling(
+  modelId: string,
+  cost?: { input?: unknown; output?: unknown },
+): { billing: "free" | "paid" | "unknown"; billingSource?: string } {
+  const id = modelId.trim()
+  const lower = id.toLowerCase()
+  if (lower === "opencode/big-pickle" || (lower.startsWith("opencode/") && lower.endsWith("-free"))) {
+    return { billing: "free", billingSource: OPENCODE_FREE_BILLING_SOURCE }
+  }
+  const input = cost && typeof cost.input === "number" ? cost.input : undefined
+  const output = cost && typeof cost.output === "number" ? cost.output : undefined
+  if ((input !== undefined && input > 0) || (output !== undefined && output > 0)) {
+    return { billing: "paid", billingSource: "opencode.json 模型 cost 配置（input/output > 0）" }
+  }
+  // 未知不猜测：没有可核验来源时保持 unknown。
+  return { billing: "unknown", billingSource: "未找到可核验来源，保持未知" }
 }
 
 interface ConfigFile {
@@ -103,10 +131,11 @@ function addModel(
   source: string,
   isDefault = false,
   origin: ModelOrigin = "user",
+  meta?: Pick<ProviderModelOption, "billing" | "billingSource" | "contextMax" | "contextSource">,
 ): void {
   const cleaned = cleanModel(id)
   if (!cleaned) return
-  sink.add(cleaned, modelName(name), source, isDefault, origin)
+  sink.add(cleaned, modelName(name), source, isDefault, origin, meta)
 }
 
 function collectModelArray(
@@ -295,6 +324,14 @@ function mergeModelLists(...lists: ProviderModelOption[][]): ProviderModelOption
         existing.origin = model.origin
         existing.source = model.source
       }
+      if (existing.contextMax === undefined && model.contextMax !== undefined) {
+        existing.contextMax = model.contextMax
+        existing.contextSource = model.contextSource ?? "config"
+      }
+      if ((existing.billing === undefined || existing.billing === "unknown") && model.billing) {
+        existing.billing = model.billing
+        existing.billingSource = model.billingSource
+      }
     }
   }
   return [...merged.values()]
@@ -377,7 +414,7 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
   const models = new Map<string, ProviderModelOption>()
   let qwenSettingsHasModels = false
   const sink: ModelSink = {
-    add(rawId, rawName, source, isDefault, origin) {
+    add(rawId, rawName, source, isDefault, origin, meta) {
       const id = cleanModel(rawId)
       if (!id) return
       const name = modelName(rawName)
@@ -389,9 +426,17 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
           existing.origin = "user"
           existing.source = source
         }
+        if (meta?.contextMax !== undefined && existing.contextMax === undefined) {
+          existing.contextMax = meta.contextMax
+          existing.contextSource = meta.contextSource ?? "config"
+        }
+        if (meta?.billing && (existing.billing === undefined || existing.billing === "unknown")) {
+          existing.billing = meta.billing
+          existing.billingSource = meta.billingSource
+        }
         return
       }
-      models.set(id, { id, name, source, origin, isDefault })
+      models.set(id, { id, name, source, origin, isDefault, ...(meta ?? {}) })
     },
   }
 
@@ -444,7 +489,26 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
       const providers = isRecord(parsed.providers) ? parsed.providers : isRecord(parsed.provider) ? parsed.provider : undefined
       if (isRecord(providers)) {
         for (const [providerName, provider] of Object.entries(providers)) {
-          if (isRecord(provider) && isRecord(provider.models)) collectModelMap(provider.models, config.source, sink, providerName, config.origin)
+          if (!isRecord(provider) || !isRecord(provider.models)) continue
+          for (const [modelKey, entry] of Object.entries(provider.models)) {
+            const modelObj = isRecord(entry) ? entry : undefined
+            const rawId = modelObj
+              ? cleanModel(modelObj.id) || cleanModel(modelObj.model) || cleanModel(modelObj.slug) || cleanModel(modelKey)
+              : cleanModel(entry)
+            if (!rawId) continue
+            const id = rawId.includes("/") ? rawId : `${providerName}/${rawId}`
+            const name = modelObj && typeof modelObj.name === "string" ? modelObj.name : typeof entry === "string" ? entry : undefined
+            const limit = modelObj && isRecord(modelObj.limit) ? modelObj.limit : undefined
+            const contextRaw = limit && typeof limit.context === "number" ? limit.context : undefined
+            const contextMax = contextRaw && Number.isFinite(contextRaw) && contextRaw >= 1024 ? Math.round(contextRaw) : undefined
+            const cost = modelObj && isRecord(modelObj.cost) ? modelObj.cost : undefined
+            const billing = classifyOpenCodeBilling(id, cost)
+            sink.add(id, name, config.source, false, config.origin, {
+              billing: billing.billing,
+              billingSource: billing.billingSource,
+              ...(contextMax ? { contextMax, contextSource: "config" as const } : {}),
+            })
+          }
         }
       }
     } else if (providerId === "qwen") {
@@ -685,6 +749,12 @@ async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
               source: typeof entry.source === "string" && entry.source ? entry.source : "CLI 缓存",
               origin,
               isDefault: entry.isDefault === true,
+              ...(entry.billing === "free" || entry.billing === "paid" || entry.billing === "unknown" ? { billing: entry.billing } : {}),
+              ...(typeof entry.billingSource === "string" ? { billingSource: entry.billingSource } : {}),
+              ...(typeof entry.contextMax === "number" && Number.isFinite(entry.contextMax) ? { contextMax: entry.contextMax } : {}),
+              ...(entry.contextSource === "user" || entry.contextSource === "config" || entry.contextSource === "unknown"
+                ? { contextSource: entry.contextSource }
+                : {}),
             })
           }
           bucket.entries.set(providerId, {
@@ -716,11 +786,38 @@ function persistBucket(cacheFile: string, bucket: CacheBucket): void {
     .catch(() => undefined)
 }
 
+export function enrichOpenCodeModelMetadata(
+  provider: ProviderConfig,
+  baseModels: ProviderModelOption[],
+): ProviderModelOption[] {
+  if (provider.id !== "opencode") return baseModels
+  const overrides = provider.modelContextOverrides ?? {}
+  return baseModels.map((item) => {
+    const next: ProviderModelOption = { ...item }
+    const billing = next.billing && next.billing !== "unknown"
+      ? { billing: next.billing, billingSource: next.billingSource }
+      : classifyOpenCodeBilling(next.id)
+    next.billing = billing.billing
+    next.billingSource = billing.billingSource
+    const override = overrides[next.id]
+    if (typeof override === "number" && Number.isFinite(override) && override >= 1024) {
+      next.contextMax = Math.round(override)
+      next.contextSource = "user"
+    } else if (next.contextMax !== undefined) {
+      next.contextSource = "config"
+    } else {
+      next.contextSource = "unknown"
+    }
+    return next
+  })
+}
+
 function withConfiguredModel(provider: ProviderConfig, baseModels: ProviderModelOption[]): ProviderModelOption[] {
-  const models = baseModels.map((item) => ({ ...item }))
+  let models = baseModels.map((item) => ({ ...item }))
   if (provider.model && !models.some((model) => model.id === provider.model)) {
     models.unshift({ id: provider.model, source: "TeamConfig", origin: "configured", isDefault: true })
   }
+  if (provider.id === "opencode") models = enrichOpenCodeModelMetadata(provider, models)
   return models
 }
 
@@ -885,6 +982,30 @@ export async function discoverProviderModels(
   if (realtime && realtime.models.length) {
     bucket?.cooldownUntil.delete(provider.id)
     models = [...realtime.models]
+    if (provider.id === "opencode") {
+      // Keep realtime list authoritative while attaching local config metadata
+      // (limit.context / cost / user custom models); never merge vendor cache.
+      const local = await discoverBuiltinModels(provider, home, env)
+      const merged = new Map(models.map((model) => [model.id, model]))
+      for (const item of local) {
+        if (item.origin === "vendor") continue
+        const existing = merged.get(item.id)
+        if (existing) {
+          if (existing.contextMax === undefined && item.contextMax !== undefined) {
+            existing.contextMax = item.contextMax
+            existing.contextSource = item.contextSource ?? "config"
+          }
+          if (item.billing && item.billing !== "unknown") {
+            existing.billing = item.billing
+            existing.billingSource = item.billingSource
+          }
+          if (!existing.name && item.name) existing.name = item.name
+        } else {
+          merged.set(item.id, item)
+        }
+      }
+      models = [...merged.values()]
+    }
     if (provider.id === "codebuddy") {
       // The help list is the official supported set; keep only custom models
       // discovered from the user's models.json on top of it.
@@ -954,6 +1075,103 @@ const FORCED_DISCOVERY_COOLDOWN_MS = 30_000
  * check falls back to config/builtin discovery only; the user's configured
  * model is never silently swapped.
  */
+/** Parse a human context-window tier ("128k", "400K", "1048576") into tokens. */
+export function parseContextTokens(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const rounded = Math.round(value)
+    return rounded >= 1024 && rounded <= 4_000_000 ? rounded : undefined
+  }
+  if (typeof value !== "string") return undefined
+  const text = value.trim().toLowerCase().replace(/\s+/g, "")
+  const match = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(text)
+  if (!match) return undefined
+  const base = Number(match[1])
+  if (!Number.isFinite(base) || base <= 0) return undefined
+  const multiplier = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1
+  const tokens = Math.round(base * multiplier)
+  return tokens >= 1024 && tokens <= 4_000_000 ? tokens : undefined
+}
+
+/**
+ * Freeze the model metadata for a task at dispatch time without changing the
+ * user's default model or rewriting opencode.json. Precedence for contextMax:
+ * user override (provider.modelContextOverrides / task contextWindow) >
+ * OpenCode config limit.context > unknown. Billing is only assigned from a
+ * verifiable source; otherwise it stays unknown.
+ */
+export async function resolveModelSnapshot(
+  provider: ProviderConfig,
+  model: string,
+  options: { homeDir?: string; env?: NodeJS.ProcessEnv; contextWindow?: string } = {},
+): Promise<TaskModelSnapshot | undefined> {
+  const selected = (model || provider.model || "").trim()
+  if (!selected) return undefined
+  const frozenAt = new Date().toISOString()
+  if (provider.id !== "opencode") {
+    return { model: selected, source: `dispatch(${provider.id})`, frozenAt }
+  }
+  const home = options.homeDir ?? os.homedir()
+  const env = options.env ?? process.env
+  let localModel: ProviderModelOption | undefined
+  try {
+    const local = await discoverBuiltinModels(provider, home, env)
+    const enriched = enrichOpenCodeModelMetadata(provider, withConfiguredModel(provider, local))
+    localModel = enriched.find((item) => item.id === selected)
+  } catch {
+    localModel = undefined
+  }
+  const overrideTokens = parseContextTokens(provider.modelContextOverrides?.[selected]) ??
+    parseContextTokens(options.contextWindow ?? provider.contextWindow)
+  let contextMax = localModel?.contextMax
+  let contextSource: TaskModelSnapshot["contextSource"] = localModel?.contextSource ?? "unknown"
+  if (overrideTokens !== undefined) {
+    contextMax = overrideTokens
+    contextSource = "user"
+  }
+  const billing = localModel?.billing && localModel.billing !== "unknown"
+    ? { billing: localModel.billing, billingSource: localModel.billingSource }
+    : classifyOpenCodeBilling(selected)
+  return {
+    model: selected,
+    billing: billing.billing,
+    ...(billing.billingSource ? { billingSource: billing.billingSource } : {}),
+    ...(contextMax !== undefined ? { contextMax } : {}),
+    contextSource,
+    source: localModel?.source ?? "TeamConfig/未在本机 OpenCode 配置中发现",
+    frozenAt,
+  }
+}
+
+/**
+ * Build the minimal OPENCODE_CONFIG_CONTENT env payload for a task-level
+ * context override. Verified on opencode v2.4.5: with --standalone a fresh
+ * process merges OPENCODE_CONFIG_CONTENT with the user's opencode.json
+ * (without modifying it). The background service ignores the env var, so
+ * callers must only inject when the invocation uses --standalone.
+ */
+export function buildOpenCodeConfigInjection(input: {
+  model: string
+  contextMax?: number
+}): Record<string, string> | null {
+  if (typeof input.contextMax !== "number" || !Number.isFinite(input.contextMax) || input.contextMax < 1024) return null
+  const slash = input.model.indexOf("/")
+  if (slash <= 0 || slash === input.model.length - 1) return null
+  const providerKey = input.model.slice(0, slash)
+  const modelKey = input.model.slice(slash + 1)
+  const payload = {
+    providers: {
+      [providerKey]: {
+        models: {
+          [modelKey]: {
+            limit: { context: Math.round(input.contextMax) },
+          },
+        },
+      },
+    },
+  }
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(payload) }
+}
+
 export async function assertProviderModelKnown(
   provider: ProviderConfig,
   model: string,

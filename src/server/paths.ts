@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs"
+import { mkdir } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import type { DataDirSource } from "../shared/types.js"
-import { ensureDir } from "./util.js"
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url))
 
@@ -138,6 +138,8 @@ export function serverPaths(): ServerPaths {
     tmp: path.join(data, "tmp"),
   }
 }
+
+const ensureDir = async (dir: string): Promise<void> => { await mkdir(dir, { recursive: true }) }
 
 export async function ensureServerDirs(paths: ServerPaths): Promise<void> {
   await Promise.all([

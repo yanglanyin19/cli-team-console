@@ -40,6 +40,7 @@ await bundle({
   target: ["chrome120"],
   minify: true,
   sourcemap: false,
+  charset: "utf8",
   loader: { ".svg": "dataurl", ".png": "dataurl", ".webp": "dataurl" },
 })
 

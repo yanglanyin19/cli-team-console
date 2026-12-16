@@ -12,6 +12,7 @@ import { assertAcyclic, normalizeDependsOn, normalizeExecutionMode } from "../sh
 import { buildMemberBrief } from "../shared/team-members.js"
 import { buildTeamContext } from "../shared/team-context.js"
 import type { AcpPermissionOption, AcpSessionInfo, AcpSessionRunner } from "./acp-runner.js"
+import type { ProcessWatchdog } from "./watchdog.js"
 import type { ApprovalClassification } from "./approval-policy.js"
 import { detectScopeOverlaps } from "./concurrency-guard.js"
 import { featureEnabled } from "./features.js"
@@ -95,9 +96,14 @@ export interface TaskRuntime {
     generation: number
     approvedCache: Set<string>
     lastUsedAt: number
+    /** 创建该热会话的任务与模型基线；默认禁止跨任务/跨模型复用。 */
+    taskId?: string
+    modelKey?: string
   }
   /** Detaches the idle/exit listeners bound to the current warm handle. */
   warmAcpCleanup?: () => void
+  /** 当前任务运行的看门狗控制句柄（只提示不自动杀；供用户继续/延长/终止）。 */
+  watchdog?: ProcessWatchdog
   skills?: SelectedSkill[]
   allowedRoots: string[]
   worktreeRequested: boolean

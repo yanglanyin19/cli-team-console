@@ -27,8 +27,9 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 14. `team_send` 支持单轮覆写 `model`、`reasoningEffort`、`contextWindow`、`skillIds` 与 `mode`。这些字段只作用于当前追加轮；未提供的字段沿用任务或设置页默认值。`model` 必须来自 `team_provider_models`，`skillIds` 必须来自可见技能目录，`mode` 只能为 `read` 或 `edit`，不得借单轮覆写绕过权限、审批或 scope 边界。
 15. 若 CLI 未安装或未登录，可先调用 `team_doctor` 汇总脱敏环境健康与认证诊断，并给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
 16. **Playbooks 与 Worktree 审查**：需要多 CLI 并行评审、方案对比或「规划→实现→审查」流水线时，可调用 `team_playbook_list` 与 `team_playbook_run`。写任务完成后，可调用 `team_review_changes` 与 `team_merge_preview` 做只读 Diff 与冲突预检；真实本地合并（`team_merge_apply`）与撤销（`team_merge_undo`）仅限用户在控制台 UI 抽屉触发，禁止由模型侧擅自代执行。
-17. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
-18. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
+17. **看门狗只提示不自动杀（0.21.0）**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision` 为 appOnly 工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
+18. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
+19. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
 
 ## 宿主主导的多轮讨论与总结协议
 

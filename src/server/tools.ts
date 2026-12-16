@@ -31,15 +31,15 @@ import { AVATAR_RESOURCE_PREFIX, AvatarValidationError, parseAvatarResourceUri }
 import { computeApprovalBatchDigest } from "./approval-policy.js"
 import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
-import { featureFlags } from "./features.js"
+import { featureEnabled, featureFlags } from "./features.js"
 import { discoverWslClis, type HealthService } from "./health.js"
-import { discoverProviderModels } from "./models.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
+import { recordMetric } from "./metrics.js"
+import { saveSnapshotCache } from "./snapshot-cache.js"
 import { assertValidAppNonce } from "./runtime-auth.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { dualSourceSkillCatalog, invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
-import { discoverHostMcpServers } from "./mcp-discovery.js"
 import { publicTask, type Store } from "./store.js"
 import type { RequestContext, TaskManager, DelegateResult } from "./tasks.js"
 import { taskSummary } from "./tasks.js"
@@ -136,6 +136,7 @@ export function toolDefinitions(): ToolDefinition[] {
           refreshHealth: { type: "boolean", description: "为 true 时并行探测 provider 版本与认证状态（只读命令）。" },
           sessionId: { type: "string", maxLength: 200, description: "App 传入当前宿主会话 ID，用于仅返回该会话任务。" },
           sinceRevision: { type: "integer", minimum: 0, description: "App 传入上次已知 revision；若服务端状态未变更，仅返回 unchanged=true 与当前 revision。" },
+          incremental: { type: "boolean", description: "为 true 且带 sinceRevision 时只返回变更任务增量（delta），客户端合并失败会自动全量对账。" },
           eventLimit: { type: "integer", minimum: 1, maximum: 200, description: "每个任务在快照中保留的尾部事件条数，默认 80（轮询可传更小值）。" },
         },
         additionalProperties: false,
@@ -274,6 +275,23 @@ export function toolDefinitions(): ToolDefinition[] {
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       _meta: {},
+    },
+    {
+      name: "team_watchdog_decision",
+      title: "看门狗决定",
+      description: "仅控制台用户显式触发：看门狗只提示不自动杀时，对长时无输出的运行中任务选择继续等待、延长阈值或终止（终止会清理进程树并保留完整日志与现场）。",
+      inputSchema: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          action: { type: "string", enum: ["continue", "extend", "terminate"] },
+          extendMs: { type: "integer", minimum: 1000, maximum: 3600000, description: "action=extend 时的延长毫秒数，默认 300000。" },
+        },
+        required: ["taskId", "action"],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+      _meta: appOnlyMeta,
     },
     {
       name: "team_task_retry",
@@ -895,10 +913,20 @@ async function buildSnapshot(
   currentSessionId?: string,
   refreshMs = 0,
   workspaceRoots?: string[],
+  deltaOptions?: { sinceRevision?: number; incremental?: boolean },
 ): Promise<TeamSnapshot> {
   const started = performance.now()
   const recentTasks = deps.store.listTasks().slice(-100)
-  const taskList = recentTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
+  const incremental = deltaOptions?.incremental === true &&
+    featureEnabled("incrementalSnapshot") &&
+    typeof deltaOptions?.sinceRevision === "number" &&
+    deltaOptions.sinceRevision > 0 &&
+    deltaOptions.sinceRevision < deps.store.revision
+  const order = recentTasks.map((task) => task.id)
+  const selectedTasks = incremental
+    ? recentTasks.filter((task) => deps.store.taskRevision(task.id) > (deltaOptions?.sinceRevision ?? 0))
+    : recentTasks
+  const taskList = selectedTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
   // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
   const pendingSeed: Array<{ taskId: string; approvalId: string; command?: string; question: string }> = []
   for (const task of taskList) {
@@ -967,7 +995,32 @@ async function buildSnapshot(
     totalMs: Number((refreshMs + snapshotMs).toFixed(2)),
     taskCount: taskList.length,
   }
-  return { ...snapshot, _perf: perf }
+  const result: TeamSnapshot = incremental
+    ? {
+        ...snapshot,
+        delta: {
+          incremental: true,
+          baseRevision: deltaOptions?.sinceRevision ?? 0,
+          revision: deps.store.revision,
+          order,
+          changedTaskIds: taskList.map((task) => task.id),
+          full: false,
+        },
+        _perf: perf,
+      }
+    : { ...snapshot, _perf: perf }
+  if (featureEnabled("snapshotDiskCache") && !incremental) {
+    saveSnapshotCache(deps.store.paths, result)
+  }
+  recordMetric(deps.store.paths, "snapshot", {
+    refreshMs: perf.refreshMs,
+    snapshotMs: perf.snapshotMs,
+    totalMs: perf.totalMs,
+    taskCount: perf.taskCount,
+    revision: deps.store.revision,
+    incremental: incremental ? 1 : 0,
+  })
+  return result
 }
 
 function snapshotText(snapshot: TeamSnapshot): string {
@@ -1120,8 +1173,9 @@ export async function callTool(
     const args = requireArgs(rawArgs)
     switch (name) {
       case "team_snapshot": {
-        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "eventLimit"], name)
+        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "incremental", "eventLimit"], name)
         if (args.refreshHealth !== undefined && typeof args.refreshHealth !== "boolean") throw new Error("refreshHealth 必须是布尔值")
+        if (args.incremental !== undefined && typeof args.incremental !== "boolean") throw new Error("incremental 必须是布尔值")
         const requestedSession = args.sessionId === undefined ? undefined : assertPlainText(args.sessionId, "sessionId", 200).trim()
         let sinceRevision: number | undefined
         if (args.sinceRevision !== undefined) {
@@ -1155,7 +1209,18 @@ export async function callTool(
           requestedSession || context.sessionId,
           refreshMs,
           workspaceRootsFromContext(context),
+          { sinceRevision, incremental: args.incremental === true },
         )
+        const perf = snapshot._perf
+        recordMetric(deps.store.paths, "team_snapshot_served", {
+          sinceRevision: sinceRevision ?? null,
+          revision: snapshot.revision,
+          taskCount: snapshot.tasks.length,
+          incremental: isRecord(snapshot.delta) ? 1 : 0,
+          totalMs: perf?.totalMs ?? null,
+          refreshMs: perf?.refreshMs ?? null,
+          snapshotMs: perf?.snapshotMs ?? null,
+        })
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
@@ -1294,6 +1359,19 @@ export async function callTool(
         })
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
+      case "team_watchdog_decision": {
+        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+        deps.store.assertWritable?.()
+        assertKeys(args, ["taskId", "action", "extendMs"], name)
+        const taskId = assertId(args.taskId, "taskId")
+        assertTaskOwner(deps.store, taskId, context, name)
+        const action = args.action
+        if (action !== "continue" && action !== "extend" && action !== "terminate") throw new Error("action 只能是 continue、extend 或 terminate")
+        const extendMs = args.extendMs === undefined ? 300_000 : Number(args.extendMs)
+        if (!Number.isFinite(extendMs) || extendMs < 1000 || extendMs > 3_600_000) throw new Error("extendMs 必须是 1000..3600000 的整数")
+        const task = await deps.tasks.decideWatchdog(taskId, action, extendMs)
+        return ok(`看门狗决定已应用：${action}`, { task: taskSummary(task) })
+      }
       case "team_task_retry": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
         deps.store.assertWritable?.()
@@ -1415,7 +1493,7 @@ export async function callTool(
           const providerId = assertId(args.providerId, "providerId")
           const provider = deps.store.config.providers[providerId]
           if (!provider) throw new Error(`未知 provider: ${providerId}`)
-          const models = await discoverProviderModels(provider, {
+          const models = await (await import("./models.js")).discoverProviderModels(provider, {
             cacheFile: deps.store.paths.modelsCache,
             force,
             cachedOnly,
@@ -1427,7 +1505,7 @@ export async function callTool(
         const entries = await Promise.all(
           Object.values(deps.store.config.providers).map(async (provider) => {
             const skipRealtime = !force && (!provider.enabled || deps.store.health[provider.id]?.installed === false)
-            const discovered = await discoverProviderModels(provider, {
+            const discovered = await (await import("./models.js")).discoverProviderModels(provider, {
               cacheFile: deps.store.paths.modelsCache,
               force,
               cachedOnly,
@@ -1549,7 +1627,7 @@ export async function callTool(
         const workspaceRoots = workspaceRootsFromContext(context)
         const [rawSkills, mcpServers] = await Promise.all([
           dualSourceSkillCatalog(deps.store.config, { providerId }),
-          discoverHostMcpServers({ workspaceDirs: workspaceRoots }),
+          (await import("./mcp-discovery.js")).discoverHostMcpServers({ workspaceDirs: workspaceRoots }),
         ])
         const skills = rawSkills.map(({ id, name: skillName, description, source, originLabel, providerId: pid }) => ({
           id,

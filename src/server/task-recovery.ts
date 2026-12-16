@@ -41,6 +41,8 @@ export class TaskRecovery {
       current.exitCode = undefined
       current.finishedAt = undefined
       current.pendingApprovals = undefined
+      current.watchdogPrompt = undefined
+      current.watchdogTerminated = undefined
       current.progress = { phase: "queued", label: "等待原地重试" }
     }, true)
     const updated = this.store.getTask(taskId)!
@@ -92,6 +94,8 @@ export class TaskRecovery {
       current.exitCode = undefined
       current.finishedAt = undefined
       current.pendingApprovals = undefined
+      current.watchdogPrompt = undefined
+      current.watchdogTerminated = undefined
       current.progress = { phase: "queued", label: `等待 ${target.name} 接盘` }
     }, true)
     const updated = this.store.getTask(taskId)!

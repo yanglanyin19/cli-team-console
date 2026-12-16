@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import type { PermissionDenial, TeamTask } from "../shared/types.js"
+import path from "node:path"
+import type { PermissionDenial, TeamTask, WatchdogSignalSnapshot } from "../shared/types.js"
 import { isQoderSdkWorkerRemoved, isRetryableStartupArgError } from "../shared/capabilities.js"
 import { createParseState, type ProviderAdapter } from "./adapters.js"
 import { providerSpawnEnv } from "./cli-env.js"
@@ -12,8 +13,9 @@ import { detectApprovalPrompt, requestApproval } from "./task-approvals.js"
 import type { TaskRuntime } from "./task-scheduler.js"
 import { recordCrossModifiedFiles } from "./task-worktree.js"
 import { listWorktreeChangedFiles } from "./worktree.js"
-import { formatError, isRecord, nowIso, truncateBytes } from "./util.js"
-import { createProcessWatchdog, formatProcessFailure, waitForProcess, watchdogIdleTimeoutMs } from "./watchdog.js"
+import { recordMetric } from "./metrics.js"
+import { formatError, isRecord, nowIso, randomId, truncateBytes } from "./util.js"
+import { createProcessWatchdog, formatProcessFailure, resolveWatchdogSettings, waitForProcess } from "./watchdog.js"
 
 const DOUBAO_NOISE_EVENT_RE = /^(?:im_request_|im_stream_|im_task_|cli_task_|cli_device_ready|cli_input_skills_loaded|cli_runtime_update_|sandbox_prepared)/
 
@@ -82,6 +84,7 @@ export async function runHeadlessProcess(input: {
   let hadToolCalls = false
   let doubaoNoiseCount = 0
   let doubaoNoiseLastEvent = ""
+  const runStartedAt = Date.now()
   const permissionDenials: PermissionDenial[] = []
   const denialByKey = new Map<string, PermissionDenial>()
   const eventSink = createTaskEventSink((event) => {
@@ -164,6 +167,23 @@ export async function runHeadlessProcess(input: {
     }
   }
 
+  // OpenCode standalone context injection (verified v2.4.5): merged env config,
+  // never writes user opencode.json; background service ignores this env so it
+  // is only applied when the provider explicitly uses --standalone.
+  let opencodeContextEnv: Record<string, string> = {}
+  if (
+    task.providerId === "opencode" &&
+    featureEnabled("opencodeContextInjection") &&
+    store.config.providers.opencode?.opencodeStandalone === true &&
+    task.modelSnapshot?.contextSource === "user" &&
+    typeof task.modelSnapshot.contextMax === "number"
+  ) {
+    const injected = await (await import("./models.js")).buildOpenCodeConfigInjection({
+      model: task.modelSnapshot.model,
+      contextMax: task.modelSnapshot.contextMax,
+    })
+    if (injected) opencodeContextEnv = injected
+  }
   let child: ChildProcess
   try {
     child = spawn(spec.file, spec.args, {
@@ -174,6 +194,7 @@ export async function runHeadlessProcess(input: {
         CLI_TEAM_TASK_ID: task.id,
         CLI_TEAM_TASK_MODE: task.mode,
         ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
+        ...opencodeContextEnv,
       },
       shell: false,
       windowsHide: true,
@@ -184,9 +205,53 @@ export async function runHeadlessProcess(input: {
     throw new Error(`无法启动 ${task.providerName}: ${formatError(error)}`)
   }
   runtime.child = child
+  const watchdogSettings = resolveWatchdogSettings(store.config.watchdog)
   const watchdog = featureEnabled("taskWatchdog")
-    ? createProcessWatchdog(child, { idleTimeoutMs: watchdogIdleTimeoutMs(), isPaused: () => runtime.pendingApprovals.length > 0 })
+    ? createProcessWatchdog(child, {
+        mode: watchdogSettings.mode,
+        idleTimeoutMs: watchdogSettings.idleTimeoutMs,
+        autoKillAfterMs: watchdogSettings.autoKillAfterMs,
+        isPaused: () => runtime.pendingApprovals.length > 0,
+        files: () => ({
+          logFile: path.join(store.paths.logs, `${task.id}.jsonl`),
+          taskFile: path.join(store.paths.tasks, `${task.id}.json`),
+        }),
+        onSignal: (snapshot: WatchdogSignalSnapshot, meta) => {
+          void store.appendWatchdogSignal({
+            kind: "watchdog_signal",
+            at: snapshot.capturedAt,
+            taskId: task.id,
+            providerId: task.providerId,
+            decision: meta.decision,
+            mode: meta.mode,
+            idleTimeoutMs: meta.idleTimeoutMs,
+            autoKillAfterMs: meta.autoKillAfterMs,
+            ...snapshot,
+          })
+        },
+        onNotice: async (snapshot: WatchdogSignalSnapshot, meta) => {
+          const promptId = randomId("wd")
+          await store.updateTask(task.id, (current) => {
+            current.watchdogPrompt = {
+              id: promptId,
+              requestedAt: snapshot.capturedAt,
+              idleMs: snapshot.idleMs,
+              idleTimeoutMs: meta.idleTimeoutMs,
+              autoKillAfterMs: meta.autoKillAfterMs,
+              mode: meta.mode,
+              snapshot,
+            }
+          })
+          appendTaskEvent({
+            type: "status",
+            role: "system",
+            text: `看门狗：CLI 已 ${Math.round(snapshot.idleMs / 1000)} 秒无输出，进程仍在运行（未自动终止）。请选择继续等待、延长或终止。`,
+            data: { kind: "watchdog_notice", promptId, idleMs: snapshot.idleMs, idleTimeoutMs: meta.idleTimeoutMs, autoKillAfterMs: meta.autoKillAfterMs, snapshot },
+          })
+        },
+      })
     : undefined
+  if (watchdog) runtime.watchdog = watchdog
   child.stdin?.on("error", () => undefined)
 
   const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
@@ -218,6 +283,13 @@ export async function runHeadlessProcess(input: {
     }
     if (firstOutput && events.length) {
       firstOutput = false
+      const now = Date.now()
+      recordMetric(store.paths, "task_first_output", {
+        taskId: task.id,
+        providerId: task.providerId,
+        dispatchToFirstOutputMs: now - Date.parse(task.createdAt),
+        runToFirstOutputMs: now - runStartedAt,
+      })
       void store.updateTask(task.id, (current) => {
         if (current.status === "running") current.progress = { phase: "working", label: "执行中" }
       })
@@ -265,11 +337,11 @@ export async function runHeadlessProcess(input: {
   child.stdout?.setEncoding("utf8")
   child.stderr?.setEncoding("utf8")
   child.stdout?.on("data", (chunk: string) => {
-    watchdog?.touch()
+    watchdog?.touch(Buffer.byteLength(chunk, "utf8"))
     for (const line of stdoutSplitter.push(chunk)) handleStdout(line)
   })
   child.stderr?.on("data", (chunk: string) => {
-    watchdog?.touch()
+    watchdog?.touch(Buffer.byteLength(chunk, "utf8"))
     stderrTail = truncateBytes(stderrTail + chunk, 64 * 1024)
     for (const line of stderrSplitter.push(chunk)) {
       if (!line.trim()) continue
@@ -301,6 +373,7 @@ export async function runHeadlessProcess(input: {
   }
 
   const outcome = await waitForProcess(child, watchdog)
+  runtime.watchdog = undefined
   runtime.pendingApprovals = []
   for (const line of stdoutSplitter.flush()) handleStdout(line)
   for (const line of stderrSplitter.flush()) {
@@ -324,8 +397,17 @@ export async function runHeadlessProcess(input: {
     appendTaskEvent({
       type: "status",
       role: "system",
-      text: "看门狗：CLI 长时无输出，已终止进程组；已保留半截输出。",
-      data: { kind: "watchdog_timeout", idleTimeoutMs: watchdogIdleTimeoutMs(), cleanupError: outcome.cleanupError },
+      text: outcome.watchdogReason === "user"
+        ? "看门狗：用户确认终止进程组；已保留完整日志与现场（不承诺 checkpoint/resume，仅支持 CLI 原生 resume 或换 CLI/重开）。"
+        : "看门狗：CLI 长时无输出，已由自动模式/硬上限终止进程组；已保留半截输出与现场。",
+      data: {
+        kind: "watchdog_timeout",
+        idleTimeoutMs: watchdogSettings.idleTimeoutMs,
+        autoKillAfterMs: watchdogSettings.autoKillAfterMs,
+        mode: watchdogSettings.mode,
+        reason: outcome.watchdogReason ?? "auto",
+        cleanupError: outcome.cleanupError,
+      },
     })
   }
 
@@ -432,6 +514,8 @@ export async function runHeadlessProcess(input: {
       current.error = error ? truncateBytes(error, 8000) : undefined
       current.progress = { phase: "done", label: succeeded ? "已完成" : "失败" }
       current.pendingApprovals = undefined
+      current.watchdogPrompt = undefined
+      if (outcome.watchdogTerminated) current.watchdogTerminated = true
       if (denialCount > 0) current.permissionDenials = [...permissionDenials]
       if (state.sessionId) current.providerSessionId = state.sessionId
       if (state.usage) {

@@ -1,4 +1,5 @@
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
+import { appendFileSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type {
   CliInvocationError,
@@ -7,9 +8,11 @@ import type {
   ProviderHealth,
   TaskApproval,
   TaskEvent,
+  TaskModelSnapshot,
   TeamConfig,
   TeamRun,
   TeamTask,
+  WatchdogPrompt,
   WorktreeMergeState,
 } from "../shared/types.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
@@ -167,6 +170,34 @@ function normalizeTask(raw: unknown): TeamTask | null {
   if (crossModifiedFiles) task.crossModifiedFiles = crossModifiedFiles
   if (isRecord(raw.mergeState) && (raw.mergeState.status === "merged" || raw.mergeState.status === "reverted")) {
     task.mergeState = raw.mergeState as unknown as WorktreeMergeState
+  }
+  // 0.21.0：看门狗提示、终止标记与模型元数据快照；旧 task JSON 缺省时保持未设置。
+  if (isRecord(raw.watchdogPrompt) && typeof raw.watchdogPrompt.id === "string") {
+    const prompt = raw.watchdogPrompt
+    if (
+      typeof prompt.requestedAt === "string" &&
+      typeof prompt.idleMs === "number" &&
+      typeof prompt.idleTimeoutMs === "number" &&
+      isRecord(prompt.snapshot)
+    ) {
+      task.watchdogPrompt = prompt as unknown as WatchdogPrompt
+    }
+  }
+  if (raw.watchdogTerminated === true) task.watchdogTerminated = true
+  if (isRecord(raw.modelSnapshot) && typeof raw.modelSnapshot.model === "string") {
+    const ms = raw.modelSnapshot
+    const billing = ms.billing === "free" || ms.billing === "paid" || ms.billing === "unknown" ? ms.billing : undefined
+    const contextSource = ms.contextSource === "user" || ms.contextSource === "config" || ms.contextSource === "unknown" ? ms.contextSource : undefined
+    const snapshot: TaskModelSnapshot = {
+      model: String(ms.model),
+      ...(billing ? { billing } : {}),
+      ...(typeof ms.billingSource === "string" ? { billingSource: ms.billingSource } : {}),
+      ...(typeof ms.contextMax === "number" && Number.isFinite(ms.contextMax) ? { contextMax: ms.contextMax } : {}),
+      ...(contextSource ? { contextSource } : {}),
+      ...(typeof ms.source === "string" ? { source: ms.source } : {}),
+      ...(typeof ms.frozenAt === "string" ? { frozenAt: ms.frozenAt } : {}),
+    }
+    task.modelSnapshot = snapshot
   }
   return task
 }
@@ -385,6 +416,14 @@ export class Store {
   /** Cheap external-change detector for the single-writer fast path. */
   private tasksDirStamp = 0
   private taskScanCount = 0
+  /** 每个任务最后一次变更时的 revision，用于增量快照。 */
+  private taskRevisions = new Map<string, number>()
+  /** revision 变更订阅者（standalone 广播事件驱动刷新）。 */
+  private revisionListeners = new Set<(revision: number) => void>()
+  /** 待落盘任务集合（崩溃同步 flush 使用）。 */
+  private dirtyTaskIds = new Set<string>()
+  /** 写盘串行队列（watchdog 信号日志等）。 */
+  private miscWriteQueues = new Map<string, Promise<void>>()
   /** 进程归属写锁：检测到另一活跃写入进程时降级为只读，绝不抢写。 */
   private readOnlyMode = false
   private readOnlyReason?: string
@@ -424,6 +463,43 @@ export class Store {
 
   isReadOnly(): boolean {
     return this.readOnlyMode
+  }
+
+  isLoaded(): boolean {
+    return this.loaded
+  }
+
+  /** 订阅 revision 变更；返回取消订阅函数。 */
+  onRevision(listener: (revision: number) => void): () => void {
+    this.revisionListeners.add(listener)
+    return () => this.revisionListeners.delete(listener)
+  }
+
+  /** 不含 +1 的通知入口（调用方已完成 revision 自增时使用）。 */
+  private publishRevision(): void {
+    if (this.revisionListeners.size === 0) return
+    for (const listener of [...this.revisionListeners]) {
+      try {
+        listener(this.revision)
+      } catch {
+        // 订阅者异常不得影响存储写入。
+      }
+    }
+  }
+
+  private incrementRevision(): void {
+    this.revision += 1
+    this.publishRevision()
+  }
+
+  private touchTask(id: string): void {
+    this.revision += 1
+    this.taskRevisions.set(id, this.revision)
+    this.publishRevision()
+  }
+
+  taskRevision(id: string): number {
+    return this.taskRevisions.get(id) ?? 0
   }
 
   /** Diagnostic counter: number of full tasks-directory scans performed. */
@@ -562,6 +638,7 @@ export class Store {
         if (!task) continue
         task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
         this.tasks.set(task.id, task)
+        this.taskRevisions.set(task.id, this.revision)
       }
     }
     this.listCache = null
@@ -595,6 +672,7 @@ export class Store {
 
   private async recoverInterruptedTasks(): Promise<void> {
     let changed = false
+    const recoveredIds: string[] = []
     for (const task of this.tasks.values()) {
       if (task.status !== "running" && task.status !== "queued" && task.status !== "waiting_approval") continue
       // 他进程仍存活的任务绝不回收：只能由持有它的实例收尾。
@@ -624,12 +702,15 @@ export class Store {
       task.events = task.events.slice(-MAX_EVENTS)
       await this.appendLog(task.id, event)
       await this.persistNow(task.id)
+      recoveredIds.push(task.id)
       changed = true
     }
     if (changed) {
       this.recomputeAllRuns()
       await this.atomicPersistRuns()
       this.revision += 1
+      for (const id of recoveredIds) this.taskRevisions.set(id, this.revision)
+      this.publishRevision()
     }
   }
 
@@ -650,6 +731,7 @@ export class Store {
 
   private async doRefreshFromDisk(): Promise<void> {
     let changed = false
+    const changedTaskIds = new Set<string>()
 
     // Config and runs are file-stamped, not directory-stamped: an in-place
     // rewrite changes their mtime without touching the data/tasks directory
@@ -692,7 +774,7 @@ export class Store {
       if (idle) {
         if (changed) {
           this.listCache = null
-          this.revision += 1
+          this.incrementRevision()
         }
         return
       }
@@ -736,6 +818,7 @@ export class Store {
         if (!local) {
           external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
           this.tasks.set(external.id, external)
+          changedTaskIds.add(external.id)
           changed = true
           continue
         }
@@ -752,13 +835,15 @@ export class Store {
           approval: external.approval ?? local.approval,
           events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS),
         })
+        changedTaskIds.add(external.id)
         changed = true
       }
     }
 
     if (changed) {
       this.listCache = null
-      this.revision += 1
+      this.incrementRevision()
+      for (const id of changedTaskIds) this.taskRevisions.set(id, this.revision)
     }
   }
 
@@ -767,13 +852,13 @@ export class Store {
   }
 
   bumpRevision(): void {
-    this.revision += 1
+    this.incrementRevision()
   }
 
   async setConfig(next: TeamConfig): Promise<TeamConfig> {
     this.config = normalizeConfig(next)
     setWslRuntimeConfig(this.config.wsl)
-    this.revision += 1
+    this.incrementRevision()
     await this.atomicPersistConfig()
     return this.config
   }
@@ -809,7 +894,7 @@ export class Store {
     this.loadedLogs.add(task.id)
     this.tasks.set(task.id, task)
     this.listCache = null
-    this.revision += 1
+    this.touchTask(task.id)
     this.schedulePersist(task.id)
     if (task.events.length) {
       for (const event of task.events) void this.appendLog(task.id, event)
@@ -821,7 +906,7 @@ export class Store {
     if (!task) return undefined
     mutator(task)
     this.listCache = null
-    this.revision += 1
+    this.touchTask(id)
     this.schedulePersist(id, immediate)
     if (immediate) await this.flushTask(id)
     return task
@@ -847,7 +932,7 @@ export class Store {
     if (task.events.length > MAX_EVENTS) {
       task.events.splice(0, task.events.length - MAX_EVENTS)
     }
-    this.revision += 1
+    this.touchTask(taskId)
     this.schedulePersist(taskId)
     void this.appendLog(taskId, full)
     if (event.type === "result" && event.text) {
@@ -861,6 +946,7 @@ export class Store {
   }
 
   private schedulePersist(id: string, immediate = false): void {
+    this.dirtyTaskIds.add(id)
     if (immediate) {
       const existing = this.persistTimers.get(id)
       if (existing) clearTimeout(existing)
@@ -892,6 +978,7 @@ export class Store {
     this.persistQueues.set(id, next)
     await next
     this.taskStamps.set(`${id}.json`, await mtimeOf(file))
+    if (!this.persistTimers.has(id)) this.dirtyTaskIds.delete(id)
   }
 
   private appendLog(id: string, event: TaskEvent): Promise<void> {
@@ -984,9 +1071,75 @@ export class Store {
     await Promise.all([...this.logQueues.values()].map((promise) => promise.catch(() => undefined)))
   }
 
+  /**
+   * Crash flush（feature: storeCrashFlush）：在进程退出/致命错误时同步写出
+   * 尚未落盘的任务 JSON 与日志缓冲。失败只写 stderr，不抛出。
+   */
+  flushAllSync(): void {
+    try {
+      for (const [id, buffer] of [...this.logBuffers.entries()]) {
+        if (buffer.timer) clearTimeout(buffer.timer)
+        if (!buffer.lines.length) continue
+        const file = path.join(this.paths.logs, `${id}.jsonl`)
+        try {
+          mkdirSync(path.dirname(file), { recursive: true })
+          appendFileSync(file, buffer.lines.join(''), { encoding: 'utf8', mode: 0o600 })
+          this.logSizes.set(id, (this.logSizes.get(id) ?? 0) + buffer.bytes)
+        } catch (error) {
+          process.stderr.write(`cli-team-console: crash flush log ${id} failed: ${formatError(error)}
+`)
+        }
+        this.logBuffers.delete(id)
+      }
+      for (const id of [...this.dirtyTaskIds]) {
+        const timer = this.persistTimers.get(id)
+        if (timer) clearTimeout(timer)
+        this.persistTimers.delete(id)
+        const task = this.tasks.get(id)
+        if (!task) continue
+        const snapshot: PersistedTask = { ...task, events: task.events.slice(-50) }
+        const file = path.join(this.paths.tasks, `${id}.json`)
+        const tmp = `${file}.${process.pid}.crash.tmp`
+        try {
+          mkdirSync(path.dirname(file), { recursive: true })
+          writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}
+`, { encoding: 'utf8', mode: 0o600 })
+          renameSync(tmp, file)
+        } catch (error) {
+          try { unlinkSync(tmp) } catch {}
+          process.stderr.write(`cli-team-console: crash flush task ${id} failed: ${formatError(error)}
+`)
+        }
+        this.dirtyTaskIds.delete(id)
+      }
+    } catch (error) {
+      process.stderr.write(`cli-team-console: crash flush failed: ${formatError(error)}
+`)
+    }
+  }
+
+  /** 追加看门狗信号快照日志（<data>/logs/watchdog-signals.jsonl），串行写，失败不抛出。 */
+  async appendWatchdogSignal(record: Record<string, unknown>): Promise<void> {
+    const file = path.join(this.paths.logs, 'watchdog-signals.jsonl')
+    const line = `${JSON.stringify(record)}
+`
+    const previous = this.miscWriteQueues.get(file) ?? Promise.resolve()
+    const write = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await mkdir(path.dirname(file), { recursive: true })
+        await appendFile(file, line, { encoding: 'utf8', mode: 0o600 })
+      })
+    this.miscWriteQueues.set(file, write.catch((error) => {
+      process.stderr.write(`cli-team-console: cannot append watchdog signal: ${formatError(error)}
+`)
+    }))
+    await write.catch(() => undefined)
+  }
+
   addRun(run: TeamRun): void {
     this.runs.push(run)
-    this.revision += 1
+    this.incrementRevision()
     void this.atomicPersistRuns()
   }
 
@@ -1002,7 +1155,7 @@ export class Store {
     const run = this.getRun(id)
     if (!run) return
     mutator(run)
-    this.revision += 1
+    this.incrementRevision()
     void this.atomicPersistRuns()
   }
 
@@ -1044,7 +1197,7 @@ export class Store {
 
   setHealth(health: Record<string, ProviderHealth>): void {
     this.health = health
-    this.revision += 1
+    this.incrementRevision()
     void atomicWriteJson(this.paths.health, health).catch((error) => {
       process.stderr.write(`cli-team-console: cannot persist health: ${formatError(error)}\n`)
     })
@@ -1052,7 +1205,7 @@ export class Store {
 
   updateHealth(providerId: string, health: ProviderHealth): ProviderHealth {
     this.health[providerId] = health
-    this.revision += 1
+    this.incrementRevision()
     void atomicWriteJson(this.paths.health, this.health).catch((error) => {
       process.stderr.write(`cli-team-console: cannot persist health: ${formatError(error)}\n`)
     })

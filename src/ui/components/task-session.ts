@@ -1,5 +1,6 @@
 import type { ProviderConfig, TaskEvent, TeamTask } from "../../shared/types.js"
 import type { App } from "../app.js"
+import { confirmAction } from "./confirm.js"
 import { contextStats, formatTokens } from "../context.js"
 import { el, fmtTime, icon } from "../dom.js"
 import { STATUS_META } from "../status.js"
@@ -234,6 +235,58 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   return panel
 }
 
+export function buildWatchdogPromptBar(
+  host: { decideWatchdog?(taskId: string, action: "continue" | "extend" | "terminate", extendMs?: number): Promise<boolean> },
+  task: TeamTask,
+): HTMLElement | null {
+  const prompt = task.watchdogPrompt
+  if (!prompt) return null
+  const bar = el("div", "chat-recovery-bar watchdog-prompt")
+  bar.dataset.watchdogPrompt = task.id
+  bar.dataset.watchdogPromptId = prompt.id
+  const text = el("span", "watchdog-prompt-text")
+  const shadow = prompt.snapshot?.signals?.shadowActive ? " · 多信号影子判活=活跃" : ""
+  text.textContent = `看门狗：CLI 已 ${Math.round(prompt.idleMs / 1000)} 秒无输出（进程仍存活，未自动终止${shadow}）。请选择：`
+  text.title = `最后输出 ${prompt.snapshot?.lastOutputAt ?? ""} · PID ${prompt.snapshot?.childPid ?? "-"} · CPU ${prompt.snapshot?.cpuMs ?? 0}ms`
+  const wait = document.createElement("button")
+  wait.type = "button"
+  wait.className = "btn btn-quiet btn-small"
+  wait.dataset.watchdogAction = "continue"
+  wait.append(icon("clock", 11), document.createTextNode("继续等待"))
+  wait.addEventListener("click", () => {
+    wait.disabled = true
+    void host.decideWatchdog?.(task.id, "continue").finally(() => { if (wait.isConnected) wait.disabled = false })
+  })
+  const extend = document.createElement("button")
+  extend.type = "button"
+  extend.className = "btn btn-quiet btn-small"
+  extend.dataset.watchdogAction = "extend"
+  extend.append(icon("plus", 11), document.createTextNode("延长 5 分钟"))
+  extend.addEventListener("click", () => {
+    extend.disabled = true
+    void host.decideWatchdog?.(task.id, "extend", 300_000).finally(() => { if (extend.isConnected) extend.disabled = false })
+  })
+  const stop = document.createElement("button")
+  stop.type = "button"
+  stop.className = "btn btn-danger-quiet btn-small"
+  stop.dataset.watchdogAction = "terminate"
+  stop.append(icon("stop", 10), document.createTextNode("终止"))
+  stop.addEventListener("click", () => {
+    void confirmAction({
+      title: "终止静默任务？",
+      message: "将终止该任务的整个进程组，并保留完整日志与现场。插件不承诺 checkpoint/resume：仅当 CLI 原生支持 resume 时续接，否则请换 CLI 或重开。",
+      confirmLabel: "终止进程",
+      danger: true,
+    }).then((accepted) => {
+      if (!accepted) return
+      stop.disabled = true
+      void host.decideWatchdog?.(task.id, "terminate").finally(() => { if (stop.isConnected) stop.disabled = false })
+    })
+  })
+  bar.append(text, wait, extend, stop)
+  return bar
+}
+
 export function buildTaskRecoveryBar(
   host: {
     providers: ProviderConfig[]
@@ -274,6 +327,9 @@ export function buildTaskRecoveryBar(
     })
     bar.append(select, takeover)
   }
+  const note = el("span", "chat-recovery-note")
+  note.textContent = "已保留完整日志与现场；不承诺 checkpoint/resume（仅 CLI 原生续接，否则换人接盘或重开）。"
+  bar.appendChild(note)
   return bar
 }
 
@@ -339,6 +395,8 @@ export function renderTaskSession(
 
   if ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog) {
     section.appendChild(buildTaskRecoveryBar(app, task))
+    const wdPrompt = buildWatchdogPromptBar(app, task)
+    if (wdPrompt) section.appendChild(wdPrompt)
   }
 
   if (downgrade) {

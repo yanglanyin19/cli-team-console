@@ -440,6 +440,19 @@ function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
       : fallback?.mergeState
         ? { mergeState: fallback.mergeState }
         : {}),
+    ...(isRecord(value.watchdogPrompt) && typeof value.watchdogPrompt.id === "string"
+      ? { watchdogPrompt: value.watchdogPrompt as unknown as TeamTask["watchdogPrompt"] }
+      : value.watchdogPrompt === null || value.watchdogPrompt === undefined
+        ? {}
+        : fallback?.watchdogPrompt
+          ? { watchdogPrompt: fallback.watchdogPrompt }
+          : {}),
+    ...(value.watchdogTerminated === true ? { watchdogTerminated: true } : {}),
+    ...(isRecord(value.modelSnapshot) && typeof value.modelSnapshot.model === "string"
+      ? { modelSnapshot: value.modelSnapshot as unknown as TeamTask["modelSnapshot"] }
+      : fallback?.modelSnapshot
+        ? { modelSnapshot: fallback.modelSnapshot }
+        : {}),
   }
 }
 
@@ -643,6 +656,26 @@ function normalizeScheduler(value: unknown, fallbackMax: number): UiScheduler {
   return scheduler
 }
 
+function normalizeDelta(value: unknown): TeamSnapshot["delta"] {
+  if (!isRecord(value) || value.incremental !== true) return undefined
+  if (!Array.isArray(value.order)) return undefined
+  const order = value.order.filter((item): item is string => typeof item === "string")
+  const changedTaskIds = Array.isArray(value.changedTaskIds)
+    ? value.changedTaskIds.filter((item): item is string => typeof item === "string")
+    : []
+  const baseRevision = Math.trunc(asNumber(value.baseRevision, -1))
+  const revision = Math.trunc(asNumber(value.revision, -1))
+  if (baseRevision < 0 || revision < 0) return undefined
+  return {
+    incremental: true,
+    baseRevision,
+    revision,
+    order,
+    changedTaskIds,
+    full: value.full === true,
+  }
+}
+
 export function normalizeSnapshot(value: unknown): TeamSnapshot {
   if (!isRecord(value)) throw new DataError("team_snapshot 返回了非对象数据")
   const config = normalizeConfig(value.config)
@@ -711,7 +744,32 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
     },
     features: normalizeFeatureFlags(value.features),
     serverIdentity: normalizeServerIdentity(value.serverIdentity),
+    ...(value.cached === true ? { cached: true } : {}),
+    ...(asString(value.cachedAt) ? { cachedAt: asString(value.cachedAt) } : {}),
+    ...(normalizeDelta(value.delta) ? { delta: normalizeDelta(value.delta) } : {}),
   }
+}
+
+/**
+ * Merge an incremental snapshot delta onto the previous snapshot.
+ * Returns null when the delta cannot be applied safely; callers must then
+ * perform one full (non-incremental) reconcile request.
+ */
+export function applySnapshotDelta(previous: TeamSnapshot | null, incoming: TeamSnapshot): TeamSnapshot | null {
+  const delta = incoming.delta
+  if (!previous || !delta || !delta.incremental || delta.full) return null
+  if (delta.baseRevision !== previous.revision) return null
+  const byId = new Map(previous.tasks.map((task) => [task.id, task]))
+  for (const task of incoming.tasks) byId.set(task.id, task)
+  const tasks: TeamTask[] = []
+  for (const id of delta.order) {
+    const task = byId.get(id)
+    if (task) tasks.push(task)
+  }
+  // If the server sent tasks that are not represented in order, the delta is
+  // inconsistent; fall back to a full snapshot.
+  if (incoming.tasks.some((task) => !delta.order.includes(task.id))) return null
+  return { ...incoming, tasks, delta: undefined }
 }
 
 export function snapshotFromToolResult(result: unknown): TeamSnapshot | null {
@@ -775,6 +833,12 @@ export function providerModelsFromToolResult(result: unknown): Record<string, Pr
           ? entry.origin
           : undefined,
         isDefault: entry.isDefault === true,
+        ...(entry.billing === "free" || entry.billing === "paid" || entry.billing === "unknown" ? { billing: entry.billing } : {}),
+        ...(typeof entry.billingSource === "string" && entry.billingSource ? { billingSource: entry.billingSource } : {}),
+        ...(typeof entry.contextMax === "number" && Number.isFinite(entry.contextMax) ? { contextMax: entry.contextMax } : {}),
+        ...(entry.contextSource === "user" || entry.contextSource === "config" || entry.contextSource === "unknown"
+          ? { contextSource: entry.contextSource }
+          : {}),
       }))
       .filter((entry) => entry.id.length > 0)
     output[providerId] = {

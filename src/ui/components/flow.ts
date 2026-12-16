@@ -37,7 +37,7 @@ import {
   providerAvatar,
   statusPill,
 } from "./shared.js"
-import { approvalRiskBadge, renderTaskApproval } from "./task-session.js"
+import { approvalRiskBadge, renderTaskApproval ,buildWatchdogPromptBar} from "./task-session.js"
 
 interface FlowRun {
   id: string
@@ -1496,6 +1496,11 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   const pendingApprovals = collectStickyApprovalItems(scope.tasks)
   if (pendingApprovals.length > 0) {
     container.appendChild(buildStickyApprovalBar(app, pendingApprovals))
+  }
+  for (const task of scope.tasks) {
+    if (!task.watchdogPrompt) continue
+    const bar = buildWatchdogPromptBar(app, task)
+    if (bar) container.appendChild(bar)
   }
 
   if (scope.tasks.length === 0) {

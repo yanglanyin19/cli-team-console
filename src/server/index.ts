@@ -1,79 +1,58 @@
+/**
+ * MCP stdio / standalone entry.
+ *
+ * 0.21.0 startup split: this entry module stays tiny and answers initialize,
+ * ping and a cached first-screen team_snapshot immediately. The full server
+ * graph (store/health/tasks/tools) lives in ./core.ts and is loaded through a
+ * dynamic import that starts right after stdin listeners are attached.
+ */
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { HealthService } from "./health.js"
-import { RootsRequester } from "./roots.js"
-import { distDir, freezeDataDirInfo, pluginRoot, serverPaths } from "./paths.js"
-import { recordSessionId, serverIdentity } from "./process-identity.js"
-import { Store } from "./store.js"
-import { TaskManager, type RequestContext } from "./tasks.js"
-import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions } from "./tools.js"
-import { UI_RESOURCE_URI } from "./ui.js"
-import { CAT_ASSET_RESOURCE_PREFIX } from "./assets.js"
-import { featureEnabled } from "./features.js"
-import { readAvatarFile } from "./avatars.js"
-import { startStandalone } from "./standalone.js"
-import { AVATAR_RESOURCE_PREFIX } from "../shared/avatars.js"
-import { isRecord, nowIso } from "./util.js"
+import { freezeDataDirInfo, serverPaths } from "./paths.js"
+import type { CoreApi } from "./core.js"
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
 const LATEST_PROTOCOL_VERSION = "2025-11-25"
 const MAX_REQUEST_BYTES = 10 * 1024 * 1024
+const UI_RESOURCE_URI = "ui://cli-team-console/dashboard.html"
+const AVATAR_RESOURCE_PREFIX = "ui://cli-team-console/avatar/"
+const CAT_ASSET_RESOURCE_PREFIX = "cli-team://asset/cat/"
 
-/** 进行中的 tools/call 请求，key 为 String(id)，供 notifications/cancelled 取消。 */
-const inFlightRequests = new Map<string, AbortController>()
+const MODULE_EVAL_AT = performance.now()
 const standaloneMode = process.argv.includes("--mode=standalone")
+const inFlightRequests = new Map<string, AbortController>()
 const responseSinks = new Map<string | number, (message: Record<string, unknown>) => void>()
 let broadcaster: ((message: Record<string, unknown>) => void) | null = null
+let closing = false
+let initializeServedAt: number | null = null
+let clientSupportsRoots = false
+let rootsInitialized = false
+const queuedRootsMessages: unknown[] = []
 
-function readServerVersion(): string {
+function readServerVersion(root: string): string {
   try {
-    const raw = JSON.parse(readFileSync(path.join(distDir(), "build.json"), "utf8"))
+    const raw = JSON.parse(readFileSync(path.join(root, "dist", "build.json"), "utf8"))
     if (isRecord(raw) && typeof raw.version === "string" && raw.version.trim()) return raw.version.trim()
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.19.5"
+  return "0.21.0"
 }
 
-// Resolve and freeze the data directory at the earliest possible moment: every
-// path below (Store, HealthService, TaskManager) and every later reader
-// (serverIdentity) must see the same directory for the whole lifetime of this
-// process, even if `~/.qoder-cn` appears while it runs.
+// Freeze the data directory before any path helper runs; the cached snapshot
+// fast path below reads straight from this frozen location.
 freezeDataDirInfo()
-const paths = serverPaths()
-const store = new Store(paths)
-const health = new HealthService(store)
-const tasks = new TaskManager(store, health)
-const roots = new RootsRequester((message) => writeMessage(message))
-let closing = false
-let readyPromise: Promise<void> | null = null
-let cachedWorkspaceRoots: string[] = []
-let rootsFetchPromise: Promise<string[]> | null = null
+const entryPaths = serverPaths()
+const serverVersion = readServerVersion(entryPaths.root)
+const processStartAt = 0
 
-function refreshWorkspaceRoots(): Promise<string[]> {
-  if (!roots.isSupported) return Promise.resolve(cachedWorkspaceRoots)
-  if (rootsFetchPromise) return rootsFetchPromise
-  rootsFetchPromise = roots
-    .list(1500)
-    .then((items) => {
-      const resolved = items
-        .map((item) => item.path)
-        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-      if (resolved.length) cachedWorkspaceRoots = [...new Set(resolved)]
-      return cachedWorkspaceRoots
-    })
-    .catch(() => cachedWorkspaceRoots)
-    .finally(() => {
-      rootsFetchPromise = null
-    })
-  return rootsFetchPromise
+function pluginRootDist(): string {
+  return path.join(entryPaths.root, "dist")
 }
-
-async function ensureReady(): Promise<void> {
-  if (readyPromise) await readyPromise
-}
-
-const serverVersion = readServerVersion()
 
 function writeMessage(message: Record<string, unknown>): void {
   const id = message.id
@@ -106,56 +85,10 @@ function replyError(id: string | number | null, code: number, message: string, d
   })
 }
 
-function toolContext(params: Record<string, unknown>, signal?: AbortSignal): RequestContext & { signal?: AbortSignal } {
-  const meta = isRecord(params._meta) ? params._meta : {}
-  const rawContext =
-    (isRecord(meta["host/request-context-v1"]) && meta["host/request-context-v1"]) ||
-    (isRecord(meta["mcp/request-context-v1"]) && meta["mcp/request-context-v1"]) ||
-    (isRecord(meta["com.qoder/request-context-v1"]) && meta["com.qoder/request-context-v1"]) ||
-    (isRecord(meta["qoder/request-context-v1"]) && meta["qoder/request-context-v1"]) ||
-    (isRecord(meta.requestContext) && meta.requestContext) ||
-    (isRecord(meta.context) && meta.context) ||
-    {}
-  const cwd = typeof rawContext.cwd === "string" && rawContext.cwd.trim() && !rawContext.cwd.includes("\u0000")
-    ? rawContext.cwd.trim().slice(0, 2048)
-    : undefined
-  const additionalDirectories = Array.isArray(rawContext.additionalDirectories)
-    ? rawContext.additionalDirectories
-        .filter((item): item is string => typeof item === "string" && !!item.trim() && !item.includes("\u0000"))
-        .slice(0, 32)
-        .map((item) => item.trim().slice(0, 2048))
-    : []
-  const turnContext = isRecord(meta["host/turnContext"])
-    ? meta["host/turnContext"]
-    : isRecord(meta.turnContext)
-      ? meta.turnContext
-      : isRecord(meta["com.qoder/turnContext"])
-        ? meta["com.qoder/turnContext"]
-        : {}
-  const sessionId =
-    typeof turnContext.sessionId === "string"
-      ? turnContext.sessionId.slice(0, 200)
-      : typeof rawContext.sessionId === "string"
-        ? rawContext.sessionId.slice(0, 200)
-        : undefined
-  // Process identity reports the most recent request-level sessionId.
-  recordSessionId(sessionId)
-  const sessionNonce = typeof meta.sessionNonce === "string" ? meta.sessionNonce.trim().slice(0, 128) : undefined
-  const existing: RequestContext = {
-    cwd,
-    additionalDirectories,
-    sessionId,
-    ...(sessionNonce ? { sessionNonce } : {}),
-    workspaceRoots: cachedWorkspaceRoots.length ? [...cachedWorkspaceRoots] : undefined,
-  }
-  // 透传取消信号：整合阶段由 tasks.wait / health.probeMany 消费 context.signal，
-  // 本阶段只完成基建与编译契约，不改动 tasks.ts / tools.ts。
-  return { ...existing, ...(signal ? { signal } : {}) } as RequestContext & { signal?: AbortSignal }
-}
-
 function initialize(params: Record<string, unknown>): Record<string, unknown> {
+  clientSupportsRoots = isRecord(params.capabilities) && isRecord(params.capabilities.roots)
+  if (core) core.setRootsSupported(clientSupportsRoots)
   const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : ""
-  roots.setSupported(isRecord(params.capabilities) && isRecord(params.capabilities.roots))
   const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : LATEST_PROTOCOL_VERSION
   return {
     protocolVersion,
@@ -174,14 +107,97 @@ function initialize(params: Record<string, unknown>): Record<string, unknown> {
   }
 }
 
+// ---- lazy core ------------------------------------------------------------
+
+let core: CoreApi | null = null
+let corePromise: Promise<CoreApi> | null = null
+
+function loadCore(): Promise<CoreApi> {
+  if (!corePromise) {
+    corePromise = import("./core.js").then((mod) => {
+      const api = mod.createCore({
+        standaloneMode,
+        serverVersion,
+        writeMessage,
+        getBroadcaster: () => broadcaster,
+        timings: { processStartAt, mainEvalAt: MODULE_EVAL_AT },
+      })
+      core = api
+      api.setRootsSupported(clientSupportsRoots)
+      if (rootsInitialized) api.onInitialized()
+      if (initializeServedAt !== null) api.markInitializeServedAt(initializeServedAt)
+      for (const message of queuedRootsMessages.splice(0)) {
+        try {
+          api.handleRootsResponse(message)
+        } catch {
+          // ignore malformed host responses
+        }
+      }
+      return api
+    })
+  }
+  return corePromise
+}
+
+// ---- fast cached first snapshot -------------------------------------------
+
+function snapshotCacheEnabled(): boolean {
+  const raw = (process.env.CLI_TEAM_SNAPSHOT_DISK_CACHE ?? "").trim().toLowerCase()
+  return !(raw === "0" || raw === "false" || raw === "off")
+}
+
+function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
+  if (!snapshotCacheEnabled()) return null
+  if (!isRecord(args)) return null
+  if (args.refreshHealth === true || args.incremental === true || args.sinceRevision !== undefined) return null
+  const file = path.join(entryPaths.data, "snapshot-cache.json")
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(file, "utf8")) as unknown
+  } catch {
+    return null
+  }
+  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.snapshot)) return null
+  const cached = raw.snapshot as Record<string, unknown>
+  if (!isRecord(cached.config) || !Array.isArray(cached.tasks) || typeof cached.revision !== "number") return null
+  const savedAt = typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString()
+  const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : ""
+  const snapshot = {
+    ...cached,
+    ...(sessionId ? { currentSessionId: sessionId } : {}),
+    cached: true,
+    cachedAt: savedAt,
+    _perf: {
+      refreshMs: 0,
+      snapshotMs: 0,
+      totalMs: 0,
+      taskCount: Array.isArray(cached.tasks) ? cached.tasks.length : 0,
+    },
+  }
+  const total = Array.isArray(cached.tasks) ? cached.tasks.length : 0
+  return {
+    content: [
+      {
+        type: "text",
+        text: `团队快照（首屏磁盘缓存 ${savedAt}，共 ${total} 个任务；后台正在刷新真实状态与探活结果）。`,
+      },
+    ],
+    structuredContent: snapshot,
+  }
+}
+
+// ---- request handling -----------------------------------------------------
+
 async function handleRequest(request: unknown): Promise<void> {
   if (!isRecord(request) || request.jsonrpc !== "2.0" || typeof request.method !== "string") {
     replyError(null, -32600, "Invalid request")
     return
   }
   if (request.id === undefined) {
-    if (request.method === "notifications/initialized" && roots.isSupported) {
-      void refreshWorkspaceRoots()
+    if (request.method === "notifications/initialized") {
+      rootsInitialized = true
+      if (core) core.onInitialized()
+      else void loadCore().then((api) => api.onInitialized())
     }
     // 通知类消息无需回复；notifications/cancelled 用于取消进行中的 tools/call。
     if (request.method === "notifications/cancelled" && isRecord(request.params)) {
@@ -213,18 +229,28 @@ async function handleRequest(request: unknown): Promise<void> {
     switch (method) {
       case "initialize": {
         reply(id, initialize(params))
+        if (initializeServedAt === null) {
+          initializeServedAt = performance.now()
+          if (core) core.markInitializeServedAt(initializeServedAt)
+        }
+        // Reply first, then start loading the core graph in the background so
+        // the handshake is never delayed by heavy module parsing.
+        setTimeout(() => void loadCore(), 0)
         return
       }
       case "ping":
         reply(id, {})
         return
       case "tools/list": {
-        reply(id, { tools: toolDefinitions() })
+        const api = await loadCore()
+        reply(id, { tools: api.toolDefinitions() })
         return
       }
-      case "resources/list":
-        reply(id, resourcesListResult())
+      case "resources/list": {
+        const api = await loadCore()
+        reply(id, api.resourcesList())
         return
+      }
       case "resources/templates/list":
         reply(id, { resourceTemplates: [] })
         return
@@ -236,15 +262,17 @@ async function handleRequest(request: unknown): Promise<void> {
           replyError(id, -32602, "resources/read requires a uri")
           return
         }
-        const isAvatar = params.uri.startsWith(AVATAR_RESOURCE_PREFIX)
-        const isCatAsset = params.uri.startsWith(CAT_ASSET_RESOURCE_PREFIX)
-        if (params.uri !== UI_RESOURCE_URI && !isAvatar && !isCatAsset) {
-          replyError(id, -32602, `Resource not found: ${params.uri}`)
+        const uri = params.uri
+        const isAvatar = uri.startsWith(AVATAR_RESOURCE_PREFIX)
+        const isCatAsset = uri.startsWith(CAT_ASSET_RESOURCE_PREFIX)
+        if (uri !== UI_RESOURCE_URI && !isAvatar && !isCatAsset) {
+          replyError(id, -32602, `Resource not found: ${uri}`)
           return
         }
-        if (isAvatar || isCatAsset) await ensureReady()
+        const api = await loadCore()
+        await api.bootstrap().catch(() => undefined)
         try {
-          reply(id, await resourcesReadResult(params.uri, paths, store))
+          reply(id, await api.resourcesRead(uri))
         } catch (error) {
           process.stderr.write(`cli-team-console: resources/read failed: ${(error as Error).message}\n`)
           replyError(
@@ -264,24 +292,26 @@ async function handleRequest(request: unknown): Promise<void> {
           replyError(id, -32602, "Tool arguments must be an object")
           return
         }
+        // Fast path: cached first-screen snapshot answers before the store is ready.
+        if (params.name === "team_snapshot" && (!core || !core.isStoreReady())) {
+          const cached = tryCachedSnapshot(params.arguments)
+          if (cached) {
+            reply(id, cached)
+            setTimeout(() => void loadCore(), 0)
+            return
+          }
+        }
         const controller = new AbortController()
         inFlightRequests.set(String(id), controller)
         try {
-          await ensureReady()
-          if (roots.isSupported && cachedWorkspaceRoots.length === 0) {
-            await refreshWorkspaceRoots()
-          }
-          // 取消可能发生在等待就绪或工具执行期间，回复前统一检查，避免回写已取消请求。
+          const api = await loadCore()
+          await api.bootstrap().catch(() => undefined)
           if (controller.signal.aborted) {
             replyError(id, -32800, "请求已取消")
             return
           }
-          const result = await callTool(
-            params.name,
-            params.arguments,
-            toolContext(params, controller.signal),
-            { store, tasks, health },
-          )
+          const meta = isRecord(params._meta) ? params._meta : {}
+          const result = await api.callToolWithMeta(params.name, params.arguments, meta, controller.signal)
           if (controller.signal.aborted) {
             replyError(id, -32800, "请求已取消")
             return
@@ -307,6 +337,10 @@ async function handleRequest(request: unknown): Promise<void> {
   }
 }
 
+function looksLikeResponse(message: unknown): boolean {
+  return isRecord(message) && typeof message.method !== "string" && ("result" in message || "error" in message)
+}
+
 function handleLine(rawLine: string): void {
   const line = rawLine.trim()
   if (!line) return
@@ -326,85 +360,47 @@ function handleLine(rawLine: string): void {
     replyError(null, -32600, "MCP does not support JSON-RPC batch requests")
     return
   }
-  // Responses to server-initiated requests (roots/list) are consumed here
-  // instead of being treated as malformed client requests.
-  if (roots.handleMessage(parsed)) return
+  // Responses to server-initiated roots/list are consumed here instead of
+  // being treated as malformed client requests.
+  if (looksLikeResponse(parsed)) {
+    if (core) {
+      if (core.handleRootsResponse(parsed)) return
+    } else {
+      queuedRootsMessages.push(parsed)
+      void loadCore()
+      return
+    }
+  }
   void handleRequest(parsed)
 }
 
 async function shutdown(reason: string): Promise<void> {
   if (closing) return
   closing = true
-  process.stderr.write(`cli-team-console: shutting down (${reason}) at ${nowIso()}\n`)
-  await ensureReady().catch(() => undefined)
+  process.stderr.write(`cli-team-console: shutting down (${reason}) at ${new Date().toISOString()}\n`)
   try {
-    await tasks.shutdown()
+    const api = core ?? (corePromise ? await corePromise : null)
+    if (api) await api.shutdown(reason)
   } catch (error) {
-    process.stderr.write(`cli-team-console: task shutdown failed: ${(error as Error).message}\n`)
-  }
-  try {
-    await store.flushAll()
-  } catch (error) {
-    process.stderr.write(`cli-team-console: store flush failed: ${(error as Error).message}\n`)
-  }
-  try {
-    await store.releaseWriterLock()
-  } catch (error) {
-    process.stderr.write(`cli-team-console: writer lock release failed: ${(error as Error).message}\n`)
+    process.stderr.write(`cli-team-console: shutdown failed: ${(error as Error).message}\n`)
   }
   process.exit(0)
 }
 
-const STARTUP_HEALTH_TTL_MS = 5 * 60_000
-
-async function bootstrap(): Promise<void> {
-  const identity = serverIdentity()
-  try {
-    await store.init()
-  } catch (error) {
-    process.stderr.write(`cli-team-console: store init failed: ${(error as Error).message}\n`)
-  }
-  process.stderr.write(
-    `cli-team-console ${serverVersion} started; root=${pluginRoot()} data=${paths.data} protocol=${LATEST_PROTOCOL_VERSION}\n`,
-  )
-  process.stderr.write(
-    `cli-team-console identity: pid=${identity.pid} pidStartTime=${identity.pidStartTime} startedAt=${identity.startedAt} dataDirSource=${identity.dataDirSource}\n`,
-  )
-
-  // Only probe enabled providers missing a recent persisted health snapshot.
-  const now = Date.now()
-  const staleIds = Object.values(store.config.providers)
-    .filter((provider) => {
-      if (!provider.enabled) return false
-      const cached = store.health[provider.id]
-      const checkedAt = cached?.checkedAt ? Date.parse(cached.checkedAt) : NaN
-      return !cached || !Number.isFinite(checkedAt) || now - checkedAt > STARTUP_HEALTH_TTL_MS
-    })
-    .map((provider) => provider.id)
-  if (staleIds.length) {
-    const probeTimer = setTimeout(() => {
-      if (closing) return
-      void health.probeMany(staleIds, { force: false, lightweight: true }).catch((error) => {
-        process.stderr.write(`cli-team-console: background health probe failed: ${(error as Error).message}\n`)
-      })
-    }, 1500)
-    probeTimer.unref()
-  }
-}
-
 async function main(): Promise<void> {
   if (standaloneMode) {
+    const { startStandalone } = await import("./standalone.js")
     const hostInfo = { name: "cli-team-console standalone", version: serverVersion }
     const hostContext = { displayMode: "fullscreen" }
-    // Single-directory sandbox: standalone has no host roots, so every tool call
-    // is confined to the launch directory unless the operator points the env var
-    // elsewhere. This never widens the MCP-mode sandbox.
     const standaloneRoot = path.resolve(process.env.CLI_TEAM_STANDALONE_ROOT ?? process.cwd())
     const handle = await startStandalone({
-      distDir: distDir(),
+      distDir: pluginRootDist(),
       hostInfo,
       hostContext,
-      readAvatar: (fileName) => readAvatarFile(paths, fileName),
+      readAvatar: async (fileName) => {
+        const api = await loadCore()
+        return await api.readAvatar(fileName)
+      },
       dispatch: (request, respond) => {
         if (isRecord(request) && request.method === "ui/initialize") {
           respond({ id: request.id as string | number, result: { protocolVersion: "2026-01-26", hostInfo, hostCapabilities: {}, hostContext } })
@@ -426,21 +422,16 @@ async function main(): Promise<void> {
     process.stderr.write(`cli-team-console standalone: ${handle.url}\n`)
     process.on("SIGINT", () => void shutdown("SIGINT"))
     process.on("SIGTERM", () => void shutdown("SIGTERM"))
-    // standalone uncaught: a stray rejection must not kill a long-lived workbench.
     process.on("uncaughtException", (error) => {
-      process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}
-`)
+      process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}\n`)
     })
     process.on("unhandledRejection", (reason) => {
-      process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}
-`)
+      process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`)
     })
-    readyPromise = bootstrap()
-    await readyPromise
     return
   }
-  // Attach stdin listeners immediately so MCP initialize/tools/list/resources/list
-  // respond with zero disk-init blocking while store loads concurrently.
+  // Attach stdin listeners immediately so MCP initialize/ping/tools/list
+  // respond with zero disk-init blocking while core loads concurrently.
   let buffer = ""
   let discardedLongLine = false
   process.stdin.setEncoding("utf8")
@@ -483,9 +474,6 @@ async function main(): Promise<void> {
   })
   // Keep the process alive while stdin is open, even if no other handles remain.
   process.stdin.resume()
-
-  readyPromise = bootstrap()
-  await readyPromise
 }
 
 void main().catch((error) => {

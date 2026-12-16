@@ -29,6 +29,7 @@ import {
 import { errorIsTimeout, errorText, extractCallToolError } from "../bridge.js"
 import { copyButton, modeLabel, providerAvatar, statusPill } from "./shared.js"
 import { el, icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
+import { confirmAction } from "./confirm.js"
 import { healthFromToolResult } from "../model.js"
 import { STATUS_META } from "../status.js"
 import { THEME_OPTIONS } from "../theme.js"
@@ -44,6 +45,7 @@ const EFFORT_OPTION_LABEL: Record<string, string> = {
 }
 
 const CONTEXT_OPTION_LABEL: Record<string, string> = CONTEXT_WINDOW_LABELS
+function fmtCtx(n: number): string { const tiers: Array<[number, string]> = [[1048576, "1M"], [524288, "512K"], [262144, "256K"], [204800, "200K"], [131072, "128K"], [65536, "64K"], [32768, "32K"]]; for (const [v, t] of tiers) { if (Math.abs(n - v) <= v * 0.01) return t } return n >= 1_000_000 ? `${Math.round(n / 100_000) / 10}M` : `${Math.round(n / 1000)}K` }
 
 function capabilityOptionLabel(value: string, labels: Record<string, string>): string {
   return labels[value] ?? value
@@ -1121,6 +1123,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
 
   const advancedRow = el("div", "provider-advanced")
   advancedRow.append(effortField, contextField)
+  let refreshOpenCodeMeta: (() => void) | undefined
   if (provider.id === "opencode") {
     const standaloneWrap = el("label", "provider-standalone-toggle")
     const standaloneBox = document.createElement("input")
@@ -1136,6 +1139,64 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     })
     standaloneWrap.append(standaloneBox, document.createTextNode("独立私密服务（--standalone）"))
     advancedRow.appendChild(standaloneWrap)
+    const ctxOverrideField = el("div", "field")
+    const ctxOverrideLabel = document.createElement("label")
+    ctxOverrideLabel.className = "field-label"
+    ctxOverrideLabel.htmlFor = `opencode-context-override-${provider.id}`
+    ctxOverrideLabel.textContent = "自定义模型上下文档位"
+    const ctxOverrideSelect = document.createElement("select")
+    ctxOverrideSelect.className = "input input-compact"
+    ctxOverrideSelect.id = `opencode-context-override-${provider.id}`
+    ctxOverrideSelect.dataset.opencodeContextOverride = ""
+    const tiers: Array<[string, string]> = [
+      ["", "不覆盖（配置 limit.context / 未知）"],
+      ["32768", "32K"], ["65536", "64K"], ["131072", "128K"],
+      ["204800", "200K"], ["262144", "256K"], ["524288", "512K"], ["1048576", "1M"],
+    ]
+    for (const [value, text] of tiers) {
+      const opt = document.createElement("option")
+      opt.value = value
+      opt.textContent = text
+      ctxOverrideSelect.appendChild(opt)
+    }
+    const ctxMeta = el("p", "settings-note opencode-model-meta")
+    ctxMeta.dataset.opencodeModelMeta = ""
+    const selectedModelId = (): string => modelInput.value.trim() || provider.model || ""
+    refreshOpenCodeMeta = () => {
+      const id = selectedModelId()
+      const meta = models.find((item) => item.id === id)
+      const override = provider.modelContextOverrides?.[id]
+      const overrideValue = override ? String(override) : ""
+      if (!Array.from(ctxOverrideSelect.options).some((o) => o.value === overrideValue)) {
+        const opt = document.createElement("option")
+        opt.value = overrideValue
+        opt.textContent = `${Math.round(override! / 1024)}K（当前覆盖）`
+        ctxOverrideSelect.appendChild(opt)
+      }
+      ctxOverrideSelect.value = overrideValue
+      const billing = meta?.billing === "free" ? "免费" : meta?.billing === "paid" ? "付费" : "计费未知"
+      const ctx = meta?.contextMax ? `${fmtCtx(meta.contextMax)}（${meta.contextSource === "user" ? "用户覆盖" : meta.contextSource === "config" ? "opencode.json limit.context" : "未知"}）` : "未知（不猜测）"
+      ctxMeta.textContent = `模型 ${id || "（未选择）"}：${billing} · 上下文 ${ctx}。用户覆盖优先于 OpenCode 配置；注入仅用于 standalone 独立会话，不修改 opencode.json。`
+      ctxMeta.title = [meta?.billingSource, meta?.source].filter(Boolean).join(" | ")
+    }
+    ctxOverrideSelect.addEventListener("change", () => {
+      const id = selectedModelId()
+      if (!id) {
+        app.notify("请先选择或填写模型 ID，再设置上下文档位", "warn")
+        return
+      }
+      const next = { ...(provider.modelContextOverrides ?? {}) }
+      if (ctxOverrideSelect.value) next[id] = Number(ctxOverrideSelect.value)
+      else delete next[id]
+      app.queueConfigPatch(
+        { providers: { [provider.id]: { modelContextOverrides: next } } },
+        `${provider.name} 模型上下文档位已保存`,
+        `provider:${provider.id}`,
+      )
+    })
+    ctxOverrideField.append(ctxOverrideLabel, ctxOverrideSelect, ctxMeta)
+    advancedRow.appendChild(ctxOverrideField)
+    refreshOpenCodeMeta()
   }
 
   const modelWarning = el("p", "settings-status tone-warn model-warning")
@@ -1158,6 +1219,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     )
   }
   const syncModelWarning = (): void => {
+    refreshOpenCodeMeta?.()
     const candidate = modelInput.value.trim()
     const unknown = Boolean(candidate) && models.length > 0 && !models.some((model) => model.id === candidate)
     modelWarning.hidden = !unknown
@@ -1214,8 +1276,10 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       id.textContent = model.id
       const meta = el("span", "model-option-meta")
       const kind = modelSourceKind(model)
-      meta.textContent = [model.name, MODEL_SOURCE_LABEL[kind], model.isDefault ? "默认" : ""].filter(Boolean).join(" · ")
-      meta.title = model.source
+      const billingLabel = model.billing === "free" ? "免费" : model.billing === "paid" ? "付费" : model.billing === "unknown" ? "计费未知" : ""
+      const ctxLabel = model.contextMax ? `${fmtCtx(model.contextMax)} 上下文` : ""
+      meta.textContent = [model.name, MODEL_SOURCE_LABEL[kind], billingLabel, ctxLabel, model.isDefault ? "默认" : ""].filter(Boolean).join(" · ")
+      meta.title = [model.source, model.billingSource, model.contextSource ? `上下文来源:${model.contextSource}` : ""].filter(Boolean).join(" | ")
       main.append(id, meta)
       option.appendChild(main)
       const origin = document.createElement("span")
@@ -1342,7 +1406,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
   if (provider.id === "antigravity") body.appendChild(antigravityPermissionEditor(app, provider))
   const avatarFold = el("details", "avatar-fold")
   const avatarSummary = document.createElement("summary")
-  avatarSummary.textContent = "自定义头像与形象"
+  avatarSummary.textContent = "形象与头像（内置动物 / 自定义上传）"
   avatarFold.append(avatarSummary, avatarEditor(app, provider))
   body.appendChild(avatarFold)
 
@@ -1576,8 +1640,16 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
       "移除可选 CLI",
       (item) => {
         item.disabled = true
-        void app.removeOptionalProvider(provider.id, provider.name).then((ok) => {
-          if (!ok) item.disabled = false
+        void confirmAction({
+          title: `移除 ${provider.name}？`,
+          message: "仅从 TeamConfig 移除该可选 CLI 的配置，不会卸载本机程序或删除任务记录。",
+          confirmLabel: "移除",
+          danger: true,
+        }).then((accepted) => {
+          if (!accepted) { item.disabled = false; return }
+          void app.removeOptionalProvider(provider.id, provider.name).then((ok) => {
+            if (!ok) item.disabled = false
+          })
         })
       },
       "is-danger",
@@ -1882,7 +1954,7 @@ function buildWslSection(app: App, snapshot: TeamSnapshot): HTMLElement {
 
 function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const section = el("section", "settings-section appearance-section")
-  section.appendChild(sectionHead("外观与视图", "这些偏好写入 TeamConfig，不改变 CLI 权限。", "branch"))
+  section.appendChild(sectionHead("外观与形象", "主题、配色与全局形象素材；这些偏好写入 TeamConfig，不改变 CLI 权限。", "branch"))
 
   const themeField = el("div", "field")
   const themeLabel = el("label", "field-label")
@@ -1964,30 +2036,6 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const note = el("p", "settings-note")
   note.textContent = "主题与配色立即生效。自定义颜色留空时使用当前主题预设。"
   section.appendChild(note)
-
-  const sendField = el("div", "field")
-  const sendLabel = el("label", "field-label")
-  sendLabel.htmlFor = "setting-chat-send-key"
-  sendLabel.textContent = "对话发送快捷键"
-  const sendSelect = el("select", "input")
-  sendSelect.id = "setting-chat-send-key"
-  const sendOpts: Array<{ value: ChatSendKey; text: string }> = [
-    { value: "enter", text: "Enter 发送 · Shift+Enter 换行（默认）" },
-    { value: "mod-enter", text: "Ctrl/Cmd+Enter 发送 · Enter 换行" },
-  ]
-  const currentSendKey: ChatSendKey = snapshot.config.chatSendKey === "mod-enter" ? "mod-enter" : "enter"
-  for (const opt of sendOpts) {
-    const o = document.createElement("option")
-    o.value = opt.value
-    o.textContent = opt.text
-    o.selected = currentSendKey === opt.value
-    sendSelect.appendChild(o)
-  }
-  sendSelect.addEventListener("change", () => {
-    app.setChatSendKey(sendSelect.value === "mod-enter" ? "mod-enter" : "enter")
-  })
-  sendField.append(sendLabel, sendSelect)
-  section.appendChild(sendField)
 
   const cats = el("div", "asset-block")
   const catHead = el("div", "asset-head")
@@ -2079,7 +2127,15 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   catSize.textContent = "PNG/WebP，服务端校验 magic bytes"
   catActions.appendChild(catSize)
   cats.append(catControls, catActions, catStatus)
-  section.appendChild(cats)
+  const catFold = el("details", "settings-fold cat-asset-fold")
+  const catSummary = document.createElement("summary")
+  catSummary.className = "settings-fold-summary"
+  catSummary.textContent = "全局猫咪素材（进阶）"
+  catFold.append(catSummary, cats)
+  section.appendChild(catFold)
+  const avatarNote = el("p", "settings-note")
+  avatarNote.textContent = "每个 CLI 的形象与头像在对应 CLI 卡片内统一设置；此处仅管理全局猫咪素材。"
+  section.appendChild(avatarNote)
   return section
 }
 
@@ -2575,18 +2631,31 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   const tabs = el("div", "settings-tabs")
   tabs.setAttribute("role", "tablist")
-  const basicTab = document.createElement("button")
-  basicTab.type = "button"
-  basicTab.className = `btn btn-small settings-tab${app.settingsTab === "basic" ? " is-active" : ""}`
-  basicTab.dataset.settingsTab = "basic"
-  basicTab.textContent = "基础设置"
-  const advTab = document.createElement("button")
-  advTab.type = "button"
-  advTab.className = `btn btn-small settings-tab${app.settingsTab === "advanced" ? " is-active" : ""}`
-  advTab.dataset.settingsTab = "advanced"
-  advTab.textContent = "高级设置"
-  tabs.append(basicTab, advTab)
+  const mkTab = (key: "basic" | "intermediate" | "advanced", label: string): HTMLButtonElement => {
+    const tab = document.createElement("button")
+    tab.type = "button"
+    tab.className = `btn btn-small settings-tab${app.settingsTab === key ? " is-active" : ""}`
+    tab.dataset.settingsTab = key
+    tab.setAttribute("role", "tab")
+    tab.textContent = label
+    return tab
+  }
+  const basicTab = mkTab("basic", "常用")
+  const midTab = mkTab("intermediate", "进阶")
+  const advTab = mkTab("advanced", "高级")
+  const searchInput = document.createElement("input")
+  searchInput.type = "search"
+  searchInput.className = "input input-compact settings-search"
+  searchInput.dataset.settingsSearch = ""
+  searchInput.placeholder = "搜索设置项…"
+  searchInput.setAttribute("aria-label", "搜索设置项")
+  tabs.append(basicTab, midTab, advTab, searchInput)
   view.appendChild(tabs)
+  const settingsEmpty = el("p", "muted-note settings-empty")
+  settingsEmpty.dataset.settingsEmpty = ""
+  settingsEmpty.hidden = true
+  settingsEmpty.textContent = "没有匹配的设置项，请换个关键词试试。"
+  view.appendChild(settingsEmpty)
 
   const layout = el("div", "settings-layout")
   const providers = el("section", "settings-section providers-section")
@@ -2760,7 +2829,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   doctorActions.append(runDoctorBtn, copyDoctorBtn)
   doctorSec.append(doctorHead, doctorActions, doctorOut)
 
-  side.append(appearanceSec, concurrencySec, wslSec, customSec)
+  side.append(wslSec, appearanceSec, concurrencySec, customSec)
   layout.appendChild(side)
 
   view.appendChild(layout)
@@ -2768,37 +2837,50 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   view.appendChild(trustSec)
   view.appendChild(doctorSec)
 
-  const phase1a = el("p", "settings-note")
-  phase1a.dataset.phase1aSwitches = ""
-  const onOff = (value: boolean): string => (value ? "开" : "关")
-  phase1a.textContent =
-    `热路径开关（开发隔离）：健康缓存=${onOff(app.features.healthProbeCache)}，` +
-    `空闲跳扫=${onOff(app.features.storeIdleSkipScan)}，24ms 合帧=${onOff(app.features.eventFrameCoalesce)}，` +
-    `扩展能力协商=${onOff(app.features.capabilityNegotiation)}，` +
-    `任务看门狗=${onOff(app.features.taskWatchdog)}，` +
-    `WSL 桥接=${onOff(app.features.wslCliBridge)}，` +
-    `豆包 ACP=${onOff(app.features.doubaoAcpTransport)}，` +
-    `三栏工作台=${onOff(app.features.sessionT3Layout)}。`
-  view.appendChild(phase1a)
+  const sectionList: Array<[HTMLElement, string]> = [
+    [providers, "providers"],
+    [wslSec, "wsl"],
+    [appearanceSec, "appearance"],
+    [concurrencySec, "concurrency"],
+    [customSec, "custom"],
+    [membersSec, "members"],
+    [trustSec, "trust"],
+    [doctorSec, "doctor"],
+  ]
+  for (const [node, key] of sectionList) node.dataset.settingsSection = key
 
-  const applySettingsTab = (tab: "basic" | "advanced"): void => {
+  const applySettingsTab = (tab: "basic" | "intermediate" | "advanced"): void => {
     app.settingsTab = tab
     basicTab.classList.toggle("is-active", tab === "basic")
+    midTab.classList.toggle("is-active", tab === "intermediate")
     advTab.classList.toggle("is-active", tab === "advanced")
-    const isBasic = tab === "basic"
-    providers.hidden = !isBasic
-    appearanceSec.hidden = !isBasic
-    concurrencySec.hidden = isBasic
-    wslSec.hidden = isBasic
-    customSec.hidden = isBasic
-    membersSec.hidden = isBasic
-    trustSec.hidden = isBasic
-    doctorSec.hidden = isBasic
-    phase1a.hidden = isBasic
+    applyVisibility()
+  }
+  const applyVisibility = (): void => {
+    const query = searchInput.value.trim().toLowerCase()
+    if (query) {
+      let shown = 0
+      for (const [node] of sectionList) {
+        const hit = (node.textContent ?? "").toLowerCase().includes(query)
+        node.hidden = !hit
+        if (hit) shown += 1
+      }
+      settingsEmpty.hidden = shown > 0
+      return
+    }
+    settingsEmpty.hidden = true
+    const tab = app.settingsTab
+    for (const [node, key] of sectionList) {
+      if (tab === "advanced") node.hidden = false
+      else if (tab === "basic") node.hidden = !(key === "providers" || key === "wsl" || key === "appearance")
+      else node.hidden = !["providers", "wsl", "appearance", "concurrency", "custom", "members", "trust"].includes(key)
+    }
   }
   basicTab.addEventListener("click", () => applySettingsTab("basic"))
+  midTab.addEventListener("click", () => applySettingsTab("intermediate"))
   advTab.addEventListener("click", () => applySettingsTab("advanced"))
-  applySettingsTab(app.settingsTab)
+  searchInput.addEventListener("input", () => applyVisibility())
+  applySettingsTab(app.settingsTab === "advanced" || app.settingsTab === "intermediate" ? app.settingsTab : "basic")
 
   const foot = el("p", "settings-footnote")
   foot.textContent =

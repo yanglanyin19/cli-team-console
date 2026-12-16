@@ -10,18 +10,21 @@ import type {
 } from "../shared/types.js"
 import { normalizeAttempt, normalizeExecutionMode } from "../shared/task-dag.js"
 import { freezeMemberSnapshot } from "../shared/team-members.js"
-import { adapterFor } from "./adapters.js"
+import { buildAcpBaselineKey } from "./acp-baseline.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
-import { assertProviderModelKnown, discoverProviderModels } from "./models.js"
 import { killProcessTree, resolveSpawnSpec } from "./process.js"
 import { processStartTime } from "./process-identity.js"
-import { prepareSkillPlan, resolveSelectedSkills, skillRootsForRequest, type SelectedSkill } from "./skills.js"
+import type { SelectedSkill } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
-import { buildAcpBaselineKey, buildAntigravitySession, closeWarmAcp, tryRunAntigravityAcp, tryRunDoubaoAcp } from "./task-acp.js"
 import { approveBatch, approveTask, hostReviewApproval } from "./task-approvals.js"
-import { runHeadlessProcess } from "./task-headless.js"
 import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
+
+import {
+  adapterFor, assertProviderModelKnown, buildAntigravitySession, closeWarmAcp, discoverProviderModels,
+  prepareSkillPlan, resolveModelSnapshot, resolveSelectedSkills, runHeadlessProcess, skillRootsForRequest,
+  tryRunAntigravityAcp, tryRunDoubaoAcp,
+} from "./task-deps.js"
 import {
   activeProviderCounts,
   buildContextBlock,
@@ -253,11 +256,14 @@ export class TaskManager {
       const skillPaths = Array.isArray(input.skillPaths)
         ? input.skillPaths.filter((item): item is string => typeof item === "string").slice(0, 16)
         : []
-      const roots = [...skillRootsForRequest(config, context.cwd, context.additionalDirectories), cwd]
+      const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
       const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
       const worktreeRequested = input.worktree !== false
       const taskId = taskIds[index]
       const scopePaths = parseScopePaths(input.scopePaths)
+      const modelSnapshot = model
+        ? await resolveModelSnapshot(provider, model, { contextWindow: input.contextWindow?.trim() || provider.contextWindow })
+        : undefined
       const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
       instanceCounters.set(provider.id, instanceNumber)
       const task: LocalTask = {
@@ -291,6 +297,7 @@ export class TaskManager {
               selectionMode: config.selectionMode,
               settingsModel: provider.model || undefined,
               requestedModel: requestedModel || undefined,
+              modelSnapshot: modelSnapshot ?? undefined,
             },
           },
         ],
@@ -302,6 +309,7 @@ export class TaskManager {
         instanceNumber,
         ownerPid: process.pid,
         ownerStartTime: processStartTime(),
+        ...(modelSnapshot ? { modelSnapshot } : {}),
         ...(scopePaths ? { scopePaths } : {}),
         origin: input.origin === "chat" ? "chat" : "delegate",
       }
@@ -355,7 +363,7 @@ export class TaskManager {
     if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
     if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
     const runtime = this.runtimeFor(taskId)
-    const roots = [...skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories), task.cwd]
+    const roots = [...(await skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories)), task.cwd]
     runtime.allowedRoots = roots.length ? roots : [task.cwd]
 
     const nextModel = overrides.model === undefined
@@ -503,6 +511,11 @@ export class TaskManager {
     return (this.store.getTask(taskId) ?? task) as TeamTask
   }
 
+  async decideWatchdog(taskId: string, action: "continue" | "extend" | "terminate", extendMs = 300_000): Promise<TeamTask> {
+    const { decideTaskWatchdog } = await import("./task-watchdog-control.js")
+    return await decideTaskWatchdog(this.store, taskId, this.runtimeFor(taskId), action, extendMs)
+  }
+
   async closeChatSession(taskId: string): Promise<{ closed: boolean; task?: TeamTask }> {
     const task = this.store.getTask(taskId)
     if (!task) return { closed: false }
@@ -587,7 +600,7 @@ export class TaskManager {
       const provider = this.store.config.providers[task.providerId]
       if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
       if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
-      const adapter = adapterFor(provider)
+      const adapter = await adapterFor(provider)
 
       const needsWorktree = task.mode === "edit" && !task.worktreePath && !!runtime.worktreeRequested
       const gitRepoPromise = needsWorktree ? isGitRepository(task.cwd) : Promise.resolve(false)
@@ -769,6 +782,11 @@ export class TaskManager {
         model: effectiveModel,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
+        opencodeContextInjected: provider.id === "opencode" &&
+          provider.opencodeStandalone === true &&
+          featureEnabled("opencodeContextInjection") &&
+          task.modelSnapshot?.contextSource === "user" &&
+          typeof task.modelSnapshot.contextMax === "number",
         providerVersion: this.store.health[provider.id]?.version,
         resumeSessionId,
         preferContinue,

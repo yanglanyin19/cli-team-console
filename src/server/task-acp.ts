@@ -17,9 +17,11 @@ import {
   type AcpProviderProfile,
   type AcpSessionInfo,
 } from "./acp-runner.js"
+import { buildAcpBaselineKey } from "./acp-baseline.js"
 import { buildSessionSettings, resolveUnrestricted } from "./antigravity-policy.js"
 import { createTaskEventSink } from "./event-coalescer.js"
 import { featureEnabled } from "./features.js"
+import { resolveWatchdogSettings } from "./watchdog.js"
 import type { Store } from "./store.js"
 import { enqueueApproval } from "./task-approvals.js"
 import type { LocalTask, TaskRuntime } from "./task-scheduler.js"
@@ -45,32 +47,7 @@ export const UNRESTRICTED_FAILURE_TEXT: Record<string, string> = {
   unrestricted_switch_off: "未启用 Antigravity 受控 headless，高权限免审不可用",
 }
 
-/**
- * Stable identity of an ACP session's launch baseline.
- */
-export function buildAcpBaselineKey(input: {
-  cwd: string
-  profile: string
-  unrestricted: boolean
-  mode: TaskMode
-  model: string
-  reasoningEffort: string
-  skillIds: readonly string[]
-  addDirs: readonly string[]
-}): string {
-  const normalizeList = (values: readonly string[], keyOf: (value: string) => string): string[] =>
-    [...new Set(values.map((value) => value.trim()).filter(Boolean).map(keyOf))].sort()
-  return JSON.stringify({
-    cwd: pathKey(input.cwd),
-    profile: input.profile,
-    unrestricted: input.unrestricted,
-    mode: input.mode,
-    model: input.model.trim(),
-    reasoningEffort: input.reasoningEffort.trim(),
-    skillIds: normalizeList(input.skillIds, (value) => value),
-    addDirs: normalizeList(input.addDirs, (value) => pathKey(value)),
-  })
-}
+export { buildAcpBaselineKey } from "./acp-baseline.js"
 
 async function readGlobalAntigravityRaw(): Promise<unknown> {
   const file = path.join(homedir(), ".gemini", "antigravity-cli", "settings.json")
@@ -247,8 +224,7 @@ async function tryRunAcpWithProfile(
     skillIds: task.skillIds,
     addDirs,
   })
-  const idleRaw = Number(process.env.CLI_TEAM_ACP_IDLE_TIMEOUT_MS)
-  const idleTimeoutMs = Number.isFinite(idleRaw) && idleRaw > 0 ? Math.floor(idleRaw) : undefined
+  const idleTimeoutMs = resolveWatchdogSettings(store.config.watchdog).acpIdleTimeoutMs
   const eventSink = createTaskEventSink((event) => {
     store.appendEvent(
       task.id,
@@ -264,7 +240,9 @@ async function tryRunAcpWithProfile(
   let hotReused = false
 
   const existing = runtime.warmAcp
-  if (existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey) {
+  const sameTask = existing?.taskId === undefined || existing.taskId === task.id
+  const reuseAllowed = sameTask || featureEnabled("sessionProcessReuse")
+  if (existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey && reuseAllowed) {
     runner = existing.runner
     sessionId = existing.sessionId
     sessionInfo = existing.sessionInfo
@@ -277,7 +255,9 @@ async function tryRunAcpWithProfile(
       data: { kind: "acp_hot_reused", sessionId, generation: existing.generation },
     })
   } else if (existing) {
-    const reason = existing.runner.isAlive() ? "baseline_changed" : "runner_dead"
+    const reason = existing.runner.isAlive()
+      ? (existing.baselineKey !== nextBaselineKey ? "baseline_changed" : "cross_task_reuse_disabled")
+      : "runner_dead"
     runtime.warmAcpCleanup?.()
     runtime.warmAcpCleanup = undefined
     existing.approvedCache.clear()
@@ -585,6 +565,8 @@ async function tryRunAcpWithProfile(
         generation: runner.getGeneration(),
         approvedCache,
         lastUsedAt: Date.now(),
+        taskId: task.id,
+        modelKey: `${task.model || provider.model || ""}|${task.reasoningEffort || provider.reasoningEffort || ""}`,
       }
       runtime.warmAcpCleanup?.()
       runtime.warmAcp = handle
@@ -597,9 +579,24 @@ async function tryRunAcpWithProfile(
         store.appendEvent(task.id, {
           type: "status",
           role: "system",
-          text: reason === "idle" ? "ACP 热会话空闲超时，已自动关闭" : "ACP 热会话进程已退出",
-          data: { kind: "acp_warm_closed", reason, sessionId },
+          text: reason === "idle"
+            ? `ACP 热会话空闲达到阈值（${Math.round(idleTimeoutMs / 1000)} 秒），已释放热会话；任务日志与现场保留`
+            : "ACP 热会话进程已退出",
+          data: { kind: "acp_warm_closed", reason, sessionId, idleTimeoutMs },
         })
+        if (reason === "idle") {
+          void store.appendWatchdogSignal({
+            kind: "acp_warm_idle",
+            at: new Date().toISOString(),
+            taskId: task.id,
+            providerId: task.providerId,
+            decision: "notify",
+            idleTimeoutMs,
+            source: "acp_warm_session",
+            sessionId,
+            note: "ACP 热会话空闲阈值（默认 5 分钟）纳入统一看门狗信号日志；只释放热复用，不终止运行中任务",
+          })
+        }
         void setWarmActive(false).catch(() => undefined)
       }
       const onIdle = (): void => releaseWarm("idle")
