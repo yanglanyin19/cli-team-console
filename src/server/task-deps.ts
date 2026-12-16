@@ -39,3 +39,7 @@ export async function runHeadlessProcess(...args: Parameters<typeof import("./ta
 export async function resolveModelSnapshot(...args: Parameters<typeof import("./models.js").resolveModelSnapshot>) {
   return (await import("./models.js")).resolveModelSnapshot(...args)
 }
+
+export async function buildOpenCodeContextEnv(...args: Parameters<typeof import("./models.js").buildOpenCodeContextEnv>) {
+  return (await import("./models.js")).buildOpenCodeContextEnv(...args)
+}

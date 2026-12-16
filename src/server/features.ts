@@ -11,11 +11,18 @@ import type { FeatureFlags } from "../shared/types.js"
 
 let runtimeWslEnabled = false
 let runtimeWslDistro = ""
+/** 持久化在 TeamConfig.featureOverrides 里的用户覆盖；环境变量仍然优先。 */
+let runtimeFeatureOverrides: Record<string, boolean> = {}
 
 /** Apply TeamConfig.wsl as runtime fallback when env vars are unset. */
 export function setWslRuntimeConfig(wsl?: { enabled?: boolean; distro?: string }): void {
   runtimeWslEnabled = wsl?.enabled === true
   runtimeWslDistro = typeof wsl?.distro === "string" ? wsl.distro.trim() : ""
+}
+
+/** Apply TeamConfig.featureOverrides so settings-page switches take effect at runtime. */
+export function setFeatureRuntimeOverrides(overrides?: Record<string, boolean>): void {
+  runtimeFeatureOverrides = { ...(overrides ?? {}) }
 }
 
 export function getWslDistroConfig(): string {
@@ -28,7 +35,11 @@ export function featureEnabled(name: FeatureSwitchName): boolean {
   if (name === "wslCliBridge" && (raw === undefined || raw.trim() === "")) {
     return runtimeWslEnabled
   }
-  return switchEnabled(raw, descriptor.defaultEnabled)
+  // 环境变量显式设置时优先；否则用用户持久化的覆盖；最后回落到默认值。
+  if (raw !== undefined && raw.trim() !== "") return switchEnabled(raw, descriptor.defaultEnabled)
+  const override = runtimeFeatureOverrides[name]
+  if (typeof override === "boolean") return override
+  return descriptor.defaultEnabled
 }
 
 export function featureFlags(): FeatureFlags {

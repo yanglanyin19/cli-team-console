@@ -29,7 +29,7 @@ import {
 import { renderFlow, type FlowCanvasController } from "./components/flow.js"
 import { renderChat, type ChatHost, type ChatMcpItem, type ChatResources, type ChatSkillItem, type ChatViewController } from "./components/chat.js"
 import { renderSettings } from "./components/settings.js"
-import { renderTaskSession } from "./components/task-session.js"
+import { buildWatchdogPromptBar, renderTaskSession } from "./components/task-session.js"
 import { confirmAction } from "./components/confirm.js"
 import { applyTheme } from "./theme.js"
 
@@ -85,6 +85,7 @@ const POLL_IDLE_INTERVAL_MS = 4000
 const EVENT_POLL_ACTIVE_INTERVAL_MS = 5000
 const EVENT_POLL_IDLE_INTERVAL_MS = 15000
 const EVENT_CHANGE_DEBOUNCE_MS = 60
+const EVENT_CHANGE_MAX_WAIT_MS = 500
 const SNAPSHOT_POLL_EVENT_LIMIT = 20
 const CLIENT_SNAPSHOT_CACHE_KEY = "cli_team_snapshot_cache_v1"
 const CLIENT_SNAPSHOT_CACHE_MAX_BYTES = 600_000
@@ -207,6 +208,7 @@ export class App implements ChatHost {
   private readonly connectionEl: HTMLElement
   private readonly connectionText: HTMLElement
   private readonly noticeEl: HTMLElement
+  private readonly watchdogStripEl: HTMLElement
   private readonly statusbarEl: HTMLElement
   private readonly pollEl: HTMLElement
   private readonly viewTabsEl: HTMLElement
@@ -239,6 +241,8 @@ export class App implements ChatHost {
   configAutoSaveText = "自动保存已就绪"
   private readonly autosaveByScope = new Map<string, { state: AutoSaveState; text: string }>()
   settingsTab: "basic" | "intermediate" | "advanced" = "basic"
+  /** 设置页搜索词：持久化在 App 上，1s 轮询整页重建后不会丢失。 */
+  settingsSearch = ""
   wslDiscovery: WslDiscoveryState = { loading: false, distros: [], distro: "", commands: [] }
   private pendingConfigPatch: Record<string, unknown> | null = null
   private pendingConfigLabel = "设置已自动保存"
@@ -262,6 +266,9 @@ export class App implements ChatHost {
   private lastTaskFingerprint = ""
   private announceTimer: number | null = null
   private eventChangeTimer: number | null = null
+  /** SSE 事件在 60ms 窗口内连续到达时，用最长等待上限保证不会一直饿死刷新。 */
+  private eventChangeFirstAt = 0
+  private eventRefreshQueued = false
   private chatPatchFrame: number | null = null
   private pendingChatSnapshot: TeamSnapshot | null = null
   private fullReconcileNeeded = false
@@ -329,6 +336,14 @@ export class App implements ChatHost {
     this.noticeEl.hidden = true
     this.noticeEl.setAttribute("role", "alert")
     shell.appendChild(this.noticeEl)
+
+    // 全局看门狗提示条：覆盖所有会话（含非当前会话与自动化任务），避免其他
+    // 会话的静默任务卡住还占并发槽却无人可见。
+    this.watchdogStripEl = el("div", "watchdog-strip")
+    this.watchdogStripEl.hidden = true
+    this.watchdogStripEl.setAttribute("role", "region")
+    this.watchdogStripEl.setAttribute("aria-label", "其他会话的看门狗提示")
+    shell.appendChild(this.watchdogStripEl)
 
     this.mainEl = el("main", "main-view")
     this.mainEl.id = "view-panel"
@@ -464,8 +479,11 @@ export class App implements ChatHost {
     try {
       const args: Record<string, unknown> = { eventLimit: SNAPSHOT_POLL_EVENT_LIMIT }
       if (this.bridge.sessionId) args.sessionId = this.bridge.sessionId
-      if (reason === "poll" && this.snapshot) {
+      // 首屏缓存或旧快照不参与“无变化”判定：缓存可能来自上一个进程/工作区，
+      // 其 revision 与本进程撞号时会被误判 unchanged，导致新任务被过滤。
+      if (reason === "poll" && this.snapshot && !this.snapshot.cached) {
         args.sinceRevision = this.snapshot.revision
+        if (this.snapshot.epoch) args.sinceEpoch = this.snapshot.epoch
         if (this.features.incrementalSnapshot !== false) args.incremental = true
       }
       const result = await this.bridge.callTool<unknown>("team_snapshot", args, "read")
@@ -474,6 +492,7 @@ export class App implements ChatHost {
       if (isRecord(structured) && structured.unchanged === true && this.snapshot) {
         const rev = typeof structured.revision === "number" ? structured.revision : this.snapshot.revision
         this.snapshot.revision = rev
+        if (typeof structured.epoch === "string" && structured.epoch) this.snapshot.epoch = structured.epoch
         if (this.snapshot.cached) {
           this.snapshot.cached = undefined
           this.snapshot.cachedAt = undefined
@@ -492,7 +511,16 @@ export class App implements ChatHost {
       if (snapshot.delta) {
         const merged = applySnapshotDelta(previousForDelta, snapshot)
         if (merged) snapshot = merged
-        else this.fullReconcileNeeded = true
+        else {
+          // 增量无法安全合并时绝不能采用这份“只有变更任务”的残缺快照：
+          // 它会被当成完整状态渲染并写进 localStorage。保留上一份完整快照，
+          // 标记立即全量对账（在 finally 里以 0 延迟重排）。
+          this.fullReconcileNeeded = true
+          this.snapshotError = ""
+          this.loading = false
+          this.bridge.markConnected("增量失配，正在全量对账")
+          return true
+        }
       }
       let activeDetailNeedsRefresh = false
       for (let index = 0; index < snapshot.tasks.length; index += 1) {
@@ -567,6 +595,10 @@ export class App implements ChatHost {
         if (this.fullReconcileNeeded) {
           this.fullReconcileNeeded = false
           this.scheduleNextPoll(0, "action")
+        } else if (this.eventRefreshQueued) {
+          // 在途期间被丢掉的刷新/事件在这里补发，避免连续输出时停在旧状态。
+          this.eventRefreshQueued = false
+          this.scheduleNextPoll(0, "poll")
         } else {
           this.scheduleNextPoll()
         }
@@ -602,7 +634,8 @@ export class App implements ChatHost {
   private eventDrivenActive(): boolean {
     return this.features.eventDrivenRefresh !== false &&
       this.bridge.isStandalone &&
-      this.bridge.connectionState === "connected"
+      this.bridge.connectionState === "connected" &&
+      this.bridge.eventStreamHealthy
   }
 
   private computePollIntervalMs(): number {
@@ -636,6 +669,8 @@ export class App implements ChatHost {
       this.pollTimer = null
       if (!this.pollingActive || this.disposed || document.hidden) return
       if (this.pollInFlight) {
+        // 轮询到点时还有请求在途：别直接丢弃这次刷新，补发一次。
+        this.eventRefreshQueued = true
         this.scheduleNextPoll()
         return
       }
@@ -646,13 +681,25 @@ export class App implements ChatHost {
   private handleTeamChanged(): void {
     if (this.disposed || !this.initialized || document.hidden) return
     if (this.features.eventDrivenRefresh === false) return
+    const now = Date.now()
+    if (this.eventChangeFirstAt === 0) this.eventChangeFirstAt = now
+    // 连续输出时每个事件都会重置 debounce；如果只按 60ms 重置，刷新会被无限
+    // 推迟（饿死）。用 500ms 上限保证最多等待这么久一定发出一次刷新。
+    const elapsed = now - this.eventChangeFirstAt
+    const delay = Math.min(EVENT_CHANGE_DEBOUNCE_MS, Math.max(0, EVENT_CHANGE_MAX_WAIT_MS - elapsed))
     if (this.eventChangeTimer !== null) window.clearTimeout(this.eventChangeTimer)
     this.eventChangeTimer = window.setTimeout(() => {
       this.eventChangeTimer = null
-      if (this.disposed || document.hidden || this.pollInFlight) return
+      this.eventChangeFirstAt = 0
+      if (this.disposed || document.hidden) return
+      if (this.pollInFlight) {
+        // 刷新在途时不丢事件：标记一次补发，等本次请求结束后立刻再拉一次。
+        this.eventRefreshQueued = true
+        return
+      }
       if (!this.pollingActive) this.startPolling()
       void this.fetchSnapshot("poll", false)
-    }, EVENT_CHANGE_DEBOUNCE_MS)
+    }, delay)
   }
 
   private startPolling(): void {
@@ -694,7 +741,21 @@ export class App implements ChatHost {
       const parsed: unknown = JSON.parse(raw)
       const snapshot = normalizeSnapshot(parsed)
       if (snapshot.features?.snapshotDiskCache === false) return
-      this.snapshot = { ...snapshot, cached: true, cachedAt: snapshot.cachedAt ?? new Date().toISOString() }
+      // 本地缓存可能是上一个进程/上一个工作区写下的：只作为“先画框架”的
+      // 只读底稿，剥掉审批与看门狗提示，避免把旧按钮当实时态可点击。
+      const safeTasks = snapshot.tasks.map((task) => {
+        const { approval: _a, pendingApprovals: _p, watchdogPrompt: _w, ...rest } = task
+        void _a
+        void _p
+        void _w
+        return rest as TeamTask
+      })
+      this.snapshot = {
+        ...snapshot,
+        tasks: safeTasks,
+        cached: true,
+        cachedAt: snapshot.cachedAt ?? new Date().toISOString(),
+      }
       this.loading = false
       if (!this.viewSelectedByUser && snapshot.config.defaultView === "chat") this.view = "chat"
       this.lastSyncAt = snapshot.cachedAt ? new Date(snapshot.cachedAt) : null
@@ -971,7 +1032,8 @@ export class App implements ChatHost {
       {
         taskId,
         prompt,
-        ...(overrides?.model ? { model: overrides.model } : {}),
+        // 空串表示“清除任务级模型回到 CLI 默认”，因此用 !== undefined 判定而非真值。
+        ...(overrides?.model !== undefined ? { model: overrides.model } : {}),
         ...(overrides?.reasoningEffort !== undefined && overrides.reasoningEffort !== ""
           ? { reasoningEffort: overrides.reasoningEffort }
           : {}),
@@ -1639,6 +1701,7 @@ export class App implements ChatHost {
     this.renderHeader()
     this.renderStatusbar()
     this.renderNotice()
+    this.renderWatchdogStrip()
     this.renderViewTabs()
     if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (this.snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
       this.chatController.patch(this.snapshot)
@@ -1931,6 +1994,35 @@ export class App implements ChatHost {
     this.statusbarEl.textContent = parts.join(" · ")
   }
 
+  /** 跨会话看门狗提示：把非当前会话里带 watchdogPrompt 的任务汇总到顶部常驻条。 */
+  private renderWatchdogStrip(): void {
+    if (this.disposed) return
+    const snapshot = this.snapshot
+    if (!snapshot) {
+      this.watchdogStripEl.hidden = true
+      this.watchdogStripEl.replaceChildren()
+      return
+    }
+    const scopedIds = new Set(sessionScope(snapshot).tasks.map((task) => task.id))
+    const others = snapshot.tasks.filter((task) => task.watchdogPrompt && !scopedIds.has(task.id))
+    if (others.length === 0) {
+      this.watchdogStripEl.hidden = true
+      this.watchdogStripEl.replaceChildren()
+      return
+    }
+    const key = others.map((task) => `${task.id}:${task.watchdogPrompt?.id}`).join("|")
+    if (this.watchdogStripEl.dataset.key === key) return
+    this.watchdogStripEl.dataset.key = key
+    this.watchdogStripEl.hidden = false
+    this.watchdogStripEl.replaceChildren()
+    const head = el("p", "watchdog-strip-head", `其他会话有 ${others.length} 个看门狗提示（占并发槽）`)
+    this.watchdogStripEl.appendChild(head)
+    for (const task of others) {
+      const bar = buildWatchdogPromptBar(this, task)
+      if (bar) this.watchdogStripEl.appendChild(bar)
+    }
+  }
+
   private renderNotice(): void {
     if (this.disposed) return
     if (!this.snapshotError || !this.snapshot) {
@@ -1980,7 +2072,10 @@ export class App implements ChatHost {
       try {
         const snapshot = snapshotFromToolResult(candidate)
         if (!snapshot) continue
-        if (this.snapshot && snapshot.revision < this.snapshot.revision) return
+        // 仅当 epoch 相同（同一进程）时才用 revision 单调性丢弃过期推送；
+        // 重启后 revision 又从 1 起，跨 epoch 直接采用新快照。
+        const sameEpoch = !snapshot.epoch || !this.snapshot?.epoch || snapshot.epoch === this.snapshot.epoch
+        if (this.snapshot && sameEpoch && snapshot.revision < this.snapshot.revision) return
         const previous = this.snapshot
         if ((!previous || previous.cached || previous.delta !== undefined) && !this.viewSelectedByUser) {
           if (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true) this.view = "chat"

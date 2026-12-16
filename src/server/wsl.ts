@@ -25,7 +25,9 @@ export const WSL_BIN_SCAN_ROOTS = ["/usr/local/bin", "/root/.local/bin", "/root/
 const DISTRO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
 const HOST_ENV_STRIP = ["QODER_CONFIG_DIR", "QODER_PLUGIN_ROOT", "QODER_NODE_RUNTIME"]
-const INNER_ENV_KEYS = ["HOME", "LANG", "LC_ALL", "TERM", "NO_COLOR", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
+// OPENCODE_CONFIG_CONTENT 由本进程构造并透传给发行版内的 opencode；它只影响
+// 本次任务的上下文上限，不会写入用户 opencode.json，因此允许进入内层 env。
+const INNER_ENV_KEYS = ["HOME", "LANG", "LC_ALL", "TERM", "NO_COLOR", "OPENCODE_CONFIG_CONTENT", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
 
 export function assertDistroName(name: string): string {
   const trimmed = name.trim()

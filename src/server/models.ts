@@ -1120,8 +1120,11 @@ export async function resolveModelSnapshot(
   } catch {
     localModel = undefined
   }
-  const overrideTokens = parseContextTokens(provider.modelContextOverrides?.[selected]) ??
-    parseContextTokens(options.contextWindow ?? provider.contextWindow)
+  // 优先级：单轮显式选择的上下文窗口 > provider 级覆盖 > opencode.json limit.context。
+  // 旧实现让 provider 覆盖压过单轮选择，导致“选了 200k 实际按 provider 默认跑”。
+  const overrideTokens = parseContextTokens(options.contextWindow) ??
+    parseContextTokens(provider.modelContextOverrides?.[selected]) ??
+    parseContextTokens(provider.contextWindow)
   let contextMax = localModel?.contextMax
   let contextSource: TaskModelSnapshot["contextSource"] = localModel?.contextSource ?? "unknown"
   if (overrideTokens !== undefined) {
@@ -1148,28 +1151,71 @@ export async function resolveModelSnapshot(
  * process merges OPENCODE_CONFIG_CONTENT with the user's opencode.json
  * (without modifying it). The background service ignores the env var, so
  * callers must only inject when the invocation uses --standalone.
+ *
+ * When the host already exports OPENCODE_CONFIG_CONTENT we deep-merge our
+ * `limit.context` into it instead of overwriting the user's whole string; if
+ * that existing value is not a JSON object we refuse to inject (return null)
+ * rather than clobber it.
  */
 export function buildOpenCodeConfigInjection(input: {
   model: string
   contextMax?: number
+  /** Existing OPENCODE_CONFIG_CONTENT exported by the user's environment. */
+  existing?: string
 }): Record<string, string> | null {
   if (typeof input.contextMax !== "number" || !Number.isFinite(input.contextMax) || input.contextMax < 1024) return null
   const slash = input.model.indexOf("/")
   if (slash <= 0 || slash === input.model.length - 1) return null
   const providerKey = input.model.slice(0, slash)
   const modelKey = input.model.slice(slash + 1)
-  const payload = {
-    providers: {
-      [providerKey]: {
-        models: {
-          [modelKey]: {
-            limit: { context: Math.round(input.contextMax) },
-          },
-        },
-      },
-    },
+  let base: Record<string, unknown> = {}
+  const existing = typeof input.existing === "string" ? input.existing.trim() : ""
+  if (existing) {
+    try {
+      const parsed: unknown = JSON.parse(existing)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+      base = { ...(parsed as Record<string, unknown>) }
+    } catch {
+      // Never overwrite an unparseable user value; skip injection instead.
+      return null
+    }
   }
-  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(payload) }
+  const providers = (base.providers && typeof base.providers === "object" && !Array.isArray(base.providers)
+    ? { ...(base.providers as Record<string, unknown>) }
+    : {}) as Record<string, unknown>
+  const providerEntry = (providers[providerKey] && typeof providers[providerKey] === "object" && !Array.isArray(providers[providerKey])
+    ? { ...(providers[providerKey] as Record<string, unknown>) }
+    : {}) as Record<string, unknown>
+  const models = (providerEntry.models && typeof providerEntry.models === "object" && !Array.isArray(providerEntry.models)
+    ? { ...(providerEntry.models as Record<string, unknown>) }
+    : {}) as Record<string, unknown>
+  const modelEntry = (models[modelKey] && typeof models[modelKey] === "object" && !Array.isArray(models[modelKey])
+    ? { ...(models[modelKey] as Record<string, unknown>) }
+    : {}) as Record<string, unknown>
+  modelEntry.limit = { ...((modelEntry.limit as Record<string, unknown>) ?? {}), context: Math.round(input.contextMax) }
+  models[modelKey] = modelEntry
+  providerEntry.models = models
+  providers[providerKey] = providerEntry
+  base.providers = providers
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(base) }
+}
+
+/**
+ * 计算本任务的 OpenCode 上下文注入 env。返回空对象表示“未注入”（非 OpenCode、
+ * 非 standalone、开关关闭、上下文来源不是用户覆盖，或与用户已有 env 冲突无法安全合并）。
+ * 调用方据此把 opencodeContextInjected 设为“实际是否注入成功”，而不是只看开关。
+ */
+export function buildOpenCodeContextEnv(input: {
+  providerId: string
+  standalone: boolean
+  enabled: boolean
+  modelSnapshot?: TaskModelSnapshot
+  existing?: string
+}): Record<string, string> {
+  if (input.providerId !== "opencode" || !input.standalone || !input.enabled) return {}
+  const snap = input.modelSnapshot
+  if (!snap || snap.contextSource !== "user" || typeof snap.contextMax !== "number") return {}
+  return buildOpenCodeConfigInjection({ model: snap.model, contextMax: snap.contextMax, existing: input.existing }) ?? {}
 }
 
 export async function assertProviderModelKnown(

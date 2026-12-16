@@ -69,6 +69,7 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
       { once: true },
     )
     dialog.showModal()
-    window.setTimeout(() => confirm.focus(), 0)
+    // 危险确认默认聚焦“取消”，避免回车误触发不可逆操作；非危险仍聚焦确认。
+    window.setTimeout(() => (options.danger ? cancel : confirm).focus(), 0)
   })
 }

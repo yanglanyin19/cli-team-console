@@ -5022,6 +5022,13 @@ select.input {
 .opencode-model-meta{margin:4px 0 0;line-height:1.45;}
 .chat-recovery-note{flex:1 1 100%;color:var(--text-3);font-size:var(--fs-xs);line-height:1.4;}
 .watchdog-prompt-text{flex:1 1 100%;font-size:var(--fs-xs);line-height:1.4;}
+.watchdog-strip{display:flex;flex-direction:column;gap:6px;padding:8px 12px;margin:0 0 8px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2);}
+.watchdog-strip-head{margin:0;font-size:var(--fs-xs);color:var(--text-3);}
+.settings-switch-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;margin-top:8px;}
+.settings-switch{display:flex;gap:8px;align-items:flex-start;padding:8px;border:1px solid var(--line);border-radius:8px;}
+.settings-switch.is-overridden{border-color:var(--accent);}
+.settings-switch-text{display:flex;flex-direction:column;gap:2px;}
+.settings-switch-desc{color:var(--text-3);font-size:var(--fs-xs);line-height:1.4;}
 
 @container (max-width: 360px){.chat-toolbar{flex-direction: column;align-items: stretch;}
   .chat-chip-bar,.chat-chip.is-cwd{flex-basis: auto;flex-wrap: wrap;}

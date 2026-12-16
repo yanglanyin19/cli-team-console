@@ -15,6 +15,7 @@ import type {
   WslBridgeConfig,
 } from "../shared/types.js"
 import { defaultAvatarConfig, normalizeAvatarConfig } from "../shared/avatars.js"
+import { FEATURE_SWITCHES } from "../shared/features.js"
 import { findMemberPrivilegeFields, normalizeTeamMember, normalizeTeamMembers } from "../shared/team-members.js"
 import { CORE_PROVIDER_IDS, OFFLINE_PROVIDER_IDS, PROVIDER_CATALOG, RESTORED_PROVIDER_IDS, providerCatalogEntry } from "../shared/providers.js"
 import { validateExtraAllowCommands } from "./antigravity-policy.js"
@@ -185,6 +186,7 @@ export function defaultConfig(): TeamConfig {
     },
     providers,
     members: normalizeTeamMembers(null, providers).members,
+    featureOverrides: {},
   }
 }
 function normalizeStringArray(value: unknown, maxItems = 24, maxLength = 400): string[] {
@@ -439,7 +441,19 @@ export function normalizeConfig(raw: unknown): TeamConfig {
     },
     providers,
     members: normalizeTeamMembers(raw.members, providers).members,
+    featureOverrides: normalizeFeatureOverrides(raw.featureOverrides),
   }
+}
+
+/** 只接受已知开关名的布尔覆盖；未知键直接丢弃，避免污染配置。 */
+function normalizeFeatureOverrides(raw: unknown): Record<string, boolean> {
+  const out: Record<string, boolean> = {}
+  if (!isRecord(raw)) return out
+  for (const descriptor of FEATURE_SWITCHES) {
+    const value = raw[descriptor.name]
+    if (typeof value === "boolean") out[descriptor.name] = value
+  }
+  return out
 }
 
 export interface ConfigMemberMigration {
@@ -492,6 +506,7 @@ const configPatchKeys = new Set([
   "wsl",
   "trustedSkillDirectories",
   "appearance",
+  "featureOverrides",
   "providers",
   "members",
 ])
@@ -527,6 +542,17 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
       throw new Error(`maxParallelPerProvider 必须在 1..${MAX_PER_PROVIDER_PARALLEL} 之间`)
     }
     next.maxParallelPerProvider = value
+  }
+  if (patch.featureOverrides !== undefined) {
+    if (!isRecord(patch.featureOverrides)) throw new Error("featureOverrides 必须是对象")
+    const known = new Set(FEATURE_SWITCHES.map((entry) => entry.name))
+    const merged: Record<string, boolean> = { ...(next.featureOverrides ?? {}) }
+    for (const [key, value] of Object.entries(patch.featureOverrides)) {
+      if (!known.has(key as (typeof FEATURE_SWITCHES)[number]["name"])) throw new Error(`未知开关: ${key}`)
+      if (typeof value !== "boolean") throw new Error(`featureOverrides.${key} 必须是布尔值`)
+      merged[key] = value
+    }
+    next.featureOverrides = merged
   }
   if (patch.defaultView !== undefined) {
     if (patch.defaultView !== "flow" && patch.defaultView !== "chat") {

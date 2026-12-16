@@ -727,6 +727,7 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
   }
   return {
     revision: Math.max(0, Math.trunc(asNumber(value.revision))),
+    ...(asString(value.epoch) ? { epoch: asString(value.epoch) } : {}),
     currentSessionId: asString(value.currentSessionId) || undefined,
     config,
     runs,
@@ -758,6 +759,10 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
 export function applySnapshotDelta(previous: TeamSnapshot | null, incoming: TeamSnapshot): TeamSnapshot | null {
   const delta = incoming.delta
   if (!previous || !delta || !delta.incremental || delta.full) return null
+  // 进程纪元必须一致：重启后 revision 从 1 重新计数，baseRevision 撞号会让
+  // 增量合并到上一个进程的旧任务集上。
+  if (incoming.epoch && previous.epoch && incoming.epoch !== previous.epoch) return null
+  if (previous.cached) return null
   if (delta.baseRevision !== previous.revision) return null
   const byId = new Map(previous.tasks.map((task) => [task.id, task]))
   for (const task of incoming.tasks) byId.set(task.id, task)

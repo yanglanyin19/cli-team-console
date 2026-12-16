@@ -10,6 +10,7 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
+import { FEATURE_SWITCHES } from "../../shared/features.js"
 import { canonicalContextWindowValue, CONTEXT_WINDOW_LABELS, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
@@ -562,17 +563,26 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
 
   reset.addEventListener("click", () => {
     if (reset.disabled) return
-    setStatus("正在恢复默认动物形象…")
-    void app
-      .tool<unknown>("team_avatar_select", { providerId: provider.id }, "write")
-      .then(async () => {
-        setStatus("已恢复默认动物形象，旧自定义文件已清理", "success")
-        app.notify(`${provider.name} 已恢复默认头像`, "success")
-        await app.refreshNow(true)
-      })
-      .catch((error) => {
-        setStatus(errorText(error), "error")
-      })
+    // 恢复默认形象会删除用户上传的自定义文件，属于不可逆操作，必须二次确认。
+    void confirmAction({
+      title: "恢复默认动物形象？",
+      message: `将清除 ${provider.name} 的自定义头像并回退到内置动物形象，旧自定义文件会被删除。`,
+      confirmLabel: "恢复默认",
+      danger: true,
+    }).then((accepted) => {
+      if (!accepted) return
+      setStatus("正在恢复默认动物形象…")
+      void app
+        .tool<unknown>("team_avatar_select", { providerId: provider.id }, "write")
+        .then(async () => {
+          setStatus("已恢复默认动物形象，旧自定义文件已清理", "success")
+          app.notify(`${provider.name} 已恢复默认头像`, "success")
+          await app.refreshNow(true)
+        })
+        .catch((error) => {
+          setStatus(errorText(error), "error")
+        })
+    })
   })
 
   section.append(actions, notice, status)
@@ -1822,6 +1832,91 @@ function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement 
   return section
 }
 
+/** 看门狗阈值与运行开关入口（0.21.0）：默认 notify-only，危险项显式开启。 */
+function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
+  const section = el("section", "settings-section watchdog-section")
+  section.appendChild(sectionHead("看门狗与运行开关", "默认只提示不自动杀；硬上限与强制判活需显式开启。开关改动写入 TeamConfig，环境变量仍然优先。", "shield"))
+  const watchdog = snapshot.config.watchdog ?? { mode: "notify" as const, idleTimeoutMs: 120_000, autoKillAfterMs: 0, acpIdleTimeoutMs: 300_000 }
+  const row = el("div", "provider-advanced")
+
+  const modeField = el("div", "field")
+  const modeLabel = el("label", "field-label", "看门狗模式")
+  const modeSelect = document.createElement("select")
+  modeSelect.className = "input input-compact"
+  modeSelect.dataset.watchdogMode = ""
+  modeSelect.append(new Option("只提示（推荐）", "notify"), new Option("到达阈值自动终止", "auto"))
+  modeSelect.value = watchdog.mode === "auto" ? "auto" : "notify"
+  modeSelect.addEventListener("change", () => {
+    const next = modeSelect.value === "auto" ? "auto" : "notify"
+    if (next === "auto") {
+      void confirmAction({
+        title: "开启自动终止？",
+        message: "自动模式会在 CLI 长时无输出时直接终止进程组，不再等待你确认。建议保留只提示模式。",
+        confirmLabel: "开启自动终止",
+        danger: true,
+      }).then((accepted) => {
+        if (!accepted) {
+          modeSelect.value = "notify"
+          return
+        }
+        app.queueConfigPatch({ watchdog: { mode: "auto" } }, "看门狗已切换为自动终止")
+      })
+      return
+    }
+    app.queueConfigPatch({ watchdog: { mode: "notify" } }, "看门狗已切换为只提示")
+  })
+  modeField.append(modeLabel, modeSelect)
+  row.appendChild(modeField)
+
+  const secondsField = (key: "idleTimeoutMs" | "autoKillAfterMs" | "acpIdleTimeoutMs", label: string, value: number, allowZero: boolean): void => {
+    const field = el("div", "field")
+    const name = el("label", "field-label", label)
+    const input = document.createElement("input")
+    input.type = "number"
+    input.className = "input input-compact"
+    input.min = allowZero ? "0" : "5"
+    input.step = "5"
+    input.value = String(Math.round(value / 1000))
+    input.dataset.watchdogField = key
+    input.addEventListener("change", () => {
+      const seconds = Math.max(allowZero ? 0 : 5, Math.round(Number(input.value) || 0))
+      input.value = String(seconds)
+      app.queueConfigPatch({ watchdog: { [key]: seconds * 1000 } }, `${label}已保存`)
+    })
+    field.append(name, input)
+    row.appendChild(field)
+  }
+  secondsField("idleTimeoutMs", "无输出提示阈值（秒）", watchdog.idleTimeoutMs ?? 120_000, false)
+  secondsField("autoKillAfterMs", "自动硬上限（秒，0=关闭）", watchdog.autoKillAfterMs ?? 0, true)
+  secondsField("acpIdleTimeoutMs", "ACP 热会话空闲（秒）", watchdog.acpIdleTimeoutMs ?? 300_000, false)
+  section.appendChild(row)
+
+  const switchHead = el("p", "settings-note", "运行开关（持久化到 TeamConfig.featureOverrides；关闭只降级对应读/装配路径，不改变写路径）")
+  section.appendChild(switchHead)
+  const grid = el("div", "settings-switch-grid")
+  const overrides = snapshot.config.featureOverrides ?? {}
+  for (const descriptor of FEATURE_SWITCHES) {
+    const current = app.features[descriptor.name] !== false
+    const item = el("label", "settings-switch")
+    const box = document.createElement("input")
+    box.type = "checkbox"
+    box.checked = current
+    box.dataset.featureSwitch = descriptor.name
+    box.addEventListener("change", () => {
+      app.queueConfigPatch({ featureOverrides: { [descriptor.name]: box.checked } }, `已${box.checked ? "开启" : "关闭"} ${descriptor.label}`)
+    })
+    const text = el("span", "settings-switch-text")
+    text.append(el("strong", "", descriptor.label), el("span", "settings-switch-desc", descriptor.description))
+    item.append(box, text)
+    if (overrides[descriptor.name] === undefined && current !== descriptor.defaultEnabled) {
+      item.classList.add("is-overridden")
+    }
+    grid.appendChild(item)
+  }
+  section.appendChild(grid)
+  return section
+}
+
 function isActiveCli(provider: ProviderConfig, health: ProviderHealth | undefined): boolean {
   return provider.enabled && health?.installed !== false && health?.installState !== "missing"
 }
@@ -2649,6 +2744,8 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   searchInput.dataset.settingsSearch = ""
   searchInput.placeholder = "搜索设置项…"
   searchInput.setAttribute("aria-label", "搜索设置项")
+  // 从 App 上恢复搜索词：1s 轮询会整页重建，状态必须存在 App 而不是 DOM。
+  searchInput.value = app.settingsSearch
   tabs.append(basicTab, midTab, advTab, searchInput)
   view.appendChild(tabs)
   const settingsEmpty = el("p", "muted-note settings-empty")
@@ -2835,6 +2932,8 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   view.appendChild(layout)
   view.appendChild(membersSec)
   view.appendChild(trustSec)
+  const watchdogSec = buildWatchdogSection(app, snapshot)
+  view.appendChild(watchdogSec)
   view.appendChild(doctorSec)
 
   const sectionList: Array<[HTMLElement, string]> = [
@@ -2845,6 +2944,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     [customSec, "custom"],
     [membersSec, "members"],
     [trustSec, "trust"],
+    [watchdogSec, "watchdog"],
     [doctorSec, "doctor"],
   ]
   for (const [node, key] of sectionList) node.dataset.settingsSection = key
@@ -2859,6 +2959,20 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const applyVisibility = (): void => {
     const query = searchInput.value.trim().toLowerCase()
     if (query) {
+      // 搜索命中折叠卡片时自动展开内部折叠区，否则用户只看到标题看不到命中项。
+      const cards = view.querySelectorAll(".provider-card[data-provider-id]")
+      for (let index = 0; index < cards.length; index += 1) {
+        const card = cards[index] as HTMLElement
+        const hit = (card.textContent ?? "").toLowerCase().includes(query)
+        if (!hit) continue
+        const body = card.querySelector(".provider-body") as HTMLElement | null
+        const toggle = card.querySelector(".provider-head-toggle") as HTMLElement | null
+        if (body && body.hidden) {
+          body.hidden = false
+          card.classList.add("is-expanded")
+          toggle?.setAttribute("aria-expanded", "true")
+        }
+      }
       let shown = 0
       for (const [node] of sectionList) {
         const hit = (node.textContent ?? "").toLowerCase().includes(query)
@@ -2873,13 +2987,16 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     for (const [node, key] of sectionList) {
       if (tab === "advanced") node.hidden = false
       else if (tab === "basic") node.hidden = !(key === "providers" || key === "wsl" || key === "appearance")
-      else node.hidden = !["providers", "wsl", "appearance", "concurrency", "custom", "members", "trust"].includes(key)
+      else node.hidden = !["providers", "wsl", "appearance", "concurrency", "custom", "members", "trust", "watchdog"].includes(key)
     }
   }
   basicTab.addEventListener("click", () => applySettingsTab("basic"))
   midTab.addEventListener("click", () => applySettingsTab("intermediate"))
   advTab.addEventListener("click", () => applySettingsTab("advanced"))
-  searchInput.addEventListener("input", () => applyVisibility())
+  searchInput.addEventListener("input", () => {
+    app.settingsSearch = searchInput.value
+    applyVisibility()
+  })
   applySettingsTab(app.settingsTab === "advanced" || app.settingsTab === "intermediate" ? app.settingsTab : "basic")
 
   const foot = el("p", "settings-footnote")

@@ -80,8 +80,7 @@ export async function flushSnapshotCache(paths: { data: string }): Promise<void>
   await next
 }
 
-export async function loadSnapshotCache(paths: { data: string }): Promise<CachedSnapshot | null> {
-  const file = snapshotCacheFile(paths)
+export async function loadSnapshotCache(paths: { data: string }): Promise<CachedSnapshot | null> {  const file = snapshotCacheFile(paths)
   try {
     const info = await stat(file)
     if (!info.isFile() || info.size > 16 * 1024 * 1024) return null
@@ -108,4 +107,14 @@ export async function readSnapshotCacheText(paths: { data: string }): Promise<st
   } catch {
     return null
   }
+}
+
+/** Remove the persisted first-screen snapshot (used when snapshotDiskCache is off). */
+export function clearSnapshotCache(paths: { data: string }): void {
+  const file = snapshotCacheFile(paths)
+  pendingSnapshots.delete(file)
+  const timer = saveTimers.get(file)
+  if (timer) clearTimeout(timer)
+  saveTimers.delete(file)
+  void import("node:fs/promises").then(({ unlink }) => unlink(file)).catch(() => undefined)
 }

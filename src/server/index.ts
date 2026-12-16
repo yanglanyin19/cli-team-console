@@ -162,8 +162,21 @@ function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
   if (!isRecord(cached.config) || !Array.isArray(cached.tasks) || typeof cached.revision !== "number") return null
   const savedAt = typeof raw.savedAt === "string" ? raw.savedAt : new Date().toISOString()
   const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : ""
+  // 首屏缓存只用于“先画出框架”，绝不携带可点击的审批/看门狗提示：
+  // 旧进程、旧工作区留下的待审按钮点下去会命中已失效的请求甚至误杀进程。
+  const rawTasks = Array.isArray(cached.tasks) ? cached.tasks : []
+  const safeTasks = rawTasks
+    .filter((task): task is Record<string, unknown> => isRecord(task))
+    .map((task) => {
+      const { approval: _dropApproval, pendingApprovals: _dropPending, watchdogPrompt: _dropWatchdog, ...rest } = task
+      void _dropApproval
+      void _dropPending
+      void _dropWatchdog
+      return rest
+    })
   const snapshot = {
     ...cached,
+    tasks: safeTasks,
     ...(sessionId ? { currentSessionId: sessionId } : {}),
     cached: true,
     cachedAt: savedAt,
@@ -171,10 +184,10 @@ function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
       refreshMs: 0,
       snapshotMs: 0,
       totalMs: 0,
-      taskCount: Array.isArray(cached.tasks) ? cached.tasks.length : 0,
+      taskCount: safeTasks.length,
     },
   }
-  const total = Array.isArray(cached.tasks) ? cached.tasks.length : 0
+  const total = safeTasks.length
   return {
     content: [
       {

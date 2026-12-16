@@ -29,6 +29,7 @@ import {
 } from "./avatars.js"
 import { AVATAR_RESOURCE_PREFIX, AvatarValidationError, parseAvatarResourceUri } from "../shared/avatars.js"
 import { computeApprovalBatchDigest } from "./approval-policy.js"
+import { collectPendingSeed } from "./task-approvals.js"
 import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureEnabled, featureFlags } from "./features.js"
@@ -36,7 +37,7 @@ import { discoverWslClis, type HealthService } from "./health.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
 import { recordMetric } from "./metrics.js"
-import { saveSnapshotCache } from "./snapshot-cache.js"
+import { clearSnapshotCache, saveSnapshotCache } from "./snapshot-cache.js"
 import { assertValidAppNonce } from "./runtime-auth.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { dualSourceSkillCatalog, invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
@@ -136,6 +137,7 @@ export function toolDefinitions(): ToolDefinition[] {
           refreshHealth: { type: "boolean", description: "为 true 时并行探测 provider 版本与认证状态（只读命令）。" },
           sessionId: { type: "string", maxLength: 200, description: "App 传入当前宿主会话 ID，用于仅返回该会话任务。" },
           sinceRevision: { type: "integer", minimum: 0, description: "App 传入上次已知 revision；若服务端状态未变更，仅返回 unchanged=true 与当前 revision。" },
+          sinceEpoch: { type: "string", maxLength: 120, description: "App 传入上次快照的进程纪元；与 sinceRevision 一起判定无变化，重启/换进程后必不会误判 unchanged。" },
           incremental: { type: "boolean", description: "为 true 且带 sinceRevision 时只返回变更任务增量（delta），客户端合并失败会自动全量对账。" },
           eventLimit: { type: "integer", minimum: 1, maximum: 200, description: "每个任务在快照中保留的尾部事件条数，默认 80（轮询可传更小值）。" },
         },
@@ -928,21 +930,10 @@ async function buildSnapshot(
     : recentTasks
   const taskList = selectedTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
   // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
-  const pendingSeed: Array<{ taskId: string; approvalId: string; command?: string; question: string }> = []
-  for (const task of taskList) {
-    if (task.status !== "waiting_approval") continue
-    const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
-    for (const approval of queue) {
-      if (approval.status === "pending") {
-        pendingSeed.push({
-          taskId: task.id,
-          approvalId: approval.id,
-          command: approval.command,
-          question: approval.question,
-        })
-      }
-    }
-  }
+  // 摘要口径必须与全量快照一致：即使本次是增量（taskList 只含变更任务），也要按全部
+  // 待审请求计算，否则多任务同时待审批时批量放行必报「摘要不匹配」。复用 collectPendingSeed
+  // 保证快照下发与 approveBatch 校验是同一个口径。
+  const pendingSeed = collectPendingSeed(deps.store)
   if (pendingSeed.length > 0) {
     const batchDigest = computeApprovalBatchDigest(pendingSeed)
     for (const task of taskList) {
@@ -964,6 +955,7 @@ async function buildSnapshot(
   ])
   const snapshot = {
     revision: deps.store.revision,
+    epoch: deps.store.epoch,
     currentSessionId,
     config: deps.store.config,
     runs: deps.store.runs.slice(-50),
@@ -1011,6 +1003,10 @@ async function buildSnapshot(
     : { ...snapshot, _perf: perf }
   if (featureEnabled("snapshotDiskCache") && !incremental) {
     saveSnapshotCache(deps.store.paths, result)
+  } else if (!featureEnabled("snapshotDiskCache")) {
+    // 开关关闭时必须清掉磁盘旧快照：否则下次启动快路径仍会回放旧缓存，
+    // 表现为“关掉首屏缓存却仍看到旧数据”。
+    clearSnapshotCache(deps.store.paths)
   }
   recordMetric(deps.store.paths, "snapshot", {
     refreshMs: perf.refreshMs,
@@ -1173,7 +1169,7 @@ export async function callTool(
     const args = requireArgs(rawArgs)
     switch (name) {
       case "team_snapshot": {
-        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "incremental", "eventLimit"], name)
+        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "sinceEpoch", "incremental", "eventLimit"], name)
         if (args.refreshHealth !== undefined && typeof args.refreshHealth !== "boolean") throw new Error("refreshHealth 必须是布尔值")
         if (args.incremental !== undefined && typeof args.incremental !== "boolean") throw new Error("incremental 必须是布尔值")
         const requestedSession = args.sessionId === undefined ? undefined : assertPlainText(args.sessionId, "sessionId", 200).trim()
@@ -1187,10 +1183,15 @@ export async function callTool(
         if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 200) {
           throw new Error("eventLimit 必须是 1..200 的整数")
         }
-        if (sinceRevision !== undefined && !args.refreshHealth && deps.store.revision === sinceRevision) {
+        // unchanged 必须同时匹配 revision 与本进程 epoch：新进程 revision 又从 1 起，
+        // 只看 revision 会把重启后的新任务当成“无变化”而过滤掉。
+        const sinceEpoch = args.sinceEpoch === undefined ? undefined : assertPlainText(args.sinceEpoch, "sinceEpoch", 120).trim()
+        const sameEpoch = sinceEpoch === undefined || sinceEpoch === deps.store.epoch
+        if (sinceRevision !== undefined && !args.refreshHealth && sameEpoch && deps.store.revision === sinceRevision) {
           return ok(`团队快照无变化（revision=${deps.store.revision}）。`, {
             unchanged: true,
             revision: deps.store.revision,
+            epoch: deps.store.epoch,
             _perf: {
               refreshMs: Number(refreshMs.toFixed(2)),
               snapshotMs: 0,

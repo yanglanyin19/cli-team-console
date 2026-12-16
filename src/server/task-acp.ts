@@ -599,7 +599,25 @@ async function tryRunAcpWithProfile(
         }
         void setWarmActive(false).catch(() => undefined)
       }
-      const onIdle = (): void => releaseWarm("idle")
+      const onIdle = (payload?: { activeTurn?: boolean }): void => {
+        // 活跃回合的 idle 不释放热会话：否则长工具调用会在 5 分钟后被误判空闲，
+        // 热复用被拆掉且活跃任务看起来像卡住。只记信号日志，保持会话。
+        if (payload?.activeTurn) {
+          void store.appendWatchdogSignal({
+            kind: "acp_turn_idle",
+            at: new Date().toISOString(),
+            taskId: task.id,
+            providerId: task.providerId,
+            decision: "defer",
+            idleTimeoutMs,
+            source: "acp_active_turn",
+            sessionId,
+            note: "ACP 活跃回合 idle（可能等待长工具调用）；只记录信号，不释放也不终止",
+          })
+          return
+        }
+        releaseWarm("idle")
+      }
       const onExit = (): void => releaseWarm("exit")
       runner.once("idleTimeout", onIdle)
       runner.once("exit", onExit)

@@ -24,7 +24,7 @@ import {
 } from "../shared/task-dag.js"
 import { isPidAlive } from "./concurrency-guard.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
-import { featureEnabled, setWslRuntimeConfig } from "./features.js"
+import { featureEnabled, setFeatureRuntimeOverrides, setWslRuntimeConfig } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
@@ -172,7 +172,10 @@ function normalizeTask(raw: unknown): TeamTask | null {
     task.mergeState = raw.mergeState as unknown as WorktreeMergeState
   }
   // 0.21.0：看门狗提示、终止标记与模型元数据快照；旧 task JSON 缺省时保持未设置。
-  if (isRecord(raw.watchdogPrompt) && typeof raw.watchdogPrompt.id === "string") {
+  // 只有“仍在等待决定”的任务才允许带提示：取消/中断/失败/已完成的任务即使旧
+  // JSON 里残留 watchdogPrompt 也要丢弃，否则重启后旧按钮会误杀进程。
+  const pendingStatuses: TeamTask["status"][] = ["running", "waiting_approval"]
+  if (isRecord(raw.watchdogPrompt) && typeof raw.watchdogPrompt.id === "string" && pendingStatuses.includes(task.status)) {
     const prompt = raw.watchdogPrompt
     if (
       typeof prompt.requestedAt === "string" &&
@@ -394,6 +397,11 @@ export class Store {
   runs: TeamRun[] = []
   health: Record<string, ProviderHealth> = {}
   revision = 1
+  /**
+   * 进程身份纪元（pid + 进程启动时间）。revision 在每个新进程里又从 1 起，
+   * 只有和 epoch 一起比较才能区分“同一进程未变”与“重启后撞号”。
+   */
+  readonly epoch = `${process.pid}:${processStartTime()}`
   private tasks = new Map<string, TeamTask>()
   private loaded = false
   private loadedLogs = new Set<string>()
@@ -548,6 +556,7 @@ export class Store {
     }
     this.config = migration.config
     setWslRuntimeConfig(this.config.wsl)
+    setFeatureRuntimeOverrides(this.config.featureOverrides)
     // 配置加载完成后判定写锁归属，必须在恢复中断任务之前完成。
     await this.acquireWriterLock()
     const [rawRuns, rawHealth] = await Promise.all([runsPromise, healthPromise])
@@ -641,6 +650,10 @@ export class Store {
         this.taskRevisions.set(task.id, this.revision)
       }
     }
+    // 新进程的 revision 又从 1 起；加载完磁盘任务后统一 bump 一次，并把全部
+    // 任务的 revision 对齐到新值，保证首次增量请求能拿到全部任务而不是被过滤。
+    this.revision += 1
+    for (const id of this.tasks.keys()) this.taskRevisions.set(id, this.revision)
     this.listCache = null
   }
 
@@ -747,6 +760,7 @@ export class Store {
       if (readStamp > this.configStamp) {
         this.config = normalizeConfig(rawConfig)
         setWslRuntimeConfig(this.config.wsl)
+        setFeatureRuntimeOverrides(this.config.featureOverrides)
         this.configStamp = readStamp
         changed = true
       }
@@ -858,6 +872,7 @@ export class Store {
   async setConfig(next: TeamConfig): Promise<TeamConfig> {
     this.config = normalizeConfig(next)
     setWslRuntimeConfig(this.config.wsl)
+    setFeatureRuntimeOverrides(this.config.featureOverrides)
     this.incrementRevision()
     await this.atomicPersistConfig()
     return this.config
@@ -1111,6 +1126,25 @@ export class Store {
 `)
         }
         this.dirtyTaskIds.delete(id)
+      }
+      // 在途异步写（persistQueues 尚未 settle）里的任务也要同步补写一次：
+      // 进程退出时那些 Promise 不会完成，仅靠 dirtyTaskIds 可能漏掉已排队但未落盘的任务。
+      for (const id of [...this.persistQueues.keys()]) {
+        if (!this.dirtyTaskIds.has(id) && this.persistTimers.has(id)) continue
+        const task = this.tasks.get(id)
+        if (!task) continue
+        const file = path.join(this.paths.tasks, `${id}.json`)
+        const tmp = `${file}.${process.pid}.crash2.tmp`
+        try {
+          mkdirSync(path.dirname(file), { recursive: true })
+          writeFileSync(tmp, `${JSON.stringify({ ...task, events: task.events.slice(-50) }, null, 2)}
+`, { encoding: 'utf8', mode: 0o600 })
+          renameSync(tmp, file)
+        } catch (error) {
+          try { unlinkSync(tmp) } catch {}
+          process.stderr.write(`cli-team-console: crash flush inflight task ${id} failed: ${formatError(error)}
+`)
+        }
       }
     } catch (error) {
       process.stderr.write(`cli-team-console: crash flush failed: ${formatError(error)}

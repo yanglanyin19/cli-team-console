@@ -407,6 +407,11 @@ export interface TeamConfig {
   providers: Record<string, ProviderConfig>
   /** Read-only member projections keyed by memberId; never a scheduler or permission layer. */
   members: Record<string, TeamMember>
+  /**
+   * 用户持久化的运行开关覆盖（键为 FeatureSwitchName）。缺省时全部使用默认值；
+   * 环境变量仍然优先于这里的覆盖，便于测试与临时回退。
+   */
+  featureOverrides?: Record<string, boolean>
 }
 
 export type CliErrorCategory =
@@ -750,6 +755,8 @@ export interface SnapshotPerf {
 
 export interface TeamSnapshot {
   revision: number
+  /** 进程身份纪元（pid:startTime）；与 revision 一起判定“无变化”，防止重启撞号。 */
+  epoch?: string
   currentSessionId?: string
   config: TeamConfig
   runs: TeamRun[]

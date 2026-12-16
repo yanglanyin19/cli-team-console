@@ -54,6 +54,8 @@ export interface WatchdogOptions {
   isPaused?: () => boolean
   /** 到达阈值只提示不终止时调用（写入任务提示与信号快照）。 */
   onNotice?: (snapshot: WatchdogSignalSnapshot, meta: { idleTimeoutMs: number; autoKillAfterMs: number; mode: WatchdogMode }) => void | Promise<void>
+  /** 提示已发出后输出恢复（touch）时调用，用于清除残留提示，避免误杀正常输出的 CLI。 */
+  onActivity?: () => void | Promise<void>
   /** 每次看门狗判定都调用（信号快照日志）。 */
   onSignal?: (snapshot: WatchdogSignalSnapshot, meta: { decision: "notify" | "defer" | "kill"; idleTimeoutMs: number; autoKillAfterMs: number; mode: WatchdogMode }) => void | Promise<void>
   /** 信号快照关联的日志/任务文件，用于 mtime 变化信号。 */
@@ -295,7 +297,9 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   const arm = (): void => {
     clear()
     if (stopped) return
-    const anchor = noticeActive ? lastCheckAt : lastOutputAt
+    // 只要发生过一次判定，就以“最近一次判定”为锚点重新计时，避免旧
+    // lastOutputAt 让 remaining 恒为 1ms（notify 与 enforce-defer 都一样）。
+    const anchor = Math.max(lastOutputAt, lastCheckAt)
     const remaining = Math.max(1, anchor + effectiveIdleMs() - clock.now())
     timer = clock.setTimer(() => {
       timer = undefined
@@ -402,8 +406,11 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
     touch: (bytes = 0) => {
       outputBytes += Math.max(0, bytes)
       lastOutputAt = clock.now()
+      const wasNotifying = noticeActive
       noticeActive = false
       extraIdleMs = 0
+      // 输出恢复说明进程仍在工作：清掉残留提示，避免用户对着旧提示点“终止”误杀。
+      if (wasNotifying) void options.onActivity?.()
       arm()
     },
     snapshot: async () => (groupPid ? [groupPid] : []),
@@ -467,6 +474,9 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
             const enforce = featureEnabled("watchdogMultiSignalEnforce")
             if (enforce && snapshot.signals.shadowActive) {
               await options.onSignal?.(snapshot, { ...metaBase, decision: "defer" })
+              // 多信号影子判活为真：进程仍在工作，推迟到下一个完整空闲窗口再判。
+              // 计时锚点用 lastCheckAt（arm 已改为取两者较大值），否则 remaining 恒为
+              // 1ms 形成重布防忙循环；idle 仍从 lastOutputAt 累计，硬上限不会丢失。
               arm()
               return
             }

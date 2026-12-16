@@ -4,6 +4,7 @@ import type {
   ApprovalDecision,
   ProviderConfig,
   TaskMode,
+  TaskModelSnapshot,
   TeamMember,
   TeamRun,
   TeamTask,
@@ -21,7 +22,7 @@ import { approveBatch, approveTask, hostReviewApproval } from "./task-approvals.
 import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
 
 import {
-  adapterFor, assertProviderModelKnown, buildAntigravitySession, closeWarmAcp, discoverProviderModels,
+  adapterFor, assertProviderModelKnown, buildAntigravitySession, buildOpenCodeContextEnv, closeWarmAcp, discoverProviderModels,
   prepareSkillPlan, resolveModelSnapshot, resolveSelectedSkills, runHeadlessProcess, skillRootsForRequest,
   tryRunAntigravityAcp, tryRunDoubaoAcp,
 } from "./task-deps.js"
@@ -369,7 +370,7 @@ export class TaskManager {
     const nextModel = overrides.model === undefined
       ? undefined
       : assertPlainText(overrides.model, "model", 200).trim()
-    if (overrides.model !== undefined && !nextModel) throw new Error("model 不能为空")
+    // 允许显式传空串表示“回到 CLI 默认模型”（清除任务级 model），而不是维持旧模型。
     if (nextModel && !provider.custom) {
       await assertProviderModelKnown(provider, nextModel, { cacheFile: this.store.paths.modelsCache })
     }
@@ -407,6 +408,13 @@ export class TaskManager {
     runtime.interruptReason = undefined
     runtime.pendingApprovals = []
     if (task.worktreePath) runtime.worktreeRequested = true
+    // 本轮模型/上下文变化后必须重算 modelSnapshot，否则快照仍冻结首次派发时的
+    // 上下文来源与上限，UI 会显示“用户覆盖”但实际按旧上下文跑。
+    const nextContextWindow = overrides.contextWindow !== undefined ? overrides.contextWindow.trim() : task.contextWindow
+    const effectiveNextModel = nextModel !== undefined ? nextModel : (task.model || provider.model || "")
+    const refreshedSnapshot: TaskModelSnapshot | undefined = effectiveNextModel
+      ? await resolveModelSnapshot(provider, effectiveNextModel, { contextWindow: nextContextWindow?.trim() || provider.contextWindow })
+      : undefined
     await this.store.updateTask(
       taskId,
       (current) => {
@@ -419,37 +427,26 @@ export class TaskManager {
         current.pendingApprovals = undefined
         current.attempt = normalizeAttempt(current.attempt) + 1
         current.progress = { phase: "queued", label: "追加指令排队中" }
-        if (nextModel) current.model = nextModel
-        if (overrides.reasoningEffort !== undefined) {
-          current.reasoningEffort = overrides.reasoningEffort.trim() || undefined
-        }
-        if (overrides.contextWindow !== undefined) {
-          current.contextWindow = overrides.contextWindow.trim() || undefined
-        }
+        if (nextModel !== undefined) current.model = nextModel
+        if (overrides.reasoningEffort !== undefined) current.reasoningEffort = overrides.reasoningEffort.trim() || undefined
+        if (overrides.contextWindow !== undefined) current.contextWindow = overrides.contextWindow.trim() || undefined
         if (nextMode) current.mode = nextMode
         if (nextSkills) current.skillIds = nextSkills.map((skill) => skill.id)
+        current.modelSnapshot = refreshedSnapshot
       },
       true,
     )
     const overridden: string[] = []
-    if (nextModel) overridden.push(`model=${nextModel}`)
+    if (nextModel !== undefined) overridden.push(`model=${nextModel || "(清除→CLI 默认)"}`)
     if (overrides.reasoningEffort !== undefined) overridden.push(`reasoningEffort=${overrides.reasoningEffort.trim() || "(清除)"}`)
     if (overrides.contextWindow !== undefined) overridden.push(`contextWindow=${overrides.contextWindow.trim() || "(清除)"}`)
     if (nextMode) overridden.push(`mode=${nextMode}`)
     if (nextSkills) overridden.push(`skillIds=${nextSkills.map((skill) => skill.id).join(",") || "(空)"}`)
     if (overridden.length) {
       this.store.appendEvent(taskId, {
-        type: "status",
-        role: "system",
+        type: "status", role: "system",
         text: `本轮覆写参数：${overridden.join(", ")}`,
-        data: {
-          kind: "chat_param_override",
-          model: nextModel,
-          reasoningEffort: overrides.reasoningEffort,
-          contextWindow: overrides.contextWindow,
-          mode: nextMode,
-          skillIds: nextSkills?.map((skill) => skill.id),
-        },
+        data: { kind: "chat_param_override", model: nextModel, reasoningEffort: overrides.reasoningEffort, contextWindow: overrides.contextWindow, mode: nextMode, skillIds: nextSkills?.map((skill) => skill.id) },
       })
     }
     this.store.appendEvent(taskId, { type: "message", role: "user", text: truncateBytes(body, 8000) })
@@ -775,6 +772,15 @@ export class TaskManager {
           agyUnrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
         )
       }
+      // 只有注入真正能落地（standalone + 开关开 + 上下文来源为 user + 能安全合并用户 env）
+      // 才不记降级；否则保留 degradedParams，避免“选了上下文但没注入”却显示成已覆盖。
+      const opencodeInjectedEnv = await buildOpenCodeContextEnv({
+        providerId: provider.id,
+        standalone: provider.opencodeStandalone === true,
+        enabled: featureEnabled("opencodeContextInjection"),
+        modelSnapshot: task.modelSnapshot,
+        existing: process.env.OPENCODE_CONFIG_CONTENT,
+      })
       const invocation = adapter.build({
         provider,
         prompt,
@@ -782,11 +788,7 @@ export class TaskManager {
         model: effectiveModel,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
-        opencodeContextInjected: provider.id === "opencode" &&
-          provider.opencodeStandalone === true &&
-          featureEnabled("opencodeContextInjection") &&
-          task.modelSnapshot?.contextSource === "user" &&
-          typeof task.modelSnapshot.contextMax === "number",
+        opencodeContextInjected: Object.keys(opencodeInjectedEnv).length > 0,
         providerVersion: this.store.health[provider.id]?.version,
         resumeSessionId,
         preferContinue,
@@ -815,7 +817,7 @@ export class TaskManager {
       }
 
       const [spec] = await Promise.all([
-        resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd),
+        resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd, opencodeInjectedEnv),
         this.store.updateTask(taskId, (current) => {
           current.progress = { phase: "working", label: "执行中" }
         }),
@@ -894,7 +896,7 @@ export class TaskManager {
           pluginDirs: plan.pluginDirs,
           antigravity: agy,
         })
-        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args, effectiveCwd)
+        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args, effectiveCwd, opencodeInjectedEnv)
         this.throwIfCancelled(runtime)
         this.throwIfStopping(runtime)
         await runHeadlessProcess({
@@ -962,6 +964,7 @@ export class TaskManager {
         current.error = reason ?? runtime.cancelReason ?? "任务已取消"
         current.exitCode = exitCode ?? current.exitCode
         current.progress = { phase: "done", label: "已取消" }
+        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
       },
       true,
     )
@@ -980,6 +983,7 @@ export class TaskManager {
         current.finishedAt = nowIso()
         current.error = reason
         current.progress = { phase: "done", label: "已中断" }
+        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
       },
       true,
     )
@@ -997,6 +1001,7 @@ export class TaskManager {
         current.finishedAt = nowIso()
         current.error = truncateBytes(message, 8000)
         current.progress = { phase: "done", label: "失败" }
+        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
       },
       true,
     )

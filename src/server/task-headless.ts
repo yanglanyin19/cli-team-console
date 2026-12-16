@@ -169,21 +169,16 @@ export async function runHeadlessProcess(input: {
 
   // OpenCode standalone context injection (verified v2.4.5): merged env config,
   // never writes user opencode.json; background service ignores this env so it
-  // is only applied when the provider explicitly uses --standalone.
-  let opencodeContextEnv: Record<string, string> = {}
-  if (
-    task.providerId === "opencode" &&
-    featureEnabled("opencodeContextInjection") &&
-    store.config.providers.opencode?.opencodeStandalone === true &&
-    task.modelSnapshot?.contextSource === "user" &&
-    typeof task.modelSnapshot.contextMax === "number"
-  ) {
-    const injected = await (await import("./models.js")).buildOpenCodeConfigInjection({
-      model: task.modelSnapshot.model,
-      contextMax: task.modelSnapshot.contextMax,
-    })
-    if (injected) opencodeContextEnv = injected
-  }
+  // is only applied when the provider explicitly uses --standalone. The helper
+  // merges into an existing OPENCODE_CONFIG_CONTENT instead of overwriting it,
+  // and returns {} when injection cannot be applied safely.
+  const opencodeContextEnv = (await import("./models.js")).buildOpenCodeContextEnv({
+    providerId: task.providerId,
+    standalone: store.config.providers.opencode?.opencodeStandalone === true,
+    enabled: featureEnabled("opencodeContextInjection"),
+    modelSnapshot: task.modelSnapshot,
+    existing: process.env.OPENCODE_CONFIG_CONTENT,
+  })
   let child: ChildProcess
   try {
     child = spawn(spec.file, spec.args, {
@@ -248,6 +243,12 @@ export async function runHeadlessProcess(input: {
             text: `看门狗：CLI 已 ${Math.round(snapshot.idleMs / 1000)} 秒无输出，进程仍在运行（未自动终止）。请选择继续等待、延长或终止。`,
             data: { kind: "watchdog_notice", promptId, idleMs: snapshot.idleMs, idleTimeoutMs: meta.idleTimeoutMs, autoKillAfterMs: meta.autoKillAfterMs, snapshot },
           })
+        },
+        onActivity: () => {
+          // 输出恢复后清掉残留提示：否则旧提示会留在任务记录里（重启读回），
+          // 用户对着旧提示点“终止”会误杀仍在正常输出的 CLI。
+          if (!store.getTask(task.id)?.watchdogPrompt) return
+          void store.updateTask(task.id, (current) => { current.watchdogPrompt = undefined }).catch(() => undefined)
         },
       })
     : undefined

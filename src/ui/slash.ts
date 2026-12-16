@@ -61,8 +61,12 @@ export function detectSlashToken(value: string, caret: number): SlashDetection |
   const token = match[1]
   const start = before.length - token.length
   if (token.length > 64) return null
+  // 出现第二个斜杠即为路径或 URL 片段（/usr/bin、//double、/mnt/c/x），
+  // 绝不能拦截为命令；含路径分隔符的 token 一律按原文发送。
   if (token.indexOf("/", 1) !== -1) return null
+  if (token.includes(String.fromCharCode(92))) return null
   if (!/^\/[A-Za-z0-9_.:-]*$/.test(token)) return null
+  // 光标后面紧跟非空白字符时（例如在词中间），不当作命令补全触发。
   return { start, query: token.slice(1) }
 }
 

@@ -339,8 +339,31 @@ export async function hostReviewApproval(
   return store.getTask(input.taskId) as TeamTask
 }
 
-export async function approveBatch(
+/**
+ * 汇总当前所有 waiting_approval 任务的待审请求种子（与快照下发 batchDigest 的口径一致）。
+ * 批量审批允许传入“全量摘要”，因此这里必须覆盖全部任务而不是某个子集。
+ */
+export function collectPendingSeed(
   store: Store,
+): Array<{ taskId: string; approvalId: string; command?: string; question: string }> {
+  const seed: Array<{ taskId: string; approvalId: string; command?: string; question: string }> = []
+  for (const task of store.listTasks()) {
+    if (task.status !== "waiting_approval") continue
+    const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
+    for (const approval of queue) {
+      if (approval.status !== "pending") continue
+      seed.push({
+        taskId: task.id,
+        approvalId: approval.id,
+        command: approval.command,
+        question: approval.question,
+      })
+    }
+  }
+  return seed
+}
+
+export async function approveBatch(  store: Store,
   runtimeFor: (taskId: string) => TaskRuntime,
   input: {
     items: Array<{ taskId: string; approvalId: string; command?: string }>
@@ -369,7 +392,13 @@ export async function approveBatch(
   }
   const actualDigest = computeApprovalBatchDigest(resolvedEntries)
   if (actualDigest !== input.batchDigest) {
-    throw new Error(`审批批次摘要不匹配（预期 ${actualDigest}，收到 ${input.batchDigest}），可能已有新增或变更，请刷新后确认`)
+    // 快照下发的 batchDigest 覆盖“当前全部待审请求”；当 UI 只批量处理其中一部分
+    // （例如只处理当前会话内的任务）时，请求子集的摘要必然与全量摘要不同。
+    // 接受“全量摘要”同样合法，避免多任务同时待审批时批量放行必报错。
+    const fullDigest = computeApprovalBatchDigest(collectPendingSeed(store))
+    if (input.batchDigest !== fullDigest) {
+      throw new Error(`审批批次摘要不匹配（预期 ${actualDigest}，收到 ${input.batchDigest}），可能已有新增或变更，请刷新后确认`)
+    }
   }
   const updated: TeamTask[] = []
   for (const item of input.items) {

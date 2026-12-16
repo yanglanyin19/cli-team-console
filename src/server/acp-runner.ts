@@ -520,7 +520,14 @@ export class AcpSessionRunner extends EventEmitter {
     const ms = this.opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
     if (ms <= 0) return
     this.idleTimer = setTimeout(() => {
-      this.emit("idleTimeout")
+      // 回合进行中（等待长工具调用等）5 分钟无帧并不等于会话死亡：只上报
+      // 活跃回合 idle 信号并重新计时，绝不强杀正在执行的任务回合。
+      const activeTurn = this.activeTurnGeneration !== null
+      this.emit("idleTimeout", { activeTurn })
+      if (activeTurn) {
+        this.bumpIdleTimer()
+        return
+      }
       void this.close()
     }, ms)
     this.idleTimer.unref()

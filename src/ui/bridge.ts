@@ -94,6 +94,8 @@ export class HostBridge {
   private stateDetail = ""
   private httpToken = standaloneToken()
   private events: EventSource | null = null
+  /** standalone SSE 是否仍在推送；断线后即使轮询成功也不能算“事件驱动可用”。 */
+  private eventsHealthy = false
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
@@ -135,6 +137,11 @@ export class HostBridge {
 
   get isConnected(): boolean {
     return this.initialized && !this.disposed
+  }
+
+  /** True only while the standalone SSE channel is delivering frames. */
+  get eventStreamHealthy(): boolean {
+    return this.eventsHealthy && this.events !== null && !this.disposed
   }
 
   hasCapability(name: string): boolean {
@@ -281,7 +288,7 @@ export class HostBridge {
   }
 
   dispose(): void {
-    this.events?.close();this.events = null
+    this.events?.close();this.events = null;this.eventsHealthy = false
     if (this.disposed) return
     this.disposed = true
     window.removeEventListener("message", this.listener)
@@ -332,7 +339,13 @@ export class HostBridge {
   private startEvents(): void {
     if (this.disposed || this.events) return
     const source = new EventSource(`${window.location.origin}/events`)
+    source.onopen = () => {
+      // 重连成功即恢复事件驱动；失败时回退到 1s/4s 轮询。
+      this.eventsHealthy = true
+      this.setConnection("connected", "standalone 事件流已连接")
+    }
     source.onmessage = (event) => {
+      this.eventsHealthy = true
       try {
         const data: unknown = JSON.parse(event.data as string)
         if (isRecord(data)) this.handleIncoming(data, typeof data.id === "string" || typeof data.id === "number" ? data.id : null)
@@ -340,7 +353,12 @@ export class HostBridge {
         /* ignore malformed frames */
       }
     }
-    source.onerror = () => this.markDegraded("standalone 事件流中断，退回轮询")
+    source.onerror = () => {
+      // EventSource 会自动重连，但断线期间必须显式回退到轮询，否则首屏后
+      // 一直等事件、不再刷新。onopen 重连成功后再恢复事件驱动。
+      this.eventsHealthy = false
+      this.markDegraded("standalone 事件流中断，已回退 1s/4s 轮询")
+    }
     this.events = source
   }
 

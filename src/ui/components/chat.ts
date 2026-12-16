@@ -346,10 +346,16 @@ export class ChatViewController {
     this.input.addEventListener("keyup",e=>{if(["ArrowLeft","ArrowRight","Home","End"].includes(e.key)&&!e.isComposing)this.updateSlash()})
     this.input.addEventListener("keydown",e=>{
       if(e.isComposing||e.keyCode===229)return
-      if(this.slashOpen){
+      // 斜杠面板只吃“无修饰键”的导航键；Ctrl/Cmd/Alt+Enter 仍按发送处理，
+      // Shift+Enter 仍是换行，避免面板打开时发送/换行被吞。
+      const plain=!e.ctrlKey&&!e.metaKey&&!e.altKey
+      if(this.slashOpen&&plain){
         if(e.key==="ArrowDown"){e.preventDefault();this.moveSlash(1);return}
         if(e.key==="ArrowUp"){e.preventDefault();this.moveSlash(-1);return}
-        if(e.key==="Tab"||e.key==="Enter"){e.preventDefault();this.selectSlash();return}
+        if(e.key==="Tab"){e.preventDefault();this.selectSlash();return}
+        // Enter 只有在斜杠命令位于行首（前面仅空白）时才当作“选中命令”；
+        // 像 `ls /` 这种句中斜杠按 Enter 应当原样发送，不能误选 /clear 清空整段。
+        if(e.key==="Enter"&&!e.shiftKey&&this.slashAtLineStart()){e.preventDefault();this.selectSlash();return}
         if(e.key==="Escape"){e.preventDefault();this.closeSlash();return}
       }
       const mode=this.sendKeyMode()
@@ -549,8 +555,12 @@ export class ChatViewController {
     const skills=this.app.chatResources?.skills??[]
     const items=filterSlashItems(det.query,slashSkillItems(skills))
     if(items.length===0){this.closeSlash();return}
+    const prevActiveId=this.slashItems[this.slashActive]?.id
     this.slashStart=det.start;this.slashItems=items;this.slashOpen=true
-    if(this.slashActive<0||this.slashActive>=items.length)this.slashActive=0
+    // 过滤后按 id 重新定位选中项：直接沿用旧索引会在列表变短时漂移，
+    // 指向另一条命令甚至越界。找不到就回到第一项。
+    const remapped=prevActiveId?items.findIndex(item=>item.id===prevActiveId):-1
+    this.slashActive=remapped>=0?remapped:0
     this.renderSlash()
     this.slashPanel.hidden=false;this.input.setAttribute("aria-expanded","true")
   }
@@ -582,13 +592,30 @@ export class ChatViewController {
     this.slashPanel.hidden=true;this.slashPanel.replaceChildren();this.input.setAttribute("aria-expanded","false")
   }
 
+  /** 斜杠命令是否位于当前行行首（前面只有空白）：决定 Enter 是选中还是发送。 */
+  private slashAtLineStart():boolean{
+    if(this.slashStart<0)return false
+    const lineStart=this.input.value.lastIndexOf("\n",this.slashStart-1)+1
+    return this.input.value.slice(lineStart,this.slashStart).trim()===""
+  }
+
+  /** 计算当前斜杠 token 的结束位置：从 slashStart 起取连续非空白字符。 */
+  private slashTokenEnd(value:string):number{
+    if(this.slashStart<0)return value.length
+    const rest=value.slice(this.slashStart)
+    const match=/^[^\s]*/.exec(rest)
+    return this.slashStart+(match?match[0].length:0)
+  }
+
   private selectSlash():void{
     const item=this.slashItems[this.slashActive]
     if(!item){this.closeSlash();return}
-    const caret=this.input.selectionStart??this.input.value.length
     const value=this.input.value
-    const start=this.slashStart<0?caret-1:this.slashStart
-    const before=value.slice(0,start),after=value.slice(caret)
+    const start=this.slashStart<0?(this.input.selectionStart??value.length)-1:this.slashStart
+    // 结束位置必须按 token 本身计算，不能用当前光标：光标移到 token 前面再按
+    // Enter 时，旧实现会把整段文本当 after 再拼回去（`hello /model hello /`）。
+    const end=Math.max(start,this.slashTokenEnd(value))
+    const before=value.slice(0,start),after=value.slice(end)
     if(item.group==="skill"&&item.skillId){
       this.input.value=before+after
       if(this.skillIds.has(item.skillId))this.skillIds.delete(item.skillId);else this.skillIds.add(item.skillId)
@@ -598,7 +625,7 @@ export class ChatViewController {
     if(item.group==="console"){
       const id=item.id
       if(id==="new"){this.closeSlash();this.resetNewChat();return}
-      if(id==="stop"){this.closeSlash();this.input.value=value;void this.stop(this.stopBtn);return}
+      if(id==="stop"){this.closeSlash();void this.stop(this.stopBtn);return}
       if(id==="clear"){this.input.value="";this.closeSlash();this.input.focus();return}
       if(id==="settings"){this.closeSlash();this.app.openSettings();return}
       if(id==="help"){this.closeSlash();this.input.value=before+after;this.app.notify("斜杠命令：/model <id> /new /stop /clear /settings /help；CLI 原生命令原样透传；/usr/... 路径不拦截","info");this.input.focus();return}
@@ -823,6 +850,7 @@ export class ChatViewController {
   }
 
   private async submit():Promise<void>{
+    this.closeSlash()
     let prompt=this.input.value.trim();if(!prompt)return
     const guard=this.envGuardMsg()
     if(guard){this.app.notify(guard,"warn");return}
@@ -855,7 +883,10 @@ export class ChatViewController {
     try{
       if(t&&!cwdChanged){
         if(!this.app.sendChatTurn)throw new Error("sendChatTurn 尚未接线")
-        await this.app.sendChatTurn(t.id,prompt,{model:this.model||undefined,reasoningEffort:this.effort||undefined,contextWindow:this.context||undefined,skillIds,mode:this.mode})
+        // 已有任务选「默认模型」时 model 为空串：必须显式传空以清除 task.model，
+        // 否则 `model||undefined` 会丢掉空串，任务继续跑旧模型却显示默认。
+        const modelOverride=t.model&&!this.model?"":(this.model||undefined)
+        await this.app.sendChatTurn(t.id,prompt,{model:modelOverride,reasoningEffort:this.effort||undefined,contextWindow:this.context||undefined,skillIds,mode:this.mode})
       }else{
         if(!this.providerId){this.app.notify("请先在设置中启用一个 CLI","warn");this.app.openSettings();return}
         if(!this.app.startChatTurn)throw new Error("startChatTurn 尚未接线")
@@ -868,6 +899,7 @@ export class ChatViewController {
         await this.app.startChatTurn({providerId:this.providerId,cwd:nextCwd||t?.cwd||"",mode:this.mode,model:this.model||undefined,reasoningEffort:this.effort||undefined,contextWindow:this.context||undefined,skillIds,prompt:finalPrompt})
       }
       this.input.value=""
+      this.closeSlash()
       if(this.onceEditAllowed){this.onceEditAllowed=false;this.mode="read";this.syncCli();this.syncParams()}
     }catch(err){this.app.notify(`发送失败：${err instanceof Error?err.message:String(err)}`,"error")}
   }

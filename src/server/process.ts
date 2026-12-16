@@ -865,7 +865,12 @@ export function isWslCommand(command: string): boolean {
  * bridge switch is on. wsl.js is imported lazily so this module keeps no
  * load-time cycle with it.
  */
-export async function resolveSpawnSpec(command: string, args: string[], cwd?: string): Promise<SpawnSpec> {
+export async function resolveSpawnSpec(
+  command: string,
+  args: string[],
+  cwd?: string,
+  innerEnv: Record<string, string> = {},
+): Promise<SpawnSpec> {
   if (!isWslCommand(command)) return await buildSpawnSpec(command, args)
   const { featureEnabled, getWslDistroConfig } = await import("./features.js")
   if (!featureEnabled("wslCliBridge")) {
@@ -882,7 +887,9 @@ export async function resolveSpawnSpec(command: string, args: string[], cwd?: st
   const marker = randomUUID()
   return {
     file: exe,
-    args: wsl.buildWslArgs(distro, found.path, args, pathValue, {}, cwd, marker),
+    // 任务级 env（如 OPENCODE_CONFIG_CONTENT）必须显式进入 wsl.exe -- env 列表，
+    // 否则宿主 env 不会自动透传到发行版内层进程。
+    args: wsl.buildWslArgs(distro, found.path, args, pathValue, innerEnv, cwd, marker),
     wsl: true,
     display: `wsl.exe -d ${distro} -- ${found.path} ${args.join(" ")}`.trim(),
   }

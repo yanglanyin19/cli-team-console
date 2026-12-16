@@ -14,6 +14,16 @@ All notable user-facing changes to `cli-team-console` are documented in this fil
 - **First-screen & runtime performance**: tiny entry `index.ts` + lazy `core.ts`, disk snapshot cache served first with background refresh, incremental `team_snapshot` delta with full-reconcile fallback, SSE event-driven standalone refresh with polling fallback, rAF stream coalescing, crash-safe synchronous flush, legacy task JSON compatibility.
 - **Stability & rollback switches**: 9 new feature switches (snapshot cache, incremental snapshot, event-driven refresh, UI frame coalesce, crash flush, watchdog shadow/enforce, session process reuse, OpenCode context injection), session/process reuse default off with no cross-task/cross-model reuse; added watchdog false-kill probe, A/B benchmark, soak and fault-injection tests.
 
+### Fixed (0.21.0 hidden defects, no version bump)
+- **Snapshot cache vs incremental collision**: snapshots carry a process `epoch` (pid+startTime); `unchanged` now requires both revision and epoch. Loading disk tasks bumps revision and realigns every task. Cached first-screen/local snapshots strip approvals and watchdog prompts and never feed `sinceRevision`; delta merge checks epoch and rejects cached baselines, falling back to an immediate full reconcile on mismatch.
+- **Batch approval digest**: snapshots and `team_approve_batch` compute `batchDigest` over all pending requests and accept either the subset or full digest, fixing the "digest mismatch" error when several tasks await approval.
+- **Watchdog**: clears stale prompts on output resume, cancel/interrupt/fail/finish, and drops terminal-task prompts on reload; fixes the 1ms re-arm busy loop under enforce+shadow; ACP active-turn idle now records a signal instead of killing; cross-session watchdog prompts are surfaced in a top strip.
+- **OpenCode**: follow-up turns refresh the model snapshot; `OPENCODE_CONFIG_CONTENT` deep-merges the user's existing env (degrades instead of clobbering) and propagates into WSL; `opencodeContextInjected` reflects the actual injection; context precedence is single-turn choice > provider override; selecting the default model clears the task-level model.
+- **Slash palette**: mid-line slashes like `ls /` no longer select/clear on Enter; navigation ignores Ctrl/Cmd/Alt; selection is remapped by id after filtering; replacement range uses the token end; the overlay closes on submit.
+- **Settings**: search term persists across the 1s rebuild; matching collapsed cards auto-expand; dangerous confirmations focus Cancel; "restore default avatar" is confirmed; new watchdog threshold and feature-switch entries persist to `TeamConfig.featureOverrides` (env still wins).
+- **Performance & consistency**: SSE disconnect now truly falls back to polling; event-driven refresh gains a 500ms cap plus in-flight replay to avoid starvation; crash flush writes in-flight persists; `snapshotDiskCache` off clears the stale cache file.
+- **Acceptance report**: `artifacts/reports/0.21.0/REPORT.md` numbers corrected to match `bench-0210.json` (dispatch→first output is +3.4% slower), noting thresholds were post-hoc and that "first-screen interactive" only checks a DOM marker and "startup" means server-ready.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added & Improved
