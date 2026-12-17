@@ -114,27 +114,33 @@ let corePromise: Promise<CoreApi> | null = null
 
 function loadCore(): Promise<CoreApi> {
   if (!corePromise) {
-    corePromise = import("./core.js").then((mod) => {
-      const api = mod.createCore({
-        standaloneMode,
-        serverVersion,
-        writeMessage,
-        getBroadcaster: () => broadcaster,
-        timings: { processStartAt, mainEvalAt: MODULE_EVAL_AT },
-      })
-      core = api
-      api.setRootsSupported(clientSupportsRoots)
-      if (rootsInitialized) api.onInitialized()
-      if (initializeServedAt !== null) api.markInitializeServedAt(initializeServedAt)
-      for (const message of queuedRootsMessages.splice(0)) {
-        try {
-          api.handleRootsResponse(message)
-        } catch {
-          // ignore malformed host responses
+    corePromise = import("./core.js")
+      .then((mod) => {
+        const api = mod.createCore({
+          standaloneMode,
+          serverVersion,
+          writeMessage,
+          getBroadcaster: () => broadcaster,
+          timings: { processStartAt, mainEvalAt: MODULE_EVAL_AT },
+        })
+        core = api
+        api.setRootsSupported(clientSupportsRoots)
+        if (rootsInitialized) api.onInitialized()
+        if (initializeServedAt !== null) api.markInitializeServedAt(initializeServedAt)
+        for (const message of queuedRootsMessages.splice(0)) {
+          try {
+            api.handleRootsResponse(message)
+          } catch {
+            // ignore malformed host responses
+          }
         }
-      }
-      return api
-    })
+        return api
+      })
+      .catch((error) => {
+        // 避免瞬态加载失败把 corePromise 永久卡在 rejected 状态。
+        corePromise = null
+        throw error
+      })
   }
   return corePromise
 }
@@ -143,7 +149,17 @@ function loadCore(): Promise<CoreApi> {
 
 function snapshotCacheEnabled(): boolean {
   const raw = (process.env.CLI_TEAM_SNAPSHOT_DISK_CACHE ?? "").trim().toLowerCase()
-  return !(raw === "0" || raw === "false" || raw === "off")
+  if (raw === "0" || raw === "false" || raw === "off") return false
+  if (raw === "1" || raw === "true" || raw === "on") return true
+  try {
+    const cfg = JSON.parse(readFileSync(path.join(entryPaths.data, "config.json"), "utf8")) as unknown
+    if (isRecord(cfg) && isRecord(cfg.featureOverrides) && cfg.featureOverrides.snapshotDiskCache === false) {
+      return false
+    }
+  } catch {
+    // 配置文件不存在或不可解析时按默认开启处理。
+  }
+  return true
 }
 
 function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {

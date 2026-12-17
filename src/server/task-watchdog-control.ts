@@ -19,6 +19,9 @@ export async function decideTaskWatchdog(
   if (!task) throw new Error(`任务不存在: ${taskId}`)
   if (isTerminal(task.status)) throw new Error(`任务已结束，无待决看门狗提示: ${task.status}`)
   const watchdog = runtime.watchdog
+  if (!task.watchdogPrompt && !watchdog?.noticePending()) {
+    throw new Error("当前任务没有待决的看门狗提示（可能已恢复输出或已处理）")
+  }
   const ms = Math.min(60 * 60_000, Math.max(1_000, Math.trunc(Number.isFinite(extendMs) ? extendMs : 300_000)))
   if (action === "terminate") {
     const promptId = task.watchdogPrompt?.id

@@ -473,6 +473,13 @@ export class Store {
     return this.readOnlyMode
   }
 
+  /** 启动异常等场景下强制降级为只读模式（fail-closed，防止未初始化状态写入共享目录）。 */
+  markReadOnly(reason: string): void {
+    this.readOnlyMode = true
+    this.readOnlyReason = reason
+    this.holdsWriterLock = false
+  }
+
   isLoaded(): boolean {
     return this.loaded
   }
@@ -1006,6 +1013,7 @@ export class Store {
    * flush is chained onto the same per-task queue.
    */
   private enqueueLogLine(id: string, line: string): Promise<void> {
+    if (this.readOnlyMode) return Promise.resolve()
     const bytes = Buffer.byteLength(line, "utf8")
     let buffer = this.logBuffers.get(id)
     if (!buffer) {
@@ -1029,6 +1037,11 @@ export class Store {
 
   private flushLogBuffer(id: string): Promise<void> {
     const buffer = this.logBuffers.get(id)
+    if (this.readOnlyMode) {
+      if (buffer?.timer) clearTimeout(buffer.timer)
+      this.logBuffers.delete(id)
+      return Promise.resolve()
+    }
     if (!buffer || !buffer.lines.length) {
       return this.logQueues.get(id)?.catch(() => undefined) ?? Promise.resolve()
     }
@@ -1091,6 +1104,7 @@ export class Store {
    * 尚未落盘的任务 JSON 与日志缓冲。失败只写 stderr，不抛出。
    */
   flushAllSync(): void {
+    if (this.readOnlyMode) return
     try {
       for (const [id, buffer] of [...this.logBuffers.entries()]) {
         if (buffer.timer) clearTimeout(buffer.timer)
@@ -1120,12 +1134,12 @@ export class Store {
           writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}
 `, { encoding: 'utf8', mode: 0o600 })
           renameSync(tmp, file)
+          this.dirtyTaskIds.delete(id)
         } catch (error) {
           try { unlinkSync(tmp) } catch {}
           process.stderr.write(`cli-team-console: crash flush task ${id} failed: ${formatError(error)}
 `)
         }
-        this.dirtyTaskIds.delete(id)
       }
       // 在途异步写（persistQueues 尚未 settle）里的任务也要同步补写一次：
       // 进程退出时那些 Promise 不会完成，仅靠 dirtyTaskIds 可能漏掉已排队但未落盘的任务。

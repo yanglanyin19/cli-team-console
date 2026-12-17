@@ -62,14 +62,15 @@
 ### ui
 
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
-- `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、防抖刷新、`sinceRevision` 条件轮询、`eventLimit=20`、任务详情懒加载、设置页模型缓存、审批动作与主题应用。
-- `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态。
-- `src/ui/components/chat.ts`：3-Chip 顶栏（CLI / 模式 / 目录+选择器）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护。
-- `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
+- `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、localStorage 首屏快照缓存、增量 delta 合并与全量对账回退、standalone SSE 事件驱动刷新（断线自动回退 `sinceRevision` 1s/4s 轮询）、rAF 流式合帧、跨会话看门狗顶部条刷新、`eventLimit=20`、任务详情懒加载、审批动作与主题应用。
+- `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态；批量审批走 `confirmAction`（`danger: true`）。
+- `src/ui/components/chat.ts`：单套自适应布局（保留 `session.t3Layout` 切换）、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护。
+- `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、看门狗提示条（继续等待 / 延长 / 终止二次确认，不承诺 checkpoint/resume）、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
-- `src/ui/components/settings.ts`：基础/高级页签分栏、按 `providerId` 隔离的防抖自动保存、不支持参数折叠或明确提示、OpenCode `--standalone` 与 Qoder `400K`/`1M` 标签、高级页 Doctor 环境诊断卡。
+- `src/ui/components/settings.ts`：「常用 / 进阶 / 高级」三档页签 + 搜索（持久化且自动展开命中卡片）、删除调试行与重复发送快捷键、合并头像入口、OpenCode `--standalone`/可核验计费与上下文档位、Qoder `400K`/`1M` 标签、看门狗阈值与运行开关入口（持久化 `TeamConfig.featureOverrides`，env 优先）、危险操作二次确认（`confirmAction`）、高级页 Doctor 环境诊断卡。
 - `src/ui/components/diff-drawer.ts`：按需打开抽屉（单文件安全内联，兼容 MCP App 沙箱 CSP），展示 Worktree Unified Diff、`merge-tree` 冲突预检、脏工作区引导（禁自动 stash）、一键 `--no-ff` 合并、二次确认清理 worktree 与 24h 撤销合并。
 - `src/ui/components/playbooks.ts`：协作模板抽屉组件，提供 3 套内置协作模板启动器与共享结论卡（Conclusion Card）。
+- `src/ui/slash.ts`：斜杠面板纯逻辑：`/` 触发、路径字面量（如 `/usr/bin`）不拦截、模糊分组过滤（控制台内置 / CLI 原生透传 / 技能挂载）、IME 与修饰键防误触。
 - `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务归一化、结构化错误与开关归一化。
 - `src/ui/theme.ts` / `src/ui/assets.ts`：主题预设、自定义颜色、内置动物头像与安全素材解析。
 
@@ -164,7 +165,7 @@
 
 - **能力矩阵（`src/shared/capabilities.ts`）**：统一描述各内置 CLI 的 `reasoningEfforts` 与 `contextWindows` 真实支持集合，由 Adapter 与设置页共享数据源；`config.ts` 不再静默清空不合法枚举，UI 对不支持的已存配置显式保留并渲染警示。
 - **两级显式回退**：① 派发与 ACP 会话下发阶段先经 `resolveEffortDegradation` / `resolveContextDegradation` 就近降级，并把 `degradedParams` 写入任务字段与事件（不再静默过滤 `minimal`）；② 运行期若未产出任何 `tool`/文本副作用即因启动参数校验错误退出，允许在不更换模型的前提下最多触发一次剥离可选参数的重试。
-- **用户显式恢复**：`task.watchdog` 开启时，headless 子进程 idle 超时或异常退出会清理进程组并保留半截输出；等待授权（`runtime.pendingApprovals` 非空）期间 pause idle 计时，审批解除后恢复强杀；`detached` 在 Windows 恒为 `false`，不随开关变化，进程组清理由 `taskkill /PID /T /F` 完成。异常退出在 `exit`（早于 `close`）时按已记录的进程组 PID 执行 Windows `taskkill /T /F` 或 POSIX 负 pid 强杀。`team_task_retry` / `team_task_takeover` 使用既有 `appOnlyMeta` 声明 `["app"]` 可见性；服务端 `tools/list` 仍返回全部工具，请求元数据由客户端提供，仓库内无可信来源信号，因此模型侧是否隐藏取决于宿主，不是服务端硬隔离，需真机验证。恢复动作复用 `buildTeamContext`，不自动换模型、扩权或审批。关闭开关时错误文案保持旧路径。
+- **用户显式恢复**：`task.watchdog` 开启时（0.21.0 默认 `mode="notify"`、`idleTimeoutMs=120000`、`autoKillAfterMs=0`），headless 子进程达到 idle 阈值默认只写入多信号快照日志并触发控制台提示（继续等待 / 延长 / 终止），不再自动强杀（仅显式 `mode="auto"` 或 `autoKillAfterMs > idleTimeoutMs` 时才自动终止）；等待授权（`runtime.pendingApprovals` 非空）期间暂停 idle 计时。异常退出清理进程组时，Windows 恒为 `detached=false` 并经 WSL 内层清理 + `taskkill /PID /T /F` 执行，清理失败时明确标记非已终止状态与残留风险。`team_watchdog_decision` / `team_task_retry` / `team_task_takeover` 使用既有 `appOnlyMeta` 声明 `["app"]` 可见性；服务端 `tools/list` 仍返回全部工具，请求元数据由客户端提供，模型侧是否隐藏取决于宿主，强制边界由 `sessionNonce` + `assertTaskOwner` 校验。恢复动作复用 `buildTeamContext` 并严格复核 Windows/WSL 路径隔离，不自动换模型、扩权或审批；终止不承诺 checkpoint/resume。
 - **MCP 取消信号**：`src/server/index.ts` 为在途 `tools/call` 维护 `AbortController` 并消费 `notifications/cancelled`，透传 `AbortSignal` 至 `team_wait` 与批量健康探测/更新检查，实现长调用即时中断。
 
 ## 结构化 CLI 错误
@@ -177,7 +178,7 @@
 
 ## 正交回退开关
 
-16 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量，`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。已收敛 `health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation` 与 `task.watchdog` 为默认开启（保留环境变量置 `0` 紧急回退），移除 `startup.snapshotPrebuild`；高风险或灰度开关 `merge.worktreeReview`、`doubao.acpTransport`、`antigravity.acpTransport`、`wsl.cliBridge` 与 `session.t3Layout` 默认关闭。
+25 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量与 `TeamConfig.featureOverrides`（环境变量优先），`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。已收敛 `health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation` 与 `task.watchdog` 为默认开启，移除 `startup.snapshotPrebuild`；0.21.0 新增 9 个热路径与安全开关（默认关键性能/影子日志开关开启，强制执行/跨任务复用保持默认关闭）；高风险或灰度开关 `merge.worktreeReview`、`doubao.acpTransport`、`antigravity.acpTransport`、`wsl.cliBridge`、`session.t3Layout`、`watchdogMultiSignalEnforce` 与 `sessionProcessReuse` 默认关闭。
 
 | 开关名 | 快照字段 | 环境变量 | 说明 / 默认值 |
 | --- | --- | --- | --- |
@@ -193,10 +194,19 @@
 | `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | 默认开启；单写者目录未变跳过盘扫，只读实例仍全扫 |
 | `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | 默认开启；高频 `message`/`raw` 24ms 合帧，终态/审批即时落盘 |
 | `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认开启；记录 `degradedParams`，关闭保持旧路径 |
-| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用恢复动作 |
+| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用提示与恢复动作 |
 | `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启探测并执行 WSL 本地路径 CLI（禁 `/mnt`） |
 | `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | 默认关闭；开启对话三栏工作台 |
 | `merge.worktreeReview` | `mergeWorktreeReview` | `CLI_TEAM_MERGE_WORKTREE_REVIEW` | 默认关闭；仅开放只读 Diff 审查，开启后允许 UI 安全 `--no-ff` 合并与 24h 撤销 |
+| `snapshotDiskCache` | `snapshotDiskCache` | `CLI_TEAM_SNAPSHOT_DISK_CACHE` | 默认开启；首屏先返回磁盘快照缓存并后台刷新，关闭时清除旧缓存 |
+| `incrementalSnapshot` | `incrementalSnapshot` | `CLI_TEAM_INCREMENTAL_SNAPSHOT` | 默认开启；轮询只传变更任务增量并由前端合并，失配自动全量对账 |
+| `eventDrivenRefresh` | `eventDrivenRefresh` | `CLI_TEAM_EVENT_DRIVEN_REFRESH` | 默认开启；standalone 下通过 SSE 推送 revision 变更，断开回退轮询 |
+| `uiStreamFrameCoalesce` | `uiStreamFrameCoalesce` | `CLI_TEAM_UI_FRAME_COALESCE` | 默认开启；UI 同帧内多次补丁按 rAF 合并渲染 |
+| `storeCrashFlush` | `storeCrashFlush` | `CLI_TEAM_STORE_CRASH_FLUSH` | 默认开启；写盘 debounce + 原子写并在退出时同步 flush 缓冲 |
+| `watchdogMultiSignalShadow` | `watchdogMultiSignalShadow` | `CLI_TEAM_WATCHDOG_MULTI_SIGNAL_SHADOW` | 默认开启；记录多信号判活快照至日志，仅观测不改变行为 |
+| `watchdogMultiSignalEnforce` | `watchdogMultiSignalEnforce` | `CLI_TEAM_WATCHDOG_MULTI_SIGNAL_ENFORCE` | 默认关闭；开启后自动模式/硬上限在影子判活为真时推迟终止、无活跃迹象时才终止 |
+| `sessionProcessReuse` | `sessionProcessReuse` | `CLI_TEAM_SESSION_PROCESS_REUSE` | 默认关闭；允许同基线 ACP 热会话跨轮次复用，禁止跨任务/跨模型 |
+| `opencodeContextInjection` | `opencodeContextInjection` | `CLI_TEAM_OPENCODE_CONTEXT_INJECTION` | 默认开启；OpenCode standalone 下通过 `OPENCODE_CONFIG_CONTENT` 注入用户上下文覆盖 |
 
 ## 启动、快照与日志性能
 

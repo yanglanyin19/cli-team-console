@@ -67,6 +67,10 @@ scripts/smoke.mjs
 scripts/ui-check.mjs
 scripts/qwen-smoke.mjs
 scripts/bench.mjs
+scripts/bench-0210.mjs
+scripts/probe-watchdog-0210.mjs
+scripts/soak-0210.mjs
+scripts/ui-check-0210.mjs
 scripts/screenshot.mjs
 scripts/preview.mjs
 

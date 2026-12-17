@@ -536,7 +536,7 @@ export class ChatViewController {
     this.paramChips.replaceChildren()
     const add=(text:string,cls:string,onClick?:()=>void)=>{const b=el("button",`chat-param-chip ${cls}`);b.type="button";b.textContent=text;if(onClick)b.addEventListener("click",onClick);this.paramChips.appendChild(b)}
     add(`模型 ${parts.model}`,"is-model")
-    if(parts.context)add(`上下文 ${parts.context}`,"is-context",()=>this.openMore())
+    if(parts.context)add(`上下文 ${parts.context}`,"is-context",()=>{(this.contextWrap.hidden?this.modelSelect:this.contextSelect).focus()})
     add(`模式 ${parts.mode}`,"is-mode")
     if(parts.effort)add(parts.effort,"is-effort",()=>this.openMore())
     if(parts.skills)add(parts.skills,"is-skills",()=>this.openMore())

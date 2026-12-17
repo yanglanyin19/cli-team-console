@@ -1,6 +1,5 @@
 import type {
   AntigravityPermissionProfile,
-  ChatSendKey,
   ProviderConfig,
   ProviderHealth,
   ProviderInstallJob,
@@ -659,17 +658,23 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
     button.addEventListener("click", () => {
       if (value === "unrestricted") {
         const noSandboxNote = sandbox?.available === false ? "（本机无沙箱，风险更高）" : ""
-        const confirmed = window.confirm(
-          `我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务${noSandboxNote}`,
-        )
-        if (!confirmed) {
-          // Cancelling high permission always falls back to the scoped profile.
-          pendingProfile = "scoped"
-          confirmedAt = undefined
+        void confirmAction({
+          title: "开启高权限免审模式？",
+          message: `我了解这会跳过全部权限检查，仅用于隔离 worktree 内的 edit 任务${noSandboxNote}`,
+          confirmLabel: "开启 unrestricted",
+          danger: true,
+        }).then((confirmed) => {
+          if (!confirmed) {
+            pendingProfile = "scoped"
+            confirmedAt = undefined
+            syncSelection()
+            return
+          }
+          confirmedAt = new Date().toISOString()
+          pendingProfile = value
           syncSelection()
-          return
-        }
-        confirmedAt = new Date().toISOString()
+        })
+        return
       } else {
         confirmedAt = undefined
       }
@@ -1868,6 +1873,7 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   modeField.append(modeLabel, modeSelect)
   row.appendChild(modeField)
 
+  const watchdogInputs: Partial<Record<"idleTimeoutMs" | "autoKillAfterMs" | "acpIdleTimeoutMs", HTMLInputElement>> = {}
   const secondsField = (key: "idleTimeoutMs" | "autoKillAfterMs" | "acpIdleTimeoutMs", label: string, value: number, allowZero: boolean): void => {
     const field = el("div", "field")
     const name = el("label", "field-label", label)
@@ -1878,8 +1884,17 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
     input.step = "5"
     input.value = String(Math.round(value / 1000))
     input.dataset.watchdogField = key
+    watchdogInputs[key] = input
     input.addEventListener("change", () => {
       const seconds = Math.max(allowZero ? 0 : 5, Math.round(Number(input.value) || 0))
+      const idleSec = key === "idleTimeoutMs" ? seconds : Math.max(5, Math.round(Number(watchdogInputs.idleTimeoutMs?.value) || 120))
+      const autoSec = key === "autoKillAfterMs" ? seconds : Math.max(0, Math.round(Number(watchdogInputs.autoKillAfterMs?.value) || 0))
+      if (autoSec > 0 && autoSec <= idleSec) {
+        const prev = key === "idleTimeoutMs" ? (watchdog.idleTimeoutMs ?? 120_000) : (watchdog.autoKillAfterMs ?? 0)
+        input.value = String(Math.round(prev / 1000))
+        app.notify("自动硬上限必须为 0（关闭）或严格大于无输出提示阈值", "warn")
+        return
+      }
       input.value = String(seconds)
       app.queueConfigPatch({ watchdog: { [key]: seconds * 1000 } }, `${label}已保存`)
     })
@@ -1905,11 +1920,16 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
     box.addEventListener("change", () => {
       app.queueConfigPatch({ featureOverrides: { [descriptor.name]: box.checked } }, `已${box.checked ? "开启" : "关闭"} ${descriptor.label}`)
     })
+    const envForced = overrides[descriptor.name] === undefined && current !== descriptor.defaultEnabled
     const text = el("span", "settings-switch-text")
-    text.append(el("strong", "", descriptor.label), el("span", "settings-switch-desc", descriptor.description))
+    text.append(
+      el("strong", "", envForced ? `${descriptor.label}（环境变量覆盖）` : descriptor.label),
+      el("span", "settings-switch-desc", descriptor.description),
+    )
     item.append(box, text)
-    if (overrides[descriptor.name] === undefined && current !== descriptor.defaultEnabled) {
+    if (envForced) {
       item.classList.add("is-overridden")
+      box.disabled = true
     }
     grid.appendChild(item)
   }

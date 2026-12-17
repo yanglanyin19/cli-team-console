@@ -179,7 +179,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     name: "watchdogMultiSignalEnforce",
     env: "CLI_TEAM_WATCHDOG_MULTI_SIGNAL_ENFORCE",
     label: "看门狗多信号强制执行",
-    description: "开启后自动硬上限/自动模式仅在多信号影子判活为真时才终止（进程存活本身不得单独作为活跃依据）；默认关闭。",
+    description: "开启后自动硬上限/自动模式在多信号影子判活为真时推迟终止、仅在多信号均无活跃迹象时才终止（进程存活本身不得单独作为活跃依据）；默认关闭。",
     defaultEnabled: false,
   },
   {

@@ -689,7 +689,10 @@ function parseQoderModels(stdout: string): ProviderModelOption[] {
   return output
 }
 
-const REALTIME_MODEL_TIMEOUT_MS = 5_000
+const REALTIME_MODEL_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.CLI_TEAM_MODEL_DISCOVERY_TIMEOUT_MS)
+  return Number.isFinite(raw) && raw >= 1_000 && raw <= 60_000 ? Math.round(raw) : 15_000
+})()
 const MODEL_CACHE_TTL_MS = 10 * 60_000
 const MODEL_COOLDOWN_MS = 3 * 60_000
 
@@ -1180,19 +1183,22 @@ export function buildOpenCodeConfigInjection(input: {
       return null
     }
   }
-  const providers = (base.providers && typeof base.providers === "object" && !Array.isArray(base.providers)
-    ? { ...(base.providers as Record<string, unknown>) }
-    : {}) as Record<string, unknown>
-  const providerEntry = (providers[providerKey] && typeof providers[providerKey] === "object" && !Array.isArray(providers[providerKey])
-    ? { ...(providers[providerKey] as Record<string, unknown>) }
-    : {}) as Record<string, unknown>
-  const models = (providerEntry.models && typeof providerEntry.models === "object" && !Array.isArray(providerEntry.models)
-    ? { ...(providerEntry.models as Record<string, unknown>) }
-    : {}) as Record<string, unknown>
-  const modelEntry = (models[modelKey] && typeof models[modelKey] === "object" && !Array.isArray(models[modelKey])
-    ? { ...(models[modelKey] as Record<string, unknown>) }
-    : {}) as Record<string, unknown>
-  modelEntry.limit = { ...((modelEntry.limit as Record<string, unknown>) ?? {}), context: Math.round(input.contextMax) }
+  const asObj = (value: unknown): Record<string, unknown> | null => {
+    if (value === undefined) return {}
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null
+    return { ...(value as Record<string, unknown>) }
+  }
+  const providers = asObj(base.providers)
+  if (!providers) return null
+  const providerEntry = asObj(providers[providerKey])
+  if (!providerEntry) return null
+  const models = asObj(providerEntry.models)
+  if (!models) return null
+  const modelEntry = asObj(models[modelKey])
+  if (!modelEntry) return null
+  const limitEntry = asObj(modelEntry.limit)
+  if (!limitEntry) return null
+  modelEntry.limit = { ...limitEntry, context: Math.round(input.contextMax) }
   models[modelKey] = modelEntry
   providerEntry.models = models
   providers[providerKey] = providerEntry

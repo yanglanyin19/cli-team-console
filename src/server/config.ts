@@ -152,13 +152,16 @@ function optionalPositiveMs(value: unknown, fallback: number, min = 50, max = 24
 
 export function normalizeWatchdogConfig(raw: unknown): WatchdogConfig {
   if (!isRecord(raw)) return { mode: "notify", idleTimeoutMs: DEFAULT_WATCHDOG_IDLE_MS, autoKillAfterMs: 0, acpIdleTimeoutMs: DEFAULT_WATCHDOG_ACP_IDLE_MS }
+  const idleTimeoutMs = optionalPositiveMs(raw.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
+  const rawAuto = raw.autoKillAfterMs === undefined || Number(raw.autoKillAfterMs) <= 0
+    ? 0
+    : optionalPositiveMs(raw.autoKillAfterMs, 0)
+  // 自动硬上限必须严格大于提示阈值，否则首次到达阈值即直接强杀、绕过通知。
+  const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
   return {
     mode: raw.mode === "auto" ? "auto" : "notify",
-    idleTimeoutMs: optionalPositiveMs(raw.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS),
-    // 0 / 缺省 = 自动硬上限关闭；只有显式正数才开启。
-    autoKillAfterMs: raw.autoKillAfterMs === undefined || Number(raw.autoKillAfterMs) <= 0
-      ? 0
-      : optionalPositiveMs(raw.autoKillAfterMs, 0),
+    idleTimeoutMs,
+    autoKillAfterMs,
     acpIdleTimeoutMs: optionalPositiveMs(raw.acpIdleTimeoutMs, DEFAULT_WATCHDOG_ACP_IDLE_MS),
   }
 }
@@ -581,6 +584,13 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
       if (value === undefined) continue
       if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`watchdog.${key} 必须是非负数字`)
       merged[key] = value
+    }
+    const candidateIdle = optionalPositiveMs(merged.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
+    const candidateAuto = merged.autoKillAfterMs === undefined || Number(merged.autoKillAfterMs) <= 0
+      ? 0
+      : optionalPositiveMs(merged.autoKillAfterMs, 0)
+    if (candidateAuto > 0 && candidateAuto <= candidateIdle) {
+      throw new Error("watchdog.autoKillAfterMs 必须为 0（关闭）或严格大于 watchdog.idleTimeoutMs")
     }
     next.watchdog = normalizeWatchdogConfig(merged)
   }

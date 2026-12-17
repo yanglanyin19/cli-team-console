@@ -398,9 +398,11 @@ export async function runHeadlessProcess(input: {
     appendTaskEvent({
       type: "status",
       role: "system",
-      text: outcome.watchdogReason === "user"
-        ? "看门狗：用户确认终止进程组；已保留完整日志与现场（不承诺 checkpoint/resume，仅支持 CLI 原生 resume 或换 CLI/重开）。"
-        : "看门狗：CLI 长时无输出，已由自动模式/硬上限终止进程组；已保留半截输出与现场。",
+      text: outcome.cleanupError
+        ? `看门狗：进程组清理异常（可能存在残留进程：${outcome.cleanupError}）；已保留日志与现场。`
+        : outcome.watchdogReason === "user"
+          ? "看门狗：用户确认终止进程组；已保留完整日志与现场（不承诺 checkpoint/resume，仅支持 CLI 原生 resume 或换 CLI/重开）。"
+          : "看门狗：CLI 长时无输出，已由自动模式/硬上限终止进程组；已保留半截输出与现场。",
       data: {
         kind: "watchdog_timeout",
         idleTimeoutMs: watchdogSettings.idleTimeoutMs,

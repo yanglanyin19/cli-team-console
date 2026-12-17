@@ -25,6 +25,7 @@ import {
 /** Lane prefix used by the legacy status projection (`status:<status>`). */
 const LEGACY_LANE_PREFIX = "status:"
 import type { App } from "../app.js"
+import { confirmAction } from "./confirm.js"
 import { el, icon } from "../dom.js"
 import { isTaskActive, sessionScope, taskForProvider } from "../model.js"
 import { PHASE_STEPS, STATUS_META, phaseIndex } from "../status.js"
@@ -1273,22 +1274,12 @@ export function collectStickyApprovalItems(tasks: TeamTask[]): StickyApprovalIte
   return items
 }
 
-/** FNV-1a 32 位散列：用于在缺少 batchDigest 时构造确定性的批次摘要。 */
-function digestOf(value: string): string {
-  let hash = 0x811c9dc5
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 0x01000193)
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0")
-}
-
-/** 批次摘要：优先沿用服务端下发的 batchDigest，否则按 `taskId:approvalId:command` 派生。 */
+/** 批次摘要：仅使用服务端下发的 SHA-256 摘要，缺失时返回空串触发刷新对账。 */
 function resolveBatchDigest(items: StickyApprovalItem[]): string {
-  const explicit = items.find((item) => item.batchDigest)?.batchDigest
-  if (explicit) return explicit
-  const seed = items.map((item) => `${item.task.id}:${item.id}:${item.command ?? item.question}`).join("|")
-  return digestOf(seed)
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index].batchDigest) return items[index].batchDigest!
+  }
+  return ""
 }
 
 function approvalTargetLabel(item: StickyApprovalItem): string {
@@ -1377,64 +1368,72 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
   if (items.length >= 2) {
     const digest = resolveBatchDigest(items)
     const batch = el("div", "sticky-approval-batch")
-    const digestText = el("span", "sticky-approval-digest is-tabular", `批次摘要 ${digest} · 共 ${items.length} 项`)
+    const digestText = el(
+      "span",
+      "sticky-approval-digest is-tabular",
+      digest ? `批次摘要 ${digest} · 共 ${items.length} 项` : `共 ${items.length} 项待审（待刷新摘要）`,
+    )
     digestText.dataset.batchDigest = digest
     digestText.title = "批量决策会把整批请求一次性回传；摘要用于事后核对"
     let busy = false
     const runBatch = (decision: "allow" | "deny"): void => {
       if (busy) return
       const verb = decision === "allow" ? "允许" : "拒绝"
-      const confirmed = window.confirm(
-        `确认批量${verb}全部 ${items.length} 项待审请求？\n批次摘要：${digest}\n${items.map(describeApprovalItem).join("\n")}`,
-      )
-      if (!confirmed) return
-      busy = true
-      allowAll.disabled = true
-      denyAll.disabled = true
-      const settle = (): void => {
-        busy = false
-        if (allowAll.isConnected) allowAll.disabled = false
-        if (denyAll.isConnected) denyAll.disabled = false
-      }
-      const batchRespond = (app as {
-        respondApprovalBatch?: (input: {
-          items: Array<{ taskId: string; approvalId: string; command?: string }>
-          decision: "allow" | "deny"
-          batchDigest: string
-        }) => Promise<unknown>
-      }).respondApprovalBatch
-      if (typeof batchRespond === "function") {
-        void Promise.resolve(
-          batchRespond.call(app, {
-            items: items.map((item) => ({
-              taskId: item.task.id,
-              approvalId: item.id,
-              command: item.command,
-            })),
-            decision,
-            batchDigest: digest,
-          }),
-        ).finally(settle)
-        return
-      }
-      // 主控尚未接线批量接口时降级为串行回传，保证吸顶条仍然可用。
-      void (async () => {
-        for (const item of items) {
-          try {
-            await (app as unknown as {
-              respondApproval: (
-                task: TeamTask,
-                decision: "allow" | "deny",
-                opener?: HTMLButtonElement,
-                command?: string,
-                approvalId?: string,
-              ) => Promise<boolean>
-            }).respondApproval(item.task, decision, undefined, undefined, item.id)
-          } catch {
-            // 单条失败不阻断后续请求，失败原因由 App 侧提示。
-          }
+      void confirmAction({
+        title: `确认批量${verb} ${items.length} 项请求？`,
+        message: `批次摘要：${digest || "待刷新"}\n${items.map(describeApprovalItem).join("\n")}`,
+        confirmLabel: `批量${verb}`,
+        danger: true,
+      }).then((confirmed) => {
+        if (!confirmed || busy) return
+        busy = true
+        allowAll.disabled = true
+        denyAll.disabled = true
+        const settle = (): void => {
+          busy = false
+          if (allowAll.isConnected) allowAll.disabled = false
+          if (denyAll.isConnected) denyAll.disabled = false
         }
-      })().finally(settle)
+        const batchRespond = (app as {
+          respondApprovalBatch?: (input: {
+            items: Array<{ taskId: string; approvalId: string; command?: string }>
+            decision: "allow" | "deny"
+            batchDigest: string
+          }) => Promise<unknown>
+        }).respondApprovalBatch
+        if (typeof batchRespond === "function") {
+          void Promise.resolve(
+            batchRespond.call(app, {
+              items: items.map((item) => ({
+                taskId: item.task.id,
+                approvalId: item.id,
+                command: item.command,
+              })),
+              decision,
+              batchDigest: digest,
+            }),
+          ).finally(settle)
+          return
+        }
+        // 主控尚未接线批量接口时降级为串行回传，保证吸顶条仍然可用。
+        void (async () => {
+          for (const item of items) {
+            try {
+              await (app as unknown as {
+                respondApproval: (
+                  task: TeamTask,
+                  decision: "allow" | "deny",
+                  opener?: HTMLButtonElement,
+                  command?: string,
+                  approvalId?: string,
+                ) => Promise<boolean>
+              }).respondApproval(item.task, decision, undefined, undefined, item.id)
+            } catch {
+              // 单条失败不阻断后续请求，失败原因由 App 侧提示。
+            }
+          }
+        })().finally(settle)
+      })
     }
     const allowAll = approvalActionButton("批量允许全部", "btn btn-primary btn-small", () => runBatch("allow"))
     const denyAll = approvalActionButton("批量拒绝全部", "btn btn-danger-quiet btn-small", () => runBatch("deny"))

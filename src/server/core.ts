@@ -162,7 +162,9 @@ export function createCore(options: CoreInitOptions): CoreApi {
     try {
       await store.init()
     } catch (error) {
-      process.stderr.write(`cli-team-console: store init failed: ${(error as Error).message}\n`)
+      const msg = (error as Error).message
+      store.markReadOnly(`存储初始化失败，当前实例 fail-closed 降级为只读模式: ${msg}`)
+      process.stderr.write(`cli-team-console: store init failed: ${msg}\n`)
     }
     timings.storeInitMs = Number((performance.now() - storeInitStart).toFixed(2))
     if (featureEnabled("storeCrashFlush")) {

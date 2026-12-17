@@ -23,6 +23,7 @@
 - **设置页**：搜索词持久化，1s 轮询重建不丢失；搜索命中自动展开折叠卡片；危险确认默认聚焦「取消」；「恢复默认形象」二次确认；新增看门狗阈值与运行开关入口（持久化到 `TeamConfig.featureOverrides`，环境变量仍优先）。
 - **性能与一致性**：SSE 断线后真正回退轮询；事件驱动刷新加 500ms 上限与在途补发，避免连续输出饿死；崩溃同步 flush 补写在下途写；`snapshotDiskCache` 关闭时清除旧缓存，避免回放旧数据。
 - **验收报告**：`artifacts/reports/0.21.0/REPORT.md` 数字更正为与 `bench-0210.json` 一致（派发→首输出为 +3.4% 变慢），并注明阈值为事后口径、“首屏可交互”仅验 DOM 标记、“启动”为服务端就绪。
+- **多 CLI 交叉评审二次整改**：提升实时模型探测超时至 15s（可配）并补全 Antigravity 静态目录；修复看门狗影子判活在无子进程 CPU 采样时受宿主 CPU 干扰及 `touch()` 后基线未推进、`team_watchdog_decision` 缺少待决提示校验、清理失败误标 `watchdogTerminated`、`autoKillAfterMs <= idleTimeoutMs` 校验与 `watchdogMultiSignalEnforce` 描述纠偏；修复增量快照及任务详情下全部 `waiting_approval` 任务 `batchDigest` 同步与 `flowDiagnostics` 全量口径；修复清除默认模型后 `modelSnapshot` 丢失与 `modelContextOverrides` 优先级、`OPENCODE_CONFIG_CONTENT` 嵌套非对象拒绝覆盖；修复对话视图 `scheduleChatPatch`/`handleToolResult` 刷新跨会话看门狗顶部条、上下文 chip 聚焦及危险确认统一走 `confirmAction`；补充 `takeover` 跨 Windows/WSL 隔离守卫与 `index.ts`/`core.ts`/`store.ts` 启动及只读防写守卫；同步 `ARCHITECTURE.md` 开关表至 25 项并补齐发布包文档清单。
 
 ## [0.20.0] - 2026-12-14
 

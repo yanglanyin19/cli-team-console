@@ -925,15 +925,16 @@ async function buildSnapshot(
     deltaOptions.sinceRevision > 0 &&
     deltaOptions.sinceRevision < deps.store.revision
   const order = recentTasks.map((task) => task.id)
+  const pendingSeed = collectPendingSeed(deps.store)
   const selectedTasks = incremental
-    ? recentTasks.filter((task) => deps.store.taskRevision(task.id) > (deltaOptions?.sinceRevision ?? 0))
+    ? recentTasks.filter((task) =>
+        deps.store.taskRevision(task.id) > (deltaOptions?.sinceRevision ?? 0) ||
+        (pendingSeed.length > 0 && task.status === "waiting_approval"),
+      )
     : recentTasks
   const taskList = selectedTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
   // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
-  // 摘要口径必须与全量快照一致：即使本次是增量（taskList 只含变更任务），也要按全部
-  // 待审请求计算，否则多任务同时待审批时批量放行必报「摘要不匹配」。复用 collectPendingSeed
-  // 保证快照下发与 approveBatch 校验是同一个口径。
-  const pendingSeed = collectPendingSeed(deps.store)
+  // 增量分支同步包含全部 waiting_approval 任务，避免未变更的待审任务在客户端保留旧摘要。
   if (pendingSeed.length > 0) {
     const batchDigest = computeApprovalBatchDigest(pendingSeed)
     for (const task of taskList) {
@@ -965,7 +966,7 @@ async function buildSnapshot(
     // Read-only shadow compare: both projections are derived from the same
     // task facts, the differences are reported and never written back.
     flowDiagnostics: buildFlowDiagnostics(
-      taskList,
+      recentTasks,
       deps.store.runs.slice(-50).flatMap((run) => run.taskIds),
     ),
     scheduler: deps.tasks.schedulerInfo(),
@@ -1240,7 +1241,25 @@ export async function callTool(
         const fullResult = args.fullResult === true
         const page = await deps.tasks.detailPage(taskId, { eventLimit, eventOffset, resultOffset, resultLimit, fullResult })
         if (!page) return fail(`任务不存在: ${taskId}`)
-        const { task, truncation } = page
+        let { task } = page
+        const { truncation } = page
+        if (task.status === "waiting_approval") {
+          const pendingSeed = collectPendingSeed(deps.store)
+          if (pendingSeed.length > 0) {
+            const batchDigest = computeApprovalBatchDigest(pendingSeed)
+            task = {
+              ...task,
+              ...(task.approval?.status === "pending" ? { approval: { ...task.approval, batchDigest } } : {}),
+              ...(task.pendingApprovals?.length
+                ? {
+                    pendingApprovals: task.pendingApprovals.map((item) =>
+                      item.status === "pending" ? { ...item, batchDigest } : item,
+                    ),
+                  }
+                : {}),
+            }
+          }
+        }
         const run = deps.store.getRun(task.runId) ?? null
         const tail = task.events.slice(-6).map((event) => `[${event.type}] ${truncateBytes(event.text, 800)}`).join("\n")
         const pendingNote = task.pendingApprovals?.length

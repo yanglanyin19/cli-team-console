@@ -325,7 +325,9 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
       mtimeMs(files.taskFile),
     ])
     const cpuNow = options.cpuUsageMs ? options.cpuUsageMs() : processCpuMs()
-    const cpuDelta = Math.max(0, cpuNow - lastCpuSample)
+    // 仅当调用方提供了子进程级/注入采样器时才用于 cpu_delta 判活；默认 processCpuMs()
+    // 属于宿主 Node 进程代理，记录为观测值 cpuMs 而不应触发 shadowActive 误报。
+    const cpuDelta = options.cpuUsageMs ? Math.max(0, cpuNow - lastCpuSample) : 0
     const childSetChanged = childPids.join(",") !== lastChildSet.join(",")
     const logMtimeChanged = logMtime !== undefined && lastLogMtime !== undefined && logMtime !== lastLogMtime
     const taskMtimeChanged = taskMtime !== undefined && lastTaskMtime !== undefined && taskMtime !== lastTaskMtime
@@ -399,12 +401,14 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
       void waiterClosed?.then(() => finish({ code: null, signal: "SIGKILL" }))
     })
     const result = await fallback
-    return { ...result, timedOut: true, cleanupError, watchdogTerminated: true, watchdogReason: reason }
+    return { ...result, timedOut: true, cleanupError, watchdogTerminated: !cleanupError, watchdogReason: reason }
   }
 
   return {
     touch: (bytes = 0) => {
       outputBytes += Math.max(0, bytes)
+      // 活动输出更新时推进信号基线，避免启动期历史输出在随后静默窗口内被误报为新增量。
+      lastSignalOutputBytes = outputBytes
       lastOutputAt = clock.now()
       const wasNotifying = noticeActive
       noticeActive = false
@@ -547,6 +551,9 @@ export function formatProcessFailure(
     (outcome.code !== 0 ? `CLI 退出码 ${outcome.code ?? "null"}${outcome.signal ? `，信号 ${outcome.signal}` : ""}` : "")
   if (!featureEnabled("taskWatchdog")) return legacy
   if (outcome.timedOut) {
+    if (outcome.cleanupError) {
+      return `看门狗：尝试终止进程组失败（可能存在残留进程，请手工检查：${outcome.cleanupError}）；已保留日志与现场。`
+    }
     if (outcome.watchdogReason === "user") {
       return "看门狗：用户确认终止进程组；已保留完整日志与现场。插件不承诺 checkpoint/resume：仅当 CLI 自身支持原生 resume 时续接，否则请换 CLI 或重开任务。"
     }

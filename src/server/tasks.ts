@@ -263,7 +263,7 @@ export class TaskManager {
       const taskId = taskIds[index]
       const scopePaths = parseScopePaths(input.scopePaths)
       const modelSnapshot = model
-        ? await resolveModelSnapshot(provider, model, { contextWindow: input.contextWindow?.trim() || provider.contextWindow })
+        ? await resolveModelSnapshot(provider, model, { contextWindow: input.contextWindow?.trim() })
         : undefined
       const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
       instanceCounters.set(provider.id, instanceNumber)
@@ -408,12 +408,11 @@ export class TaskManager {
     runtime.interruptReason = undefined
     runtime.pendingApprovals = []
     if (task.worktreePath) runtime.worktreeRequested = true
-    // 本轮模型/上下文变化后必须重算 modelSnapshot，否则快照仍冻结首次派发时的
-    // 上下文来源与上限，UI 会显示“用户覆盖”但实际按旧上下文跑。
+    // 本轮模型/上下文变化后重算 modelSnapshot；传空串回退默认模型时同步对齐 provider.model。
     const nextContextWindow = overrides.contextWindow !== undefined ? overrides.contextWindow.trim() : task.contextWindow
-    const effectiveNextModel = nextModel !== undefined ? nextModel : (task.model || provider.model || "")
+    const effectiveNextModel = (nextModel !== undefined ? nextModel : task.model) || provider.model || ""
     const refreshedSnapshot: TaskModelSnapshot | undefined = effectiveNextModel
-      ? await resolveModelSnapshot(provider, effectiveNextModel, { contextWindow: nextContextWindow?.trim() || provider.contextWindow })
+      ? await resolveModelSnapshot(provider, effectiveNextModel, { contextWindow: nextContextWindow?.trim() })
       : undefined
     await this.store.updateTask(
       taskId,

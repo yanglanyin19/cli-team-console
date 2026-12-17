@@ -718,6 +718,7 @@ export class App implements ChatHost {
   private scheduleChatPatch(snapshot: TeamSnapshot): void {
     if (this.features.uiStreamFrameCoalesce === false || typeof window.requestAnimationFrame !== "function") {
       this.chatController?.patch(snapshot)
+      this.renderWatchdogStrip()
       return
     }
     this.pendingChatSnapshot = snapshot
@@ -729,6 +730,7 @@ export class App implements ChatHost {
       if (this.disposed || !next) return
       this.chatController?.patch(next)
       this.renderHeader()
+      this.renderWatchdogStrip()
       this.renderStatusbar()
     })
   }
@@ -1321,6 +1323,11 @@ export class App implements ChatHost {
     note?: string
   }): Promise<boolean> {
     if (this.disposed || !input.items.length) return false
+    if (!input.batchDigest) {
+      this.notify("批量审批摘要尚未就绪，正在刷新最新待审状态", "warn")
+      void this.refreshNow(true)
+      return false
+    }
     if (input.items.some((item) => this.approvalPending.has(item.taskId))) return false
     for (const item of input.items) this.approvalPending.add(item.taskId)
     try {
@@ -2070,8 +2077,15 @@ export class App implements ChatHost {
     }
     for (const candidate of candidates) {
       try {
-        const snapshot = snapshotFromToolResult(candidate)
-        if (!snapshot) continue
+        const rawSnapshot = snapshotFromToolResult(candidate)
+        if (!rawSnapshot) continue
+        const snapshot = rawSnapshot.delta?.incremental
+          ? applySnapshotDelta(this.snapshot, rawSnapshot)
+          : rawSnapshot
+        if (!snapshot) {
+          void this.refreshNow(true)
+          return
+        }
         // 仅当 epoch 相同（同一进程）时才用 revision 单调性丢弃过期推送；
         // 重启后 revision 又从 1 起，跨 epoch 直接采用新快照。
         const sameEpoch = !snapshot.epoch || !this.snapshot?.epoch || snapshot.epoch === this.snapshot.epoch
@@ -2096,6 +2110,7 @@ export class App implements ChatHost {
             this.scheduleChatPatch(snapshot)
             this.renderHeader()
           }
+          this.renderWatchdogStrip()
           this.renderStatusbar()
         } else if (changed && !this.shouldDeferRender("poll")) {
           this.render()

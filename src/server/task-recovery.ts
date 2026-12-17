@@ -2,6 +2,7 @@ import { buildTeamContext, type ContextTaskFact } from "../shared/team-context.j
 import type { ProviderId, TeamTask } from "../shared/types.js"
 import { featureEnabled } from "./features.js"
 import type { Store } from "./store.js"
+import { resolveProviderEnv } from "./task-worktree.js"
 
 export interface TaskRecoveryResult {
   task: TeamTask
@@ -63,6 +64,18 @@ export class TaskRecovery {
     const target = this.store.config.providers[providerId]
     if (!target || !target.enabled) throw new Error(`目标 provider 不存在或未启用: ${providerId}`)
     if (target.id === task.providerId) throw new Error("换人接盘必须选择不同的 provider")
+    const targetEnv = resolveProviderEnv(target, this.store.config.wsl?.distro ?? "")
+    const isPosixCwd = task.cwd.startsWith("/")
+    if (targetEnv.host === "wsl") {
+      if (!isPosixCwd || /^\/mnt(?:\/|$)/.test(task.cwd)) {
+        throw new Error(`WSL CLI 不支持接管 Windows 或 /mnt 路径任务: ${task.cwd}`)
+      }
+      if (task.worktreePath) {
+        throw new Error("WSL CLI 不支持接管带 worktree 的任务")
+      }
+    } else if (isPosixCwd) {
+      throw new Error(`Windows CLI 不支持接管 WSL Linux 路径任务: ${task.cwd}`)
+    }
 
     // Reuse the one existing team-context projection: whitelist, redaction,
     // budget and the read-only/non-instructional wrapper are unchanged.
