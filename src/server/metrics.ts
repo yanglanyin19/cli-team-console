@@ -20,6 +20,40 @@ export function metricsFile(paths: MetricsTarget): string {
   return path.join(paths.logs, "metrics.jsonl")
 }
 
+export interface DispatchStageMetrics {
+  taskId: string
+  providerId: string
+  validateMs: number
+  modelCheckMs: number
+  skillsMs: number
+  worktreeMs: number
+  spawnMs: number
+  firstParsedEventMs: number
+  /** Time from the task's createdAt timestamp to the observed child spawn. */
+  createdAtToSpawnMs?: number
+  totalMs?: number
+}
+
+function roundMs(value: number): number {
+  return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0
+}
+
+/** Append one dispatch_stages metric line with all pipeline sub-stage timings. */
+export function recordDispatchStages(paths: MetricsTarget, stages: DispatchStageMetrics): void {
+  recordMetric(paths, "dispatch_stages", {
+    taskId: stages.taskId,
+    providerId: stages.providerId,
+    validateMs: roundMs(stages.validateMs),
+    modelCheckMs: roundMs(stages.modelCheckMs),
+    skillsMs: roundMs(stages.skillsMs),
+    worktreeMs: roundMs(stages.worktreeMs),
+    spawnMs: roundMs(stages.spawnMs),
+    firstParsedEventMs: roundMs(stages.firstParsedEventMs),
+    ...(stages.createdAtToSpawnMs !== undefined ? { createdAtToSpawnMs: roundMs(stages.createdAtToSpawnMs) } : {}),
+    ...(stages.totalMs !== undefined ? { totalMs: roundMs(stages.totalMs) } : {}),
+  })
+}
+
 export function recordMetric(paths: MetricsTarget, name: string, data: Record<string, unknown> = {}): void {
   try {
     const file = metricsFile(paths)

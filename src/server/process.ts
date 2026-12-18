@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { constants } from "node:fs"
 import { access, lstat, open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
+import { assertArgvBounds } from "../shared/provider-manifest.js"
 import { formatError, truncateBytes } from "./util.js"
 
 export interface SpawnSpec {
@@ -68,11 +69,13 @@ function pathCandidates(command: string): string[] {
 
 const WHICH_CACHE_TTL_MS = 60_000
 const whichCache = new Map<string, { value: string | null; at: number }>()
+const whichInflight = new Map<string, Promise<string | null>>()
 let refreshPathInflight: Promise<boolean> | null = null
 
 /** Clear cached executable lookups (e.g. after PATH updates). */
 export function clearWhichCache(): void {
   whichCache.clear()
+  whichInflight.clear()
 }
 
 /** Locate an executable without invoking a shell (with short in-process TTL cache). */
@@ -84,10 +87,42 @@ export async function which(command: string): Promise<string | null> {
   if (cached && Date.now() - cached.at < WHICH_CACHE_TTL_MS) {
     return cached.value
   }
-  const resolved = await resolveWhichUncached(command, pathValue)
-  if (whichCache.size > 512) whichCache.clear()
-  whichCache.set(cacheKey, { value: resolved, at: Date.now() })
-  return resolved
+  const pending = whichInflight.get(cacheKey)
+  if (pending) return pending
+  let promise: Promise<string | null>
+  promise = resolveWhichUncached(command, pathValue)
+    .then((resolved) => {
+      if (whichCache.size > 512) whichCache.clear()
+      whichCache.set(cacheKey, { value: resolved, at: Date.now() })
+      return resolved
+    })
+    .finally(() => {
+      if (whichInflight.get(cacheKey) === promise) whichInflight.delete(cacheKey)
+    })
+  whichInflight.set(cacheKey, promise)
+  return promise
+}
+
+/**
+ * Non-blocking startup prewarm for `which` lookups and Windows `.cmd`/`.bat`
+ * shim parsing. Errors are swallowed: a slow or missing CLI must never block
+ * initialize or the first snapshot.
+ */
+export async function prewarmCommandCache(commands: readonly string[]): Promise<void> {
+  const unique = [...new Set(commands.map((item) => item.trim()).filter(Boolean))]
+  await Promise.all(
+    unique.map(async (command) => {
+      try {
+        const resolved = await which(command)
+        if (!resolved) return
+        if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved)) {
+          await parseCmdShim(resolved)
+        }
+      } catch {
+        // best-effort warmup only
+      }
+    }),
+  )
 }
 
 async function resolveWhichUncached(command: string, pathValue: string): Promise<string | null> {
@@ -245,16 +280,10 @@ async function parseCmdShimUncached(shimPath: string, size: number): Promise<Par
   )
 }
 
-function assertArg(arg: string): void {
-  if (arg.includes("\u0000")) throw new Error("参数包含 NUL 字符")
-  if (process.platform === "win32" && arg.length > 20000) {
-    throw new Error("Windows 单个命令行参数过长；请缩短提示词或改用支持 stdin 的 CLI")
-  }
-}
-
 /** Build a shell-free spawn specification for the resolved command. */
 export async function buildSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
-  for (const arg of args) assertArg(arg)
+  // V24: single-arg and total-argv bounds apply to Windows, POSIX and WSL spawns.
+  assertArgvBounds([command, ...args], "CLI")
   const resolved = await which(command)
   if (!resolved) throw new Error(`未找到可执行文件: ${command}`)
   const lower = resolved.toLowerCase()
@@ -626,40 +655,104 @@ export async function cleanupWslTask(child: ChildProcess): Promise<void> {
   }
 }
 
+export interface ProcessTreeKillResult {
+  ok: boolean
+  /** True when exit state was actively verified against the OS/child. */
+  verified: boolean
+  pid?: number
+  exitCode?: number | null | undefined
+  error?: string
+  method: "none" | "taskkill" | "posix"
+}
+
+function processIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
 /** Kill a child and its descendants. Windows uses taskkill /T, POSIX kills the process group. */
-export async function killProcessTree(child: ChildProcess, graceMs = 6000): Promise<void> {
+export async function killProcessTree(child: ChildProcess, graceMs = 6000): Promise<ProcessTreeKillResult> {
   const pid = child.pid
   if (!pid) {
-    child.kill()
-    return
+    try {
+      child.kill()
+      return { ok: true, verified: true, method: "none" }
+    } catch (error) {
+      return { ok: false, verified: true, error: formatError(error), method: "none" }
+    }
   }
   if (process.platform === "win32") {
     await cleanupWslTask(child)
+    let taskkillCode: number | null = null
+    let taskkillError: string | undefined
     await new Promise<void>((resolve) => {
       let finished = false
+      let timer: NodeJS.Timeout
       const done = (): void => {
         if (finished) return
         finished = true
         clearTimeout(timer)
         resolve()
       }
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        shell: false,
-        windowsHide: true,
-        stdio: "ignore",
-      })
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL")
+      let killer: ChildProcess
+      try {
+        killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        })
+      } catch (error) {
+        taskkillError = formatError(error)
+        try { child.kill("SIGKILL") } catch { /* ignore */ }
+        done()
+        return
+      }
+      timer = setTimeout(() => {
+        taskkillError = taskkillError ?? "taskkill 超时"
+        try { child.kill("SIGKILL") } catch { /* ignore */ }
         done()
       }, graceMs)
       timer.unref()
-      killer.on("error", () => {
-        child.kill("SIGKILL")
+      killer.on("error", (error) => {
+        taskkillError = formatError(error)
+        try { child.kill("SIGKILL") } catch { /* ignore */ }
         done()
       })
-      killer.on("close", done)
+      killer.on("close", (code) => {
+        taskkillCode = code
+        if (code !== 0) {
+          try { child.kill("SIGKILL") } catch { /* ignore */ }
+        }
+        done()
+      })
     })
-    return
+    // V12: never silently swallow taskkill failure; verify the target really exited.
+    let alive = processIsAlive(pid)
+    if (alive && taskkillCode === 0) {
+      try { child.kill("SIGKILL") } catch { /* ignore */ }
+    }
+    const deadline = Date.now() + Math.min(graceMs, 2000)
+    while (alive && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      alive = processIsAlive(pid)
+    }
+    if (!alive) {
+      return { ok: true, verified: true, pid, exitCode: taskkillCode, method: "taskkill" }
+    }
+    const reason = taskkillError ?? `taskkill exit ${taskkillCode === null ? "null" : taskkillCode}`
+    return {
+      ok: false,
+      verified: true,
+      pid,
+      exitCode: taskkillCode,
+      error: `终止进程树失败（${reason}），目标进程 pid=${pid} 仍存活`,
+      method: "taskkill",
+    }
   }
 
   try {
@@ -668,9 +761,10 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     try {
       child.kill("SIGTERM")
     } catch {
-      return
+      return { ok: true, verified: true, pid, method: "posix" }
     }
   }
+  let closedBeforeTimeout = false
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
       try {
@@ -686,10 +780,20 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     }, graceMs)
     timer.unref()
     child.once("close", () => {
+      closedBeforeTimeout = true
       clearTimeout(timer)
       resolve()
     })
   })
+  const alive = processIsAlive(pid)
+  if (!alive) return { ok: true, verified: true, pid, method: "posix" }
+  return {
+    ok: false,
+    verified: true,
+    pid,
+    error: `POSIX 终止进程组后 pid=${pid} 仍存活${closedBeforeTimeout ? "" : "（等待 close 超时）"}`,
+    method: "posix",
+  }
 }
 
 /** Line-delimited stream splitter with a hard buffer bound. */
@@ -810,6 +914,7 @@ async function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
  * logged for audit.
  */
 export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[]> {
+  if (process.platform !== "win32") return []
   const { since } = options
   const parentPids = new Set(options.parentPids.filter((pid) => Number.isFinite(pid) && pid > 0))
   if (!parentPids.size) return []
@@ -839,12 +944,16 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
           windowsHide: true,
           stdio: "ignore",
         })
-        await new Promise<void>((resolve) => {
-          killer.on("close", () => resolve())
-          killer.on("error", () => resolve())
+        const exitCode = await new Promise<number | null>((resolve) => {
+          killer.on("close", (code) => resolve(code))
+          killer.on("error", () => resolve(null))
         })
-        killed.add(row.pid)
-        options.onLog?.(`已清理延迟残留进程 ${row.name} pid=${row.pid} parent=${row.parentPid}`)
+        if (exitCode === 0 || !processIsAlive(row.pid)) {
+          killed.add(row.pid)
+          options.onLog?.(`已清理延迟残留进程 ${row.name} pid=${row.pid} parent=${row.parentPid}`)
+        } else {
+          options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：taskkill exit ${exitCode === null ? "null" : exitCode}`)
+        }
       } catch (error) {
         options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：${formatError(error)}`)
       }

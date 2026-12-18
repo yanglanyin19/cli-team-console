@@ -16,6 +16,8 @@ export class TaskRecovery {
   constructor(
     private readonly store: Store,
     private readonly pump: () => void,
+    /** V14: clears stale cancel/interrupt flags on the TaskManager runtime. */
+    private readonly onReset?: (taskId: string) => void,
   ) {}
 
   consumeContext(taskId: string): string {
@@ -53,6 +55,7 @@ export class TaskRecovery {
       text: `原地重试已排队（attempt=${updated.attempt}）；未更换模型、未扩大权限。`,
       data: { kind: "task_retry", reason, attempt: updated.attempt },
     })
+    this.onReset?.(taskId)
     this.pump()
     return updated
   }
@@ -127,6 +130,7 @@ export class TaskRecovery {
         contextRedactions: context.redactionCount,
       },
     })
+    this.onReset?.(taskId)
     this.pump()
     return { task: updated, context }
   }

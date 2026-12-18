@@ -1,5 +1,4 @@
 import type { ChildProcess } from "node:child_process"
-import { unlink } from "node:fs/promises"
 import type {
   ApprovalDecision,
   ProviderConfig,
@@ -14,7 +13,7 @@ import { freezeMemberSnapshot } from "../shared/team-members.js"
 import { buildAcpBaselineKey } from "./acp-baseline.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
-import { killProcessTree, resolveSpawnSpec } from "./process.js"
+import { killProcessTree } from "./process.js"
 import { processStartTime } from "./process-identity.js"
 import type { SelectedSkill } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
@@ -22,21 +21,16 @@ import { approveBatch, approveTask, hostReviewApproval } from "./task-approvals.
 import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
 
 import {
-  adapterFor, assertProviderModelKnown, buildAntigravitySession, buildOpenCodeContextEnv, closeWarmAcp, discoverProviderModels,
-  prepareSkillPlan, resolveModelSnapshot, resolveSelectedSkills, runHeadlessProcess, skillRootsForRequest,
-  tryRunAntigravityAcp, tryRunDoubaoAcp,
+  assertProviderModelKnown, closeWarmAcp, discoverProviderModels,
+  resolveModelSnapshot, resolveSelectedSkills, skillRootsForRequest,
 } from "./task-deps.js"
 import {
   activeProviderCounts,
-  buildContextBlock,
-  buildMemberBlocks,
   chooseAutoProvider,
   clamp,
   CwdLockQueue,
   dependenciesSatisfied,
-  environmentBlock,
   globalMaxParallel,
-  hasConcurrentSameProvider,
   isTerminal,
   MAX_PROMPT_BYTES,
   MAX_TASKS_PER_DELEGATE,
@@ -45,7 +39,6 @@ import {
   planDependencies,
   resolveBlockedTasks,
   serialSlotFree,
-  TaskCancelledError,
   taskSummary,
   warnScopeOverlaps,
   type ApproveOptions,
@@ -56,9 +49,9 @@ import {
   type RequestContext,
   type TaskRuntime,
 } from "./task-scheduler.js"
-import { prepareExecutionWorktree, validateCwd } from "./task-worktree.js"
+import { TaskExecutor, sweepProviderOrphanPids } from "./task-execution.js"
+import { applyWorktreePolicyForSend, validateCwd } from "./task-worktree.js"
 import { assertPlainText, formatError, isValidId, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
-import { isGitRepository } from "./worktree.js"
 
 export { buildAcpBaselineKey, taskSummary, validateCwd }
 export type { ApproveOptions, DelegateRequest, DelegateResult, RequestContext }
@@ -72,11 +65,33 @@ export class TaskManager {
   private cwdLockQueue = new CwdLockQueue()
   private shuttingDown = false
   private recovery: TaskRecovery
+  private executor: TaskExecutor
 
   constructor(store: Store, health: HealthService) {
     this.store = store
     this.health = health
-    this.recovery = new TaskRecovery(store, () => this.pump())
+    this.recovery = new TaskRecovery(store, () => this.pump(), (taskId) => this.resetRecoveryRuntime(taskId))
+    this.executor = new TaskExecutor({
+      store,
+      health,
+      runtimes: this.runtimes,
+      active: this.active,
+      cwdLockQueue: this.cwdLockQueue,
+      isShuttingDown: () => this.shuttingDown,
+      runtimeFor: (taskId) => this.runtimeFor(taskId),
+      consumeContext: (taskId) => this.recovery.consumeContext(taskId),
+    })
+  }
+
+  /** V14: retry/takeover must clear stale cancel/interrupt flags before requeue. */
+  private resetRecoveryRuntime(taskId: string): void {
+    const runtime = this.runtimes.get(taskId)
+    if (!runtime) return
+    runtime.cancelRequested = false
+    runtime.cancelReason = undefined
+    runtime.interruptReason = undefined
+    runtime.pendingApprovals = []
+    runtime.watchdog = undefined
   }
 
   async retry(taskId: string, reason?: string): Promise<TeamTask> {
@@ -88,13 +103,13 @@ export class TaskManager {
   }
 
   private readOnlyState(): { mode: boolean; reason?: string } {
-    const mode = this.store.isReadOnly?.() === true
-    const reason = this.store.readOnlyReasonText?.()
+    const mode = this.store.isReadOnly() === true
+    const reason = this.store.readOnlyReasonText()
     return { mode, reason: reason?.trim() || undefined }
   }
 
   pump(): void {
-    if (this.shuttingDown) return
+    if (this.shuttingDown || this.readOnlyState().mode) return
     resolveBlockedTasks(this.store)
     const max = globalMaxParallel(this.store)
     const perProvider = perProviderMaxParallel(this.store)
@@ -180,7 +195,7 @@ export class TaskManager {
   }
 
   async delegate(request: DelegateRequest, context: RequestContext): Promise<DelegateResult> {
-    this.store.assertWritable?.()
+    this.store.assertWritable()
     if (!Array.isArray(request.tasks) || request.tasks.length === 0) throw new Error("tasks 不能为空")
     if (request.tasks.length > MAX_TASKS_PER_DELEGATE) throw new Error(`单次最多 ${MAX_TASKS_PER_DELEGATE} 个任务`)
     const config = this.store.config
@@ -353,6 +368,7 @@ export class TaskManager {
       mode?: TaskMode
     } = {},
   ): Promise<TeamTask> {
+    this.store.assertWritable()
     const task = await this.store.ensureTaskLogLoaded(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
     if (task.status === "running" || task.status === "queued" || task.status === "waiting_approval") {
@@ -407,7 +423,7 @@ export class TaskManager {
     runtime.cancelReason = undefined
     runtime.interruptReason = undefined
     runtime.pendingApprovals = []
-    if (task.worktreePath) runtime.worktreeRequested = true
+    applyWorktreePolicyForSend(runtime, task.mode, nextMode, task.worktreePath)
     // 本轮模型/上下文变化后重算 modelSnapshot；传空串回退默认模型时同步对齐 provider.model。
     const nextContextWindow = overrides.contextWindow !== undefined ? overrides.contextWindow.trim() : task.contextWindow
     const effectiveNextModel = (nextModel !== undefined ? nextModel : task.model) || provider.model || ""
@@ -474,7 +490,10 @@ export class TaskManager {
         true,
       )
       this.store.recomputeRunStatus(task.runId)
-      if (runtime.child) await killProcessTree(runtime.child, 6000)
+      if (runtime.child) {
+        const killed = await killProcessTree(runtime.child, 6000)
+        if (!killed.ok) this.reportKillFailure(taskId, killed.error)
+      }
       const queuedAcp = runtime.acp
       runtime.acp = undefined
       if (queuedAcp) {
@@ -503,8 +522,20 @@ export class TaskManager {
         ;(current as LocalTask).acpWarmActive = false
       })
     }
-    if (runtime.child) await killProcessTree(runtime.child, 6000)
+    if (runtime.child) {
+      const killed = await killProcessTree(runtime.child, 6000)
+      if (!killed.ok) this.reportKillFailure(taskId, killed.error)
+    }
     return (this.store.getTask(taskId) ?? task) as TeamTask
+  }
+
+  private reportKillFailure(taskId: string, error?: string): void {
+    this.store.appendEvent(taskId, {
+      type: "status",
+      role: "system",
+      text: `终止进程树未确认成功：${error ?? "未知原因"}`,
+      data: { kind: "kill_unverified", error },
+    })
   }
 
   async decideWatchdog(taskId: string, action: "continue" | "extend" | "terminate", extendMs = 300_000): Promise<TeamTask> {
@@ -549,464 +580,23 @@ export class TaskManager {
   }
 
   async hostReviewApproval(input: {
-    taskId: string
-    approvalId?: string
-    action: "allow" | "deny" | "escalate"
-    hostAssessment: string
-    note?: string
+    taskId: string; approvalId?: string; action: "allow" | "deny" | "escalate"; hostAssessment: string; note?: string
   }): Promise<TeamTask> {
     return await hostReviewApproval(this.store, (id) => this.runtimeFor(id), input)
   }
 
   async approveBatch(input: {
-    items: Array<{ taskId: string; approvalId: string; command?: string }>
-    decision: ApprovalDecision
-    batchDigest: string
-    note?: string
+    items: Array<{ taskId: string; approvalId: string; command?: string }>; decision: ApprovalDecision; batchDigest: string; note?: string
   }): Promise<TeamTask[]> {
     return await approveBatch(this.store, (id) => this.runtimeFor(id), input)
   }
 
-  private async execute(taskId: string): Promise<void> {
-    const task = this.store.getTask(taskId)
-    if (!task) return
-    if (task.status !== "queued") return
-    const runtime = this.runtimeFor(taskId)
-    let releaseLock: (() => void) | undefined
-    let agySettingsPath: string | undefined
-    let agyUnrestricted = false
-    runtime.pendingApprovals = []
-    try {
-      if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
-      this.throwIfStopping(runtime)
-      await this.store.updateTask(
-        taskId,
-        (current) => {
-          current.status = "running"
-          current.startedAt = nowIso()
-          current.progress = { phase: "starting", label: "准备中" }
-        },
-        true,
-      )
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      this.store.appendEvent(taskId, { type: "status", role: "system", text: "任务开始执行" })
-      this.store.recomputeRunStatus(task.runId)
-
-      const provider = this.store.config.providers[task.providerId]
-      if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
-      if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
-      const adapter = await adapterFor(provider)
-
-      const needsWorktree = task.mode === "edit" && !task.worktreePath && !!runtime.worktreeRequested
-      const gitRepoPromise = needsWorktree ? isGitRepository(task.cwd) : Promise.resolve(false)
-      const skillsPromise: Promise<SelectedSkill[]> = runtime.skills
-        ? Promise.resolve(runtime.skills)
-        : task.skillIds.length
-          ? resolveSelectedSkills(
-              { skillIds: task.skillIds },
-              this.store.config,
-              runtime.allowedRoots.length ? runtime.allowedRoots : [task.cwd],
-            )
-          : Promise.resolve([])
-      skillsPromise.catch(() => undefined)
-
-      const wt = await prepareExecutionWorktree({
-        store: this.store,
-        task,
-        runtime,
-        provider,
-        gitRepoPromise,
-        throwIfCancelled: () => this.throwIfCancelled(runtime),
-        throwIfStopping: () => this.throwIfStopping(runtime),
-      })
-      const effectiveCwd = wt.effectiveCwd
-      const worktreePath = wt.worktreePath
-      runtime.effectiveCwd = effectiveCwd
-
-      if (task.mode === "edit" && !worktreePath) {
-        releaseLock = await this.cwdLockQueue.acquire(
-          process.platform === "win32" ? effectiveCwd.toLowerCase() : effectiveCwd,
-        )
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
-      }
-
-      let skills = runtime.skills
-      if (!skills) {
-        skills = await skillsPromise
-        runtime.skills = skills
-      }
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      const plan = await prepareSkillPlan({
-        taskId: task.id,
-        providerId: task.providerId,
-        skills,
-        projectRoot: task.mode === "edit" ? worktreePath : undefined,
-        dataDir: this.store.paths.data,
-      })
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      await this.store.updateTask(taskId, (current) => {
-        current.injectedSkills = plan.injectedIds
-      })
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      if (plan.records.length) {
-        this.store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: `技能注入：${plan.records.map((record) => `${record.id}(${record.mode})`).join(", ")}`,
-          data: { records: plan.records },
-        })
-      }
-
-      const followUp = !!runtime.followUpPrompt
-      let resumeSessionId: string | undefined
-      let preferContinue = false
-      let resumeMode: TeamTask["resumeMode"] = task.resumeMode
-      let contextBlock = ""
-      if (followUp) {
-        const concurrent = hasConcurrentSameProvider(this.store, this.active, task)
-        if (!concurrent && adapter.supportsResume && task.providerSessionId) {
-          resumeSessionId = task.providerSessionId
-          resumeMode = "native"
-        } else if (!concurrent && adapter.supportsContinue && task.providerSessionId !== undefined) {
-          preferContinue = true
-          resumeMode = "native"
-        } else if (!concurrent && adapter.supportsContinue && task.events.length > 1) {
-          preferContinue = true
-          resumeMode = "native"
-        } else {
-          resumeMode = "context"
-          contextBlock = buildContextBlock(task)
-          if (concurrent) {
-            this.store.appendEvent(taskId, {
-              type: "status",
-              role: "system",
-              text: adapter.supportsResume || adapter.supportsContinue
-                ? "同 CLI 存在并发活跃任务，已禁用原生续接（--resume/-c/--continue），改为上下文续接"
-                : "同 CLI 存在并发活跃任务，改为上下文续接（该 CLI 无原生续接）",
-              data: { kind: "continue_disabled_concurrent", providerId: task.providerId },
-            })
-          }
-        }
-      }
-
-      const userPrompt = runtime.followUpPrompt ?? task.prompt
-      const env = environmentBlock(task, effectiveCwd, worktreePath, task.branch)
-      const memberBlocks = buildMemberBlocks(this.store, task)
-      const prompt = truncateBytes(
-        [contextBlock, this.recovery.consumeContext(task.id), ...memberBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
-        MAX_PROMPT_BYTES + 64 * 1024,
-      )
-
-      const effectiveModel = task.model || provider.model
-      if (!task.model && effectiveModel) {
-        await this.store.updateTask(taskId, (current) => {
-          current.model = effectiveModel
-        })
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
-      }
-      if (task.providerId === "antigravity" && featureEnabled("antigravityAcpTransport")) {
-        const acpOutcome = await tryRunAntigravityAcp({
-          store: this.store,
-          shuttingDown: () => this.shuttingDown,
-          failTask: (t, msg) => this.failTask(t, msg),
-          finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
-          finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),
-          task,
-          runtime,
-          provider,
-          prompt,
-          effectiveCwd,
-          addDirs: [...plan.pluginDirs, ...plan.addDirs],
-          resumeSessionId,
-          worktreePath,
-        })
-        if (acpOutcome === "handled") return
-      } else if (task.providerId === "doubao" && featureEnabled("doubaoAcpTransport")) {
-        const acpOutcome = await tryRunDoubaoAcp({
-          store: this.store,
-          shuttingDown: () => this.shuttingDown,
-          failTask: (t, msg) => this.failTask(t, msg),
-          finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
-          finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),
-          task,
-          runtime,
-          provider,
-          prompt,
-          effectiveCwd,
-          addDirs: [...plan.pluginDirs, ...plan.addDirs],
-          resumeSessionId,
-          worktreePath,
-        })
-        if (acpOutcome === "handled") return
-      }
-
-      const agy = task.providerId === "antigravity"
-        ? await buildAntigravitySession({
-            store: this.store,
-            task,
-            provider,
-            effectiveCwd,
-            failTask: (t, msg) => this.failTask(t, msg),
-          })
-        : undefined
-      agySettingsPath = agy?.sessionSettingsPath
-      agyUnrestricted = agy?.unrestricted === true
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      if (task.providerId === "antigravity" && !agy) return
-      const appendStartupEvent = (event: {
-        type: "status" | "message" | "tool" | "result" | "error" | "raw"
-        role?: "assistant" | "user" | "system" | "tool"
-        text: string
-        data?: Record<string, unknown>
-      }): void => {
-        this.store.appendEvent(
-          taskId,
-          agyUnrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
-        )
-      }
-      // 只有注入真正能落地（standalone + 开关开 + 上下文来源为 user + 能安全合并用户 env）
-      // 才不记降级；否则保留 degradedParams，避免“选了上下文但没注入”却显示成已覆盖。
-      const opencodeInjectedEnv = await buildOpenCodeContextEnv({
-        providerId: provider.id,
-        standalone: provider.opencodeStandalone === true,
-        enabled: featureEnabled("opencodeContextInjection"),
-        modelSnapshot: task.modelSnapshot,
-        existing: process.env.OPENCODE_CONFIG_CONTENT,
-      })
-      const invocation = adapter.build({
-        provider,
-        prompt,
-        mode: task.mode,
-        model: effectiveModel,
-        reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
-        contextWindow: task.contextWindow || provider.contextWindow,
-        opencodeContextInjected: Object.keys(opencodeInjectedEnv).length > 0,
-        providerVersion: this.store.health[provider.id]?.version,
-        resumeSessionId,
-        preferContinue,
-        addDirs: plan.addDirs,
-        pluginDirs: plan.pluginDirs,
-        antigravity: agy,
-      })
-      if (resumeMode !== "native" && followUp && !contextBlock) {
-        resumeMode = invocation.resumeMode
-      }
-      await this.store.updateTask(taskId, (current) => {
-        current.resumeMode = resumeMode
-        if (invocation.degradedParams?.length) {
-          current.degradedParams = invocation.degradedParams
-        }
-      })
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      if (invocation.degradedParams?.length) {
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: invocation.degradedParams.map((item) => item.reason).join("；"),
-          data: { kind: "param_degraded", degraded: invocation.degradedParams },
-        })
-      }
-
-      const [spec] = await Promise.all([
-        resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd, opencodeInjectedEnv),
-        this.store.updateTask(taskId, (current) => {
-          current.progress = { phase: "working", label: "执行中" }
-        }),
-      ])
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      appendStartupEvent({
-        type: "status",
-        role: "system",
-        text: `已启动 ${provider.name}`,
-        data: {
-          resumeMode,
-          shim: !!spec.shim,
-          model: effectiveModel || "(CLI 默认)",
-          reasoningEffort: task.reasoningEffort || provider.reasoningEffort || undefined,
-          contextWindow: task.contextWindow || provider.contextWindow || undefined,
-        },
-      })
-      if (agy?.unrestricted) {
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: "Antigravity 高权限免审已启用",
-          data: {
-            kind: "unrestricted_enabled",
-            worktreePath,
-            branch: task.branch,
-            confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
-            platform: process.platform,
-            sandboxAvailable: agy.sandboxAvailable,
-          },
-        })
-      }
-      const hadOptionalParams = Boolean(
-        (task.reasoningEffort || provider.reasoningEffort)?.trim() ||
-          (task.contextWindow || provider.contextWindow)?.trim(),
-      )
-      const keepStdinOpen = provider.custom ? provider.custom.keepStdinOpen === true : false
-      const firstOutcome = await runHeadlessProcess({
-        store: this.store,
-        health: this.health,
-        task,
-        runtime,
-        adapter,
-        spec,
-        cwd: effectiveCwd,
-        stdin: invocation.stdin,
-        keepStdinOpen,
-        unrestricted: agyUnrestricted,
-        allowArgRetry: hadOptionalParams,
-        finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
-        finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),
-      })
-      if (firstOutcome.deferredRetry) {
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: "检测到无副作用启动参数被 CLI 拒绝，已剥离思考强度与上下文参数单次重试（未更换模型）",
-          data: {
-            kind: "startup_arg_retry",
-            reason: firstOutcome.failureText,
-          },
-        })
-        const retryInvocation = adapter.build({
-          provider,
-          prompt,
-          mode: task.mode,
-          model: effectiveModel,
-          reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
-          contextWindow: task.contextWindow || provider.contextWindow,
-          providerVersion: this.store.health[provider.id]?.version,
-          stripOptionalParams: true,
-          resumeSessionId,
-          preferContinue,
-          addDirs: plan.addDirs,
-          pluginDirs: plan.pluginDirs,
-          antigravity: agy,
-        })
-        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args, effectiveCwd, opencodeInjectedEnv)
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
-        await runHeadlessProcess({
-          store: this.store,
-          health: this.health,
-          task,
-          runtime,
-          adapter,
-          spec: retrySpec,
-          cwd: effectiveCwd,
-          stdin: retryInvocation.stdin,
-          keepStdinOpen,
-          unrestricted: agyUnrestricted,
-          allowArgRetry: false,
-          finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
-          finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),
-        })
-      }
-    } catch (error) {
-      if (runtime.interruptReason || this.shuttingDown) {
-        await this.finalizeInterrupted(task, runtime)
-      } else if (error instanceof TaskCancelledError || runtime.cancelRequested) {
-        await this.finalizeCancelled(task, runtime, error instanceof TaskCancelledError ? error.message : runtime.cancelReason)
-      } else {
-        await this.failTask(task, formatError(error))
-      }
-    } finally {
-      runtime.child = undefined
-      if (releaseLock) releaseLock()
-      if (agyUnrestricted) {
-        this.store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: "Antigravity 高权限免审会话结束",
-          data: { kind: "unrestricted_finished", unrestricted: true },
-        })
-      }
-      if (agySettingsPath) await unlink(agySettingsPath).catch(() => undefined)
-    }
+  private async execute(taskId: string): Promise<void> { return this.executor.execute(taskId) }
+  private async finalizeCancelled(task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null): Promise<void> {
+    return this.executor.finalizeCancelled(task, runtime, reason, exitCode)
   }
-
-  private throwIfCancelled(runtime: TaskRuntime): void {
-    if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
-  }
-
-  private throwIfStopping(runtime: TaskRuntime): void {
-    if (this.shuttingDown || runtime.interruptReason) {
-      throw new TaskCancelledError(runtime.interruptReason ?? "MCP Server 正在停止")
-    }
-  }
-
-  private async finalizeCancelled(
-    task: TeamTask,
-    runtime: TaskRuntime,
-    reason: string | undefined,
-    exitCode?: number | null,
-  ): Promise<void> {
-    if (isTerminal(task.status) && task.status !== "running") return
-    this.store.appendEvent(task.id, { type: "status", role: "system", text: `任务已取消：${reason ?? runtime.cancelReason ?? ""}` })
-    await this.store.updateTask(
-      task.id,
-      (current) => {
-        current.status = "cancelled"
-        current.finishedAt = nowIso()
-        current.error = reason ?? runtime.cancelReason ?? "任务已取消"
-        current.exitCode = exitCode ?? current.exitCode
-        current.progress = { phase: "done", label: "已取消" }
-        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
-      },
-      true,
-    )
-    this.store.recomputeRunStatus(task.runId)
-    await this.store.flushTask(task.id)
-  }
-
-  private async finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> {
-    if (isTerminal(task.status)) return
-    const reason = runtime.interruptReason ?? "MCP Server 已停止，任务中断（不会自动恢复）"
-    this.store.appendEvent(task.id, { type: "error", role: "system", text: reason, data: { serverStopped: true } })
-    await this.store.updateTask(
-      task.id,
-      (current) => {
-        current.status = "interrupted"
-        current.finishedAt = nowIso()
-        current.error = reason
-        current.progress = { phase: "done", label: "已中断" }
-        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
-      },
-      true,
-    )
-    this.store.recomputeRunStatus(task.runId)
-    await this.store.flushTask(task.id)
-  }
-
-  private async failTask(task: TeamTask, message: string): Promise<void> {
-    if (isTerminal(task.status)) return
-    this.store.appendEvent(task.id, { type: "error", role: "system", text: truncateBytes(message, 8000) })
-    await this.store.updateTask(
-      task.id,
-      (current) => {
-        current.status = "failed"
-        current.finishedAt = nowIso()
-        current.error = truncateBytes(message, 8000)
-        current.progress = { phase: "done", label: "失败" }
-        current.watchdogPrompt = undefined; current.pendingApprovals = undefined
-      },
-      true,
-    )
-    this.store.recomputeRunStatus(task.runId)
-    await this.store.flushTask(task.id)
-  }
+  private async finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> { return this.executor.finalizeInterrupted(task, runtime) }
+  private async failTask(task: TeamTask, message: string): Promise<void> { return this.executor.failTask(task, message) }
 
   async detail(taskId: string, eventLimit = 400): Promise<TeamTask | undefined> {
     const task = await this.store.ensureTaskLogLoaded(taskId)
@@ -1155,15 +745,22 @@ export class TaskManager {
   async shutdown(): Promise<void> {
     if (this.shuttingDown) return
     this.shuttingDown = true
-    const reason = "MCP Server 已停止，任务中断（不会自动恢复）"
+    const mainReason = "MCP Server 已停止，任务中断（不会自动恢复）"
     const pending: ChildProcess[] = []
     const acpCloses: Promise<void>[] = []
+    const orphanSweeps: Array<Promise<void>> = []
+    const sweepStart = Date.now()
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue
       const runtime = this.runtimeFor(task.id)
-      runtime.interruptReason = reason
+      runtime.interruptReason = mainReason
       runtime.cancelRequested = true
-      if (runtime.child) pending.push(runtime.child)
+      if (runtime.child) {
+        pending.push(runtime.child)
+        if (runtime.child.pid) {
+          orphanSweeps.push(sweepProviderOrphanPids(this.store.config.providers[task.providerId], [runtime.child.pid], sweepStart, 1000))
+        }
+      }
       if (runtime.acp) {
         if (runtime.acp.sessionId) {
           acpCloses.push(runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined))
@@ -1189,6 +786,7 @@ export class TaskManager {
     await Promise.all([
       ...pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)),
       ...acpCloses,
+      ...orphanSweeps,
     ])
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue

@@ -1306,6 +1306,7 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
   const bar = el("section", "sticky-approval-bar")
   bar.dataset.stickyApproval = ""
   bar.setAttribute("aria-label", `待审授权请求，共 ${items.length} 项`)
+  const readOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
 
   const highRisk = items.some((item) => (item.riskLevel ?? "").toLowerCase() !== "low_risk")
   const head = el("div", "sticky-approval-head")
@@ -1338,7 +1339,7 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
     const actions = el("div", "sticky-approval-actions")
     let busy = false
     const respond = (decision: "allow" | "deny", button: HTMLButtonElement): void => {
-      if (busy) return
+      if (busy || readOnly) return
       busy = true
       button.disabled = true
       // 第 5 个参数是审批槽 id：主控接线后用于精确回传，未接线时被忽略。
@@ -1359,6 +1360,10 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
     }
     const allow = approvalActionButton("允许", "btn btn-primary btn-small", () => respond("allow", allow))
     const deny = approvalActionButton("拒绝", "btn btn-danger-quiet btn-small", () => respond("deny", deny))
+    if (readOnly) {
+      allow.disabled = true
+      deny.disabled = true
+    }
     actions.append(allow, deny)
     row.append(text, actions)
     list.appendChild(row)
@@ -1377,7 +1382,7 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
     digestText.title = "批量决策会把整批请求一次性回传；摘要用于事后核对"
     let busy = false
     const runBatch = (decision: "allow" | "deny"): void => {
-      if (busy) return
+      if (busy || readOnly) return
       const verb = decision === "allow" ? "允许" : "拒绝"
       void confirmAction({
         title: `确认批量${verb} ${items.length} 项请求？`,
@@ -1439,8 +1444,18 @@ export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): H
     const denyAll = approvalActionButton("批量拒绝全部", "btn btn-danger-quiet btn-small", () => runBatch("deny"))
     allowAll.dataset.batchDecision = "allow"
     denyAll.dataset.batchDecision = "deny"
+    if (readOnly) {
+      allowAll.disabled = true
+      denyAll.disabled = true
+    }
     batch.append(digestText, allowAll, denyAll)
     bar.appendChild(batch)
+  }
+
+  if (readOnly) {
+    const note = el("p", "sticky-approval-readonly", "只读模式：审批已禁用，请由终端恢复可写后再处理。")
+    note.dataset.readonlyApproval = ""
+    bar.appendChild(note)
   }
 
   return bar

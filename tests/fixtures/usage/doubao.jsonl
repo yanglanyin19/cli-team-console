@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"[REDACTED]"}
+{"type":"stream_event","session_id":"[REDACTED]","message_id":"[REDACTED]","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}}}
+{"type":"assistant","session_id":"[REDACTED]","message":{"id":"[REDACTED]","role":"assistant","content":[{"type":"text","text":"OK"}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"[REDACTED]","result":{"type":"text","content":"OK"},"log_id":"[REDACTED]","message_id":"[REDACTED]","tool_calls_truncated":false}

@@ -198,6 +198,23 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
   },
 ]
 
+export const LEGACY_020_ROLLBACK_SWITCHES = [
+  "snapshotDiskCache",
+  "incrementalSnapshot",
+  "eventDrivenRefresh",
+  "uiStreamFrameCoalesce",
+  "storeCrashFlush",
+  "watchdogMultiSignalShadow",
+  "watchdogMultiSignalEnforce",
+  "sessionProcessReuse",
+  "opencodeContextInjection",
+] as const satisfies readonly FeatureSwitchName[]
+
+/** All nine 0.21 switches off must behave like 0.20 defaults (V30). */
+export function legacy020Compat(flags: Partial<Record<FeatureSwitchName, boolean>>): boolean {
+  return LEGACY_020_ROLLBACK_SWITCHES.every((name) => flags[name] === false)
+}
+
 const SWITCH_BY_NAME = new Map(FEATURE_SWITCHES.map((entry) => [entry.name, entry]))
 
 export function featureSwitch(name: FeatureSwitchName): FeatureSwitchDescriptor {

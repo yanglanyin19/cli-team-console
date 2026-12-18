@@ -236,6 +236,7 @@ export class App implements ChatHost {
   private connectionDetail = ""
   private lastSyncAt: Date | null = null
   private hostTheme: "light" | "dark" | null = null
+  private sessionExpiredShown = false
   private configBusyFlag = false
   configAutoSaveState: AutoSaveState = "idle"
   configAutoSaveText = "自动保存已就绪"
@@ -394,6 +395,7 @@ export class App implements ChatHost {
       onToolCancelled: () => this.handleToolCancelled(),
       onTeamChanged: () => this.handleTeamChanged(),
       onTeardown: () => this.teardown(),
+      onSessionExpired: (detail) => this.handleSessionExpired(detail),
     })
     this.applyTheme()
     this.renderHeader()
@@ -474,7 +476,7 @@ export class App implements ChatHost {
   }
 
   private async fetchSnapshot(reason: "initial" | "poll" | "manual" | "action", forceRender = false): Promise<boolean> {
-    if (this.disposed || this.pollInFlight) return false
+    if (this.disposed || this.pollInFlight || this.bridge.sessionExpired) return false
     this.pollInFlight = true
     try {
       const args: Record<string, unknown> = { eventLimit: SNAPSHOT_POLL_EVENT_LIMIT }
@@ -486,7 +488,7 @@ export class App implements ChatHost {
         if (this.snapshot.epoch) args.sinceEpoch = this.snapshot.epoch
         if (this.features.incrementalSnapshot !== false) args.incremental = true
       }
-      const result = await this.bridge.callTool<unknown>("team_snapshot", args, "read")
+      const result = await this.tool<unknown>("team_snapshot", args, "read")
       if (this.disposed) return false
       const structured = unwrapStructured(result)
       if (isRecord(structured) && structured.unchanged === true && this.snapshot) {
@@ -579,6 +581,9 @@ export class App implements ChatHost {
       return true
     } catch (error) {
       if (this.disposed) return false
+      // Standalone idle expiry is terminal: do not paint a degraded banner or
+      // schedule another poll; handleSessionExpired already showed the guide.
+      if (this.bridge.sessionExpired) return false
       this.snapshotError = errorText(error)
       this.loading = false
       this.bridge.markDegraded(errorText(error))
@@ -657,7 +662,7 @@ export class App implements ChatHost {
       window.clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
-    if (!this.pollingActive || this.disposed || document.hidden) return
+    if (!this.pollingActive || this.disposed || document.hidden || this.bridge.sessionExpired) return
     const intervalMs = delayOverrideMs !== undefined ? delayOverrideMs : this.computePollIntervalMs()
     const eventDriven = this.eventDrivenActive()
     this.pollEl.textContent = eventDriven
@@ -679,7 +684,7 @@ export class App implements ChatHost {
   }
 
   private handleTeamChanged(): void {
-    if (this.disposed || !this.initialized || document.hidden) return
+    if (this.disposed || !this.initialized || document.hidden || this.bridge.sessionExpired) return
     if (this.features.eventDrivenRefresh === false) return
     const now = Date.now()
     if (this.eventChangeFirstAt === 0) this.eventChangeFirstAt = now
@@ -703,6 +708,7 @@ export class App implements ChatHost {
   }
 
   private startPolling(): void {
+    if (this.bridge.sessionExpired) return
     this.pollingActive = true
     this.scheduleNextPoll()
   }
@@ -713,6 +719,41 @@ export class App implements ChatHost {
       window.clearTimeout(this.pollTimer)
       this.pollTimer = null
     }
+  }
+
+  /**
+   * Standalone idle session expired: stop every background loop and show a
+   * blocking guide so the user reopens the terminal-issued link (D3 / V17).
+   */
+  private handleSessionExpired(detail?: string): void {
+    if (this.disposed) return
+    this.stopPolling()
+    if (this.eventChangeTimer !== null) {
+      window.clearTimeout(this.eventChangeTimer)
+      this.eventChangeTimer = null
+    }
+    this.pollEl.textContent = "会话已过期 · 已停止自动刷新"
+    if (this.sessionExpiredShown) return
+    this.sessionExpiredShown = true
+    const backdrop = el("div", "session-expired-backdrop")
+    backdrop.dataset.sessionExpired = ""
+    const dialog = el("section", "session-expired-dialog")
+    dialog.setAttribute("role", "alertdialog")
+    dialog.setAttribute("aria-modal", "true")
+    dialog.setAttribute("aria-label", "会话已过期")
+    const head = el("div", "session-expired-head")
+    head.append(icon("alert", 20))
+    head.appendChild(el("h2", "", "会话已过期"))
+    const body = el("p", "session-expired-body", detail || "会话已过期，请从终端重新打开控制台链接")
+    const hint = el(
+      "p",
+      "session-expired-hint",
+      "当前链接已失效，已停止自动刷新与重连。请回到运行 CLI 团队控制台的终端，重新打开控制台链接。",
+    )
+    dialog.append(head, body, hint)
+    backdrop.appendChild(dialog)
+    this.root.appendChild(backdrop)
+    this.announce("会话已过期，请从终端重新打开控制台链接")
   }
 
   private scheduleChatPatch(snapshot: TeamSnapshot): void {
@@ -1591,7 +1632,10 @@ export class App implements ChatHost {
   }
 
   async tool<T>(name: string, args: Record<string, unknown>, mode: "read" | "write" = "read"): Promise<T> {
-    return this.bridge.callTool<T>(name, args, mode)
+    const result = await this.bridge.callTool<T>(name, args, mode)
+    const error = extractCallToolError(result)
+    if (error) throw new Error(error)
+    return result
   }
 
   setHealth(providerId: string, health: ProviderHealth): void {

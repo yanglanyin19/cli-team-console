@@ -680,7 +680,7 @@ export class HealthService {
     }
     const resolved = await this.resolveArgv(argv.command, argv.args)
     if (resolved.note) return { status: "unsupported", detail: resolved.note }
-    const result = await runCommand(resolved.command, resolved.args, { timeoutMs: 30_000, maxOutputBytes: 256 * 1024 })
+    const result = await runCommand(resolved.command, resolved.args, { timeoutMs: 30_000, maxOutputBytes: 256 * 1024, env: providerSpawnEnv(provider.id) })
     const source = updateSourceLabel(argv)
     const channelMismatch =
       source === "npm registry" && (installChannel(provider) === "winget" || installChannel(provider) === "powershell")
@@ -729,7 +729,7 @@ export class HealthService {
     if (resolved.note) {
       return { kind: "unknown", label: "官方额度未知", detail: resolved.note }
     }
-    const result = await runCommand(resolved.command, resolved.args, { timeoutMs: 20_000, maxOutputBytes: 128 * 1024 })
+    const result = await runCommand(resolved.command, resolved.args, { timeoutMs: 20_000, maxOutputBytes: 128 * 1024, env: providerSpawnEnv(provider.id) })
     if (result.code !== 0 || result.error) {
       return {
         kind: "unknown",
@@ -842,6 +842,7 @@ export class HealthService {
       const result = await runCommandStreaming(resolved.command, resolved.args, {
         timeoutMs: 10 * 60_000,
         maxOutputBytes: 2 * 1024 * 1024,
+        env: providerSpawnEnv(providerId),
         onLine: (stream, line) => this.appendInstallLine(job, stream, line),
       })
       job.exitCode = result.code

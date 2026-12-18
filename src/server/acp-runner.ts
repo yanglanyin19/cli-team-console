@@ -11,16 +11,43 @@
  */
 import { spawn, type ChildProcess } from "node:child_process"
 import { EventEmitter } from "node:events"
+import { readFileSync } from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { safeAllowRules } from "./antigravity-policy.js"
 import type { ParsedEvent } from "./adapters.js"
 import { resolveEffortDegradation } from "../shared/capabilities.js"
 import { buildSpawnSpec, killProcessTree, LineSplitter } from "./process.js"
+import { providerSpawnEnv } from "./cli-env.js"
 import { formatError, isRecord, truncateBytes } from "./util.js"
 
 const MAX_ACP_TEXT_BYTES = 64 * 1024
 const MAX_ACP_INFO_CHARS = 2000
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
+
+let cachedPackageVersion: string | undefined
+
+/** V32: read the current package/plugin version instead of a stale hard-coded literal. */
+function bundledPackageVersion(): string {
+  if (cachedPackageVersion) return cachedPackageVersion
+  let dir = path.dirname(fileURLToPath(import.meta.url))
+  for (let depth = 0; depth < 6; depth += 1) {
+    try {
+      const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")) as { name?: unknown; version?: unknown }
+      if (pkg.name === "cli-team-console" && typeof pkg.version === "string" && pkg.version.trim()) {
+        cachedPackageVersion = pkg.version.trim()
+        return cachedPackageVersion
+      }
+    } catch {
+      // keep walking up
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return "0.21.0"
+}
 
 const PERMISSION_DENIED_TEXT_RE =
   /permission denied|auto-denied|denied by.*(?:rule|policy)|not allowed|blocked by (?:rule|policy)/i
@@ -678,11 +705,11 @@ export class AcpSessionRunner extends EventEmitter {
     const spec = await buildSpawnSpec(this.opts.executable, args)
     const child = spawn(spec.file, spec.args, {
       cwd: this.opts.cwd,
-      env: {
+      env: providerSpawnEnv(this.opts.providerProfile ?? "acp", {
         ...process.env,
         NO_COLOR: "1",
         ...(this.opts.env ?? {}),
-      },
+      }),
       shell: false,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -722,7 +749,7 @@ export class AcpSessionRunner extends EventEmitter {
       },
       clientInfo: {
         name: "cli-team-console",
-        version: this.opts.clientVersion ?? "0.19.5",
+        version: this.opts.clientVersion ?? bundledPackageVersion(),
       },
     })
     if (!isRecord(raw) || raw.protocolVersion !== 1) {

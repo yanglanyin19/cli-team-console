@@ -4,7 +4,7 @@ import { confirmAction } from "./confirm.js"
 import { contextStats, formatTokens } from "../context.js"
 import { el, fmtTime, icon } from "../dom.js"
 import { STATUS_META } from "../status.js"
-import { cliErrorNote, eventTypeLabel, providerAvatar } from "./shared.js"
+import { buildTokenHud, cliErrorNote, eventTypeLabel, providerAvatar } from "./shared.js"
 
 function roleLabel(role: TaskEvent["role"]): string {
   if (role === "assistant") return "CLI"
@@ -206,8 +206,17 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   deny.appendChild(icon("close", 11))
   deny.appendChild(document.createTextNode("拒绝"))
   let busy = false
+  const readOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
+  if (readOnly) {
+    allow.disabled = true
+    deny.disabled = true
+    const roNote = el("p", "inline-approval-note")
+    roNote.dataset.readonlyApproval = ""
+    roNote.textContent = "只读模式：审批已禁用，请由终端恢复可写后重试。"
+    panel.appendChild(roNote)
+  }
   const respond = (decision: "allow" | "deny"): void => {
-    if (busy) return
+    if (busy || readOnly) return
     busy = true
     allow.disabled = true
     deny.disabled = true
@@ -283,6 +292,12 @@ export function buildWatchdogPromptBar(
       void host.decideWatchdog?.(task.id, "terminate").finally(() => { if (stop.isConnected) stop.disabled = false })
     })
   })
+  const watchReadOnly = ((host as unknown as { snapshot?: { scheduler?: { readOnlyMode?: boolean } } }).snapshot?.scheduler?.readOnlyMode) === true
+  if (watchReadOnly) {
+    wait.disabled = true
+    extend.disabled = true
+    stop.disabled = true
+  }
   bar.append(text, wait, extend, stop)
   return bar
 }
@@ -297,6 +312,7 @@ export function buildTaskRecoveryBar(
 ): HTMLElement {
   const bar = el("div", "chat-recovery-bar")
   bar.dataset.taskRecovery = ""
+  const recoveryReadOnly = ((host as unknown as { snapshot?: { scheduler?: { readOnlyMode?: boolean } } }).snapshot?.scheduler?.readOnlyMode) === true
   const retry = document.createElement("button")
   retry.type = "button"
   retry.className = "btn btn-quiet btn-small"
@@ -305,6 +321,7 @@ export function buildTaskRecoveryBar(
   retry.addEventListener("click", () => {
     if (host.retryTask) void host.retryTask(task, retry)
   })
+  if (recoveryReadOnly) retry.disabled = true
   bar.appendChild(retry)
 
   const others = host.providers.filter((p) => p.enabled && p.id !== task.providerId)
@@ -325,6 +342,7 @@ export function buildTaskRecoveryBar(
     takeover.addEventListener("click", () => {
       if (host.takeoverTask && select.value) void host.takeoverTask(task, select.value, takeover)
     })
+    if (recoveryReadOnly) takeover.disabled = true
     bar.append(select, takeover)
   }
   const note = el("span", "chat-recovery-note")
@@ -373,7 +391,7 @@ export function renderTaskSession(
   }
   const meta = el("span", "task-session-meta is-tabular")
   meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
-  head.append(left)
+  head.append(left, buildTokenHud(task))
   if (task.worktreePath) {
     const diffBtn = document.createElement("button")
     diffBtn.type = "button"

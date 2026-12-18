@@ -368,7 +368,7 @@ export async function applyWorktreeMerge(
   if (!featureEnabled("mergeWorktreeReview")) {
     throw new Error("mergeWorktreeReview 开关未开启，本地合并已禁用")
   }
-  store.assertWritable?.()
+  store.assertWritable()
   const token = consumeConfirmToken(input.confirmToken, input.taskId)
   const { task, worktreePath, repoRoot } = await resolveValidatedWorktree(store, input.taskId, { requireTerminal: true })
   return await withRepoMergeLock(repoRoot, async () => {
@@ -540,7 +540,7 @@ export async function undoWorktreeMerge(
   if (!featureEnabled("mergeWorktreeReview")) {
     throw new Error("mergeWorktreeReview 开关未开启，撤销合并已禁用")
   }
-  store.assertWritable?.()
+  store.assertWritable()
   const task = await store.ensureTaskLogLoaded(input.taskId)
   if (!task) throw new Error(`任务不存在: ${input.taskId}`)
   const mergeState = task.mergeState

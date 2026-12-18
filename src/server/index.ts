@@ -6,7 +6,7 @@
  * graph (store/health/tasks/tools) lives in ./core.ts and is loaded through a
  * dynamic import that starts right after stdin listeners are attached.
  */
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 import path from "node:path"
 import { freezeDataDirInfo, serverPaths } from "./paths.js"
 import type { CoreApi } from "./core.js"
@@ -47,7 +47,13 @@ function readServerVersion(root: string): string {
 // fast path below reads straight from this frozen location.
 freezeDataDirInfo()
 const entryPaths = serverPaths()
-const serverVersion = readServerVersion(entryPaths.root)
+// Version is read lazily on the first initialize so module evaluation does no
+// synchronous disk I/O before stdin listeners are attached.
+let serverVersionCache: string | null = null
+function getServerVersion(): string {
+  if (serverVersionCache === null) serverVersionCache = readServerVersion(entryPaths.root)
+  return serverVersionCache
+}
 const processStartAt = 0
 
 function pluginRootDist(): string {
@@ -100,7 +106,7 @@ function initialize(params: Record<string, unknown>): Record<string, unknown> {
     serverInfo: {
       name: "cli-team-console",
       title: "CLI 团队控制台",
-      version: serverVersion,
+      version: getServerVersion(),
     },
     instructions:
       "本 Server 监督本机编程 CLI。先调用 team_snapshot。派发任务用 team_delegate，等待用 team_wait，追加指令用 team_send，停止用 team_cancel。CLI 请求授权时由用户在控制台调用 team_approve 回传决定，不得自行批准。写任务默认使用独立 Git worktree，不自动提交或合并。不得读取凭证，不得默认绕过 CLI 权限。",
@@ -118,7 +124,7 @@ function loadCore(): Promise<CoreApi> {
       .then((mod) => {
         const api = mod.createCore({
           standaloneMode,
-          serverVersion,
+          serverVersion: getServerVersion(),
           writeMessage,
           getBroadcaster: () => broadcaster,
           timings: { processStartAt, mainEvalAt: MODULE_EVAL_AT },
@@ -147,19 +153,125 @@ function loadCore(): Promise<CoreApi> {
 
 // ---- fast cached first snapshot -------------------------------------------
 
-function snapshotCacheEnabled(): boolean {
+function readEntryConfig(): Record<string, unknown> | null {
+  try {
+    const cfg = JSON.parse(readFileSync(path.join(entryPaths.data, "config.json"), "utf8")) as unknown
+    return isRecord(cfg) ? cfg : null
+  } catch {
+    // 配置文件不存在或不可解析时按默认处理。
+    return null
+  }
+}
+
+function snapshotCacheEnabled(cfg?: Record<string, unknown> | null): boolean {
   const raw = (process.env.CLI_TEAM_SNAPSHOT_DISK_CACHE ?? "").trim().toLowerCase()
   if (raw === "0" || raw === "false" || raw === "off") return false
   if (raw === "1" || raw === "true" || raw === "on") return true
-  try {
-    const cfg = JSON.parse(readFileSync(path.join(entryPaths.data, "config.json"), "utf8")) as unknown
-    if (isRecord(cfg) && isRecord(cfg.featureOverrides) && cfg.featureOverrides.snapshotDiskCache === false) {
-      return false
-    }
-  } catch {
-    // 配置文件不存在或不可解析时按默认开启处理。
+  const config = cfg === undefined ? readEntryConfig() : cfg
+  if (config && isRecord(config.featureOverrides) && config.featureOverrides.snapshotDiskCache === false) {
+    return false
   }
   return true
+}
+
+const EMPTY_FALLBACK_CONFIG: Record<string, unknown> = {
+  version: 1,
+  selectionMode: "auto",
+  maxParallel: 3,
+  maxParallelPerProvider: 2,
+  defaultView: "flow",
+  dialogLayout: "right",
+  chatSendKey: "enter",
+  trustedSkillDirectories: [],
+  appearance: { catAssets: {}, theme: "system", accentColor: "", backgroundColor: "", surfaceColor: "" },
+  providers: {
+    qoder: {
+      id: "qoder",
+      name: "Qoder CLI",
+      executable: "qodercli",
+      enabled: true,
+      model: "",
+      color: "#27bd51",
+      commands: { version: ["--version"], auth: [], install: [], update: [], checkUpdate: [], quota: [], models: [] },
+    },
+  },
+  members: {},
+}
+
+function emptySnapshotConfig(raw: Record<string, unknown> | null): Record<string, unknown> {
+  // V29: defaultView 只认合法的 chat/flow，配置文件存在时保留用户选择。
+  const defaultView = raw?.defaultView === "chat" ? "chat" : "flow"
+  const rawProviders = raw && isRecord(raw.providers) && Object.keys(raw.providers).length > 0 ? raw.providers : null
+  return {
+    ...EMPTY_FALLBACK_CONFIG,
+    ...(raw ?? {}),
+    defaultView,
+    providers: rawProviders ?? EMPTY_FALLBACK_CONFIG.providers,
+  }
+}
+
+/**
+ * D6: O(1) fast path for a cold empty data directory (no persisted snapshot
+ * cache and no task files). Returns a provisional empty snapshot marked
+ * `cached: true` + `loading: true` while the full core boots in background.
+ * Never used when tasks exist or a snapshot cache is present, and the real
+ * process epoch is attached so a stale `sinceEpoch` can never collide.
+ */
+function tryEmptySnapshot(args: unknown): Record<string, unknown> | null {
+  const rawConfig = readEntryConfig()
+  if (!snapshotCacheEnabled(rawConfig)) return null
+  if (!isRecord(args)) return null
+  if (args.refreshHealth === true || args.incremental === true || args.sinceRevision !== undefined) return null
+  if (existsSync(path.join(entryPaths.data, "snapshot-cache.json"))) return null
+  let tasksEmpty = false
+  try {
+    tasksEmpty = readdirSync(entryPaths.tasks).length === 0
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== "ENOENT") return null
+    tasksEmpty = true
+  }
+  if (!tasksEmpty) return null
+  const config = emptySnapshotConfig(rawConfig)
+  const rawMax = config.maxParallel
+  const maxParallel = typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax > 0 ? Math.round(rawMax) : 3
+  const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : ""
+  const now = new Date().toISOString()
+  const snapshot = {
+    revision: 1,
+    // Same pid:startTime epoch formula as process-identity/Store, computed
+    // inline to avoid loading node:child_process on the cold first snapshot.
+    epoch: `${process.pid}:${new Date(Date.now() - process.uptime() * 1000).toISOString()}`,
+    ...(sessionId ? { currentSessionId: sessionId } : {}),
+    config,
+    runs: [],
+    tasks: [],
+    health: {},
+    installJobs: [],
+    scheduler: {
+      maxParallel,
+      maxParallelPerProvider: 2,
+      runningCount: 0,
+      queuedCount: 0,
+      activeCwds: [],
+      cwdBlockedQueued: 0,
+    },
+    skillCatalog: [],
+    assets: { cats: {}, avatars: {} },
+    cached: true,
+    cachedAt: now,
+    loading: true,
+    _perf: { refreshMs: 0, snapshotMs: 0, totalMs: 0, taskCount: 0 },
+  }
+  return {
+    content: [
+      {
+        type: "text",
+        text: "团队快照（空数据目录快路径加载中，共 0 个任务；完整服务正在后台初始化）。",
+      },
+    ],
+    structuredContent: snapshot,
+  }
 }
 
 function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
@@ -225,8 +337,10 @@ async function handleRequest(request: unknown): Promise<void> {
   if (request.id === undefined) {
     if (request.method === "notifications/initialized") {
       rootsInitialized = true
+      // Only hosts that advertise roots need the core graph immediately; other
+      // clients let the first fast snapshot answer before core parses.
       if (core) core.onInitialized()
-      else void loadCore().then((api) => api.onInitialized())
+      else if (clientSupportsRoots) void loadCore().then((api) => api.onInitialized())
     }
     // 通知类消息无需回复；notifications/cancelled 用于取消进行中的 tools/call。
     if (request.method === "notifications/cancelled" && isRecord(request.params)) {
@@ -263,8 +377,10 @@ async function handleRequest(request: unknown): Promise<void> {
           if (core) core.markInitializeServedAt(initializeServedAt)
         }
         // Reply first, then start loading the core graph in the background so
-        // the handshake is never delayed by heavy module parsing.
-        setTimeout(() => void loadCore(), 0)
+        // the handshake is never delayed by heavy module parsing. A short delay
+        // lets a same-turn cold snapshot answer from the empty-data fast path.
+        const preloadTimer = setTimeout(() => void loadCore(), 60)
+        preloadTimer.unref()
         return
       }
       case "ping":
@@ -323,10 +439,13 @@ async function handleRequest(request: unknown): Promise<void> {
         }
         // Fast path: cached first-screen snapshot answers before the store is ready.
         if (params.name === "team_snapshot" && (!core || !core.isStoreReady())) {
-          const cached = tryCachedSnapshot(params.arguments)
+          // Probe the empty-dir fast path first: one directory read on a fresh
+          // data dir vs reading the missing cache file.
+          const cached = tryEmptySnapshot(params.arguments) ?? tryCachedSnapshot(params.arguments)
           if (cached) {
             reply(id, cached)
-            setTimeout(() => void loadCore(), 0)
+            const loadTimer = setTimeout(() => void loadCore(), 0)
+            loadTimer.unref()
             return
           }
         }
@@ -419,7 +538,7 @@ async function shutdown(reason: string): Promise<void> {
 async function main(): Promise<void> {
   if (standaloneMode) {
     const { startStandalone } = await import("./standalone.js")
-    const hostInfo = { name: "cli-team-console standalone", version: serverVersion }
+    const hostInfo = { name: "cli-team-console standalone", version: getServerVersion() }
     const hostContext = { displayMode: "fullscreen" }
     const standaloneRoot = path.resolve(process.env.CLI_TEAM_STANDALONE_ROOT ?? process.cwd())
     const handle = await startStandalone({
@@ -491,7 +610,9 @@ async function main(): Promise<void> {
   })
   process.stdout.on("error", (error) => {
     process.stderr.write(`cli-team-console: stdout error: ${error.message}\n`)
-    process.exit(1)
+    // V11: stdout failure must go through idempotent graceful shutdown so
+    // pending task state is flushed and the writer lock is released.
+    void shutdown("stdout error")
   })
   process.on("SIGINT", () => void shutdown("SIGINT"))
   process.on("SIGTERM", () => void shutdown("SIGTERM"))

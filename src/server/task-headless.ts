@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import path from "node:path"
 import type { PermissionDenial, TeamTask, WatchdogSignalSnapshot } from "../shared/types.js"
 import { isQoderSdkWorkerRemoved, isRetryableStartupArgError } from "../shared/capabilities.js"
+import { UsageAccumulator } from "../shared/usage.js"
 import { createParseState, type ProviderAdapter } from "./adapters.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { createTaskEventSink } from "./event-coalescer.js"
@@ -54,6 +55,8 @@ export async function runHeadlessProcess(input: {
   keepStdinOpen: boolean
   unrestricted: boolean
   allowArgRetry?: boolean
+  /** Shared accumulator across retried invocations within the same attempt. */
+  usageAccumulator?: UsageAccumulator
   finalizeInterrupted: (task: TeamTask, runtime: TaskRuntime) => Promise<void>
   finalizeCancelled: (task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null) => Promise<void>
 }): Promise<{ deferredRetry: boolean; failureText: string }> {
@@ -69,11 +72,15 @@ export async function runHeadlessProcess(input: {
     keepStdinOpen,
     unrestricted,
     allowArgRetry = false,
+    usageAccumulator: sharedUsageAccumulator,
     finalizeInterrupted,
     finalizeCancelled,
   } = input
 
-  const state = createParseState()
+  const invocationId = randomId("inv")
+  const usageAccumulator = sharedUsageAccumulator ?? new UsageAccumulator({ providerId: task.providerId })
+  let consumedUsageSamples = 0
+  const state = createParseState({ attempt: task.attempt ?? 1, invocationId })
   const stdoutSplitter = new LineSplitter()
   const stderrSplitter = new LineSplitter(512 * 1024)
   const runStartSeq = task.events.at(-1)?.seq ?? 0
@@ -255,8 +262,7 @@ export async function runHeadlessProcess(input: {
   if (watchdog) runtime.watchdog = watchdog
   child.stdin?.on("error", () => undefined)
 
-  const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {
-    for (const event of events) {
+  const handleEvent = (events: ReturnType<ProviderAdapter["parseLine"]>): void => {    for (const event of events) {
       if (event.type === "tool") hadToolCalls = true
       if (event.type === "tool" || (event.type === "message" && event.role === "assistant")) {
         hadSideEffects = true
@@ -308,6 +314,18 @@ export async function runHeadlessProcess(input: {
     }
   }
 
+  const drainUsageSamples = (): void => {
+    const samples = state.usageSamples ?? []
+    if (samples.length <= consumedUsageSamples) return
+    for (let index = consumedUsageSamples; index < samples.length; index += 1) {
+      usageAccumulator.add(samples[index])
+    }
+    consumedUsageSamples = samples.length
+    const summary = usageAccumulator.snapshot()
+    task.usage = summary
+    store.updateTaskUsageDebounced(task.id, summary)
+  }
+
   const handleStdout = (line: string): void => {
     if (!line.trim()) return
     const detectedApproval =
@@ -320,6 +338,9 @@ export async function runHeadlessProcess(input: {
     } catch (error) {
       events = [{ type: "raw" as const, role: "system" as const, text: truncateBytes(line, 32 * 1024), data: { parseError: formatError(error) } }]
     }
+    // Usage frames bypass the event coalescer entirely so high-frequency
+    // message/raw batching can never drop token counters.
+    drainUsageSamples()
     if (state.sessionId && !sessionRecorded) {
       sessionRecorded = true
       void store.updateTask(task.id, (current) => {
@@ -415,10 +436,12 @@ export async function runHeadlessProcess(input: {
   }
 
   if (runtime.interruptReason) {
+    task.usage = usageAccumulator.finalize("interrupted")
     await finalizeInterrupted(task, runtime)
     return { deferredRetry: false, failureText: "" }
   }
   if (runtime.cancelRequested) {
+    task.usage = usageAccumulator.finalize("cancelled")
     await finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消", outcome.code)
     return { deferredRetry: false, failureText: "" }
   }
@@ -483,6 +506,7 @@ export async function runHeadlessProcess(input: {
   const error = failure
     ? `${failure}${stderrTail.trim() ? `\n${truncateBytes(stderrTail.trim(), 4000)}` : ""}`
     : undefined
+  const finalUsage = usageAccumulator.finalize(succeeded ? "completed" : "failed")
 
   if (succeeded && task.mode === "edit" && task.worktreePath) {
     await recordCrossModifiedFiles(store, task).catch(() => undefined)
@@ -521,6 +545,7 @@ export async function runHeadlessProcess(input: {
       if (outcome.watchdogTerminated) current.watchdogTerminated = true
       if (denialCount > 0) current.permissionDenials = [...permissionDenials]
       if (state.sessionId) current.providerSessionId = state.sessionId
+      current.usage = finalUsage
       if (state.usage) {
         const lastStatus = [...current.events].reverse().find((event) => event.type === "status")
         if (lastStatus) lastStatus.data = { ...lastStatus.data, usage: state.usage }

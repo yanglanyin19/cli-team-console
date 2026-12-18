@@ -5,7 +5,7 @@ import {el,icon} from "../dom.js"
 import {isTaskActive,sessionScope} from "../model.js"
 import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
 import {planStreamUpdate} from "../stream-diff.js"
-import {cliErrorNote,providerAvatar} from "./shared.js"
+import {buildTokenHud,cliErrorNote,providerAvatar} from "./shared.js"
 import {buildTaskRecoveryBar,buildWatchdogPromptBar} from "./task-session.js"
 import {detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView} from "../slash.js"
 
@@ -159,6 +159,8 @@ export class ChatViewController {
   resourcesDetails!:HTMLDetailsElement
   resourcesBody!:HTMLElement
   banner!:HTMLElement
+  readOnlyBar!:HTMLElement
+  newChatBtn!:HTMLButtonElement
   stickySlot!:HTMLElement
   stream!:HTMLElement
   input!:HTMLTextAreaElement
@@ -253,6 +255,7 @@ export class ChatViewController {
     this.sessionSelect.addEventListener("change",()=>{this.selectedTaskId=this.sessionSelect.value||null;this.syncedTaskKey="";this.app.setActiveChatTask?.(this.selectedTaskId);this.patch(this.snap)})
     const nbtn=el("button","btn btn-quiet btn-small");nbtn.type="button";nbtn.append(icon("plus",11),document.createTextNode("新对话"))
     nbtn.addEventListener("click",()=>this.resetNewChat())
+    this.newChatBtn=nbtn
     this.closeBtn=el("button","btn btn-danger-quiet btn-small");this.closeBtn.type="button";this.closeBtn.append(icon("close",11),document.createTextNode("关闭"))
     this.closeBtn.addEventListener("click",()=>void this.closeSession())
     sg.append(field("会话",this.sessionSelect),nbtn,this.closeBtn);bar.appendChild(sg)
@@ -334,7 +337,8 @@ export class ChatViewController {
     cap.append(this.cwdCarry,document.createTextNode("带入上轮摘要"))
     this.cwdBanner.append(el("span","chat-cwd-text","切换工作目录将开启新会话"),cap);this.root.appendChild(this.cwdBanner)
     this.envGuardBanner=el("div","chat-cwd-banner");this.envGuardBanner.dataset.wslCwdGuard="";this.envGuardBanner.hidden=true;this.root.appendChild(this.envGuardBanner)
-    // 会话状态横幅 / 吸顶审批 / 对话流
+    // 会话状态横幅 / 只读提示 / 吸顶审批 / 对话流
+    this.readOnlyBar=el("div","chat-readonly-bar");this.readOnlyBar.dataset.readonlyBar="";this.readOnlyBar.hidden=true;this.root.appendChild(this.readOnlyBar)
     this.banner=el("div","chat-session-banner");this.banner.dataset.sessionBanner="";this.root.appendChild(this.banner)
     this.stickySlot=el("div","chat-sticky-slot");this.root.appendChild(this.stickySlot)
     this.stream=el("div","chat-stream");this.stream.setAttribute("role","log");this.stream.setAttribute("aria-live","polite");this.stream.setAttribute("aria-label","对话内容");this.root.appendChild(this.stream)
@@ -689,6 +693,7 @@ export class ChatViewController {
     const label=warm?"ACP 热复用":t.resumeMode==="native"?"原生会话 · ID 续接":t.resumeMode==="context"?"非原生会话 · 摘要续接":"新会话"
     const badge=el("span","chat-badge",label);badge.dataset.resume=warm?"acp":t.resumeMode
     this.banner.append(badge,el("span","chat-banner-meta is-tabular",`${t.providerName||t.providerId} · ${t.mode==="edit"?"可写":"只读"} · ${t.model||"CLI 默认模型"}`))
+    this.banner.appendChild(buildTokenHud(t))
     this.banner.dataset.resume=warm?"acp":t.resumeMode
     if((t.status==="failed"||t.status==="interrupted")&&this.snap.features?.taskWatchdog===true){this.banner.appendChild(buildTaskRecoveryBar(this.app,t))}
   }
@@ -827,8 +832,17 @@ export class ChatViewController {
 
   private syncComposer():void{
     const t=this.task();const busy=Boolean(t&&isTaskActive(t))
-    this.sendBtn.disabled=busy||!this.providerId||!this.app.providers.some(p=>p.enabled)||Boolean(this.envGuardMsg())
-    this.stopBtn.hidden=!busy;this.closeBtn.disabled=!t
+    const readOnly=this.snap.scheduler?.readOnlyMode===true
+    this.sendBtn.disabled=readOnly||busy||!this.providerId||!this.app.providers.some(p=>p.enabled)||Boolean(this.envGuardMsg())
+    this.sendBtn.title=readOnly?"只读模式：发送已禁用":""
+    this.stopBtn.hidden=!busy;this.stopBtn.disabled=readOnly
+    this.closeBtn.disabled=readOnly||!t
+    this.newChatBtn.disabled=readOnly
+    if(readOnly){
+      const reason=this.snap.scheduler?.readOnlyReason?.trim()
+      this.readOnlyBar.hidden=false
+      this.readOnlyBar.textContent=`只读模式：${reason||"写入已禁用"}，派发/发送/审批/取消/合并已禁用。`
+    }else{this.readOnlyBar.hidden=true;this.readOnlyBar.textContent=""}
     const mode=this.sendKeyMode()
     if(this.sendKeySelect.value!==mode)this.sendKeySelect.value=mode
     this.input.placeholder=mode==="enter"?"输入消息，Enter 发送 · Shift+Enter 换行（支持 @cli 与 /model）":"输入消息，Ctrl/Cmd+Enter 发送 · Enter 换行（支持 @cli 与 /model）"

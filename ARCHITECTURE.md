@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.21.0）
+# 架构说明（0.22.0 · Unreleased）
 
 ## 目标
 
@@ -15,7 +15,11 @@
 
 - `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、Worktree Diff/Merge、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
 - `src/shared/features.ts`：25 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（0.21.0 新增首屏磁盘快照缓存、增量快照、事件驱动刷新、UI 流式合帧、写盘崩溃保护、看门狗多信号影子/强制执行、会话进程复用、OpenCode 上下文注入），以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
-- `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。
+- `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。0.22.0 起把 provider 专属启动参数降级正则内联于此，断开对 `provider-manifest.ts` 的依赖，避免 5.3KB 纯数据被打入浏览器 `app.js`。
+- `src/shared/provider-manifest.ts`：内置 CLI 调用/解析策略的纯数据清单（resume/continue 策略、位置提示符 `--` 分隔、宿主环境变量剔除、usage 上报元数据）与 `assertArgvBounds()`；0.22.0 起仅服务端使用，不进入浏览器包。
+- `src/shared/usage.ts`：Token 用量归一化与 `UsageAccumulator`（三态 `verified`/`partial`/`unreported`、`cacheHitRate`，绝不估算），供 headless/ACP 汇总。
+- `src/shared/usage-hud.ts`：无 DOM 依赖的 Token HUD 文本格式器 `tokenHudText()`，UI 与测试共享三态契约。
+- `src/shared/antigravity-policy.ts`：Antigravity 权限策略纯装配的规范实现（沙箱探测、会话级 `--settings`、内置 Deny、额外放行校验、`unrestricted` 门禁、只读全局片段）；`src/server/antigravity-policy.ts` 仅为兼容 re-export。
 - `src/shared/playbooks.ts`：内置 3 套多 CLI 协作模板（`code-review-panel`、`plan-pk`、`pipeline`）。
 - `src/shared/cli-error.ts`：`parseCliInvocationError()` 白名单提取与截断、`normalizeCliInvocationError()`、`cliErrorHeadline()`、`describeCliError()` 与 `formatRetryAfter()`。
 - `src/shared/task-dag.ts`：`layoutDag()` 确定性分层、环检测、`IMPLICIT_ROOT_LANE` 与 `CYCLIC_LANE`。
@@ -27,17 +31,17 @@
 
 ### server
 
-- `src/server/index.ts`：极简入口（0.21.0）：只负责 MCP stdio/standalone 传输、`initialize`/`ping` 立即响应与首屏磁盘快照快路径（`snapshot-cache.json`）；完整服务图（Store/Health/TaskManager/tools）位于 `src/server/core.ts`，由动态 `import()` 在握手后并发加载；`initialize` 后不再等待重型模块解析。
-- `src/server/core.ts`：懒加载核心图，串行启动 Store 初始化、写锁与后台健康探测，注册 standalone revision 广播订阅，并暴露 `callToolWithMeta` / resources 读取 / shutdown 与启动计时指标。
-- `src/server/metrics.ts`：本地 JSONL 遥测（`<data>/logs/metrics.jsonl`），记录启动阶段、首快照、派发→首输出与快照耗时；失败不影响主流程。
+- `src/server/index.ts`：极简入口（0.21.0）：只负责 MCP stdio/standalone 传输、`initialize`/`ping` 立即响应与首屏快照快路径；完整服务图（Store/Health/TaskManager/tools）位于 `src/server/core.ts`，由动态 `import()` 在握手后（默认延迟 60ms）并发加载，`initialize` 后不再等待重型模块解析。0.22.0 增加 `emptySnapshot` 冷启 O(1) 快路径：数据目录无任务且无 `snapshot-cache.json` 时直接返回 `cached: true` + `loading: true` 的临时空快照（保留配置中的合法 V29 `defaultView` 与真实进程 epoch），存在任务、磁盘快照缓存、`sinceRevision`/`sinceEpoch`、`incremental`、`refreshHealth` 或关闭 `snapshotDiskCache` 时均不走该路径，完整服务随后在后台初始化。
+- `src/server/core.ts`：懒加载核心图，串行启动 Store 初始化、写锁与后台健康探测，注册 standalone revision 广播订阅，并暴露 `callToolWithMeta` / resources 读取 / shutdown 与启动计时指标；启动后后台预加载任务运行时分片，并在 100ms 后异步预热已启用 Provider 的 `which` 与 Windows `.cmd` shim 解析（记录 `command_prewarm` 指标，不阻塞 `initialize` / 首屏快照）。
+- `src/server/metrics.ts`：本地 JSONL 遥测（`<data>/logs/metrics.jsonl`），记录启动阶段、首快照、派发→首输出、看门狗决策与快照耗时；0.22.0 新增 `dispatch_stages` 细分指标（`validateMs` / `modelCheckMs` / `skillsMs` / `worktreeMs` / `spawnMs` / `firstParsedEventMs` / `createdAtToSpawnMs` / `totalMs`）；失败不影响主流程。
 - `src/server/snapshot-cache.ts`：首屏磁盘快照缓存（原子写、350ms 合并、优雅退出 flush），旧缓存损坏时静默回退完整快照。
 - `src/server/paths.ts`：插件根与数据目录解析；`freezeDataDirInfo()` 在启动时解析并冻结一次，Store、进程身份与模型缓存共用同一路径。
 - `src/server/process-identity.ts`：当前 Server 进程身份与最近请求的会话 ID，用于诊断与日志。
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
-- `src/server/antigravity-policy.ts`：纯函数权限策略装配，包括沙箱能力探测、会话级 `--settings`、内置 Deny、额外放行规则校验、`unrestricted` 门禁与只读全局规则片段。
+- `src/server/antigravity-policy.ts`：0.22.0 兼容 re-export（`export * from ../shared/antigravity-policy.js`）；规范实现已迁至 `src/shared/antigravity-policy.ts`，使 UI 不再依赖 server 层。
 - `src/server/acp-runner.ts`：通用 ACP v1 NDJSON 客户端（支持 `antigravity` `acp --stdio` 与 `doubao` `acp serve` 两类 Profile，永不自动绕过权限），维护 generation 与单会话热复用状态机，失败时确定性回退 headless。
 - `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应（0.21.0 支持 `incremental` 增量 delta 与磁盘快照缓存写入）、`team_watchdog_decision`、`team_task_detail` 分页读取、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`，以及运行期 `sessionNonce` 对 `appOnlyMeta` 工具的防混淆代理校验。
-- `src/server/tasks.ts`：薄编排门面（`<= 1,200` 行硬预算），将调度（`task-scheduler.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
+- `src/server/tasks.ts`：薄编排门面（`<= 800` 行硬预算，0.22.0 解耦目标），将调度（`task-scheduler.ts`）、执行细节（`task-execution.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
 - `src/server/worktree-merge.ts`：按需加载的 Worktree Unified Diff 审查、`git merge-tree --write-tree` 零副作用预检、5 分钟一次性 `confirmToken`、`--no-ff` 安全合并、备份引用 `refs/cli-team-backup/<taskId>`、先写 `<data>/audit/merges.jsonl` 审计、24 小时 `git revert -m 1` 撤销与二次确认清理。
 - `src/server/runtime-auth.ts`：运行期每进程 256-bit `sessionNonce` 生成、UI HTML `<meta name="cli-team-nonce">` 注入追踪与恒定时间校验。
 - `src/server/doctor.ts`：按需加载的只读环境与 CLI 健康诊断（严格剥离邮箱/用户名/头像/Token）。
@@ -47,16 +51,24 @@
 - `src/server/task-deps.ts`：TaskManager 重模块（adapters/models/skills/task-acp/task-headless）懒加载封装。
 - `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；复用 `buildTeamContext` 白名单/脱敏/只读数据块，不自动换模型或扩权。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
-- `src/server/adapters.ts`：CLI 参数构建与输出解析；通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
+- `src/server/adapters.ts`：CLI 参数构建与输出解析的聚合入口；具体实现在 `src/server/adapters/*.ts`（`catalog.ts` 及各 CLI 适配器）。通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
+- `src/server/adapters/`（`*.ts`）：0.22.0 按 provider 拆分的适配器实现（antigravity/claude/codebuddy/codex/doubao/opencode/qoder/qwen + catalog/common），保持 `adapters.ts` 聚合语义不变。
+- `src/server/event-coalescer.ts`：高频 `message`/`raw` 事件的 24ms 有界合帧，终态/审批即时 flush（对应 `event.frameCoalesce`）。
+- `src/server/util.ts`：通用纯工具（延迟、时间与字符串辅助等），零副作用。
+- `src/server/vendor-catalog.ts`：内置 CLI 厂商元数据/别名的只读目录。
+- `src/server/task-execution.ts`：派发后的进程/流执行细节子模块，承接自 `tasks.ts` 以降低其体积。
+- `src/server/store-writer-lock.ts`：Store 单写者锁与 owner/TTL 回收锁实现。
+- `src/server/store-task-log.ts`：任务事件/日志摘要的串行有界追加与 flush。
 - `src/server/avatars.ts`：自定义头像受控存储、便携口袋（`avatars/<cli>.<ext>`）按戳缓存热加载、PNG/JPEG/WebP/SVG/GIF 服务端安全校验，受 `avatar.customUpload` 门控。
 - `src/server/health.ts`：版本、认证、额度与更新探测（三者并发只读执行）；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析；`health.probeCache` 开启时带来源/时间戳与失败退避。
-- `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫；0.21.0 为 OpenCode 增加可核验 `billing`（免费/付费/未知）、`contextMax`/`contextSource`（用户覆盖 > `limit.context` > 未知）、任务级 `resolveModelSnapshot` 冻结与 `OPENCODE_CONFIG_CONTENT` 最小合并注入（仅 standalone，已验证，不改 `opencode.json`）。
+- `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫；0.21.0 为 OpenCode 增加可核验 `billing`（免费/付费/未知）、`contextMax`/`contextSource`（用户覆盖 > `limit.context` > 未知）、任务级 `resolveModelSnapshot` 冻结与 `OPENCODE_CONFIG_CONTENT` 最小合并注入（仅 standalone，已验证，不改 `opencode.json`）。0.22.0 增加按 `provider + cacheFile` 的实时发现单飞（并发共享一次 CLI 启动）、进程级持久化失败冷却（`cooldowns` / `forcedCooldowns`，重启后仍生效）、`cachedOnly` 无缓存时只返回本地配置/内置模型或空结果且绝不后台启动 CLI、以及仅在已有旧缓存且非冷却时才执行的 SWR 后台刷新。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验（0.21.0 新增 `watchdog` 校验与 `modelContextOverrides` 净化）与目录外 provider 过滤。
 - `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁与 fail-closed 中断恢复守卫；revision 递增与 `onRevision` 订阅（standalone 事件驱动刷新）、每任务 `taskRevision`（增量快照）、按任务串行写队列与原子写、`flushAllSync()` 崩溃同步 flush、看门狗信号 JSONL 串行追加，以及 `.jsonl` 懒加载与旧 task JSON 兼容读。
 - `src/server/assets.ts` / `src/server/ui.ts`：图片 DataURL、自包含 UI HTML 与按需 MCP 资源读取。
 - `src/server/skills.ts`：内置与可信技能目录保持兼容；双源目录汇总宿主与目标或已启用 CLI 的全局技能，只接受严格 `skills/*/SKILL.md` 边界，并对子目录、文件、realpath 与符号链接做复核。
 - `src/server/mcp-discovery.ts`：纯只读 MCP 发现模块，只读取白名单配置，输出安全来源名与零凭证脱敏 JSON 摘要；不写入、不启动子进程。
-- `src/server/process.ts`：Windows shim、Node 入口、进程树管理与流式命令执行；`which()` 使用进程内缓存和去重的 PATH 刷新。
+- `src/server/process.ts`：Windows shim、Node 入口、进程树管理与流式命令执行；`which()` 使用进程内缓存（上限 512）和去重的单飞 PATH 刷新，并提供启动预热 `prewarmCommandCache()`。
+- `src/server/wsl-cache.ts`：WSL 探测与路径解析的共享内存缓存（`TtlSingleFlightCache`，默认 5 分钟 TTL、同 key 并发单飞、容量 512 上限，配置变更时可 `clearWslCache()` 清空）；`wsl.ts` 的 `wsl.exe`/发行版发现/`find`/`readlink` 结果统一经此缓存，避免健康检查与派发重复跨边界启动进程。
 - `src/server/roots.ts`：记录客户端 roots 能力并消费 `roots/list` 响应，为宿主上下文解析提供支持。
 
 ### ui
@@ -64,7 +76,7 @@
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
 - `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、localStorage 首屏快照缓存、增量 delta 合并与全量对账回退、standalone SSE 事件驱动刷新（断线自动回退 `sinceRevision` 1s/4s 轮询）、rAF 流式合帧、跨会话看门狗顶部条刷新、`eventLimit=20`、任务详情懒加载、审批动作与主题应用。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态；批量审批走 `confirmAction`（`danger: true`）。
-- `src/ui/components/chat.ts`：单套自适应布局（保留 `session.t3Layout` 切换）、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护。
+- `src/ui/components/chat.ts`：单套自适应布局（保留 `session.t3Layout` 切换）、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护；只读模式下禁用发送/停止/新建/审批等写操作并显示常驻提示；Chat 头部状态芯片展示轻量纯文本 Token HUD（缓存读(命中)/输入(新/写)/输出 + `cacheHitRate`，三态 `verified`/`partial`/`unreported`，未上报绝不显示估算值）。
 - `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、看门狗提示条（继续等待 / 延长 / 终止二次确认，不承诺 checkpoint/resume）、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
 - `src/ui/components/settings.ts`：「常用 / 进阶 / 高级」三档页签 + 搜索（持久化且自动展开命中卡片）、删除调试行与重复发送快捷键、合并头像入口、OpenCode `--standalone`/可核验计费与上下文档位、Qoder `400K`/`1M` 标签、看门狗阈值与运行开关入口（持久化 `TeamConfig.featureOverrides`，env 优先）、危险操作二次确认（`confirmAction`）、高级页 Doctor 环境诊断卡。
@@ -211,7 +223,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 1,200` 行、`server.mjs <= 350 KiB`、`app.js <= 310 KiB`、`app.css <= 95 KiB` 与总 `dist <= 920 KB`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（0.22.0 解耦目标）、`server.mjs <= 350 KiB`、`app.js <= 310 KiB`、`app.css <= 95 KiB` 与总 `dist <= 920 KB`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。
@@ -295,7 +307,7 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 ## WSL 桥接
 
-- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find -L` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`（跟随符号链接 CLI 如 `qodercli`/`codebuddy`/`doubao`/`opencode`）。`team_wsl_discover` 只读工具将可用结果暴露给设置页一键加入。
+- **发现**：`src/server/wsl.ts` 先校验宿主 `wsl.exe` 可见，不可见时回退系统目录绝对路径；`wsl --list --quiet` 按 UTF-16LE 解码枚举发行版；单次 `find -L` 扫描 `/usr/local/bin`、`~/.local/bin`、`~/.nvm/versions/node/*/bin`（跟随符号链接 CLI 如 `qodercli`/`codebuddy`/`doubao`/`opencode`）。`team_wsl_discover` 只读工具将可用结果暴露给设置页一键加入。所有 WSL 发现与路径解析结果经 `src/server/wsl-cache.ts` 做 5 分钟 TTL 内存缓存与并发单飞，配置变化时调用 `clearWslCache()` 失效。
 - **无 shell**：所有调用形如 `wsl.exe -d <distro> -- env PATH=... <绝对路径> <args>`；发行版名与可执行文件名先校验再进 argv。`wsl.exe` 会重新解析命令行，因此不使用 `sh -c` 脚本。
 - **防假识别**：命中路径必须经 `readlink -f` 复核，落在 `/mnt` 一律拒绝；`health.source` 取 `host | wsl:<distro> | cache`。
 - **cwd 分叉**：WSL CLI 的 cwd 先经 `readlink -f` 复核最终落点（`/mnt` 拒绝），再在发行版内用 `/usr/bin/test -d` 校验；宿主路径经 `toWslPath` 给出映射后拒绝，`/mnt` 落点用 `toWindowsPath` 显示对应宿主路径；启动参数使用 `wsl.exe --cd`，宿主 `spawn` 的 cwd 置空，不把 Linux 路径交给 Windows。
@@ -310,6 +322,7 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 - **入口**：`src/server/index.ts` 识别 `--mode=standalone`（缺省 `mcp`）；standalone 分支不注册 stdio 传输，只启动 `src/server/standalone.ts` 的回环 HTTP 服务。
 - **响应路由**：`writeMessage` 按请求 id 查 `responseSinks`，命中则回写给对应 HTTP 请求；无 id 的通知在 standalone 下经 SSE 广播，MCP 模式仍写 stdout。
 - **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口带 `#token=` 或 `<meta name="cli-team-standalone" content="1">` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），首次换取 `HttpOnly` 会话 Cookie 后剥离 URL `#token=`，刷新页面仍可续用会话。
+- **V17 空闲保活（0.22.0）**：仅真实任务输出事件（SSE 广播）或用户主动 `/rpc` 刷新 `lastActivity`，纯 SSE 连接/心跳不再无限保活；会话超时清空前向客户端推送 `ui/notifications/session-expired`。UI 收到该事件（或 401/403 明确过期响应）后立即停止 SSE 重连与轮询，并弹出“会话已过期，请从终端重新打开控制台链接”的引导框。
 - **头像微服务端**：standalone 提供受会话 Cookie 与路径白名单保护的 `GET /avatars/<file>` 路由，携带 `AVATAR_SECURITY_HEADERS` 返回自定义与口袋头像。
 - **应用外壳**：standalone 把 `app.html` 的 `/* APP_STYLE */`、`/* APP_SCRIPT */` 替换为 `/app.css`、`/app.js` 引用，保持 `script-src 'self'` 严格 CSP，不做内联脚本。
 - **构建**：`scripts/build.mjs` 的服务端打包启用 esbuild `splitting`，懒加载模块拆为独立 chunk，入口仍输出 `dist/server.mjs`；这是 server.mjs 预算余量的关键来源。

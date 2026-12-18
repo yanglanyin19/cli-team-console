@@ -2,11 +2,14 @@ import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import type {
+  AcpContextUsage,
+  AcpTurnUsage,
   AntigravityPermissionProfile,
   ProviderConfig,
   TaskMode,
   TeamTask,
 } from "../shared/types.js"
+import { UsageAccumulator, type UsageSample } from "../shared/usage.js"
 import {
   AcpAuthError,
   AcpSessionRunner,
@@ -48,6 +51,58 @@ export const UNRESTRICTED_FAILURE_TEXT: Record<string, string> = {
 }
 
 export { buildAcpBaselineKey } from "./acp-baseline.js"
+
+function acpCount(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value
+  }
+  return undefined
+}
+
+/**
+ * Normalize an ACP turn usage payload into a UsageSample.
+ * Only turn-scoped token fields are read; context usage (`used`/`size`) is
+ * never accepted here.
+ */
+export function usageSampleFromAcpTurnUsage(
+  turnUsage: AcpTurnUsage | Record<string, unknown>,
+  providerId: string,
+  attempt: number,
+  invocationId: string,
+): UsageSample | undefined {
+  if (!isRecord(turnUsage)) return undefined
+  const input = acpCount(turnUsage, ["inputTokens", "input_tokens", "input"])
+  const output = acpCount(turnUsage, ["outputTokens", "output_tokens", "output"])
+  const cacheRead = acpCount(turnUsage, [
+    "cacheReadInputTokens",
+    "cacheReadTokens",
+    "cache_read_input_tokens",
+    "cacheRead",
+  ])
+  const cacheCreation = acpCount(turnUsage, [
+    "cacheCreationInputTokens",
+    "cacheCreationTokens",
+    "cache_creation_input_tokens",
+    "cacheCreation",
+  ])
+  const reasoning = acpCount(turnUsage, ["reasoningTokens", "reasoning_tokens", "reasoning"])
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheCreation === undefined) {
+    return undefined
+  }
+  return {
+    attempt,
+    invocationId,
+    providerId,
+    source: "acp.promptResult.usage",
+    kind: "final",
+    input: input ?? 0,
+    cacheRead: cacheRead ?? 0,
+    cacheCreation: cacheCreation ?? 0,
+    output: output ?? 0,
+    ...(reasoning !== undefined ? { reasoning } : {}),
+  }
+}
 
 async function readGlobalAntigravityRaw(): Promise<unknown> {
   const file = path.join(homedir(), ".gemini", "antigravity-cli", "settings.json")
@@ -339,7 +394,10 @@ async function tryRunAcpWithProfile(
   const promptedToolCalls = new Set<string>()
   let assistantText = ""
   let ruleDeniedReason: string | undefined
-  let latestUsage: Record<string, unknown> | undefined
+  let contextUsage: AcpContextUsage | undefined
+  let turnUsage: AcpTurnUsage | undefined
+  const usageInvocationId = randomId("inv")
+  const usageAccumulator = new UsageAccumulator({ providerId: task.providerId })
   const seenToolCalls = new Set<string>()
 
   const turnGen = runner.beginTurn()
@@ -393,7 +451,14 @@ async function tryRunAcpWithProfile(
     if (mapped.assistantDelta) {
       assistantText = truncateBytes(assistantText + mapped.assistantDelta, 64 * 1024)
     }
-    if (mapped.usage) latestUsage = mapped.usage
+    if (mapped.usage) {
+      contextUsage = { ...mapped.usage, usageKind: "context" }
+      for (const event of mapped.events) {
+        if (event.data?.kind === "usage_update") {
+          event.data = { ...event.data, usage: contextUsage, usageKind: "context" }
+        }
+      }
+    }
     for (const event of mapped.events) {
       const callId = typeof event.data?.toolCallId === "string" ? event.data.toolCallId : undefined
       if (callId && event.type === "tool") seenToolCalls.add(callId)
@@ -465,12 +530,30 @@ async function tryRunAcpWithProfile(
     }
 
     const promptResult = await runner.prompt(sessionId, prompt)
-    if (promptResult.usage) latestUsage = promptResult.usage
+    if (promptResult.usage) {
+      turnUsage = { ...promptResult.usage, usageKind: "turn" }
+      // Only turn-scoped usage enters the accumulator; context usage from
+      // usage_update (usageKind === "context") is deliberately excluded.
+      const sample = usageSampleFromAcpTurnUsage(
+        turnUsage,
+        task.providerId,
+        task.attempt ?? 1,
+        usageInvocationId,
+      )
+      if (sample) {
+        usageAccumulator.add(sample)
+        const summary = usageAccumulator.snapshot()
+        task.usage = summary
+        store.updateTaskUsageDebounced(task.id, summary)
+      }
+    }
     if (runtime.interruptReason || shuttingDown()) {
+      task.usage = usageAccumulator.finalize("interrupted")
       await finalizeInterrupted(task, runtime)
       return "handled"
     }
     if (runtime.cancelRequested || promptResult.stopReason === "cancelled") {
+      task.usage = usageAccumulator.finalize("cancelled")
       await finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消")
       return "handled"
     }
@@ -513,7 +596,8 @@ async function tryRunAcpWithProfile(
         data: {
           transport: "acp",
           stopReason: promptResult.stopReason,
-          ...(latestUsage ? { usage: latestUsage } : {}),
+          ...(turnUsage ? { usage: turnUsage, turnUsage } : {}),
+          ...(contextUsage ? { contextUsage } : {}),
           toolCount: seenToolCalls.size,
         },
       })
@@ -528,6 +612,7 @@ async function tryRunAcpWithProfile(
         current.result = resultText ? truncateBytes(resultText, 512 * 1024) : undefined
         current.error = failedByRule ? ruleDeniedReason : failedByEmpty ? emptyFailureReason : undefined
         current.progress = { phase: "done", label: failed ? "失败" : "已完成" }
+        current.usage = usageAccumulator.finalize(failed ? "failed" : "completed")
       },
       true,
     )

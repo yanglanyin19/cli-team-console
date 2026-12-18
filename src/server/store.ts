@@ -1,5 +1,5 @@
-import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
-import { appendFileSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { appendFile, mkdir, readdir, readFile, stat, unlink } from "node:fs/promises"
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type {
   CliInvocationError,
@@ -16,17 +16,29 @@ import type {
   WorktreeMergeState,
 } from "../shared/types.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
+import { normalizeTaskUsage, type TaskUsageSummary } from "../shared/usage.js"
 import { normalizeMemberSnapshot } from "../shared/team-members.js"
 import {
   normalizeAttempt,
   normalizeDependsOn,
   normalizeExecutionMode,
 } from "../shared/task-dag.js"
-import { isPidAlive } from "./concurrency-guard.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
+import { isPidAlive } from "./concurrency-guard.js"
 import { featureEnabled, setFeatureRuntimeOverrides, setWslRuntimeConfig } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
+import {
+  appendJsonlRotating,
+  boundEvent,
+  DEFER_SIGNAL_MIN_INTERVAL_MS,
+  MAX_EVENTS,
+  parseLogEvents,
+  TASK_LOG_TAIL_BYTES,
+  TaskLogManager,
+  WATCHDOG_SIGNAL_LOG_MAX_BYTES,
+} from "./store-task-log.js"
+import { StoreWriterLock, writerLockFileFor } from "./store-writer-lock.js"
 import {
   atomicWriteJson,
   formatError,
@@ -36,54 +48,19 @@ import {
   truncateBytes,
 } from "./util.js"
 
-const MAX_EVENTS = 2000
-const MAX_EVENT_BYTES = 64 * 1024
 const MAX_TASK_RESULT_BYTES = 64 * 1024
 export const MAX_STORED_RESULT_BYTES = 512 * 1024
-const LOG_ROTATE_BYTES = 16 * 1024 * 1024
-const MAX_LOG_ROTATIONS = 4
+/** In-memory hot cache bound; least-recently-used tasks are reloaded from disk on demand (V15). */
+export const MAX_RESIDENT_TASKS = 200
 
 /** Repeated snapshot polls within this window reuse the last disk scan. */
 const REFRESH_DEBOUNCE_MS = 250
-/** Log appends are coalesced into one write per task on any of these limits. */
-const LOG_FLUSH_INTERVAL_MS = 80
-const LOG_FLUSH_MAX_ITEMS = 32
-const LOG_FLUSH_MAX_BYTES = 64 * 1024
 /** Compact projection bounds for snapshot payloads. */
 export const COMPACT_PROMPT_CHARS = 200
 export const COMPACT_RESULT_CHARS = 1000
 
 type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
 
-/** 写锁记录的磁盘形状。 */
-interface WriterLockRecord {
-  pid?: unknown
-  pidStartTime?: unknown
-  startedAt?: unknown
-}
-
-function sanitizeEventData(data: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  if (!data) return undefined
-  try {
-    const text = JSON.stringify(data)
-    if (Buffer.byteLength(text, "utf8") <= MAX_EVENT_BYTES - 1024) return data
-    return {
-      truncated: true,
-      preview: truncateBytes(text, MAX_EVENT_BYTES - 2048),
-    }
-  } catch {
-    return { truncated: true, preview: "[unserializable event data]" }
-  }
-}
-
-export function boundEvent(event: TaskEvent): TaskEvent {
-  return {
-    ...event,
-    text: truncateBytes(typeof event.text === "string" ? event.text : String(event.text ?? ""), MAX_EVENT_BYTES),
-    data: sanitizeEventData(event.data),
-    cliError: normalizeCliInvocationError(event.cliError),
-  }
-}
 
 function normalizeTask(raw: unknown): TeamTask | null {
   if (!isRecord(raw)) return null
@@ -202,6 +179,9 @@ function normalizeTask(raw: unknown): TeamTask | null {
     }
     task.modelSnapshot = snapshot
   }
+  // S2-3：旧任务没有 usage 字段时保持 undefined，不强填假零。
+  const usage = normalizeTaskUsage(raw.usage)
+  if (usage) task.usage = usage
   return task
 }
 
@@ -358,39 +338,6 @@ async function readJsonFileWithStamp<T>(file: string): Promise<{ value: T | null
   return { value, stamp: 0 }
 }
 
-async function readLogTail(file: string, maxBytes: number): Promise<string> {
-  try {
-    const info = await stat(file)
-    if (info.size <= maxBytes) return await readFile(file, "utf8")
-    const handle = await open(file, "r")
-    try {
-      const buffer = Buffer.alloc(maxBytes)
-      await handle.read(buffer, 0, maxBytes, info.size - maxBytes)
-      return buffer.toString("utf8")
-    } finally {
-      await handle.close()
-    }
-  } catch {
-    return ""
-  }
-}
-
-function parseLogEvents(text: string): TaskEvent[] {
-  const events: TaskEvent[] = []
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    try {
-      const parsed = JSON.parse(line)
-      if (isRecord(parsed) && typeof parsed.seq === "number" && typeof parsed.text === "string") {
-        events.push(boundEvent(parsed as unknown as TaskEvent))
-      }
-    } catch {
-      // A torn line at the log tail is expected after a crash; skip it.
-    }
-  }
-  return events
-}
-
 export class Store {
   readonly paths: ServerPaths
   config: TeamConfig = normalizeConfig(null)
@@ -403,13 +350,14 @@ export class Store {
    */
   readonly epoch = `${process.pid}:${processStartTime()}`
   private tasks = new Map<string, TeamTask>()
+  /** IDs evicted from the hot cache; reloaded from disk on demand. */
+  private evictedIds = new Set<string>()
   private loaded = false
   private loadedLogs = new Set<string>()
   private persistTimers = new Map<string, NodeJS.Timeout>()
   private persistQueues = new Map<string, Promise<void>>()
-  private logQueues = new Map<string, Promise<void>>()
-  private logSizes = new Map<string, number>()
-  private logBuffers = new Map<string, { lines: string[]; bytes: number; timer?: NodeJS.Timeout }>()
+  private taskLog: TaskLogManager
+  private writerLock: StoreWriterLock
   private listCache: TeamTask[] | null = null
   private configWriteQueue: Promise<void> = Promise.resolve()
   /** 审批审计串行写链：保证先审核后落盘严格有序，且不吞掉单笔错误。 */
@@ -419,6 +367,7 @@ export class Store {
   private configStamp = 0
   private runsStamp = 0
   private taskStamps = new Map<string, number>()
+  private taskReloadCount = 0
   private refreshInFlight: Promise<void> | null = null
   private lastRefreshAt = 0
   /** Cheap external-change detector for the single-writer fast path. */
@@ -432,52 +381,57 @@ export class Store {
   private dirtyTaskIds = new Set<string>()
   /** 写盘串行队列（watchdog 信号日志等）。 */
   private miscWriteQueues = new Map<string, Promise<void>>()
-  /** 进程归属写锁：检测到另一活跃写入进程时降级为只读，绝不抢写。 */
-  private readOnlyMode = false
-  private readOnlyReason?: string
-  private holdsWriterLock = false
+  private signalLogSizes = new Map<string, number>()
+  private lastDeferSignalAt = new Map<string, number>()
 
   constructor(paths: ServerPaths = serverPaths()) {
     this.paths = paths
+    this.writerLock = new StoreWriterLock(writerLockFileFor(paths))
+    this.taskLog = new TaskLogManager(paths, {
+      assertWritable: () => this.assertWritable(),
+      isReadOnly: () => this.writerLock.readOnlyMode,
+      readOnlyReason: () => this.writerLock.readOnlyReason,
+    })
   }
 
-  /** 兼容缺省 writerLock 字段的旧 mock paths。 */
-  private writerLockFile(): string {
-    return this.paths.writerLock || path.join(this.paths.data, "writer.lock.json")
+  // Compatibility property accessors: older tests and diagnostics poke these
+  // fields directly; they now delegate to the split writer-lock module.
+  private get readOnlyMode(): boolean {
+    return this.writerLock.readOnlyMode
   }
 
-  /**
-   * 启动时判定写锁归属：他进程仍活着则只读降级；否则原子写入自身锁。
-   * 必须在 recoverInterruptedTasks() 之前调用，避免误杀他进程在跑任务。
-   */
+  private set readOnlyMode(value: boolean) {
+    this.writerLock.readOnlyMode = value
+  }
+
+  private get readOnlyReason(): string | undefined {
+    return this.writerLock.readOnlyReason
+  }
+
+  private set readOnlyReason(value: string | undefined) {
+    this.writerLock.readOnlyReason = value
+  }
+
+  private get holdsWriterLock(): boolean {
+    return this.writerLock.holdsWriterLock
+  }
+
+  private set holdsWriterLock(value: boolean) {
+    this.writerLock.holdsWriterLock = value
+  }
+
+  /** 启动时判定写锁归属：他进程仍活着则只读降级；否则原子接管写入自身锁。 */
   private async acquireWriterLock(): Promise<void> {
-    const lockFile = this.writerLockFile()
-    const lock = await readJsonFile<WriterLockRecord>(lockFile)
-    if (
-      lock &&
-      typeof lock.pid === "number" &&
-      typeof lock.pidStartTime === "string" &&
-      !isThisProcess(lock.pid, lock.pidStartTime) &&
-      isPidAlive(lock.pid)
-    ) {
-      this.readOnlyMode = true
-      this.readOnlyReason = `检测到另一活跃写入进程（PID=${lock.pid}），当前实例降级为只读模式，不抢写或误杀在跑任务`
-      return
-    }
-    await atomicWriteJson(lockFile, { pid: process.pid, pidStartTime: processStartTime(), startedAt: nowIso() })
-    this.holdsWriterLock = true
-    this.readOnlyMode = false
+    await this.writerLock.acquire()
   }
 
   isReadOnly(): boolean {
-    return this.readOnlyMode
+    return this.writerLock.readOnlyMode
   }
 
   /** 启动异常等场景下强制降级为只读模式（fail-closed，防止未初始化状态写入共享目录）。 */
   markReadOnly(reason: string): void {
-    this.readOnlyMode = true
-    this.readOnlyReason = reason
-    this.holdsWriterLock = false
+    this.writerLock.markReadOnly(reason)
   }
 
   isLoaded(): boolean {
@@ -527,18 +481,14 @@ export class Store {
   }
 
   assertWritable(): void {
-    if (this.readOnlyMode) throw new Error(this.readOnlyReason || "当前实例处于只读降级状态，禁止写入")
+    if (this.readOnlyMode) {
+      throw new Error(`当前实例处于只读降级状态，禁止写入${this.readOnlyReason ? `：${this.readOnlyReason}` : ""}`)
+    }
   }
 
   /** 仅释放自己持有且磁盘上仍属于自己的锁。 */
   async releaseWriterLock(): Promise<void> {
-    if (!this.holdsWriterLock) return
-    const lockFile = this.writerLockFile()
-    const lock = await readJsonFile<WriterLockRecord>(lockFile)
-    if (lock && isThisProcess(lock.pid, lock.pidStartTime)) {
-      await unlink(lockFile).catch(() => undefined)
-    }
-    this.holdsWriterLock = false
+    await this.writerLock.release()
   }
 
   async init(): Promise<void> {
@@ -623,6 +573,80 @@ export class Store {
     }
   }
 
+  private touchResident(id: string): void {
+    const task = this.tasks.get(id)
+    if (!task) return
+    this.tasks.delete(id)
+    this.tasks.set(id, task)
+  }
+
+  private persistSnapshotSync(id: string, task: TeamTask): void {
+    const snapshot: PersistedTask = { ...task, events: task.events.slice(-50) }
+    const file = path.join(this.paths.tasks, `${id}.json`)
+    const tmp = `${file}.${process.pid}.evict.tmp`
+    try {
+      mkdirSync(path.dirname(file), { recursive: true })
+      writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { encoding: "utf8", mode: 0o600 })
+      renameSync(tmp, file)
+      this.taskStamps.set(`${id}.json`, statSync(file).mtimeMs)
+      const timer = this.persistTimers.get(id)
+      if (timer) clearTimeout(timer)
+      this.persistTimers.delete(id)
+      this.dirtyTaskIds.delete(id)
+    } catch (error) {
+      try { unlinkSync(tmp) } catch { /* ignore */ }
+      process.stderr.write(`cli-team-console: cannot preserve evicted task ${id}: ${formatError(error)}\n`)
+    }
+  }
+
+  /** Hard-bounded hot cache: evict least-recently-used inactive tasks first. */
+  private evictResidentTasks(): void {
+    if (this.tasks.size <= MAX_RESIDENT_TASKS) return
+    const entries = [...this.tasks.entries()]
+    const pinned = (task: TeamTask): number => (task.status === "running" || task.status === "waiting_approval" ? 1 : 0)
+    // Keep Map order (LRU first) stable inside each bucket; pinned tasks evict last.
+    entries.sort((a, b) => pinned(a[1]) - pinned(b[1]))
+    let evicted = false
+    for (const [id, task] of entries) {
+      if (this.tasks.size <= MAX_RESIDENT_TASKS) break
+      if (this.dirtyTaskIds.has(id)) this.persistSnapshotSync(id, task)
+      this.tasks.delete(id)
+      this.evictedIds.add(id)
+      this.loadedLogs.delete(id)
+      evicted = true
+    }
+    if (evicted) this.listCache = null
+  }
+
+  private hydrateTask(id: string): TeamTask | undefined {
+    const file = path.join(this.paths.tasks, `${id}.json`)
+    try {
+      const text = readFileSync(file, "utf8")
+      const task = normalizeTask(JSON.parse(text))
+      if (!task) return undefined
+      task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
+      this.evictedIds.delete(id)
+      this.tasks.set(id, task)
+      this.touchResident(id)
+      this.listCache = null
+      this.evictResidentTasks()
+      return this.tasks.get(id) ?? task
+    } catch {
+      this.evictedIds.delete(id)
+      return undefined
+    }
+  }
+
+  /** Resident hot-cache size (bounded by MAX_RESIDENT_TASKS). */
+  getResidentTaskCount(): number {
+    return this.tasks.size
+  }
+
+  /** Diagnostic counter: number of task files re-read during external refreshes. */
+  getTaskReloadCount(): number {
+    return this.taskReloadCount
+  }
+
   private async loadTasks(): Promise<void> {
     let entries: string[] = []
     try {
@@ -632,60 +656,52 @@ export class Store {
     }
     this.listCache = null
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
-    // Startup loads task metadata concurrently in one batch. When the
-    // single-writer idle-skip switch is on, per-file mtimes are filled lazily
-    // by the first external scan; otherwise keep the legacy stamps so the
-    // first post-init refresh does not reload every task.
-    const skipStamps = featureEnabled("storeIdleSkipScan")
+    // V19: always fill taskStamps on startup (including with storeIdleSkipScan)
+    // so the first post-restart write only reloads the changed task, never all.
     const BATCH_SIZE = 128
+    const loadedIds: string[] = []
     for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
       const batch = jsonEntries.slice(index, index + BATCH_SIZE)
       const loaded = await Promise.all(
         batch.map(async (entry) => {
           const file = path.join(this.paths.tasks, entry)
-          if (skipStamps) return { entry, raw: await readJsonFile<unknown>(file), stamp: 0 }
           const [raw, stamp] = await Promise.all([readJsonFile<unknown>(file), mtimeOf(file)])
           return { entry, raw, stamp }
         }),
       )
       for (const { entry, raw, stamp } of loaded) {
-        if (!skipStamps) this.taskStamps.set(entry, stamp)
+        this.taskStamps.set(entry, stamp)
         const task = normalizeTask(raw)
         if (!task) continue
         task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
         this.tasks.set(task.id, task)
+        this.touchResident(task.id)
         this.taskRevisions.set(task.id, this.revision)
+        loadedIds.push(task.id)
+        this.evictResidentTasks()
       }
     }
     // 新进程的 revision 又从 1 起；加载完磁盘任务后统一 bump 一次，并把全部
     // 任务的 revision 对齐到新值，保证首次增量请求能拿到全部任务而不是被过滤。
     this.revision += 1
+    for (const id of loadedIds) this.taskRevisions.set(id, this.revision)
     for (const id of this.tasks.keys()) this.taskRevisions.set(id, this.revision)
+    for (const id of this.evictedIds) this.taskRevisions.set(id, this.revision)
     this.listCache = null
   }
 
   /** Lazy-load full `.jsonl` tail events for a task when detailed history is needed. */
   async ensureTaskLogLoaded(taskId: string): Promise<TeamTask | undefined> {
-    const task = this.tasks.get(taskId)
+    const task = this.getTask(taskId)
     if (!task) return undefined
     if (this.loadedLogs.has(taskId)) return task
     this.loadedLogs.add(taskId)
-    const logFile = path.join(this.paths.logs, `${task.id}.jsonl`)
-    try {
-      const info = await stat(logFile)
-      this.logSizes.set(task.id, info.size)
-      if (info.size > 0) {
-        const logText = await readLogTail(logFile, 8 * 1024 * 1024)
-        const logged = parseLogEvents(logText).slice(-300)
-        if (logged.length) {
-          const bySeq = new Map<number, TaskEvent>()
-          for (const event of task.events) bySeq.set(event.seq, event)
-          for (const event of logged) bySeq.set(event.seq, event)
-          task.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS)
-        }
-      }
-    } catch {
-      this.logSizes.set(task.id, 0)
+    const logged = await this.taskLog.readTail(task.id, TASK_LOG_TAIL_BYTES, 300)
+    if (logged.length) {
+      const bySeq = new Map<number, TaskEvent>()
+      for (const event of task.events) bySeq.set(event.seq, event)
+      for (const event of logged) bySeq.set(event.seq, event)
+      task.events = [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS)
     }
     return task
   }
@@ -693,7 +709,10 @@ export class Store {
   private async recoverInterruptedTasks(): Promise<void> {
     let changed = false
     const recoveredIds: string[] = []
-    for (const task of this.tasks.values()) {
+    const allIds = new Set<string>([...this.tasks.keys(), ...this.evictedIds])
+    for (const id of allIds) {
+      const task = this.getTask(id)
+      if (!task) continue
       if (task.status !== "running" && task.status !== "queued" && task.status !== "waiting_approval") continue
       // 他进程仍存活的任务绝不回收：只能由持有它的实例收尾。
       if (
@@ -725,6 +744,7 @@ export class Store {
       recoveredIds.push(task.id)
       changed = true
     }
+    for (const id of recoveredIds) this.touchResident(id)
     if (changed) {
       this.recomputeAllRuns()
       await this.atomicPersistRuns()
@@ -830,6 +850,7 @@ export class Store {
       const loaded = await Promise.all(
         batch.map(async ({ entry, file, stamp }) => {
           this.taskStamps.set(entry, stamp)
+          this.taskReloadCount += 1
           return normalizeTask(await readJsonFile<unknown>(file))
         }),
       )
@@ -838,7 +859,10 @@ export class Store {
         const local = this.tasks.get(external.id)
         if (!local) {
           external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
+          this.evictedIds.delete(external.id)
           this.tasks.set(external.id, external)
+          this.touchResident(external.id)
+          this.evictResidentTasks()
           changedTaskIds.add(external.id)
           changed = true
           continue
@@ -856,6 +880,8 @@ export class Store {
           approval: external.approval ?? local.approval,
           events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_EVENTS),
         })
+        this.touchResident(external.id)
+        this.evictResidentTasks()
         changedTaskIds.add(external.id)
         changed = true
       }
@@ -877,6 +903,7 @@ export class Store {
   }
 
   async setConfig(next: TeamConfig): Promise<TeamConfig> {
+    this.assertWritable()
     this.config = normalizeConfig(next)
     setWslRuntimeConfig(this.config.wsl)
     setFeatureRuntimeOverrides(this.config.featureOverrides)
@@ -886,11 +913,13 @@ export class Store {
   }
 
   async patchConfig(patch: unknown): Promise<TeamConfig> {
+    this.assertWritable()
     const next = applyConfigPatch(this.config, patch)
     return await this.setConfig(next)
   }
 
   private async atomicPersistConfig(): Promise<void> {
+    this.assertWritable()
     const write = this.configWriteQueue
       .catch(() => undefined)
       .then(() => atomicWriteJson(this.paths.config, this.config))
@@ -902,31 +931,62 @@ export class Store {
   }
 
   listTasks(): TeamTask[] {
-    if (!this.listCache) {
-      this.listCache = [...this.tasks.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    if (this.listCache) return this.listCache
+    const byId = new Map<string, TeamTask>()
+    for (const task of this.tasks.values()) byId.set(task.id, task)
+    if (this.evictedIds.size) {
+      for (const id of [...this.evictedIds]) {
+        if (byId.has(id)) continue
+        const file = path.join(this.paths.tasks, `${id}.json`)
+        try {
+          const task = normalizeTask(JSON.parse(readFileSync(file, "utf8")))
+          if (!task) {
+            this.evictedIds.delete(id)
+            continue
+          }
+          task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
+          byId.set(id, task)
+        } catch {
+          this.evictedIds.delete(id)
+        }
+      }
     }
-    return this.listCache
+    const result = [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    if (!this.evictedIds.size) this.listCache = result
+    return result
   }
 
   getTask(id: string): TeamTask | undefined {
-    return this.tasks.get(id)
+    const existing = this.tasks.get(id)
+    if (existing) {
+      this.touchResident(id)
+      return existing
+    }
+    if (!this.evictedIds.has(id)) return undefined
+    return this.hydrateTask(id)
   }
 
   addTask(task: TeamTask): void {
+    this.assertWritable()
     this.loadedLogs.add(task.id)
+    this.evictedIds.delete(task.id)
     this.tasks.set(task.id, task)
+    this.touchResident(task.id)
     this.listCache = null
     this.touchTask(task.id)
     this.schedulePersist(task.id)
     if (task.events.length) {
       for (const event of task.events) void this.appendLog(task.id, event)
     }
+    this.evictResidentTasks()
   }
 
   async updateTask(id: string, mutator: (task: TeamTask) => void, immediate = false): Promise<TeamTask | undefined> {
-    const task = this.tasks.get(id)
+    this.assertWritable()
+    const task = this.tasks.get(id) ?? (this.evictedIds.has(id) ? this.hydrateTask(id) : undefined)
     if (!task) return undefined
     mutator(task)
+    this.touchResident(id)
     this.listCache = null
     this.touchTask(id)
     this.schedulePersist(id, immediate)
@@ -934,11 +994,34 @@ export class Store {
     return task
   }
 
+  /**
+   * S2-3 中间态 usage：立即更新内存中的 task.usage，200ms debounce 落盘，
+   * 不递增 store revision（终态由 updateTask 定态并 bump revision）。
+   */
+  updateTaskUsageDebounced(id: string, usage: TaskUsageSummary): void {
+    this.assertWritable()
+    const task = this.tasks.get(id) ?? (this.evictedIds.has(id) ? this.hydrateTask(id) : undefined)
+    if (!task) return
+    task.usage = usage
+    this.touchResident(id)
+    this.listCache = null
+    this.dirtyTaskIds.add(id)
+    const existing = this.persistTimers.get(id)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.persistTimers.delete(id)
+      void this.persistNow(id)
+    }, 200)
+    timer.unref()
+    this.persistTimers.set(id, timer)
+  }
+
   appendEvent(
     taskId: string,
     event: Omit<TaskEvent, "seq" | "at"> & { at?: string },
   ): TaskEvent | undefined {
-    const task = this.tasks.get(taskId)
+    this.assertWritable()
+    const task = this.tasks.get(taskId) ?? (this.evictedIds.has(taskId) ? this.hydrateTask(taskId) : undefined)
     if (!task) return undefined
     const seq = (task.events.at(-1)?.seq ?? 0) + 1
     const full = boundEvent({
@@ -968,6 +1051,7 @@ export class Store {
   }
 
   private schedulePersist(id: string, immediate = false): void {
+    this.assertWritable()
     this.dirtyTaskIds.add(id)
     if (immediate) {
       const existing = this.persistTimers.get(id)
@@ -986,6 +1070,10 @@ export class Store {
   }
 
   private async persistNow(id: string): Promise<void> {
+    if (this.readOnlyMode) {
+      process.stderr.write(`cli-team-console: refused to persist task ${id} in read-only mode: ${this.readOnlyReason || "read-only"}\n`)
+      return
+    }
     const task = this.tasks.get(id)
     if (!task) return
     const snapshot: PersistedTask = { ...task, events: task.events.slice(-50) }
@@ -1004,87 +1092,12 @@ export class Store {
   }
 
   private appendLog(id: string, event: TaskEvent): Promise<void> {
-    return this.enqueueLogLine(id, `${JSON.stringify(event)}\n`)
-  }
-
-  /**
-   * Coalesce append-only log lines per task. Flushes on the first of: 80ms
-   * (timer), 32 items, or 64KB. Buffered lines keep their order because every
-   * flush is chained onto the same per-task queue.
-   */
-  private enqueueLogLine(id: string, line: string): Promise<void> {
-    if (this.readOnlyMode) return Promise.resolve()
-    const bytes = Buffer.byteLength(line, "utf8")
-    let buffer = this.logBuffers.get(id)
-    if (!buffer) {
-      buffer = { lines: [], bytes: 0 }
-      this.logBuffers.set(id, buffer)
-    }
-    buffer.lines.push(line)
-    buffer.bytes += bytes
-    if (buffer.lines.length >= LOG_FLUSH_MAX_ITEMS || buffer.bytes >= LOG_FLUSH_MAX_BYTES) {
-      return this.flushLogBuffer(id)
-    }
-    if (!buffer.timer) {
-      buffer.timer = setTimeout(() => {
-        if (buffer) buffer.timer = undefined
-        void this.flushLogBuffer(id)
-      }, LOG_FLUSH_INTERVAL_MS)
-      buffer.timer.unref()
-    }
-    return Promise.resolve()
-  }
-
-  private flushLogBuffer(id: string): Promise<void> {
-    const buffer = this.logBuffers.get(id)
-    if (this.readOnlyMode) {
-      if (buffer?.timer) clearTimeout(buffer.timer)
-      this.logBuffers.delete(id)
-      return Promise.resolve()
-    }
-    if (!buffer || !buffer.lines.length) {
-      return this.logQueues.get(id)?.catch(() => undefined) ?? Promise.resolve()
-    }
-    if (buffer.timer) {
-      clearTimeout(buffer.timer)
-      buffer.timer = undefined
-    }
-    this.logBuffers.delete(id)
-    const payload = buffer.lines.join("")
-    const bytes = buffer.bytes
-    const previous = this.logQueues.get(id) ?? Promise.resolve()
-    const next = previous
-      .catch(() => undefined)
-      .then(async () => {
-        const file = path.join(this.paths.logs, `${id}.jsonl`)
-        let size = this.logSizes.get(id) ?? 0
-        if (size + bytes > LOG_ROTATE_BYTES) {
-          await this.rotateLog(id)
-          size = 0
-        }
-        await appendFile(file, payload, { encoding: "utf8", mode: 0o600 })
-        this.logSizes.set(id, size + bytes)
-      })
-      .catch((error) => {
-        process.stderr.write(`cli-team-console: cannot append log for ${id}: ${formatError(error)}\n`)
-      })
-    this.logQueues.set(id, next)
-    return next
-  }
-
-  private async rotateLog(id: string): Promise<void> {
-    const base = path.join(this.paths.logs, `${id}.jsonl`)
-    await unlink(path.join(this.paths.logs, `${id}.jsonl.${MAX_LOG_ROTATIONS}`)).catch(() => undefined)
-    for (let index = MAX_LOG_ROTATIONS - 1; index >= 1; index -= 1) {
-      await rename(`${base}.${index}`, `${base}.${index + 1}`).catch(() => undefined)
-    }
-    await rename(base, `${base}.1`).catch(() => undefined)
+    return this.taskLog.appendEvent(id, event)
   }
 
   async flushTask(id: string): Promise<void> {
     await this.persistQueues.get(id)?.catch(() => undefined)
-    await this.flushLogBuffer(id).catch(() => undefined)
-    await this.logQueues.get(id)?.catch(() => undefined)
+    await this.taskLog.flushTask(id)
   }
 
   async flushAll(): Promise<void> {
@@ -1094,9 +1107,8 @@ export class Store {
       this.persistTimers.delete(id)
       await this.persistNow(id)
     }
-    await Promise.all([...this.logBuffers.keys()].map((id) => this.flushLogBuffer(id).catch(() => undefined)))
+    await this.taskLog.flushAll()
     await Promise.all([...this.persistQueues.values()].map((promise) => promise.catch(() => undefined)))
-    await Promise.all([...this.logQueues.values()].map((promise) => promise.catch(() => undefined)))
   }
 
   /**
@@ -1106,20 +1118,7 @@ export class Store {
   flushAllSync(): void {
     if (this.readOnlyMode) return
     try {
-      for (const [id, buffer] of [...this.logBuffers.entries()]) {
-        if (buffer.timer) clearTimeout(buffer.timer)
-        if (!buffer.lines.length) continue
-        const file = path.join(this.paths.logs, `${id}.jsonl`)
-        try {
-          mkdirSync(path.dirname(file), { recursive: true })
-          appendFileSync(file, buffer.lines.join(''), { encoding: 'utf8', mode: 0o600 })
-          this.logSizes.set(id, (this.logSizes.get(id) ?? 0) + buffer.bytes)
-        } catch (error) {
-          process.stderr.write(`cli-team-console: crash flush log ${id} failed: ${formatError(error)}
-`)
-        }
-        this.logBuffers.delete(id)
-      }
+      this.taskLog.flushAllSync()
       for (const id of [...this.dirtyTaskIds]) {
         const timer = this.persistTimers.get(id)
         if (timer) clearTimeout(timer)
@@ -1168,24 +1167,32 @@ export class Store {
 
   /** 追加看门狗信号快照日志（<data>/logs/watchdog-signals.jsonl），串行写，失败不抛出。 */
   async appendWatchdogSignal(record: Record<string, unknown>): Promise<void> {
-    const file = path.join(this.paths.logs, 'watchdog-signals.jsonl')
-    const line = `${JSON.stringify(record)}
-`
-    const previous = this.miscWriteQueues.get(file) ?? Promise.resolve()
-    const write = previous
-      .catch(() => undefined)
-      .then(async () => {
-        await mkdir(path.dirname(file), { recursive: true })
-        await appendFile(file, line, { encoding: 'utf8', mode: 0o600 })
-      })
-    this.miscWriteQueues.set(file, write.catch((error) => {
-      process.stderr.write(`cli-team-console: cannot append watchdog signal: ${formatError(error)}
-`)
-    }))
-    await write.catch(() => undefined)
+    this.assertWritable()
+    // V28: defer signals are sampled to >= 5s per task/kind/source.
+    if (record.decision === "defer") {
+      const taskPart = typeof record.taskId === "string" ? record.taskId : ""
+      const kindPart = typeof record.kind === "string" ? record.kind : ""
+      const sourcePart = typeof record.source === "string" ? record.source : ""
+      const key = `${taskPart}|${kindPart}|${sourcePart}`
+      const now = Date.now()
+      const last = this.lastDeferSignalAt.get(key) ?? Number.NEGATIVE_INFINITY
+      if (now - last < DEFER_SIGNAL_MIN_INTERVAL_MS) return
+      this.lastDeferSignalAt.set(key, now)
+    }
+    const file = path.join(this.paths.logs, "watchdog-signals.jsonl")
+    const line = `${JSON.stringify(record)}\n`
+    await appendJsonlRotating(file, line, {
+      maxBytes: WATCHDOG_SIGNAL_LOG_MAX_BYTES,
+      queues: this.miscWriteQueues,
+      sizes: this.signalLogSizes,
+      onError: (error) => {
+        process.stderr.write(`cli-team-console: cannot append watchdog signal: ${formatError(error)}\n`)
+      },
+    })
   }
 
   addRun(run: TeamRun): void {
+    this.assertWritable()
     this.runs.push(run)
     this.incrementRevision()
     void this.atomicPersistRuns()
@@ -1200,6 +1207,7 @@ export class Store {
   }
 
   updateRun(id: string, mutator: (run: TeamRun) => void): void {
+    this.assertWritable()
     const run = this.getRun(id)
     if (!run) return
     mutator(run)
@@ -1346,3 +1354,11 @@ export class Store {
 }
 
 export type { PersistedTask }
+export {
+  boundEvent,
+  MAX_EVENTS,
+  TASK_LOG_TAIL_BYTES,
+  WATCHDOG_SIGNAL_LOG_MAX_BYTES,
+  DEFER_SIGNAL_MIN_INTERVAL_MS,
+  MAX_RESIDENT_TASKS as RESIDENT_TASK_LIMIT,
+}

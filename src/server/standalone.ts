@@ -21,6 +21,8 @@ export interface StandaloneOptions {
   hostInfo: Record<string, unknown>
   hostContext: Record<string, unknown>
   idleTimeoutMs?: number
+  /** Idle sweep cadence; overridable so tests can drive expiry deterministically. */
+  idleSweepIntervalMs?: number
   readAvatar?: (fileName: string) => Promise<{ mime: string; bytes: Buffer; headers: Record<string, string> }>
 }
 
@@ -42,6 +44,10 @@ const MIME: Record<string, string> = {
 }
 const UI_CHUNK_PATH_RE = /^\/(ui-[A-Za-z0-9._-]+\.js)$/
 const CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+
+/** SSE frame telling the client its idle session has expired (D3 / V17). */
+const SESSION_EXPIRED_FRAME =
+  `data: ${JSON.stringify({ jsonrpc: "2.0", method: "ui/notifications/session-expired", params: { reason: "idle_timeout" } })}\n\n`
 
 function safeEqual(a: string, b: string): boolean {
   const x = Buffer.from(a)
@@ -66,12 +72,17 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
   const distDir = path.resolve(options.distDir)
   const assetsRoot = path.join(distDir, "assets")
   const idle = options.idleTimeoutMs ?? 30 * 60_000
+  const sweepMs = options.idleSweepIntervalMs ?? 60_000
   let token = randomBytes(32).toString("hex")
   let session = ""
   let lastActivity = Date.now()
   const clients = new Set<http.ServerResponse>()
 
   function broadcast(message: Record<string, unknown>): void {
+    // A server-pushed notification is a real task/output event: it counts as
+    // activity and keeps the idle session alive. Pure SSE (re)connect frames do
+    // not, so an idle tab cannot pin the session open forever (V17).
+    lastActivity = Date.now()
     const payload = `data: ${JSON.stringify(message)}\n\n`
     for (const client of clients) client.write(payload)
   }
@@ -131,7 +142,6 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
 
     if (url.pathname === "/events") {
       if (!session || sessionOf(request) !== session) return deny(response)
-      lastActivity = Date.now()
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" })
       response.write(": connected\n\n")
       clients.add(response)
@@ -143,7 +153,6 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
       if (request.method !== "GET") return deny(response, 405)
       if (!session || sessionOf(request) !== session) return deny(response)
       if (!options.readAvatar) return deny(response, 404)
-      lastActivity = Date.now()
       let rawName: string
       try {
         rawName = decodeURIComponent(url.pathname.slice("/avatars/".length))
@@ -210,10 +219,19 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
   const port = address.port
   const timer = setInterval(() => {
     if (Date.now() - lastActivity <= idle) return
+    // Notify connected clients before tearing the session down so the UI can
+    // stop reconnect/poll and guide the user back to the terminal link (D3).
+    for (const client of clients) {
+      try {
+        client.write(SESSION_EXPIRED_FRAME)
+      } catch {
+        /* client already gone */
+      }
+    }
     session = ""
     for (const client of clients) client.end()
     clients.clear()
-  }, 60_000)
+  }, sweepMs)
   timer.unref()
 
   return {

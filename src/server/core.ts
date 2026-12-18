@@ -9,6 +9,7 @@ import { HealthService } from "./health.js"
 import { RootsRequester } from "./roots.js"
 import { freezeDataDirInfo, pluginRoot, serverPaths, type ServerPaths } from "./paths.js"
 import { recordSessionId, serverIdentity } from "./process-identity.js"
+import { prewarmCommandCache } from "./process.js"
 import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
 import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions, type ToolCallResult } from "./tools.js"
@@ -226,8 +227,29 @@ export function createCore(options: CoreInitOptions): CoreApi {
         import("./task-acp.js"),
         import("./skills.js"),
       ]).catch(() => undefined)
-    }, 350)
+    }, 0)
     preloadTimer.unref()
+    // Prewarm executable lookups and Windows .cmd shim parsing off the hot
+    // path; initialize and the first snapshot never wait for this.
+    const prewarmTimer = setTimeout(() => {
+      if (closing) return
+      const commands = Object.values(store.config.providers)
+        .filter((provider) => provider.enabled)
+        .map((provider) => provider.custom?.executable?.trim() || provider.executable?.trim() || "")
+        .filter(Boolean)
+      if (!commands.length) return
+      const prewarmStartedAt = performance.now()
+      void prewarmCommandCache(commands)
+        .then(() => {
+          if (closing) return
+          recordMetric(store.paths, "command_prewarm", {
+            count: new Set(commands).size,
+            durationMs: Number((performance.now() - prewarmStartedAt).toFixed(2)),
+          })
+        })
+        .catch(() => undefined)
+    }, 100)
+    prewarmTimer.unref()
     recordMetric(paths, "server_started", {
       coldOrWarm: "start",
       totalMs: Number((performance.now() - options.timings.processStartAt).toFixed(2)),
@@ -261,6 +283,15 @@ export function createCore(options: CoreInitOptions): CoreApi {
       process.stderr.write(`cli-team-console: writer lock release failed: ${(error as Error).message}\n`)
     }
     await flushMetrics()
+  }
+
+  // V11: standalone / programmatic use has no entry stdout handler; route
+  // stdout errors through the same idempotent graceful shutdown + flush.
+  if (standaloneMode) {
+    process.stdout.on("error", (error: Error) => {
+      process.stderr.write(`cli-team-console: stdout error: ${error.message}\n`)
+      void shutdown("stdout error")
+    })
   }
 
   readyPromise = bootstrap()

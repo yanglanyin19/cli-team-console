@@ -1,4 +1,5 @@
 import { build } from "esbuild"
+import { execFileSync } from "node:child_process"
 import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import path from "node:path"
@@ -53,4 +54,20 @@ await writeFile(path.join(dist, "app.html"), html)
 await mkdir(path.join(dist, "assets", "icons"), { recursive: true })
 await cp(path.join(root, "assets", "icons"), path.join(dist, "assets", "icons"), { recursive: true })
 const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
-await writeFile(path.join(dist, "build.json"), JSON.stringify({ version: pkg.version || "0.15.0", builtAt: new Date().toISOString() }, null, 2))
+function gitOutput(args) {
+  try {
+    return execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim()
+  } catch {
+    return ""
+  }
+}
+const commit = gitOutput(["rev-parse", "--short", "HEAD"]) || "unknown"
+const dirty = gitOutput(["status", "--porcelain"]).length > 0
+await writeFile(
+  path.join(dist, "build.json"),
+  JSON.stringify({ version: pkg.version || "0.15.0", builtAt: new Date().toISOString(), commit, dirty }, null, 2),
+)

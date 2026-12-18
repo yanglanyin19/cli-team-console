@@ -15,7 +15,7 @@ import {
   buildGlobalRulesSnippet,
   builtinDenyRules,
   validateExtraAllowCommands,
-} from "../../server/antigravity-policy.js"
+} from "../../shared/antigravity-policy.js"
 import type { App } from "../app.js"
 import {
   assetPathLabel,
@@ -804,7 +804,9 @@ function antigravityPermissionEditor(app: App, provider: ProviderConfig): HTMLEl
   save.className = "btn btn-primary btn-small"
   save.dataset.agySave = ""
   save.textContent = "保存权限策略"
-  save.disabled = app.configBusy
+  const agyReadOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
+  save.disabled = app.configBusy || agyReadOnly
+  if (agyReadOnly) save.title = "只读模式：保存权限策略已禁用"
   save.addEventListener("click", () => {
     if (save.disabled) return
     const acceptedRules = validate()
@@ -2743,6 +2745,15 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   headerMeta.append(autosavePill(app, "global"), scopeNote())
   header.append(back, titleBlock, headerMeta)
   view.appendChild(header)
+
+  if ((snapshot.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true) {
+    const ro = el("div", "settings-readonly-bar")
+    ro.dataset.settingsReadonly = ""
+    ro.setAttribute("role", "alert")
+    const reason = (snapshot.scheduler as { readOnlyReason?: string } | undefined)?.readOnlyReason
+    ro.textContent = `只读模式：${reason?.trim() || "写入已禁用"}，设置保存等写操作已禁用。`
+    view.appendChild(ro)
+  }
 
   const tabs = el("div", "settings-tabs")
   tabs.setAttribute("role", "tablist")

@@ -4,6 +4,20 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [Unreleased / 0.22.0] - 2026-12-18
+
+### Added & Improved
+- **Lightweight plain-text Token HUD**: the chat header status chip and task detail show `cache-read(hit) / input(new + cache-write detail) / output` plus the cache hit rate (`cacheHitRate`). Follows the `verified` / `partial` (live, not terminal) / `unreported` three-state contract; legacy tasks or unreported usage show "未上报" and never an estimate.
+- **Read-only write protection**: when the disk is read-only (`readOnlyMode`), new dispatch, send, approve, cancel, merge and "save permission policy" are disabled with permanent readable hints in the chat and settings views.
+- **Standalone session-expired guidance (V17)**: standalone now refreshes activity only on real task-output events or explicit user actions, so a bare SSE heartbeat no longer keeps an idle session alive forever. Before clearing an expired session the server pushes a `session_expired` event; the page immediately stops auto-reconnect and polling and shows "会话已过期，请从终端重新打开控制台链接".
+- **UI size & architecture closure**: provider-specific startup-arg error patterns are inlined into `capabilities.ts` and its dependency on `provider-manifest.ts` is dropped (≈5KB reclaimed from the browser bundle); settings imports the shared `antigravity-policy` and the `UI -> server` transition allowlist is removed (zero exception); the `tasks.ts` decoupling target tightens to `<= 800` lines.
+- **Cold-start `emptySnapshot` fast path (S3-1)**: an empty data directory answers with an O(1) provisional empty snapshot before the full core initializes (marked `cached/loading`, preserving a valid V29 `defaultView` and the real process epoch; skipped when tasks exist, a disk snapshot cache is present, or for incremental/conditional requests or when `snapshotDiskCache` is disabled). Core loading and `which` / Windows `.cmd` shim prewarm run asynchronously after the handshake. Measured `initialize -> emptySnapshot` P50 ≈1.7ms and ≈7ms server overhead after subtracting the bare Node spawn baseline.
+- **Dispatch speedups & observability (S3-1)**: realtime model discovery is single-flight per `provider + cacheFile` with persisted failure cooldowns; WSL discovery/path resolution shares a 5-minute TTL single-flight cache; `metrics.jsonl` adds `dispatch_stages` sub-stage timings (validate/modelCheck/skills/worktree/spawn/first event). After startup prewarm, `dispatch -> spawn` P50 drops from 110ms to 36ms (-67.3%).
+
+### Fixed
+- Fixed standalone idle sessions never expiring because a bare SSE connection alone kept them alive.
+- Fixed `team_provider_models(cachedOnly: true)` still possibly spawning a background model-discovery CLI when no cache exists; it now returns local/builtin models or an empty result without spawning.
+
 ## [0.21.0] - 2026-12-16
 
 ### Added & Improved

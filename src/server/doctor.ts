@@ -103,12 +103,12 @@ export async function runDoctorDiagnostics(input: {
       suggestion: "请安装 Git 并加入 PATH，以支持 worktree 隔离与 Diff 审查。",
     })
   }
-  if (store.isReadOnly?.()) {
+  if (store.isReadOnly()) {
     issues.push({
       severity: "warn",
       code: "store_readonly",
       title: "当前实例处于只读写锁降级模式",
-      suggestion: sanitizeDoctorDetail(store.readOnlyReasonText?.()) ?? "检测到另一活跃写入实例，写入操作需在主实例执行。",
+      suggestion: sanitizeDoctorDetail(store.readOnlyReasonText()) ?? "检测到另一活跃写入实例，写入操作需在主实例执行。",
     })
   }
 
@@ -151,7 +151,7 @@ export async function runDoctorDiagnostics(input: {
   const hasError = issues.some((i) => i.severity === "error")
   const overallStatus = hasError ? "issues" : issues.length > 0 ? "degraded" : "healthy"
   const lines = [
-    `环境诊断（${overallStatus}）：Node ${process.version}，Git ${gitVersion ?? "未检测到"}，写锁=${store.isReadOnly?.() ? "只读降级" : "主写"}`,
+    `环境诊断（${overallStatus}）：Node ${process.version}，Git ${gitVersion ?? "未检测到"}，写锁=${store.isReadOnly() ? "只读降级" : "主写"}`,
     ...providers.map((p) => `- ${p.name} (${p.providerId}): ${p.installed ? `installed ${p.version ?? ""}`.trim() : "missing"} | auth=${p.auth}${p.authDetail ? ` (${p.authDetail})` : ""}`),
     ...(issues.length ? ["发现项：", ...issues.map((i) => `  [${i.severity}] ${i.title} -> ${i.suggestion}`)] : ["所有检查项均正常，未发现异常。"]),
   ]
@@ -165,7 +165,7 @@ export async function runDoctorDiagnostics(input: {
       platform: process.platform,
       arch: process.arch,
       dataDirSource: serverIdentity().dataDirSource,
-      readOnlyMode: store.isReadOnly?.() === true,
+      readOnlyMode: store.isReadOnly() === true,
       wslEnabled: store.config.wsl?.enabled === true,
       ...(store.config.wsl?.enabled && store.config.wsl.distro ? { wslDistro: store.config.wsl.distro } : {}),
     },

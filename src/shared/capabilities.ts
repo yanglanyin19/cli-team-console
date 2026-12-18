@@ -321,6 +321,21 @@ export function modelEffortSuffix(model: string | undefined): string | undefined
   return MODEL_EFFORT_SUFFIX.exec(model.trim())?.[1]?.toLowerCase()
 }
 
+// V23: provider 专属的启动/参数降级错误模式。原先由 provider-manifest.ts 提供，
+// 但该模块整体仅服务端使用；把它内联到 capabilities.ts 可避免 5.3KB 数据被打入
+// 浏览器 dist/app.js。capabilities.ts 仍保持“纯函数 + 常量、零 Node 依赖”。
+const EXTRA_STARTUP_ARG_PATTERNS: readonly RegExp[] = [
+  /invalid option/i,
+  /invalid argument/i,
+  /option .* not recognized/i,
+  /is not a valid (?:option|argument)/i,
+  /unsupported option/i,
+  /unknown (?:option|flag|argument)/i,
+  /(?:unknown|invalid|unsupported|unrecognized).{0,48}--(?:thinking|standalone|reasoning-effort|context-window|effort|autocompact)/i,
+  /invalid\s+(?:variant|model\s+variant)/i,
+  /model\s+\S*#\S*\s+(?:is\s+)?(?:not\s+supported|invalid|unsupported|not\s+found|unknown)/i,
+]
+
 /** 只有严格白名单里的启动参数错误才允许带降级参数重试一次。 */
 const STARTUP_ARG_PATTERNS: readonly RegExp[] = [
   /unknown option/i,
@@ -333,6 +348,8 @@ const STARTUP_ARG_PATTERNS: readonly RegExp[] = [
   /flag provided but not defined/i,
   /conflicts?\s+with\s+--effort/i,
   /invalid\s+context\s+window/i,
+  // V23: provider 专属启动/参数降级错误模式已内联于上（EXTRA_STARTUP_ARG_PATTERNS）。
+  ...EXTRA_STARTUP_ARG_PATTERNS,
 ]
 
 /** 绝不允许触发重试的失败文本：崩溃、限流、配额、鉴权、超时、权限。 */

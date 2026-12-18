@@ -1,3 +1,5 @@
+import type { TaskUsageSummary } from "./usage.js"
+
 export type BuiltinProviderId =
   | "claude"
   | "codex"
@@ -444,6 +446,22 @@ export interface CliInvocationError {
   rawSummary?: string
 }
 
+/** ACP 上下文窗口占用（usage_update{used,size}），不得当作回合消耗。 */
+export interface AcpContextUsage {
+  usageKind: "context"
+  used?: number
+  size?: number
+  [key: string]: unknown
+}
+
+/** ACP 单回合消耗（promptResult.usage），只代表本回合用量。 */
+export interface AcpTurnUsage {
+  usageKind: "turn"
+  [key: string]: unknown
+}
+
+export type AcpUsage = AcpContextUsage | AcpTurnUsage
+
 export interface TaskEvent {
   seq: number
   at: string
@@ -560,6 +578,8 @@ export interface TeamTask {
   watchdogTerminated?: boolean
   /** 派发时冻结的模型元数据（计费/上下文上限/来源），不改变默认模型。 */
   modelSnapshot?: TaskModelSnapshot
+  /** 流式 token 用量汇总（三态诚实契约：verified / partial / unreported）。 */
+  usage?: TaskUsageSummary
 }
 
 export interface TeamRun {

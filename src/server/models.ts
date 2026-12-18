@@ -709,6 +709,8 @@ interface CacheBucket {
   loadPromise: Promise<void> | null
   entries: Map<string, CachedModelEntry>
   cooldownUntil: Map<string, number>
+  /** Process-lifetime cooldown for forced (explicit-model) discoveries, persisted. */
+  forcedCooldownUntil: Map<string, number>
   writeQueue: Promise<void>
 }
 
@@ -722,11 +724,19 @@ function getCacheBucket(cacheFile: string): CacheBucket {
       loadPromise: null,
       entries: new Map(),
       cooldownUntil: new Map(),
+      forcedCooldownUntil: new Map(),
       writeQueue: Promise.resolve(),
     }
     cacheBuckets.set(cacheFile, bucket)
   }
   return bucket
+}
+
+function loadCooldownMap(raw: unknown, target: Map<string, number>): void {
+  if (!isRecord(raw)) return
+  for (const [providerId, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > Date.now()) target.set(providerId, value)
+  }
 }
 
 async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
@@ -735,6 +745,10 @@ async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
   if (!bucket.loadPromise) {
     bucket.loadPromise = (async () => {
       const raw = await readJsonFile<unknown>(cacheFile)
+      if (isRecord(raw)) {
+        loadCooldownMap(raw.cooldowns, bucket.cooldownUntil)
+        loadCooldownMap(raw.forcedCooldowns, bucket.forcedCooldownUntil)
+      }
       if (isRecord(raw) && isRecord(raw.entries)) {
         for (const [providerId, item] of Object.entries(raw.entries)) {
           if (!isRecord(item) || typeof item.updatedAt !== "number" || !Array.isArray(item.models)) continue
@@ -777,12 +791,26 @@ async function ensureBucketLoaded(cacheFile: string): Promise<CacheBucket> {
   return bucket
 }
 
+function cooldownObject(map: Map<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  const now = Date.now()
+  for (const [providerId, until] of map) {
+    if (until > now) out[providerId] = until
+  }
+  return out
+}
+
 function persistBucket(cacheFile: string, bucket: CacheBucket): void {
   const entries: Record<string, CachedModelEntry> = {}
   for (const [id, entry] of bucket.entries) {
     entries[id] = entry
   }
-  const payload = { version: 1, entries }
+  const payload = {
+    version: 1,
+    entries,
+    cooldowns: cooldownObject(bucket.cooldownUntil),
+    forcedCooldowns: cooldownObject(bucket.forcedCooldownUntil),
+  }
   bucket.writeQueue = bucket.writeQueue
     .catch(() => undefined)
     .then(() => atomicWriteJson(cacheFile, payload))
@@ -881,6 +909,55 @@ export interface DiscoverModelsOptions {
   skipRealtime?: boolean
 }
 
+/** Single-flight map keyed by provider + cache file for realtime CLI discovery. */
+const realtimeDiscoveryInflight = new Map<string, Promise<RealtimeModels | null>>()
+const modelSwrInflight = new Map<string, Promise<void>>()
+
+function realtimeDiscoveryKey(provider: ProviderConfig, cacheFile?: string): string {
+  return `${provider.id}\u0000${cacheFile ?? ""}`
+}
+
+function discoverModelsFromCommandShared(provider: ProviderConfig, cacheFile?: string): Promise<RealtimeModels | null> {
+  const key = realtimeDiscoveryKey(provider, cacheFile)
+  const existing = realtimeDiscoveryInflight.get(key)
+  if (existing) return existing
+  let promise: Promise<RealtimeModels | null>
+  promise = discoverModelsFromCommand(provider).finally(() => {
+    if (realtimeDiscoveryInflight.get(key) === promise) realtimeDiscoveryInflight.delete(key)
+  })
+  realtimeDiscoveryInflight.set(key, promise)
+  return promise
+}
+
+/** Stale-while-revalidate: refresh a stale model list in the background. */
+function scheduleModelSwrRefresh(
+  provider: ProviderConfig,
+  options: DiscoverModelsOptions,
+  home: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  if (!options.cacheFile) return
+  const key = realtimeDiscoveryKey(provider, options.cacheFile)
+  if (modelSwrInflight.has(key)) return
+  const timer = setTimeout(() => {
+    const run = discoverProviderModels(provider, {
+      homeDir: home,
+      env,
+      cacheFile: options.cacheFile,
+      force: false,
+      cachedOnly: false,
+      skipRealtime: false,
+    })
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        modelSwrInflight.delete(key)
+      })
+    modelSwrInflight.set(key, run)
+  }, 0)
+  timer.unref?.()
+}
+
 export async function discoverProviderModels(
   provider: ProviderConfig,
   options: DiscoverModelsOptions = {},
@@ -924,6 +1001,8 @@ export async function discoverProviderModels(
       // whether a refresh is currently possible: a cooldown must not make an
       // expired cache look fresh to dispatch-time validation.
       const stale = hasRealtimeCommand && !options.skipRealtime && !cacheFresh
+      // Serve the stale cache immediately and refresh in background.
+      if (stale && !inCooldown) scheduleModelSwrRefresh(provider, options, home, env)
       return {
         providerId: provider.id,
         configuredModel: provider.model || undefined,
@@ -934,6 +1013,9 @@ export async function discoverProviderModels(
         cachedAt,
       }
     }
+    // cachedOnly without a cached list must stay side-effect free: never spawn
+    // a CLI in the background, only return local config/builtin models or an
+    // empty result.
     const local = await discoverBuiltinModels(provider, home, env)
     const stale = hasRealtimeCommand && !options.skipRealtime && !inCooldown
     return {
@@ -941,10 +1023,8 @@ export async function discoverProviderModels(
       configuredModel: provider.model || undefined,
       models: withConfiguredModel(provider, local),
       detail: local.length
-        ? `配置/内置快照 ${local.length} 个模型${stale ? "（待后台刷新实时列表）" : ""}。`
-        : stale
-          ? "尚未缓存实时模型，等待后台刷新…"
-          : "未在已知配置或缓存中发现模型，可继续手动输入。",
+        ? `配置/内置快照 ${local.length} 个模型（实时列表尚未缓存，cachedOnly 不启动后台刷新）。`
+        : "未在已知配置或缓存中发现模型，可继续手动输入。",
       cached: false,
       stale,
     }
@@ -979,11 +1059,12 @@ export async function discoverProviderModels(
     }
   }
 
-  const realtime = await discoverModelsFromCommand(provider)
+  const realtime = await discoverModelsFromCommandShared(provider, options.cacheFile)
   let models: ProviderModelOption[]
   let detail: string
   if (realtime && realtime.models.length) {
     bucket?.cooldownUntil.delete(provider.id)
+    bucket?.forcedCooldownUntil.delete(provider.id)
     models = [...realtime.models]
     if (provider.id === "opencode") {
       // Keep realtime list authoritative while attaching local config metadata
@@ -1043,6 +1124,7 @@ export async function discoverProviderModels(
   // otherwise a permanently missing CLI would spawn a probe on every request.
   if (bucket && realtime?.error) {
     bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
+    if (options.cacheFile) persistBucket(options.cacheFile, bucket)
   }
   const local = await discoverBuiltinModels(provider, home, env)
   models = mergeModelLists(cached?.models ?? [], local)
@@ -1256,14 +1338,28 @@ export async function assertProviderModelKnown(
   if (!discovery.stale && discovery.models.some((entry) => entry.origin !== "configured" && entry.id === model)) return
   // `force` bypasses the disk cooldown, so a persistently failing realtime
   // command would otherwise spawn once per dispatch. Keep a process-local
-  // short cooldown for forced discoveries that just failed.
+  // short cooldown for forced discoveries that just failed, persisted to the
+  // model cache file so a restart does not immediately spawn again.
+  const bucket = options.cacheFile ? await ensureBucketLoaded(options.cacheFile) : null
   const cooldownKey = `${provider.id}\u0000${options.cacheFile ?? ""}`
+  const forcedCooldownUntil = Math.max(
+    forcedDiscoveryRetryAt.get(cooldownKey) ?? 0,
+    bucket?.forcedCooldownUntil.get(provider.id) ?? 0,
+  )
   let live: ProviderModels | undefined
-  if ((forcedDiscoveryRetryAt.get(cooldownKey) ?? 0) <= Date.now()) {
+  if (forcedCooldownUntil <= Date.now()) {
     live = await discover(true)
     options.cache?.set(provider.id, live)
-    if (live.stale) forcedDiscoveryRetryAt.set(cooldownKey, Date.now() + FORCED_DISCOVERY_COOLDOWN_MS)
-    else forcedDiscoveryRetryAt.delete(cooldownKey)
+    if (live.stale) {
+      const until = Date.now() + FORCED_DISCOVERY_COOLDOWN_MS
+      forcedDiscoveryRetryAt.set(cooldownKey, until)
+      if (bucket) bucket.forcedCooldownUntil.set(provider.id, until)
+      if (bucket && options.cacheFile) persistBucket(options.cacheFile, bucket)
+    } else {
+      forcedDiscoveryRetryAt.delete(cooldownKey)
+      const hadForcedCooldown = bucket?.forcedCooldownUntil.delete(provider.id) ?? false
+      if (hadForcedCooldown && bucket && options.cacheFile) persistBucket(options.cacheFile, bucket)
+    }
   }
   if (live && !live.stale) {
     const liveKnown = live.models.filter((entry) => entry.origin !== "configured")

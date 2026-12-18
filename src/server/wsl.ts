@@ -8,7 +8,12 @@
  * directory scans and command lookups use find with plain tokens instead.
  */
 import { getWslDistroConfig } from "./features.js"
+import { providerSpawnEnv } from "./cli-env.js"
+import { assertArgvBounds } from "../shared/provider-manifest.js"
 import { isFilePath, runCommand, which } from "./process.js"
+import { clearWslCache, wslCached } from "./wsl-cache.js"
+
+export { clearWslCache }
 
 /** Backslash is built from a char code so the source stays escape-free. */
 const BS = String.fromCharCode(92)
@@ -24,7 +29,6 @@ export const WSL_BIN_SCAN_ROOTS = ["/usr/local/bin", "/root/.local/bin", "/root/
 
 const DISTRO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
-const HOST_ENV_STRIP = ["QODER_CONFIG_DIR", "QODER_PLUGIN_ROOT", "QODER_NODE_RUNTIME"]
 // OPENCODE_CONFIG_CONTENT 由本进程构造并透传给发行版内的 opencode；它只影响
 // 本次任务的上下文上限，不会写入用户 opencode.json，因此允许进入内层 env。
 const INNER_ENV_KEYS = ["HOME", "LANG", "LC_ALL", "TERM", "NO_COLOR", "OPENCODE_CONFIG_CONTENT", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"]
@@ -85,9 +89,7 @@ export function isMntLanding(candidate: string): boolean {
 
 /** Host env for the wsl.exe child: host Qoder paths must not leak into the distro. */
 export function buildWslHostEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base }
-  for (const key of HOST_ENV_STRIP) delete env[key]
-  return env
+  return providerSpawnEnv("wsl", base)
 }
 
 /** env KEY=VALUE assignments for the inner process; PATH always comes first. */
@@ -111,7 +113,9 @@ export function buildWslArgs(
   cwd?: string,
   marker = "",
 ): string[] {
-  return ["-d", assertDistroName(distro), ...(cwd ? ["--cd", cwd] : []), "--", "env", ...buildWslInnerEnvArgs(pathValue, base, marker), command, ...args]
+  const argv = ["-d", assertDistroName(distro), ...(cwd ? ["--cd", cwd] : []), "--", "env", ...buildWslInnerEnvArgs(pathValue, base, marker), command, ...args]
+  assertArgvBounds(argv, "WSL")
+  return argv
 }
 
 /** Validate a distro-local cwd; host paths and /mnt mounts are never accepted. */
@@ -146,11 +150,12 @@ async function probeWslDirectory(cwd: string): Promise<void> {
   if (result.code !== 0) throw new Error(`WSL 发行版 ${distro} 内 cwd 不存在或不是目录：${cwd}`)
 }
 
-export async function resolveWslExecutable(): Promise<string | null> {
-  if (process.platform !== "win32") return null
-  const found = await which("wsl.exe")
-  if (found) return found
-  return (await isFilePath(WSL_FALLBACK_EXE)) ? WSL_FALLBACK_EXE : null
+export function resolveWslExecutable(): Promise<string | null> {
+  return wslCached(`exe:${process.platform}:${process.env.PATH ?? process.env.Path ?? ""}`, async () => {
+    if (process.platform !== "win32") return null
+    const found = await which("wsl.exe")
+    return found ?? ((await isFilePath(WSL_FALLBACK_EXE)) ? WSL_FALLBACK_EXE : null)
+  })
 }
 
 function stdoutLines(result: { stdout: string }): string[] {
@@ -160,37 +165,24 @@ function stdoutLines(result: { stdout: string }): string[] {
     .filter((line) => line.startsWith("/") && !line.includes(" "))
 }
 
-export async function listDistros(): Promise<string[]> {
-  const exe = await resolveWslExecutable()
-  if (!exe) return []
-  const result = await runCommand(exe, ["--list", "--quiet"], { timeoutMs: 15_000 })
-  if (result.code !== 0) return []
-  return decodeWslList(result.stdout).filter((name) => DISTRO_NAME.test(name))
+export function listDistros(): Promise<string[]> {
+  return wslCached("distros", async () => {
+    const exe = await resolveWslExecutable()
+    if (!exe) return []
+    const result = await runCommand(exe, ["--list", "--quiet"], { timeoutMs: 15_000 })
+    return result.code !== 0 ? [] : decodeWslList(result.stdout).filter((name) => DISTRO_NAME.test(name))
+  })
 }
 
 /** One find pass over the common bin roots; missing roots only warn on stderr. */
-export async function listDistroBinDirs(distro: string): Promise<string[]> {
-  const exe = await resolveWslExecutable()
-  if (!exe) return []
-  const result = await runCommand(
-    exe,
-    [
-      "-d",
-      assertDistroName(distro),
-      "--",
-      WSL_FIND,
-      ...WSL_BIN_SCAN_ROOTS,
-      "-maxdepth",
-      "6",
-      "-type",
-      "d",
-      "-name",
-      "bin",
-      "-print",
-    ],
-    { timeoutMs: 20_000, env: buildWslHostEnv(process.env) },
-  )
-  return [...new Set(stdoutLines(result))]
+export function listDistroBinDirs(distro: string): Promise<string[]> {
+  return wslCached(`bindirs:${distro}`, async () => {
+    const exe = await resolveWslExecutable()
+    if (!exe) return []
+    const args = ["-d", assertDistroName(distro), "--", WSL_FIND, ...WSL_BIN_SCAN_ROOTS, "-maxdepth", "6", "-type", "d", "-name", "bin", "-print"]
+    const result = await runCommand(exe, args, { timeoutMs: 20_000, env: buildWslHostEnv(process.env) })
+    return [...new Set(stdoutLines(result))]
+  })
 }
 
 /** find -L follows symlinks so shim CLIs (qodercli/codebuddy/doubao/opencode) are found. */
@@ -199,47 +191,46 @@ export function wslFindBinaryArgs(name: string, dirs: string[]): string[] {
 }
 
 /** One find pass over the known bin dirs; only executable files match. */
-export async function resolveWslCommandPath(distro: string, name: string, dirs: string[]): Promise<string | null> {
-  const exe = await resolveWslExecutable()
-  if (!exe || dirs.length === 0) return null
-  const result = await runCommand(
-    exe,
-    ["-d", assertDistroName(distro), "--", WSL_FIND, ...wslFindBinaryArgs(name, dirs)],
-    { timeoutMs: 20_000, env: buildWslHostEnv(process.env) },
-  )
-  return stdoutLines(result)[0] ?? null
+export function resolveWslCommandPath(distro: string, name: string, dirs: string[]): Promise<string | null> {
+  return wslCached(`cmdpath:${distro}:${name}:${dirs.join(":")}`, async () => {
+    const exe = await resolveWslExecutable()
+    if (!exe || dirs.length === 0) return null
+    const args = ["-d", assertDistroName(distro), "--", WSL_FIND, ...wslFindBinaryArgs(name, dirs)]
+    const result = await runCommand(exe, args, { timeoutMs: 20_000, env: buildWslHostEnv(process.env) })
+    return stdoutLines(result)[0] ?? null
+  })
 }
 
 /** readlink -f inside the distro; a /mnt landing is rejected as a false positive. */
-export async function verifyWslBinary(distro: string, candidate: string): Promise<string | null> {
-  const exe = await resolveWslExecutable()
-  if (!exe) return null
-  const result = await runCommand(exe, ["-d", assertDistroName(distro), "--", WSL_READLINK, "-f", candidate], {
-    timeoutMs: 15_000,
-    env: buildWslHostEnv(process.env),
+export function verifyWslBinary(distro: string, candidate: string): Promise<string | null> {
+  return wslCached(`verify:${distro}:${candidate}`, async () => {
+    const exe = await resolveWslExecutable()
+    if (!exe) return null
+    const result = await runCommand(exe, ["-d", assertDistroName(distro), "--", WSL_READLINK, "-f", candidate], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
+    if (result.code !== 0) return null
+    const resolved = result.stdout.trim()
+    return !resolved.startsWith("/") || isMntLanding(resolved) ? null : resolved
   })
-  if (result.code !== 0) return null
-  const resolved = result.stdout.trim()
-  if (!resolved.startsWith("/") || isMntLanding(resolved)) return null
-  return resolved
 }
 
 /** Full discovery for one command or absolute path inside one distro; null means not a WSL CLI. */
-export async function discoverWslCommand(distro: string, commandOrPath: string): Promise<{ path: string; dirs: string[] } | null> {
-  const dirs = await listDistroBinDirs(distro)
-  const trimmed = commandOrPath.trim()
-  if (trimmed.startsWith("/") && trimmed.indexOf("/", 1) > 0 && !trimmed.includes(NUL) && !/(?:^|[/])[.][.](?:[/]|$)/.test(trimmed)) {
-    const resolved = await verifyWslBinary(distro, trimmed)
-    const exe = resolved ? await resolveWslExecutable() : null
-    if (resolved && exe) {
-      const ok = await runCommand(exe, ["-d", assertDistroName(distro), "--", "/usr/bin/test", "-x", resolved], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
-      if (ok.code === 0) return { path: resolved, dirs }
+export function discoverWslCommand(distro: string, commandOrPath: string): Promise<{ path: string; dirs: string[] } | null> {
+  return wslCached(`discover:${distro}:${commandOrPath}`, async () => {
+    const dirs = await listDistroBinDirs(distro)
+    const trimmed = commandOrPath.trim()
+    if (trimmed.startsWith("/") && trimmed.indexOf("/", 1) > 0 && !trimmed.includes(NUL) && !/(?:^|[/])[.][.](?:[/]|$)/.test(trimmed)) {
+      const resolved = await verifyWslBinary(distro, trimmed)
+      const exe = resolved ? await resolveWslExecutable() : null
+      if (resolved && exe) {
+        const ok = await runCommand(exe, ["-d", assertDistroName(distro), "--", "/usr/bin/test", "-x", resolved], { timeoutMs: 15_000, env: buildWslHostEnv(process.env) })
+        if (ok.code === 0) return { path: resolved, dirs }
+      }
     }
-  }
-  const name = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed
-  if (dirs.length === 0 || !name) return null
-  const candidate = await resolveWslCommandPath(distro, name, dirs)
-  if (!candidate) return null
-  const resolved = await verifyWslBinary(distro, candidate)
-  return resolved ? { path: resolved, dirs } : null
+    const name = trimmed.split("/").filter(Boolean).at(-1) ?? trimmed
+    if (dirs.length === 0 || !name) return null
+    const candidate = await resolveWslCommandPath(distro, name, dirs)
+    if (!candidate) return null
+    const resolved = await verifyWslBinary(distro, candidate)
+    return resolved ? { path: resolved, dirs } : null
+  })
 }

@@ -36,6 +36,7 @@ import { BUILTIN_PROVIDER_ORDER } from "./assets.js"
 import { asArray, asNumber, asString, isRecord } from "./dom.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { normalizeFeatureFlags } from "../shared/features.js"
+import type { TaskUsageSummary } from "../shared/usage.js"
 
 export class DataError extends Error {
   constructor(message: string) {
@@ -72,6 +73,45 @@ const PROGRESS_PHASES: TeamTask["progress"]["phase"][] = ["queued", "starting", 
 
 function stringArray(value: unknown): string[] {
   return asArray(value).filter((item): item is string => typeof item === "string")
+}
+
+/**
+ * UI-side read model for a task's token usage. Mirrors the server contract
+ * (normalizeTaskUsage) without importing the whole usage module (and its
+ * accumulator) into the browser bundle. Preserves the three-state status and
+ * never fabricates numbers: cacheHitRate is recomputed only from reported counts.
+ */
+function normalizeUsage(value: unknown): TaskUsageSummary | undefined {
+  if (!isRecord(value)) return undefined
+  const status = value.status
+  if (status !== "verified" && status !== "partial" && status !== "unreported") return undefined
+  if (typeof value.providerId !== "string" || !value.providerId) return undefined
+  const count = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined
+  const input = count(value.input)
+  const cacheRead = count(value.cacheRead)
+  const cacheCreation = count(value.cacheCreation)
+  const output = count(value.output)
+  if (input === undefined || cacheRead === undefined || cacheCreation === undefined || output === undefined) return undefined
+  let cacheHitRate: number | null
+  if (typeof value.cacheHitRate === "number" && Number.isFinite(value.cacheHitRate)) cacheHitRate = value.cacheHitRate
+  else if (value.cacheHitRate === null) cacheHitRate = null
+  else {
+    const denominator = input + cacheRead + cacheCreation
+    cacheHitRate = denominator > 0 ? cacheRead / denominator : null
+  }
+  const usage: TaskUsageSummary = {
+    status,
+    providerId: value.providerId,
+    input,
+    cacheRead,
+    cacheCreation,
+    output,
+    cacheHitRate,
+    updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : new Date().toISOString(),
+  }
+  if (typeof value.reasoning === "number" && Number.isFinite(value.reasoning) && value.reasoning >= 0) usage.reasoning = value.reasoning
+  return usage
 }
 
 function normalizeCommands(value: unknown): ProviderCommands {
@@ -429,6 +469,7 @@ function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
     blockedByUpstream: Array.isArray(value.blockedByUpstream) ? stringArray(value.blockedByUpstream) : undefined,
     permissionDenials: normalizePermissionDenials(value.permissionDenials) ?? fallback?.permissionDenials,
     memberSnapshot: normalizeMemberSnapshot(value.memberSnapshot) ?? fallback?.memberSnapshot,
+    usage: normalizeUsage(value.usage) ?? fallback?.usage,
     ...(instanceNumber ? { instanceNumber } : {}),
     ...(scopePaths.length ? { scopePaths } : {}),
     ...(modifiedFiles.length ? { modifiedFiles } : {}),

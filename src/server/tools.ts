@@ -32,7 +32,7 @@ import { computeApprovalBatchDigest } from "./approval-policy.js"
 import { collectPendingSeed } from "./task-approvals.js"
 import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
-import { featureEnabled, featureFlags } from "./features.js"
+import { featureEnabled, featureFlags, legacy020CompatEnabled } from "./features.js"
 import { discoverWslClis, type HealthService } from "./health.js"
 import { distDir, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
@@ -125,7 +125,7 @@ function uiMeta(entrypoint: "global" | "thread" | "settings" | null, fullscreenT
 }
 
 export function toolDefinitions(): ToolDefinition[] {
-  return [
+  const tools: ToolDefinition[] = [
     {
       name: "team_snapshot",
       title: "团队快照",
@@ -807,6 +807,8 @@ export function toolDefinitions(): ToolDefinition[] {
       _meta: uiMeta("settings"),
     },
   ]
+  // V30: the 0.21 watchdog decision tool is absent in 0.20-compatible rollback mode.
+  return legacy020CompatEnabled() ? tools.filter((tool) => tool.name !== "team_watchdog_decision") : tools
 }
 
 function fail(message: string): ToolCallResult {
@@ -881,11 +883,124 @@ function taskStatusSummary(task: TeamTask): string {
   return `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${result}${error}`
 }
 
+type ToolOwnerScope = "none" | "task" | "batch" | "wait" | "snapshot"
+
+interface ToolPolicy {
+  mutating: boolean
+  appOnlyWrite: boolean
+  owner: ToolOwnerScope
+}
+
+const READ_POLICY: ToolPolicy = { mutating: false, appOnlyWrite: false, owner: "none" }
+const WRITE_POLICY: ToolPolicy = { mutating: true, appOnlyWrite: false, owner: "none" }
+const APP_ONLY_WRITE_POLICY: ToolPolicy = { mutating: true, appOnlyWrite: true, owner: "none" }
+
+/** 集中式工具策略表：统一分发层据此强制 appOnly nonce、只读写保护与跨会话归属校验。 */
+const TOOL_POLICIES: Record<string, ToolPolicy> = {
+  team_snapshot: { ...READ_POLICY, owner: "snapshot" },
+  team_task_detail: { ...READ_POLICY, owner: "task" },
+  team_wait: { ...READ_POLICY, owner: "wait" },
+  team_delegate: WRITE_POLICY,
+  team_send: { ...WRITE_POLICY, owner: "task" },
+  team_watchdog_decision: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_task_retry: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_task_takeover: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_approve: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_approve_batch: { ...APP_ONLY_WRITE_POLICY, owner: "batch" },
+  team_host_review_approval: { ...WRITE_POLICY, owner: "task" },
+  team_cancel: { ...WRITE_POLICY, owner: "task" },
+  team_provider_probe: READ_POLICY,
+  team_provider_models: READ_POLICY,
+  team_provider_install: APP_ONLY_WRITE_POLICY,
+  team_provider_update: APP_ONLY_WRITE_POLICY,
+  team_provider_check_updates: READ_POLICY,
+  team_provider_add: APP_ONLY_WRITE_POLICY,
+  team_provider_remove: APP_ONLY_WRITE_POLICY,
+  team_config_get: READ_POLICY,
+  team_config_set: APP_ONLY_WRITE_POLICY,
+  team_wsl_discover: READ_POLICY,
+  team_skill_catalog: READ_POLICY,
+  team_chat_resources: READ_POLICY,
+  team_chat_close: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_asset_upload: APP_ONLY_WRITE_POLICY,
+  team_avatar_upload: APP_ONLY_WRITE_POLICY,
+  team_avatar_select: APP_ONLY_WRITE_POLICY,
+  team_avatar_read: READ_POLICY,
+  open_team_dashboard: READ_POLICY,
+  open_team_global: READ_POLICY,
+  open_team_thread: READ_POLICY,
+  team_review_changes: { ...READ_POLICY, owner: "task" },
+  team_merge_preview: { ...READ_POLICY, owner: "task" },
+  team_merge_apply: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_merge_undo: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_playbook_list: READ_POLICY,
+  team_playbook_run: WRITE_POLICY,
+  team_doctor: READ_POLICY,
+  team_settings: READ_POLICY,
+}
+
 function assertTaskOwner(store: Store, taskId: string, context: RequestContext, toolName: string): void {
   const task = store.getTask(taskId)
   if (!task) return
-  if (context.sessionId && task.sessionId && task.sessionId !== context.sessionId) {
+  const taskSession = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
+  if (!taskSession) return
+  const callerSession = typeof context.sessionId === "string" ? context.sessionId.trim() : ""
+  // D5 分级 fail-closed：任务已绑定 sessionId 时，缺失或不匹配一律拒绝；双方均无 sessionId 时放行。
+  if (!callerSession || callerSession !== taskSession) {
     throw new Error(`${toolName} 任务归属校验失败：仅允许创建该任务的宿主会话执行`)
+  }
+}
+
+function policyTaskIds(owner: ToolOwnerScope, args: Record<string, unknown>, store: Store): string[] {
+  if (owner === "task") return typeof args.taskId === "string" ? [args.taskId] : []
+  if (owner === "batch") {
+    if (!Array.isArray(args.items)) return []
+    return args.items.flatMap((item) => (isRecord(item) && typeof item.taskId === "string" ? [item.taskId] : []))
+  }
+  if (owner === "wait") {
+    if (Array.isArray(args.taskIds) && args.taskIds.length) {
+      return args.taskIds.filter((id): id is string => typeof id === "string")
+    }
+    if (typeof args.runId === "string") return store.getRun(args.runId)?.taskIds ?? []
+    return store.listTasks().slice(-1).map((task) => task.id)
+  }
+  return []
+}
+
+function assertToolPolicy(
+  name: string,
+  policy: ToolPolicy,
+  args: Record<string, unknown>,
+  context: RequestContext,
+  deps: ToolDependencies,
+): void {
+  if (policy.appOnlyWrite) {
+    assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
+  }
+  if (policy.mutating) {
+    deps.store.assertWritable()
+  }
+  if (policy.owner === "snapshot") {
+    const argSession = typeof args.sessionId === "string" ? args.sessionId.trim() : ""
+    const contextSession = typeof context.sessionId === "string" ? context.sessionId.trim() : ""
+    if (argSession && contextSession && argSession !== contextSession) {
+      throw new Error(`${name} 跨会话校验失败：sessionId 与当前请求会话不一致`)
+    }
+    const boundSessions = new Set(
+      deps.store
+        .listTasks()
+        .map((task) => (typeof task.sessionId === "string" ? task.sessionId.trim() : ""))
+        .filter(Boolean),
+    )
+    if (!boundSessions.size) return
+    const callerSession = contextSession || argSession
+    if (!callerSession || [...boundSessions].some((sessionId) => sessionId !== callerSession)) {
+      throw new Error(`${name} 任务归属校验失败：仅允许在任务所属宿主会话中读取该会话任务`)
+    }
+    return
+  }
+  for (const taskId of policyTaskIds(policy.owner, args, deps.store)) {
+    assertTaskOwner(deps.store, taskId, context, name)
   }
 }
 
@@ -1168,6 +1283,9 @@ export async function callTool(
     await deps.store.refreshFromDisk()
     const refreshMs = performance.now() - refreshStart
     const args = requireArgs(rawArgs)
+    const policy = TOOL_POLICIES[name]
+    if (!policy) return fail(`未知工具: ${name}`)
+    assertToolPolicy(name, policy, args, context, deps)
     switch (name) {
       case "team_snapshot": {
         assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "sinceEpoch", "incremental", "eventLimit"], name)
@@ -1381,7 +1499,7 @@ export async function callTool(
       }
       case "team_watchdog_decision": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "action", "extendMs"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)
@@ -1394,7 +1512,7 @@ export async function callTool(
       }
       case "team_task_retry": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "reason"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)
@@ -1404,7 +1522,7 @@ export async function callTool(
       }
       case "team_task_takeover": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "providerId", "reason"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)
@@ -1418,7 +1536,7 @@ export async function callTool(
       }
       case "team_approve": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "approvalId", "decision", "note", "command"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)
@@ -1438,7 +1556,7 @@ export async function callTool(
       }
       case "team_approve_batch": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["decision", "batchDigest", "items", "note"], name)
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
@@ -1763,7 +1881,7 @@ export async function callTool(
       }
       case "team_merge_apply": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "confirmToken", "commitMessage", "removeWorktree", "confirmRemoveWorktree"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)
@@ -1786,7 +1904,7 @@ export async function callTool(
       }
       case "team_merge_undo": {
         assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable?.()
+        deps.store.assertWritable()
         assertKeys(args, ["taskId", "preferFastReset"], name)
         const taskId = assertId(args.taskId, "taskId")
         assertTaskOwner(deps.store, taskId, context, name)

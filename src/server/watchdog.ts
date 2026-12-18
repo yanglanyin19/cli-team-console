@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises"
 import { spawn, type ChildProcess } from "node:child_process"
 import type { WatchdogConfig, WatchdogLivenessSignals, WatchdogMode, WatchdogSignalSnapshot } from "../shared/types.js"
-import { featureEnabled } from "./features.js"
+import { featureEnabled, legacy020CompatEnabled } from "./features.js"
 import { cleanupWslTask } from "./process.js"
 
 export interface ProcessOutcome {
@@ -92,16 +92,38 @@ const realClock: WatchdogClock = {
 export const DEFAULT_WATCHDOG_IDLE_MS = 120_000
 export const DEFAULT_WATCHDOG_AUTO_KILL_MS = 0
 export const DEFAULT_ACP_IDLE_MS = 300_000
+/** V28 service-side floors: UI/current thresholds are second-granularity. */
+export const MIN_WATCHDOG_IDLE_MS = 1000
+export const MIN_ACP_IDLE_MS = 5000
+/** V28: defer signal snapshots are sampled to at most one write per 5 seconds. */
+export const DEFER_SIGNAL_MIN_INTERVAL_MS = 5000
 
 function positiveIntOr(raw: unknown, fallback: number): number {
   const num = typeof raw === "number" ? raw : Number(raw)
   return Number.isFinite(num) && num > 0 ? Math.max(50, Math.trunc(num)) : fallback
 }
 
-/** 旧版环境变量兼容：CLI_TEAM_WATCHDOG_IDLE_MS（未设置时 120s）。 */
+function clampTimeout(raw: unknown, fallback: number, min: number): number {
+  const num = typeof raw === "number" ? raw : Number(raw)
+  if (!Number.isFinite(num) || num <= 0) return fallback
+  return Math.min(24 * 60 * 60_000, Math.max(min, Math.trunc(num)))
+}
+
+/** Clamp the effective watchdog thresholds (also exported for config tests). */
+export function clampWatchdogSettings(input: WatchdogSettings): WatchdogSettings {
+  const idleTimeoutMs = clampTimeout(input.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS, MIN_WATCHDOG_IDLE_MS)
+  const acpIdleTimeoutMs = clampTimeout(input.acpIdleTimeoutMs, DEFAULT_ACP_IDLE_MS, MIN_ACP_IDLE_MS)
+  const rawAuto = Number.isFinite(input.autoKillAfterMs) && input.autoKillAfterMs > 0
+    ? Math.trunc(input.autoKillAfterMs)
+    : 0
+  const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
+  return { mode: input.mode === "auto" ? "auto" : "notify", idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs }
+}
+
+/** 旧版环境变量兼容：CLI_TEAM_WATCHDOG_IDLE_MS（未设置时 120s，最小 1000ms）。 */
 export function watchdogIdleTimeoutMs(): number {
   const raw = Number(process.env.CLI_TEAM_WATCHDOG_IDLE_MS)
-  return Number.isFinite(raw) && raw > 0 ? Math.max(50, Math.trunc(raw)) : DEFAULT_WATCHDOG_IDLE_MS
+  return Number.isFinite(raw) && raw > 0 ? Math.max(MIN_WATCHDOG_IDLE_MS, Math.trunc(raw)) : DEFAULT_WATCHDOG_IDLE_MS
 }
 
 /**
@@ -109,27 +131,29 @@ export function watchdogIdleTimeoutMs(): number {
  * notify-only + 120s 提示阈值 + 自动硬上限关闭 + ACP 5 分钟 idle。
  */
 export function resolveWatchdogSettings(config?: WatchdogConfig, env: NodeJS.ProcessEnv = process.env): WatchdogSettings {
-  const baseMode: WatchdogMode = config?.mode === "auto" ? "auto" : "notify"
-  const baseIdle = positiveIntOr(config?.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
-  const baseAuto = typeof config?.autoKillAfterMs === "number" && config.autoKillAfterMs > 0
-    ? positiveIntOr(config.autoKillAfterMs, DEFAULT_WATCHDOG_AUTO_KILL_MS)
+  // V30: all nine 0.21 switches off restores the 0.20 auto-kill watchdog default.
+  const baseMode: WatchdogMode = legacy020CompatEnabled() ? "auto" : config?.mode === "auto" ? "auto" : "notify"
+  const baseIdle = clampTimeout(config?.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS, MIN_WATCHDOG_IDLE_MS)
+  const configAuto = typeof config?.autoKillAfterMs === "number" && config.autoKillAfterMs > 0
+    ? Math.trunc(config.autoKillAfterMs)
     : DEFAULT_WATCHDOG_AUTO_KILL_MS
-  const baseAcp = positiveIntOr(config?.acpIdleTimeoutMs, DEFAULT_ACP_IDLE_MS)
+  const baseAcp = clampTimeout(config?.acpIdleTimeoutMs, DEFAULT_ACP_IDLE_MS, MIN_ACP_IDLE_MS)
 
   const envMode = (env.CLI_TEAM_WATCHDOG_MODE ?? "").trim().toLowerCase()
   const mode: WatchdogMode = envMode === "auto" ? "auto" : envMode === "notify" ? "notify" : baseMode
   const envIdle = Number(env.CLI_TEAM_WATCHDOG_IDLE_MS)
   const idleTimeoutMs = env.CLI_TEAM_WATCHDOG_IDLE_MS !== undefined && Number.isFinite(envIdle) && envIdle > 0
-    ? Math.max(50, Math.trunc(envIdle))
+    ? clampTimeout(envIdle, DEFAULT_WATCHDOG_IDLE_MS, MIN_WATCHDOG_IDLE_MS)
     : baseIdle
   const envAuto = Number(env.CLI_TEAM_WATCHDOG_AUTO_KILL_MS)
-  const autoKillAfterMs = env.CLI_TEAM_WATCHDOG_AUTO_KILL_MS !== undefined && Number.isFinite(envAuto)
-    ? envAuto > 0 ? Math.max(50, Math.trunc(envAuto)) : 0
-    : baseAuto
+  const rawAuto = env.CLI_TEAM_WATCHDOG_AUTO_KILL_MS !== undefined && Number.isFinite(envAuto)
+    ? (envAuto > 0 ? Math.trunc(envAuto) : 0)
+    : configAuto
   const envAcp = Number(env.CLI_TEAM_ACP_IDLE_TIMEOUT_MS)
   const acpIdleTimeoutMs = env.CLI_TEAM_ACP_IDLE_TIMEOUT_MS !== undefined && Number.isFinite(envAcp) && envAcp > 0
-    ? Math.max(50, Math.trunc(envAcp))
+    ? clampTimeout(envAcp, DEFAULT_ACP_IDLE_MS, MIN_ACP_IDLE_MS)
     : baseAcp
+  const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
   return { mode, idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs }
 }
 
@@ -244,10 +268,11 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   const clock = options.clock ?? realClock
   const platform = options.platform ?? process.platform
   const idleTimeoutMs = positiveIntOr(options.idleTimeoutMs ?? watchdogIdleTimeoutMs(), DEFAULT_WATCHDOG_IDLE_MS)
-  const mode: WatchdogMode = options.mode ?? "notify"
-  const autoKillAfterMs = options.autoKillAfterMs !== undefined
-    ? options.autoKillAfterMs > 0 ? Math.max(50, Math.trunc(options.autoKillAfterMs)) : 0
+  const mode: WatchdogMode = options.mode ?? (legacy020CompatEnabled() ? "auto" : "notify")
+  const rawAutoKill = options.autoKillAfterMs !== undefined && options.autoKillAfterMs > 0
+    ? Math.trunc(options.autoKillAfterMs)
     : 0
+  const autoKillAfterMs = rawAutoKill > 0 && rawAutoKill <= idleTimeoutMs ? 0 : rawAutoKill
   const groupPid = child.pid ?? 0
   let lastOutputAt = clock.now()
   let extraIdleMs = 0
@@ -268,7 +293,20 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   let lastTaskMtime: number | undefined
   let terminating = false
   let lastCheckAt = 0
+  let lastDeferSignalAt = Number.NEGATIVE_INFINITY
   let waiterClosed: Promise<ProcessOutcome> | undefined
+
+  const emitSignal = async (
+    snapshot: WatchdogSignalSnapshot,
+    meta: { decision: "notify" | "defer" | "kill"; idleTimeoutMs: number; autoKillAfterMs: number; mode: WatchdogMode },
+  ): Promise<void> => {
+    if (meta.decision === "defer") {
+      const now = clock.now()
+      if (now - lastDeferSignalAt < DEFER_SIGNAL_MIN_INTERVAL_MS) return
+      lastDeferSignalAt = now
+    }
+    await options.onSignal?.(snapshot, meta)
+  }
 
   const shadowEnabled = options.shadowMultiSignal ?? featureEnabled("watchdogMultiSignalShadow")
 
@@ -477,14 +515,14 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
           if (autoKill) {
             const enforce = featureEnabled("watchdogMultiSignalEnforce")
             if (enforce && snapshot.signals.shadowActive) {
-              await options.onSignal?.(snapshot, { ...metaBase, decision: "defer" })
+              await emitSignal(snapshot, { ...metaBase, decision: "defer" })
               // 多信号影子判活为真：进程仍在工作，推迟到下一个完整空闲窗口再判。
               // 计时锚点用 lastCheckAt（arm 已改为取两者较大值），否则 remaining 恒为
               // 1ms 形成重布防忙循环；idle 仍从 lastOutputAt 累计，硬上限不会丢失。
               arm()
               return
             }
-            await options.onSignal?.(snapshot, { ...metaBase, decision: "kill" })
+            await emitSignal(snapshot, { ...metaBase, decision: "kill" })
             didTimeout = true
             clear()
             noticeActive = false
@@ -494,10 +532,10 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
           }
           if (!noticeActive) {
             noticeActive = true
-            await options.onSignal?.(snapshot, { ...metaBase, decision: "notify" })
+            await emitSignal(snapshot, { ...metaBase, decision: "notify" })
             await options.onNotice?.(snapshot, metaBase)
           } else {
-            await options.onSignal?.(snapshot, { ...metaBase, decision: "defer" })
+            await emitSignal(snapshot, { ...metaBase, decision: "defer" })
           }
           if (!stopped) arm()
         })()

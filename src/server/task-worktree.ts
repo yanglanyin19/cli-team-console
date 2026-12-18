@@ -1,8 +1,8 @@
-import { realpath, stat } from "node:fs/promises"
+import { realpath, rm, stat } from "node:fs/promises"
 import path from "node:path"
-import type { ProviderConfig, ProviderEnv, TeamTask } from "../shared/types.js"
+import type { ProviderConfig, ProviderEnv, TaskMode, TeamTask } from "../shared/types.js"
 import { detectCrossModifiedFiles } from "./concurrency-guard.js"
-import { wslWorktreeBlocked } from "./process.js"
+import { runCommand, wslWorktreeBlocked } from "./process.js"
 import type { Store } from "./store.js"
 import type { RequestContext, TaskRuntime } from "./task-scheduler.js"
 import { isPathInside, pathKey } from "./util.js"
@@ -64,19 +64,60 @@ export async function validateCwd(cwd: string, context: RequestContext): Promise
   if (!info.isDirectory()) throw new Error(`cwd 不是目录: ${cwd}`)
   const roots = [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]
     .filter((item): item is string => !!item?.trim())
-  if (roots.length) {
-    const real = await realpathOrResolve(absolute)
-    let allowed = false
-    for (const root of roots) {
-      const realRoot = await realpathOrResolve(root)
-      if (isPathInside(realRoot, real)) {
-        allowed = true
-        break
-      }
-    }
-    if (!allowed) throw new Error("cwd 超出当前请求 cwd / additionalDirectories / workspaceRoots 范围")
+  if (!roots.length) {
+    throw new Error("cwd 超出当前请求范围：未提供任何允许根目录（cwd / additionalDirectories / workspaceRoots 均为空），已拒绝访问")
   }
+  const real = await realpathOrResolve(absolute)
+  let allowed = false
+  for (const root of roots) {
+    const realRoot = await realpathOrResolve(root)
+    if (isPathInside(realRoot, real)) {
+      allowed = true
+      break
+    }
+  }
+  if (!allowed) throw new Error("cwd 超出当前请求 cwd / additionalDirectories / workspaceRoots 范围")
   return absolute
+}
+
+/**
+ * V05：只读会话切换到 edit 时，旧 runtime 可能保留 worktreeRequested=false。
+ * 未显式要求 worktree:false 的 read→edit 切换必须强制开启 worktree 隔离；
+ * 已显式关闭 worktree 的 edit 任务（始终是 edit）不在此处覆盖。
+ */
+export function applyWorktreePolicyForSend(
+  runtime: TaskRuntime,
+  previousMode: TaskMode,
+  nextMode: TaskMode | undefined,
+  worktreePath?: string,
+): void {
+  if (worktreePath || (previousMode === "read" && nextMode === "edit")) {
+    runtime.worktreeRequested = true
+  }
+}
+
+/**
+ * V07: remove a worktree directory/branch created for a task that never got its
+ * worktreePath persisted (cancel/failure/crash). Safe to call when absent.
+ */
+async function cleanupWorktreeArtifacts(cwd: string, worktreePath: string, branch: string): Promise<void> {
+  await runCommand("git", ["worktree", "remove", "--force", worktreePath], { cwd, timeoutMs: 15_000 }).catch(() => null)
+  await rm(worktreePath, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }).catch(() => undefined)
+  await runCommand("git", ["worktree", "prune"], { cwd, timeoutMs: 10_000 }).catch(() => null)
+  await runCommand("git", ["branch", "-D", branch], { cwd, timeoutMs: 10_000 }).catch(() => null)
+}
+
+async function cleanupResidualWorktree(store: Store, task: TeamTask): Promise<void> {
+  const worktreePath = path.join(store.paths.worktrees, task.id)
+  const branch = `cli-team/${task.id}`
+  const pathExists = await stat(worktreePath).then(() => true).catch(() => false)
+  const branchCheck = await runCommand("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], {
+    cwd: task.cwd,
+    timeoutMs: 8_000,
+  }).catch(() => null)
+  const branchExists = branchCheck?.code === 0
+  if (!pathExists && !branchExists) return
+  await cleanupWorktreeArtifacts(task.cwd, worktreePath, branch)
 }
 
 export async function prepareExecutionWorktree(input: {
@@ -114,16 +155,31 @@ export async function prepareExecutionWorktree(input: {
       if (wslWorktreeBlocked(provider?.custom?.executable?.trim() || provider?.executable)) {
         throw new Error("WSL CLI 不支持 worktree 隔离（首期 fail-closed 拒绝）")
       }
-      const created = await createTaskWorktree(task.cwd, store.paths.data, task.id)
+      // A crashed earlier attempt may have left the deterministic path/branch
+      // behind without persisting worktreePath; clear it before retrying.
+      await cleanupResidualWorktree(store, task)
       throwIfCancelled()
       throwIfStopping()
-      worktreePath = created.worktreePath
-      effectiveCwd = created.cwd
-      runtime.effectiveCwd = created.cwd
-      await store.updateTask(task.id, (current) => {
-        current.worktreePath = created.worktreePath
-        current.branch = created.branch
-      })
+      const created = await createTaskWorktree(task.cwd, store.paths.data, task.id)
+      try {
+        throwIfCancelled()
+        throwIfStopping()
+        worktreePath = created.worktreePath
+        effectiveCwd = created.cwd
+        runtime.effectiveCwd = created.cwd
+        await store.updateTask(
+          task.id,
+          (current) => {
+            current.worktreePath = created.worktreePath
+            current.branch = created.branch
+          },
+          true,
+        )
+      } catch (error) {
+        runtime.effectiveCwd = undefined
+        await cleanupWorktreeArtifacts(task.cwd, created.worktreePath, created.branch)
+        throw error
+      }
       store.appendEvent(task.id, {
         type: "status",
         role: "system",

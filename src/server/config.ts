@@ -427,7 +427,7 @@ export function normalizeConfig(raw: unknown): TeamConfig {
     selectionMode: raw.selectionMode === "manual" ? "manual" : "auto",
     maxParallel,
     maxParallelPerProvider,
-    defaultView: "flow",
+    defaultView: raw.defaultView === "chat" ? "chat" : "flow",
     dialogLayout: raw.dialogLayout === "bottom" ? "bottom" : "right",
     chatSendKey: normalizeChatSendKey(raw.chatSendKey),
     watchdog: normalizeWatchdogConfig(raw.watchdog),

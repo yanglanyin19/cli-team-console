@@ -6,7 +6,7 @@
  * a switch only degrades a read or assembly path; it never opens a second
  * write path.
  */
-import { FEATURE_SWITCHES, featureSwitch, switchEnabled, type FeatureSwitchName } from "../shared/features.js"
+import { FEATURE_SWITCHES, LEGACY_020_ROLLBACK_SWITCHES, featureSwitch, switchEnabled, type FeatureSwitchName } from "../shared/features.js"
 import type { FeatureFlags } from "../shared/types.js"
 
 let runtimeWslEnabled = false
@@ -40,6 +40,11 @@ export function featureEnabled(name: FeatureSwitchName): boolean {
   const override = runtimeFeatureOverrides[name]
   if (typeof override === "boolean") return override
   return descriptor.defaultEnabled
+}
+
+/** V30: true only when all nine 0.21 switches are explicitly disabled. */
+export function legacy020CompatEnabled(): boolean {
+  return LEGACY_020_ROLLBACK_SWITCHES.every((name) => !featureEnabled(name))
 }
 
 export function featureFlags(): FeatureFlags {

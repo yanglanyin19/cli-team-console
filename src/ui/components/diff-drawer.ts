@@ -51,6 +51,7 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
   drawer.setAttribute("aria-modal", "true")
   drawer.setAttribute("aria-label", `Worktree 变更审查：${task.title}`)
   drawer.tabIndex = -1
+  const readOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
 
   const head = el("div", "diff-drawer-head")
   const titleWrap = document.createElement("div")
@@ -160,6 +161,7 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
         undoBtn.className = "btn btn-small btn-danger-quiet"
         undoBtn.dataset.mergeUndo = task.id
         undoBtn.textContent = "24h 安全撤销合并"
+        if (readOnly) undoBtn.disabled = true
         undoBtn.addEventListener("click", () => {
           undoBtn.disabled = true
           undoBtn.textContent = "正在撤销…"
@@ -214,6 +216,14 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
         mergeBtn.disabled = true
         mergeBtn.title = "mergeWorktreeReview 开关当前关闭"
         actions.append(mergeBtn, el("span", "muted-note", "mergeWorktreeReview 默认关闭，当前仅提供只读 Diff 与冲突预检。"))
+        preflightBox.appendChild(actions)
+        return
+      }
+
+      if (readOnly) {
+        mergeBtn.disabled = true
+        mergeBtn.title = "只读模式：合并已禁用"
+        actions.append(mergeBtn, el("span", "muted-note", "只读模式：合并已禁用，请由终端恢复可写后重试。"))
         preflightBox.appendChild(actions)
         return
       }

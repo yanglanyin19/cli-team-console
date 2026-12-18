@@ -56,14 +56,22 @@ const DANGEROUS_RULES: Rule[] = [
   { pattern: /\b(?:npm|pnpm|yarn|pip)\b[^\n]*\s--global\b/i, label: "包管理器全局写入" },
 ]
 
+/** 未解析的 shell 语法：命令替换与重定向不得走低危白名单绕过审批。 */
+const UNSAFE_SHELL_RULES: Rule[] = [
+  { pattern: /\$\(/, label: "命令替换 $(...)" },
+  { pattern: /`/, label: "反引号命令替换" },
+  { pattern: />/, label: "输出重定向 > / >>" },
+  { pattern: /</, label: "输入重定向 <" },
+  { pattern: /\$\{/, label: "shell 变量展开 ${...}" },
+]
+
 /** 只有全部命令段都命中白名单时，才允许判为低危。 */
 const SAFE_COMMAND_PREFIXES: RegExp[] = [
   /^npm\s+(?:test|run|ci)\b/i,
-  /^npm\s+exec\s+--\s+(?:node|tsc|vitest|jest)\b/i,
+  /^npm\s+exec\s+--\s+(?:tsc|vitest|jest)\b/i,
   /^pnpm\s+(?:test|run|exec)\b/i,
   /^yarn\s+(?:test|run)\b/i,
   /^npx\s+(?:tsc|vitest|jest|eslint|prettier)\b/i,
-  /^node(?:\.exe)?(?:\s|$)/i,
   /^tsc(?:\.cmd)?(?:\s|$)/i,
   /^vitest(?:\.cmd)?(?:\s|$)/i,
   /^jest(?:\.cmd)?(?:\s|$)/i,
@@ -81,7 +89,7 @@ const SAFE_COMMAND_PREFIXES: RegExp[] = [
 
 /** 可安全视为“工具本体”的可执行文件名；其绝对路径不算工作区逃逸。 */
 const SAFE_EXECUTABLES = new Set([
-  "node", "node.exe", "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
+  "npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd",
   "npx", "npx.cmd", "tsc", "tsc.cmd", "vitest", "vitest.cmd", "jest", "jest.cmd",
   "pytest", "python", "python.exe", "go", "go.exe", "cargo", "cargo.exe",
   "git", "git.exe", "rg", "rg.exe", "ls", "cat", "mkdir",
@@ -214,6 +222,12 @@ export function classifyApprovalRequest(input: {
   }
   for (const rule of DANGEROUS_RULES) {
     if (rule.pattern.test(combinedText)) addReason(`命中高危操作：${rule.label}`)
+  }
+  for (const rule of UNSAFE_SHELL_RULES) {
+    if (rule.pattern.test(combinedText)) addReason(`命中未解析 shell 语法：${rule.label}`)
+  }
+  if (/(?:^|[\s;&|/\\])node(?:\.exe)?(?:\s|$)/i.test(operationText)) {
+    addReason("命中高危操作：禁止裸 node 执行")
   }
   if (/\bgit\s+clean\b/i.test(combinedText) && /(?:^|\s)-[a-z]*f\b/i.test(combinedText)) {
     addReason("命中高危操作：git clean 强制清理")

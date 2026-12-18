@@ -58,21 +58,16 @@ notes/
 # 日志与临时记录
 *.log
 
-# Local test suite (kept locally, not pushed)
-tests/
-
 # Local verification, benchmark, preview and screenshot scripts (kept locally)
-scripts/check.mjs
-scripts/smoke.mjs
-scripts/ui-check.mjs
 scripts/qwen-smoke.mjs
-scripts/bench.mjs
 scripts/bench-0210.mjs
 scripts/probe-watchdog-0210.mjs
 scripts/soak-0210.mjs
 scripts/ui-check-0210.mjs
 scripts/screenshot.mjs
-scripts/preview.mjs
 
 # 本地产品宣传视频子工程（不推送）
 promo-video/
+
+# Rigor 规格与任务跟踪（本地）
+.rigor/

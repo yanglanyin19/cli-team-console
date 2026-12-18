@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "1.0",
+  "capturedAt": "2026-12-18",
+  "purpose": "Real-machine stream-json captures for R1/S2-3 usage normalization. Every capture was produced by a single read-only prompt ('reply with exactly OK') in a temporary directory and sanitized (paths, user names, session/request/message ids and credentials replaced with [REDACTED*]).",
+  "providers": {
+    "qoder": {
+      "file": "qoder.jsonl",
+      "cliVersion": "1.1.112",
+      "command": "qodercli -o stream-json --permission-mode dont_ask --no-session-persistence -p \"reply with exactly OK\"",
+      "reported": true,
+      "usagePath": "result.usage",
+      "fields": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens"
+      ],
+      "notes": "Usage object present on result (and assistant message.usage) with integer token fields; this free/Auto capture reported 0 values."
+    },
+    "codebuddy": {
+      "file": "codebuddy.jsonl",
+      "cliVersion": "2.191.3",
+      "command": "codebuddy -p --output-format stream-json -y --permission-mode plan --no-session-persistence -- \"reply with exactly OK\"",
+      "reported": true,
+      "usagePath": "result.usage",
+      "fields": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens"
+      ],
+      "notes": "Also emits system/usage_update lines carrying _meta['codebuddy.ai/turnUsage'] total.usage with the same snake_case fields and assistant message.usage."
+    },
+    "opencode": {
+      "file": "opencode.jsonl",
+      "cliVersion": "v2.4.5",
+      "command": "opencode run --format json -- \"reply with exactly OK\"",
+      "reported": true,
+      "usagePath": "step_finish.part.tokens",
+      "fields": [
+        "input",
+        "output",
+        "reasoning",
+        "cache.read",
+        "cache.write"
+      ],
+      "notes": "No final result line; token usage is emitted on the step_finish event part.tokens with nested cache object."
+    },
+    "doubao": {
+      "file": "doubao.jsonl",
+      "cliVersion": "2.40.2",
+      "command": "doubao --output-format stream-json --permission-mode ask_always -p \"reply with exactly OK\"",
+      "reported": false,
+      "usagePath": null,
+      "fields": [],
+      "notes": "stream-json stdout contains only system/init, stream_event, assistant and result events without any usage/token fields; stderr cli-chat diagnostics also contain no usage. S2-3 should mark doubao as unreported."
+    }
+  }
+}

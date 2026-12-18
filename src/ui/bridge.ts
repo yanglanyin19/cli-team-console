@@ -34,6 +34,8 @@ export interface BridgeCallbacks {
   onToolCancelled?: (params: unknown) => void
   onTeamChanged?: (revision: number) => void
   onTeardown?: () => void
+  /** Standalone idle session expired: UI must stop reconnecting/polling. */
+  onSessionExpired?: (detail?: string) => void
 }
 
 export interface RequestOptions {
@@ -96,6 +98,8 @@ export class HostBridge {
   private events: EventSource | null = null
   /** standalone SSE 是否仍在推送；断线后即使轮询成功也不能算“事件驱动可用”。 */
   private eventsHealthy = false
+  /** standalone 会话过期后进入终态：停止重连/轮询，等待用户从终端重开。 */
+  private expired = false
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
@@ -137,6 +141,11 @@ export class HostBridge {
 
   get isConnected(): boolean {
     return this.initialized && !this.disposed
+  }
+
+  /** True once the standalone idle session has expired; UI must not poll again. */
+  get sessionExpired(): boolean {
+    return this.expired
   }
 
   /** True only while the standalone SSE channel is delivering frames. */
@@ -188,6 +197,7 @@ export class HostBridge {
   }
 
   request<T = unknown>(method: string, params: unknown, options: RequestOptions = {}): Promise<T> {
+    if (this.expired) return Promise.reject(new BridgeError("会话已过期，请从终端重新打开控制台链接", "session_expired"))
     if (this.isStandalone) return this.httpRequest<T>(method, params, options)
     if (this.disposed) {
       return Promise.reject(new BridgeError("页面已拆除，无法继续调用", "teardown"))
@@ -233,11 +243,14 @@ export class HostBridge {
     const nonce = typeof document !== "undefined"
       ? document.querySelector('meta[name="cli-team-nonce"]')?.getAttribute("content")?.trim() || ""
       : ""
-    return this.request<T>(
+    const result = await this.request<T>(
       "tools/call",
       { name, arguments: args, ...(nonce ? { _meta: { sessionNonce: nonce } } : {}) },
       { timeoutMs, label: `tools/call ${name}` },
     )
+    const toolError = extractCallToolError(result)
+    if (toolError) throw new BridgeError(toolError, "tool_error", false, result)
+    return result
   }
 
   async openLink(url: string): Promise<boolean> {
@@ -278,13 +291,29 @@ export class HostBridge {
   }
 
   markDegraded(detail: string): void {
-    if (!this.initialized || this.disposed) return
+    if (!this.initialized || this.disposed || this.expired) return
     this.setConnection("degraded", detail)
   }
 
   markConnected(detail = "快照已同步"): void {
-    if (!this.initialized || this.disposed) return
+    if (!this.initialized || this.disposed || this.expired) return
     if (this.state !== "connected" || this.stateDetail !== detail) this.setConnection("connected", detail)
+  }
+
+  /** Enter the terminal expired state: stop SSE, reject in-flight, notify the app. */
+  private expireSession(detail = "会话已过期，请从终端重新打开控制台链接"): void {
+    if (this.expired) return
+    this.expired = true
+    this.events?.close()
+    this.events = null
+    this.eventsHealthy = false
+    this.setConnection("disconnected", detail)
+    for (const [id, pending] of this.pending) {
+      window.clearTimeout(pending.timer)
+      pending.reject(new BridgeError(detail, "session_expired"))
+      this.pending.delete(id)
+    }
+    this.callbacks.onSessionExpired?.(detail)
   }
 
   dispose(): void {
@@ -302,6 +331,7 @@ export class HostBridge {
 
   private async httpRequest<T>(method: string, params: unknown, options: RequestOptions): Promise<T> {
     if (this.disposed) throw new BridgeError("页面已拆除，无法继续调用", "teardown")
+    if (this.expired) throw new BridgeError("会话已过期，请从终端重新打开控制台链接", "session_expired")
     const label = options.label ?? method
     const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS
     const controller = new AbortController()
@@ -315,6 +345,10 @@ export class HostBridge {
         body: JSON.stringify({ jsonrpc: "2.0", id: `app-${++this.sequence}`, method, params }),
         signal: controller.signal,
       })
+      if (response.status === 401 || response.status === 403) {
+        this.expireSession("会话已过期，请从终端重新打开控制台链接")
+        throw new BridgeError(`${label} 会话已过期，请从终端重新打开控制台链接`, "session_expired")
+      }
       if (response.status !== 200) throw new BridgeError(`${label} 被 standalone 拒绝（HTTP ${response.status}）`, "http_status")
       if (this.httpToken) {
         this.httpToken = ""
@@ -443,6 +477,14 @@ export class HostBridge {
         return
       case "ui/notifications/resource-teardown":
         this.callbacks.onTeardown?.()
+        return
+      case "ui/notifications/session-expired":
+        // Standalone idle session expired: terminal state, no reconnect/poll.
+        this.expireSession(
+          isRecord(params) && typeof params.message === "string" && params.message.trim()
+            ? params.message
+            : "会话已过期，请从终端重新打开控制台链接",
+        )
         return
       case "ui/notifications/tool-input":
       case "ui/notifications/tool-input-partial":

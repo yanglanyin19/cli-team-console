@@ -4,6 +4,20 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [Unreleased / 0.22.0] - 2026-12-18
+
+### 新增与优化
+- **轻量纯文本 Token HUD**：对话头部状态芯片与任务详情展示「缓存读(命中) / 输入(含新输入与缓存写明细) / 输出」及缓存命中率百分比（`cacheHitRate`）；遵循 `verified`（终态）/`partial`（实时未终态）/`unreported`（未上报）三态，旧任务或未上报时显示「未上报」，绝不显示估算值。
+- **只读模式写保护**：磁盘只读（`readOnlyMode`）时禁用新建派发、发送、审批、取消、合并与「保存权限策略」等写操作，并在对话页与设置页给出常驻可读提示。
+- **standalone 会话过期引导（V17）**：standalone 仅以真实任务输出事件或用户主动操作为活动信号，纯 SSE 心跳不再无限保活；会话超时清空前推送 `session_expired` 事件，页面立即停止自动重连与轮询，并提示「会话已过期，请从终端重新打开控制台链接」。
+- **UI 体积与架构收口**：provider 专属启动参数错误模式内联至 `capabilities.ts` 并断开对 `provider-manifest.ts` 的依赖（浏览器包回收约 5KB）；设置页改从共享 `antigravity-policy` 引入并移除 `UI -> server` 过渡放行（零例外）；`tasks.ts` 解耦目标收紧至 `<= 800` 行。
+- **冷启 `emptySnapshot` 快路径（S3-1）**：空数据目录在完整服务初始化前即可返回 O(1) 临时空快照（标记 `cached/loading`、保留合法 V29 `defaultView` 与真实进程 epoch；存在任务、磁盘快照缓存、增量/条件请求或关闭 `snapshotDiskCache` 时自动跳过），握手后后台异步加载核心与预热 `which`/Windows `.cmd` shim。实测 `initialize -> emptySnapshot` P50 约 1.7ms，扣除裸 Node spawn 基线后的服务端额外开销约 7ms。
+- **派发提速与可观测性（S3-1）**：模型实时发现按 `provider + cacheFile` 单飞、失败冷却持久化；WSL 探测/路径解析统一走 5 分钟 TTL 单飞缓存；`metrics.jsonl` 新增 `dispatch_stages`（校验/模型检查/技能/worktree/spawn/首事件等子阶段耗时）。启动预热后 `dispatch -> spawn` P50 由 110ms 降至 36ms（-67.3%）。
+
+### 修复
+- 修复仅凭 SSE 连接即可让 standalone 空闲会话永不超时的问题。
+- 修复 `team_provider_models(cachedOnly: true)` 在无缓存时仍可能在后台启动模型探测子进程的问题；现在无缓存时只返回本地配置/内置模型或空结果，绝不 spawn。
+
 ## [0.21.0] - 2026-12-16
 
 ### 新增与优化

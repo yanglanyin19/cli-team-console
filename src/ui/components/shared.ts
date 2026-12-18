@@ -1,5 +1,6 @@
 import type { CliInvocationError, ProviderConfig, TaskEvent, TeamTask } from "../../shared/types.js"
 import { cliErrorHeadline } from "../../shared/cli-error.js"
+import { tokenHudText } from "../../shared/usage-hud.js"
 import type { App } from "../app.js"
 import { icon, iconButton, skillLabel, fmtTime, type IconName } from "../dom.js"
 import { avatarFallbackChain, providerColor } from "../assets.js"
@@ -98,6 +99,47 @@ export function modelLabel(task: TeamTask, provider: ProviderConfig | undefined)
 
 export function modeLabel(task: TeamTask): string {
   return task.mode === "edit" ? "可写" : "只读"
+}
+
+/** Compact token count for HUD text (never an estimate; purely formats reported values). */
+function compactTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0"
+  if (value >= 1_000_000) {
+    const n = value / 1_000_000
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}M`
+  }
+  if (value >= 1000) {
+    const n = value / 1000
+    return `${Number.isInteger(n) ? n : n.toFixed(1)}K`
+  }
+  return String(Math.round(value))
+}
+
+/**
+ * Lightweight pure-text Token HUD (D1/D2).
+ *
+ * Three-state honesty contract:
+ * - verified: terminal summary, normal display.
+ * - partial: live/intermediate, explicitly labelled 实时/未终态.
+ * - unreported (or legacy task with no `usage`): shows 未上报, never an estimate.
+ */
+export function buildTokenHud(task: TeamTask): HTMLElement {
+  const hud = document.createElement("span")
+  hud.className = "token-hud"
+  hud.dataset.tokenHud = ""
+  const usage = task.usage
+  const status = !usage || usage.status === "unreported" ? "unreported" : usage.status
+  hud.dataset.usageStatus = status
+  if (status === "unreported") hud.classList.add("is-unreported")
+  else if (status === "partial") hud.classList.add("is-partial")
+  hud.textContent = tokenHudText(usage)
+  hud.title =
+    status === "partial"
+      ? "实时中间累计，任务未终态。"
+      : status === "verified"
+        ? "终态汇总，已与流中累计核对。"
+        : "该任务或该 CLI 未提供 token 用量；不显示估算值。"
+  return hud
 }
 
 export function latestEvent(task: TeamTask): TaskEvent | undefined {
