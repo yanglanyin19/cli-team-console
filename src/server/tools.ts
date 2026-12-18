@@ -1463,9 +1463,16 @@ export async function callTool(
             }
           }
         }
+        const hasRoots = Boolean(
+          context.cwd?.trim() ||
+            context.additionalDirectories?.length ||
+            context.workspaceRoots?.length,
+        )
+        const fallbackCwd = tasks.find((t) => t.cwd?.trim())?.cwd?.trim() || process.cwd()
+        const delegateContext: RequestContext = hasRoots ? context : { ...context, cwd: fallbackCwd }
         const result = await deps.tasks.delegate(
           { title: requestTitle, executionMode, tasks: tasks as DelegateInput["tasks"] },
-          context,
+          delegateContext,
         )
         const structuredTasks = result.tasks.map((task) => taskSummary(task))
         return ok(delegatedText(result), {
