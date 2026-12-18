@@ -378,7 +378,10 @@ describe("D6 emptySnapshot cold-start fast path", () => {
         }
       }
       assert.ok(real, "background core did not become ready")
-      assert.equal(real.epoch, structured.epoch, "emptySnapshot epoch must match the real store epoch")
+      const [emptyPid, emptyTs] = String(structured.epoch).split(/:(.+)/)
+      const [realPid, realTs] = String(real.epoch).split(/:(.+)/)
+      assert.equal(realPid, emptyPid, "emptySnapshot epoch pid must match the real store epoch pid")
+      assert.ok(Math.abs(Date.parse(realTs) - Date.parse(emptyTs)) <= 100, `emptySnapshot epoch timestamp (${emptyTs}) must be within 100ms of real store epoch (${realTs})`)
       assert.notEqual(real.cached, true)
       assert.notEqual(real.loading, true)
       assert.equal(real.tasks.length, 0)

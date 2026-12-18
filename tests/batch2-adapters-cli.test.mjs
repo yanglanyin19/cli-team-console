@@ -426,7 +426,7 @@ test("V30: all nine 0.21 switches off restores 0.20-compatible behavior gates", 
 
 test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP paths stay aligned", async () => {
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
-  assert.equal(pkg.version, "0.21.0")
+  assert.equal(pkg.version, "0.22.0")
   const claudePlugin = JSON.parse(await readFile(path.join(root, "claude-code-plugin/.claude-plugin/plugin.json"), "utf8"))
   assert.equal(claudePlugin.version, pkg.version)
   const qoderPlugin = JSON.parse(await readFile(path.join(root, ".qoder-plugin/plugin.json"), "utf8"))
@@ -438,7 +438,7 @@ test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP pa
   assert.equal(acpSource.includes("0.19.5"), false, "stale hard-coded ACP client version must be gone")
   assert.match(acpSource, /package\.json/)
   assert.match(acpSource, /bundledPackageVersion\(\)/)
-  assert.match(acpSource, /return "0\.21\.0"/)
+  assert.match(acpSource, /return "0\.22\.0"/)
 
   const mcpConfig = JSON.parse(await readFile(path.join(root, ".antigravity-plugin/mcp_config.json"), "utf8"))
   const server = mcpConfig.mcpServers["cli-team-console"]
