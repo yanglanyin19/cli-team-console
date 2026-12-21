@@ -226,7 +226,7 @@ test("post-install probe bypasses a stale in-flight probe and reports the new ve
   assert.equal(job.health?.version, "2.0.0", "post-install health must not reuse the stale probe")
 })
 
-test("refreshes PATH after install so a newly installed launcher is detected immediately", async (t) => {
+test("refreshes PATH after install so a newly installed launcher is detected immediately", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-path-refresh-"))
   const binDir = path.join(temp, "bin")
   await mkdir(binDir, { recursive: true })
@@ -340,7 +340,7 @@ test("detects winget through its App Execution Alias", async (t) => {
 
 // ---- D4: PowerShell UTF-8 输出 ----
 
-test("keeps PowerShell output readable as UTF-8", async (t) => {
+test("keeps PowerShell output readable as UTF-8", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-utf8-"))
   const client = createClient(temp)
   t.after(async () => {
@@ -381,7 +381,7 @@ test("keeps PowerShell output readable as UTF-8", async (t) => {
 
 // ---- #11: checkUpdate 渠道标注与不误报 ----
 
-test("labels update-check source and does not report a false update for a newer local install", async (t) => {
+test("labels update-check source and does not report a false update for a newer local install", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-update-source-"))
   const shimDir = path.join(temp, "bin")
   await mkdir(shimDir, { recursive: true })

@@ -95,7 +95,7 @@ async function makeShim(binDir, name, scriptBody) {
   await writeFile(path.join(binDir, `${name}.cmd`), shimText(`${name}-cli.js`))
 }
 
-test("discovers doubao models from the CLI list command", async (t) => {
+test("discovers doubao models from the CLI list command", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-doubao-models-"))
   const binDir = path.join(temp, "bin")
   await makeShim(binDir, "doubao", [
@@ -121,7 +121,7 @@ test("discovers doubao models from the CLI list command", async (t) => {
   assert.match(provider.detail ?? "", /实时列表/)
 })
 
-test("prefers realtime antigravity models and skips the stale snapshot", async (t) => {
+test("prefers realtime antigravity models and skips the stale snapshot", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-models-"))
   const binDir = path.join(temp, "bin")
   await makeShim(binDir, "agy", [
@@ -151,7 +151,7 @@ test("prefers realtime antigravity models and skips the stale snapshot", async (
   assert.match(provider.detail ?? "", /实时列表/)
 })
 
-test("falls back to the snapshot when the antigravity models command fails", async (t) => {
+test("falls back to the snapshot when the antigravity models command fails", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-models-fail-"))
   const binDir = path.join(temp, "bin")
   await makeShim(binDir, "agy", "process.stderr.write('boom\\n'); process.exit(1)")
@@ -168,7 +168,7 @@ test("falls back to the snapshot when the antigravity models command fails", asy
   assert.ok(ids.includes("gemini-3.5-flash"), JSON.stringify(ids))
   assert.match(provider.detail ?? "", /实时模型命令失败/)
 })
-test("prefers realtime opencode models and skips the stale snapshot", async (t) => {
+test("prefers realtime opencode models and skips the stale snapshot", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-opencode-models-"))
   const binDir = path.join(temp, "bin")
   await makeShim(binDir, "opencode", [
@@ -187,7 +187,7 @@ test("prefers realtime opencode models and skips the stale snapshot", async (t) 
   assert.match(provider.detail ?? "", /实时列表/)
 })
 
-test("merges codebuddy help models with custom models without stale cache", async (t) => {
+test("merges codebuddy help models with custom models without stale cache", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-codebuddy-models-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -228,7 +228,7 @@ test("prefers qwen configured modelProviders over the vendor registry", async (t
   assert.equal(ids.includes("stale-registry-model"), false)
 })
 
-test("windows which prefers a real cmd shim over an earlier extensionless file", async (t) => {
+test("windows which prefers a real cmd shim over an earlier extensionless file", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-which-order-"))
   const first = path.join(temp, "first")
   const second = path.join(temp, "second")

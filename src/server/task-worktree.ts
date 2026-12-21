@@ -2,7 +2,7 @@ import { realpath, rm, stat } from "node:fs/promises"
 import path from "node:path"
 import type { ProviderConfig, ProviderEnv, TaskMode, TeamTask } from "../shared/types.js"
 import { detectCrossModifiedFiles } from "./concurrency-guard.js"
-import { runCommand, wslWorktreeBlocked } from "./process.js"
+import { isWslCommand, runCommand, wslWorktreeBlocked } from "./process.js"
 import type { Store } from "./store.js"
 import type { RequestContext, TaskRuntime } from "./task-scheduler.js"
 import { isPathInside, pathKey } from "./util.js"
@@ -14,7 +14,7 @@ export { applyWorktreeMerge, previewWorktreeMerge, reviewWorktreeChanges, undoWo
 export function resolveProviderEnv(provider: Pick<ProviderConfig, "executable" | "custom" | "env">, fallbackDistro = ""): ProviderEnv {
   if (provider.env) return provider.env
   const exec = provider.custom?.executable?.trim() || provider.executable
-  if (exec.startsWith("/")) {
+  if (isWslCommand(exec)) {
     return { host: "wsl", distro: fallbackDistro }
   }
   return { host: "windows" }

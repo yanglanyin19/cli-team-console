@@ -100,12 +100,14 @@ test("the WSL bridge switch ships disabled by default", () => {
 })
 
 test("only absolute POSIX commands are treated as distro-local", () => {
-  assert.equal(proc.isWslCommand("/root/.nvm/versions/node/v26.15.0/bin/node"), true)
-  assert.equal(proc.isWslCommand("node"), false)
-  assert.equal(proc.isWslCommand("C:" + BS + "Windows" + BS + "System32" + BS + "wsl.exe"), false)
+  assert.equal(proc.isWslCommand("/root/.nvm/versions/node/v26.15.0/bin/node", "win32"), true)
+  assert.equal(proc.isWslCommand("/root/.nvm/versions/node/v26.15.0/bin/node", "linux"), false)
+  assert.equal(proc.isWslCommand("/root/.nvm/versions/node/v26.15.0/bin/node", "darwin"), false)
+  assert.equal(proc.isWslCommand("node", "win32"), false)
+  assert.equal(proc.isWslCommand("C:" + BS + "Windows" + BS + "System32" + BS + "wsl.exe", "win32"), false)
 })
 
-test("a distro-local command is refused while the bridge switch is off", async () => {
+test("a distro-local command is refused while the bridge switch is off", { skip: process.platform !== "win32" }, async () => {
   delete process.env.CLI_TEAM_WSL_CLI_BRIDGE
   await assert.rejects(() => proc.resolveSpawnSpec("/usr/bin/node", ["--version"]), /需开启「WSL CLI 桥接」开关/)
 })
@@ -117,8 +119,9 @@ test("a host command still resolves through the normal shell-free path", async (
 })
 
 test("a distro-local CLI can never be handed a host worktree", () => {
-  assert.equal(proc.wslWorktreeBlocked("/usr/bin/node"), true)
-  assert.equal(proc.wslWorktreeBlocked("/root/.nvm/versions/node/v26.15.0/bin/node"), true)
+  const isWin = process.platform === "win32"
+  assert.equal(proc.wslWorktreeBlocked("/usr/bin/node"), isWin)
+  assert.equal(proc.wslWorktreeBlocked("/root/.nvm/versions/node/v26.15.0/bin/node"), isWin)
   assert.equal(proc.wslWorktreeBlocked("node"), false)
   assert.equal(proc.wslWorktreeBlocked(undefined), false)
 })
@@ -187,9 +190,10 @@ test("provider custom.executable wins over the legacy executable for WSL decisio
   const effectiveExecutable = (provider) => provider.custom?.executable?.trim() || provider.executable
   assert.equal(effectiveExecutable({ executable: "qodercli", custom: { executable: " /usr/local/bin/qodercli " } }), "/usr/local/bin/qodercli")
   assert.equal(effectiveExecutable({ executable: "/usr/bin/node", custom: { executable: "   " } }), "/usr/bin/node")
-  assert.equal(proc.wslWorktreeBlocked(effectiveExecutable({ executable: "/usr/bin/node", custom: { executable: "  " } })), true)
+  const isWin = process.platform === "win32"
+  assert.equal(proc.wslWorktreeBlocked(effectiveExecutable({ executable: "/usr/bin/node", custom: { executable: "  " } })), isWin)
   assert.equal(proc.wslWorktreeBlocked(effectiveExecutable({ executable: "node", custom: { executable: "" } })), false)
-  assert.equal(proc.wslWorktreeBlocked(effectiveExecutable({ executable: "qodercli", custom: { executable: " /usr/bin/node " } })), true)
+  assert.equal(proc.wslWorktreeBlocked(effectiveExecutable({ executable: "qodercli", custom: { executable: " /usr/bin/node " } })), isWin)
 
   const tasksSource = [
     await readFile(path.join(root, "src/server/tasks.ts"), "utf8"),

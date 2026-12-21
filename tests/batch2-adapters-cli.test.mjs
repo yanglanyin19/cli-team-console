@@ -14,7 +14,7 @@
  * - tests/fixtures/usage sanitized real-machine captures
  */
 import assert from "node:assert/strict"
-import { readFile, readdir } from "node:fs/promises"
+import { readFile, readdir, writeFile } from "node:fs/promises"
 import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -69,6 +69,10 @@ test.before(async () => {
   mods.serverFeatures = await bundle("server-features", "src/server/features.ts")
   mods.watchdog = await bundle("watchdog", "src/server/watchdog.ts")
   mods.tools = await bundle("tools", "src/server/tools.ts")
+  mods.store = await bundle("store", "src/server/store.ts")
+  mods.health = await bundle("health", "src/server/health.ts")
+  mods.taskHeadless = await bundle("task-headless", "src/server/task-headless.ts")
+  mods.paths = await bundle("paths", "src/server/paths.ts")
 })
 
 test.after(async () => {
@@ -356,6 +360,7 @@ test("V23: OpenCode #variant skips effort with explicit degradedParams and widen
   const isRetryable = mods.capabilities.isRetryableStartupArgError
   assert.equal(isRetryable("Error: invalid option '--thinking'"), true)
   assert.equal(isRetryable("error: model openai/x#high is not supported"), true)
+  assert.equal(isRetryable("Variant unavailable for opencode/big-pickle: high"), true)
   assert.equal(isRetryable("unsupported option --standalone"), true)
   assert.equal(isRetryable("invalid option '--effort'"), true)
   assert.equal(isRetryable("429 rate limit exceeded"), false)
@@ -426,7 +431,7 @@ test("V30: all nine 0.21 switches off restores 0.20-compatible behavior gates", 
 
 test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP paths stay aligned", async () => {
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
-  assert.equal(pkg.version, "0.22.0")
+  assert.equal(pkg.version, "0.22.1")
   const claudePlugin = JSON.parse(await readFile(path.join(root, "claude-code-plugin/.claude-plugin/plugin.json"), "utf8"))
   assert.equal(claudePlugin.version, pkg.version)
   const qoderPlugin = JSON.parse(await readFile(path.join(root, ".qoder-plugin/plugin.json"), "utf8"))
@@ -438,7 +443,7 @@ test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP pa
   assert.equal(acpSource.includes("0.19.5"), false, "stale hard-coded ACP client version must be gone")
   assert.match(acpSource, /package\.json/)
   assert.match(acpSource, /bundledPackageVersion\(\)/)
-  assert.match(acpSource, /return "0\.22\.0"/)
+  assert.match(acpSource, /return "0\.22\.1"/)
 
   const mcpConfig = JSON.parse(await readFile(path.join(root, ".antigravity-plugin/mcp_config.json"), "utf8"))
   const server = mcpConfig.mcpServers["cli-team-console"]
@@ -509,4 +514,111 @@ test("usage fixtures are sanitized real-machine captures with truthful reported 
   }
   assert.equal(opencodeState.lastAssistantText, "OK")
   assert.ok(opencodeState.usage && typeof opencodeState.usage === "object")
+})
+
+test("0.22.1: OpenCode Variant unavailable triggers deferredRetry once and duplicate error event is suppressed", async () => {
+  const dataDir = await mkdtemp(path.join(tmpDir, "opencode-err-"))
+  const prevData = process.env.CLI_TEAM_DATA_DIR
+  process.env.CLI_TEAM_DATA_DIR = dataDir
+  const paths = {
+    root,
+    data: dataDir,
+    config: path.join(dataDir, "config.json"),
+    runs: path.join(dataDir, "runs.json"),
+    health: path.join(dataDir, "health.json"),
+    modelsCache: path.join(dataDir, "models-cache.json"),
+    tasks: path.join(dataDir, "tasks"),
+    logs: path.join(dataDir, "logs"),
+    worktrees: path.join(dataDir, "worktrees"),
+    bundles: path.join(dataDir, "bundles"),
+    assets: path.join(dataDir, "assets"),
+    avatars: path.join(dataDir, "avatars"),
+    auditDir: path.join(dataDir, "audit"),
+    approvalAudit: path.join(dataDir, "audit", "approvals.jsonl"),
+    mergeAudit: path.join(dataDir, "audit", "merges.jsonl"),
+    writerLock: path.join(dataDir, "writer.lock.json"),
+    tmp: path.join(dataDir, "tmp"),
+  }
+  await mods.paths.ensureServerDirs(paths)
+  const store = new mods.store.Store(paths)
+  await store.init()
+  const health = new mods.health.HealthService(store)
+  try {
+    const script = path.join(dataDir, "fake-opencode-variant.mjs")
+    await writeFile(
+      script,
+      "process.stdout.write(JSON.stringify({ type: 'error', error: { message: 'Variant unavailable for opencode/big-pickle: high' } }) + '\\n'); process.exit(1)\n",
+      "utf8",
+    )
+    const adapter = mods.adapters.adapterFor(providerStub("opencode"))
+    const makeTask = (id) => ({
+      id,
+      runId: "run-opencode-fix",
+      providerId: "opencode",
+      providerName: "OpenCode",
+      title: id,
+      prompt: "hi",
+      mode: "read",
+      model: "opencode/big-pickle",
+      reasoningEffort: "high",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      cwd: dataDir,
+      resumeMode: "none",
+      skillIds: [],
+      injectedSkills: [],
+      events: [],
+      progress: { phase: "working", label: "执行中" },
+      dependsOn: [],
+      executionMode: "standalone",
+      attempt: 1,
+    })
+    const taskRetry = makeTask("task-variant-retry")
+    store.runs = [{ id: "run-opencode-fix", title: "test", status: "running", createdAt: taskRetry.createdAt, taskIds: [taskRetry.id], executionMode: "standalone" }]
+    await store.addTask(taskRetry)
+    const firstOutcome = await mods.taskHeadless.runHeadlessProcess({
+      store,
+      health,
+      task: taskRetry,
+      runtime: { cancelRequested: false, pendingApprovals: [] },
+      adapter,
+      spec: { file: process.execPath, args: [script] },
+      cwd: dataDir,
+      stdin: undefined,
+      keepStdinOpen: false,
+      unrestricted: false,
+      allowArgRetry: true,
+      finalizeInterrupted: async () => undefined,
+      finalizeCancelled: async () => undefined,
+    })
+    assert.equal(firstOutcome.deferredRetry, true, "Variant unavailable must trigger single deferredRetry before side effects")
+    assert.match(firstOutcome.failureText, /Variant unavailable/)
+
+    // When retry is disallowed, stream error + exit must NOT append duplicate identical error events.
+    const taskDedupe = makeTask("task-error-dedupe")
+    store.runs[0].taskIds.push(taskDedupe.id)
+    await store.addTask(taskDedupe)
+    const secondOutcome = await mods.taskHeadless.runHeadlessProcess({
+      store,
+      health,
+      task: taskDedupe,
+      runtime: { cancelRequested: false, pendingApprovals: [] },
+      adapter,
+      spec: { file: process.execPath, args: [script] },
+      cwd: dataDir,
+      stdin: undefined,
+      keepStdinOpen: false,
+      unrestricted: false,
+      allowArgRetry: false,
+      finalizeInterrupted: async () => undefined,
+      finalizeCancelled: async () => undefined,
+    })
+    assert.equal(secondOutcome.deferredRetry, false)
+    const errorEvents = store.getTask(taskDedupe.id).events.filter((event) => event.type === "error")
+    assert.equal(errorEvents.length, 1, `expected single error event, got ${errorEvents.length}: ${JSON.stringify(errorEvents)}`)
+  } finally {
+    store.releaseWriterLock()
+    if (prevData === undefined) delete process.env.CLI_TEAM_DATA_DIR
+    else process.env.CLI_TEAM_DATA_DIR = prevData
+  }
 })

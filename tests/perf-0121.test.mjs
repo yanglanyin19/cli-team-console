@@ -186,7 +186,7 @@ test("0.12.1: team_snapshot supports sinceRevision conditional response and upda
   assert.equal(third.result.structuredContent.config.maxParallel, 3)
 })
 
-test("0.12.1: models SWR cache (cachedOnly, disk persistence, cache hit, force bypass)", async (t) => {
+test("0.12.1: models SWR cache (cachedOnly, disk persistence, cache hit, force bypass)", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-perf-models-"))
   const binDir = path.join(temp, "bin")
   const countFile = path.join(temp, "qoder-calls.txt")
@@ -256,7 +256,7 @@ test("0.12.1: models SWR cache (cachedOnly, disk persistence, cache hit, force b
   assert.equal(Number(await readFile(countFile, "utf8")), 2)
 })
 
-test("0.12.1: slow CLI enters cooldown after failure and force=true bypasses cooldown", async (t) => {
+test("0.12.1: slow CLI enters cooldown after failure and force=true bypasses cooldown", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-perf-cooldown-"))
   const binDir = path.join(temp, "bin")
   const callsFile = path.join(temp, "opencode-calls.txt")

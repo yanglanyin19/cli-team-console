@@ -408,18 +408,20 @@ test("OpenCode adapter skips context degradation only when injection is verified
   assert.equal(injected.degradedParams, undefined, "injected standalone context must not be recorded as degraded")
   const notInjected = mod.adapters.adapterFor(provider).build({ ...base, opencodeContextInjected: false })
   assert.ok(notInjected.degradedParams?.some((item) => item.field === "contextWindow"))
-  // .cmd shim resolution without cmd.exe (0.20 behavior pinned again for 0.21).
-  const binDir = path.join(tempRoot, "cmd-bin")
-  await mkdir(binDir, { recursive: true })
-  await writeFile(path.join(binDir, "tool-cli.js"), "process.stdout.write('ok')\n")
-  await writeFile(
-    path.join(binDir, "tool.cmd"),
-    ["@ECHO off", 'SET "dp0=%~dp0"', 'endLocal & node "%dp0%\\tool-cli.js" %*'].join("\r\n"),
-  )
-  const spec = await mod.process.buildSpawnSpec(path.join(binDir, "tool.cmd"), ["--version"])
-  assert.equal(path.basename(spec.file).toLowerCase(), path.basename(process.execPath).toLowerCase())
-  assert.ok(spec.args[0].endsWith("tool-cli.js"))
-  assert.equal(spec.shim, true)
+  if (process.platform === "win32") {
+    // .cmd shim resolution without cmd.exe (0.20 behavior pinned again for 0.21).
+    const binDir = path.join(tempRoot, "cmd-bin")
+    await mkdir(binDir, { recursive: true })
+    await writeFile(path.join(binDir, "tool-cli.js"), "process.stdout.write('ok')\n")
+    await writeFile(
+      path.join(binDir, "tool.cmd"),
+      ["@ECHO off", 'SET "dp0=%~dp0"', 'endLocal & node "%dp0%\\tool-cli.js" %*'].join("\r\n"),
+    )
+    const spec = await mod.process.buildSpawnSpec(path.join(binDir, "tool.cmd"), ["--version"])
+    assert.equal(path.basename(spec.file).toLowerCase(), path.basename(process.execPath).toLowerCase())
+    assert.ok(spec.args[0].endsWith("tool-cli.js"))
+    assert.equal(spec.shim, true)
+  }
 })
 
 // ---- snapshot cache / incremental / crash flush / legacy task ---------------

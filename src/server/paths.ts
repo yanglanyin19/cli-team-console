@@ -29,6 +29,19 @@ export function pluginRoot(): string {
   return parent
 }
 
+/**
+ * True when a path points at the plugin installation directory itself.
+ * Hosts often report the MCP server cwd as the "workspace root"; treating
+ * that as a user workspace would make the plugin cache dir the default cwd.
+ */
+export function isPluginRootPath(candidate: unknown): boolean {
+  if (typeof candidate !== "string" || !candidate.trim()) return false
+  const resolved = path.resolve(candidate.trim())
+  const root = pluginRoot()
+  const normalize = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value)
+  return normalize(resolved) === normalize(root)
+}
+
 export function distDir(): string {
   const root = pluginRoot()
   if (existsSync(path.join(root, "dist"))) return path.join(root, "dist")

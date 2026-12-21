@@ -34,7 +34,7 @@ import { providerFromCatalog } from "./config.js"
 import { buildFlowDiagnostics } from "../shared/flow-projection.js"
 import { featureEnabled, featureFlags, legacy020CompatEnabled } from "./features.js"
 import { discoverWslClis, type HealthService } from "./health.js"
-import { distDir, type ServerPaths } from "./paths.js"
+import { distDir, isPluginRootPath, type ServerPaths } from "./paths.js"
 import { serverIdentity } from "./process-identity.js"
 import { recordMetric } from "./metrics.js"
 import { clearSnapshotCache, saveSnapshotCache } from "./snapshot-cache.js"
@@ -986,17 +986,9 @@ function assertToolPolicy(
     if (argSession && contextSession && argSession !== contextSession) {
       throw new Error(`${name} 跨会话校验失败：sessionId 与当前请求会话不一致`)
     }
-    const boundSessions = new Set(
-      deps.store
-        .listTasks()
-        .map((task) => (typeof task.sessionId === "string" ? task.sessionId.trim() : ""))
-        .filter(Boolean),
-    )
-    if (!boundSessions.size) return
-    const callerSession = contextSession || argSession
-    if (!callerSession || [...boundSessions].some((sessionId) => sessionId !== callerSession)) {
-      throw new Error(`${name} 任务归属校验失败：仅允许在任务所属宿主会话中读取该会话任务`)
-    }
+    // 任务库是跨会话共享的全局存储；快照用于列表/会话切换，不能因历史任务
+    // 属于其他会话就整体拒绝（否则只要有旧任务，UI 轮询就永久失败）。
+    // 单任务读取与写操作仍由 assertTaskOwner 按任务归属校验。
     return
   }
   for (const taskId of policyTaskIds(policy.owner, args, deps.store)) {
@@ -1014,14 +1006,24 @@ function workspaceRootsFromContext(context?: RequestContext): string[] {
   const result: string[] = []
   for (const candidate of candidates) {
     if (typeof candidate !== "string" || !candidate.trim()) continue
+    if (isPluginRootPath(candidate)) continue
     const resolved = path.resolve(candidate)
     const key = process.platform === "win32" ? resolved.toLowerCase() : resolved
     if (seen.has(key)) continue
     seen.add(key)
     result.push(resolved)
   }
-  if (!result.length) result.push(path.resolve(process.cwd()))
+  if (!result.length && !isPluginRootPath(process.cwd())) result.push(path.resolve(process.cwd()))
   return result
+}
+
+function resolveDelegateContext(context: RequestContext, tasks: ReadonlyArray<{ cwd?: string }>): RequestContext {
+  const hostRoots = [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])]
+    .filter((item): item is string => !!item?.trim() && !isPluginRootPath(item))
+  if (hostRoots.length > 0) return context
+  const taskCwd = tasks.find((t) => t.cwd?.trim())?.cwd?.trim()
+  const fallbackCwd = taskCwd || process.cwd()
+  return { ...context, cwd: fallbackCwd, additionalDirectories: [], workspaceRoots: [] }
 }
 
 async function buildSnapshot(
@@ -1463,13 +1465,7 @@ export async function callTool(
             }
           }
         }
-        const hasRoots = Boolean(
-          context.cwd?.trim() ||
-            context.additionalDirectories?.length ||
-            context.workspaceRoots?.length,
-        )
-        const fallbackCwd = tasks.find((t) => t.cwd?.trim())?.cwd?.trim() || process.cwd()
-        const delegateContext: RequestContext = hasRoots ? context : { ...context, cwd: fallbackCwd }
+        const delegateContext = resolveDelegateContext(context, tasks)
         const result = await deps.tasks.delegate(
           { title: requestTitle, executionMode, tasks: tasks as DelegateInput["tasks"] },
           delegateContext,
@@ -1947,7 +1943,8 @@ export async function callTool(
         const providerIds = requestedIds.length ? requestedIds : enabledIds
         const { buildPlaybookDelegateInput } = await import("../shared/playbooks.js")
         const delegateInput = buildPlaybookDelegateInput(playbookId, { prompt, cwd, providerIds, title })
-        const delegated = await deps.tasks.delegate(delegateInput, context)
+        const delegateContext = resolveDelegateContext(context, delegateInput.tasks)
+        const delegated = await deps.tasks.delegate(delegateInput, delegateContext)
         return ok(
           `已按模板 ${playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`,
           { playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) },

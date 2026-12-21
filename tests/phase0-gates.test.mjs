@@ -126,9 +126,9 @@ test("check budget constants stay pinned to the 0.20.0 two-tier baseline", () =>
   assert.equal(SRC_BYTES_BASELINE, 1650000)
   assert.equal(SRC_BYTES_LIMIT, Math.floor(1650000 * 1.15))
   assert.equal(SERVER_LIMIT, 350 * 1024)
-  assert.equal(APP_JS_LIMIT, 310 * 1024)
+  assert.equal(APP_JS_LIMIT, 336 * 1024)
   assert.equal(APP_CSS_LIMIT, 95 * 1024)
-  assert.equal(DIST_TOTAL_LIMIT, 920000)
+  assert.equal(DIST_TOTAL_LIMIT, 960000)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
 })
 

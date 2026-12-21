@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.22.0 · Unreleased）
+# 架构说明（0.22.1）
 
 ## 目标
 
@@ -223,7 +223,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（0.22.0 解耦目标）、`server.mjs <= 350 KiB`、`app.js <= 310 KiB`、`app.css <= 95 KiB` 与总 `dist <= 920 KB`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（0.22.0 解耦目标）、`server.mjs <= 350 KiB`、`app.js <= 336 KiB`、`app.css <= 95 KiB` 与总 `dist <= 960 KB`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

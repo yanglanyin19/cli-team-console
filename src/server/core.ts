@@ -7,7 +7,7 @@
  */
 import { HealthService } from "./health.js"
 import { RootsRequester } from "./roots.js"
-import { freezeDataDirInfo, pluginRoot, serverPaths, type ServerPaths } from "./paths.js"
+import { freezeDataDirInfo, isPluginRootPath, pluginRoot, serverPaths, type ServerPaths } from "./paths.js"
 import { recordSessionId, serverIdentity } from "./process-identity.js"
 import { prewarmCommandCache } from "./process.js"
 import { Store } from "./store.js"
@@ -106,14 +106,16 @@ export function createCore(options: CoreInitOptions): CoreApi {
       (isRecord(meta.requestContext) && meta.requestContext) ||
       (isRecord(meta.context) && meta.context) ||
       {}
-    const cwd = typeof rawContext.cwd === "string" && rawContext.cwd.trim() && !rawContext.cwd.includes("\u0000")
+    const rawCwd = typeof rawContext.cwd === "string" && rawContext.cwd.trim() && !rawContext.cwd.includes("\u0000")
       ? rawContext.cwd.trim().slice(0, 2048)
       : undefined
+    const cwd = rawCwd && !isPluginRootPath(rawCwd) ? rawCwd : undefined
     const additionalDirectories = Array.isArray(rawContext.additionalDirectories)
       ? rawContext.additionalDirectories
           .filter((item): item is string => typeof item === "string" && !!item.trim() && !item.includes("\u0000"))
           .slice(0, 32)
           .map((item) => item.trim().slice(0, 2048))
+          .filter((item) => !isPluginRootPath(item))
       : []
     const turnContext = isRecord(meta["host/turnContext"])
       ? meta["host/turnContext"]
@@ -130,12 +132,13 @@ export function createCore(options: CoreInitOptions): CoreApi {
           : undefined
     recordSessionId(sessionId)
     const sessionNonce = typeof meta.sessionNonce === "string" ? meta.sessionNonce.trim().slice(0, 128) : undefined
+    const workspaceRoots = cachedWorkspaceRoots.filter((item) => !isPluginRootPath(item))
     const existing: RequestContext = {
       cwd,
       additionalDirectories,
       sessionId,
       ...(sessionNonce ? { sessionNonce } : {}),
-      workspaceRoots: cachedWorkspaceRoots.length ? [...cachedWorkspaceRoots] : undefined,
+      workspaceRoots: workspaceRoots.length ? workspaceRoots : undefined,
     }
     return { ...existing, ...(signal ? { signal } : {}) } as RequestContext & { signal?: AbortSignal }
   }

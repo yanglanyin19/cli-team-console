@@ -16,6 +16,7 @@ import type { ProcessWatchdog } from "./watchdog.js"
 import type { ApprovalClassification } from "./approval-policy.js"
 import { detectScopeOverlaps } from "./concurrency-guard.js"
 import { featureEnabled } from "./features.js"
+import { isWslCommand } from "./process.js"
 import type { SelectedSkill } from "./skills.js"
 import { isTerminalStatus, type Store } from "./store.js"
 import { nowIso, pathKey, truncateBytes } from "./util.js"
@@ -189,7 +190,7 @@ export function taskSummary(task: TeamTask): Record<string, unknown> {
 
 export function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], wantWsl = false): ProviderConfig | null {
   const order = ["claude", "codex", "opencode", "qwen", "codebuddy"]
-  const enabled = Object.values(providers).filter((p) => p.enabled && (p.custom?.executable?.trim() || p.executable).startsWith("/") === wantWsl)
+  const enabled = Object.values(providers).filter((p) => p.enabled && isWslCommand(p.custom?.executable?.trim() || p.executable) === wantWsl)
   if (!enabled.length) return null
   enabled.sort((a, b) => {
     const indexA = order.indexOf(a.id)

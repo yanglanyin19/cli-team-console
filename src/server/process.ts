@@ -964,9 +964,9 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
   return [...killed]
 }
 
-/** A command that starts with "/" lives inside a WSL distro, not on the host. */
-export function isWslCommand(command: string): boolean {
-  return command.startsWith("/")
+/** A command that starts with "/" lives inside a WSL distro only on a Windows host. */
+export function isWslCommand(command: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32" && command.startsWith("/")
 }
 
 /**

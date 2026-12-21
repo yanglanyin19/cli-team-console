@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs"
 import { stat } from "node:fs/promises"
 import { spawn, type ChildProcess } from "node:child_process"
 import type { WatchdogConfig, WatchdogLivenessSignals, WatchdogMode, WatchdogSignalSnapshot } from "../shared/types.js"
+import { isLinuxProcStatDead } from "./concurrency-guard.js"
 import { featureEnabled, legacy020CompatEnabled } from "./features.js"
 import { cleanupWslTask } from "./process.js"
 
@@ -195,10 +197,18 @@ export function isPidAlive(pid: number): boolean {
   if (!pid) return false
   try {
     process.kill(pid, 0)
-    return true
   } catch {
     return false
   }
+  if (process.platform === "linux") {
+    // 容器或父进程未及时回收时，僵尸（Z）/死亡（X）态仍会让 kill(pid, 0) 返回成功。
+    try {
+      if (isLinuxProcStatDead(readFileSync(`/proc/${pid}/stat`, "utf8"))) return false
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 /** Best-effort child process tree enumeration for signal snapshots. */

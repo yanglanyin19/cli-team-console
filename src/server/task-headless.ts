@@ -522,13 +522,17 @@ export async function runHeadlessProcess(input: {
       })
     }
   } else if (error) {
-    appendTaskEvent({
-      type: "error",
-      role: "system",
-      text: truncateBytes(error, 8000),
-      data: { exitCode: outcome.code, signal: outcome.signal },
-      cliError: state.cliError,
-    })
+    const errorText = truncateBytes(error, 8000)
+    const last = task.events.at(-1)
+    if (!last || last.type !== "error" || last.text !== errorText) {
+      appendTaskEvent({
+        type: "error",
+        role: "system",
+        text: errorText,
+        data: { exitCode: outcome.code, signal: outcome.signal },
+        cliError: state.cliError,
+      })
+    }
   }
   await store.updateTask(
     task.id,

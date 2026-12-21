@@ -76,7 +76,7 @@ export class TaskRecovery {
       if (task.worktreePath) {
         throw new Error("WSL CLI 不支持接管带 worktree 的任务")
       }
-    } else if (isPosixCwd) {
+    } else if (process.platform === "win32" && isPosixCwd) {
       throw new Error(`Windows CLI 不支持接管 WSL Linux 路径任务: ${task.cwd}`)
     }
 

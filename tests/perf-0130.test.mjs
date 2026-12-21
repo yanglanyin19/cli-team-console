@@ -324,7 +324,7 @@ describe("cat asset resources", () => {
   })
 })
 
-describe("parseCmdShim", () => {
+describe("parseCmdShim", { skip: process.platform !== "win32" }, () => {
   test("parses quoted and unquoted %~dp0 script paths without cmd.exe", async () => {
     const dir = path.join(tmpRoot, "shim-scripts")
     await mkdir(path.join(dir, "lib"), { recursive: true })

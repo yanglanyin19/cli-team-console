@@ -7,7 +7,7 @@ import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { PROVIDER_CATALOG } from "../shared/providers.js"
 import { featureEnabled, getWslDistroConfig } from "./features.js"
-import { clearWhichCache, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
+import { clearWhichCache, isWslCommand, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
 
@@ -546,7 +546,7 @@ export class HealthService {
     }
     const capabilities = providerId === "antigravity" ? { sandbox: await this.detectAntigravitySandbox() } : undefined
     const executable = effectiveExecutable(provider)
-    if (featureEnabled("wslCliBridge") && executable.startsWith("/")) {
+    if (featureEnabled("wslCliBridge") && isWslCommand(executable)) {
       return await this.probeWsl(providerId, provider, executable, checkedAt, options, capabilities)
     }
     let executablePath = await which(executable)

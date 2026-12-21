@@ -5,6 +5,7 @@
  * per-task cleanup (worktree/orphan/resource).
  */
 import { unlink } from "node:fs/promises"
+import type { ParamDegradation } from "../shared/capabilities.js"
 import type { ProviderConfig, TeamTask } from "../shared/types.js"
 import { UsageAccumulator } from "../shared/usage.js"
 import { featureEnabled } from "./features.js"
@@ -521,6 +522,32 @@ export class TaskExecutor {
         invocationDone = true
       })
       if (firstOutcome.deferredRetry) {
+        const strippedDegradations: ParamDegradation[] = []
+        const requestedEffort = (task.reasoningEffort || provider.reasoningEffort)?.trim()
+        const requestedContext = (task.contextWindow || provider.contextWindow)?.trim()
+        if (requestedEffort) {
+          strippedDegradations.push({
+            field: "reasoningEffort",
+            from: requestedEffort,
+            to: "",
+            reason: `CLI 启动拒绝参数，单次降级重试时已剥离思考强度 ${requestedEffort}`,
+          })
+        }
+        if (requestedContext) {
+          strippedDegradations.push({
+            field: "contextWindow",
+            from: requestedContext,
+            to: "",
+            reason: `CLI 启动拒绝参数，单次降级重试时已剥离上下文窗口 ${requestedContext}`,
+          })
+        }
+        if (strippedDegradations.length) {
+          await store.updateTask(taskId, (current) => {
+            const existing = current.degradedParams ?? []
+            const merged = existing.filter((item) => !strippedDegradations.some((next) => next.field === item.field))
+            current.degradedParams = [...merged, ...strippedDegradations]
+          })
+        }
         appendStartupEvent({
           type: "status",
           role: "system",
@@ -528,6 +555,7 @@ export class TaskExecutor {
           data: {
             kind: "startup_arg_retry",
             reason: firstOutcome.failureText,
+            ...(strippedDegradations.length ? { degraded: strippedDegradations } : {}),
           },
         })
         const retryInvocation = adapter.build({

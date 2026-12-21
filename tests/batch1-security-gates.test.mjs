@@ -125,7 +125,7 @@ after(async () => {
   await rm(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => undefined)
 })
 
-test("门禁依赖：check/smoke/ui-check/bench 及其相对导入本地文件均不被 .gitignore 忽略", async () => {
+test("门禁依赖：check/smoke/ui-check/bench 及其相对导入本地文件均不被 .gitignore 忽略", async (t) => {
   const gateScripts = [
     "scripts/check.mjs",
     "scripts/smoke.mjs",
@@ -150,6 +150,9 @@ test("门禁依赖：check/smoke/ui-check/bench 及其相对导入本地文件�
     await collectLocal(script)
   }
   assert.ok(visited.size >= gateScripts.length + 1, "ui-check.mjs must traverse ./preview.mjs")
+  if (!existsSync(path.join(root, ".git"))) {
+    return t.skip("当前目录不是 Git 工作区（无 .git），跳过 git check-ignore 校验")
+  }
   for (const absolute of visited) {
     const relative = path.relative(root, absolute).split(path.sep).join("/")
     const result = spawnSync("git", ["check-ignore", "--no-index", relative], {
@@ -402,11 +405,9 @@ test("V02/V08: 任务绑定 sessionId 后缺失或不匹配会话的敏感操作
   assert.equal(snapMismatch.isError, true)
   assert.match(snapMismatch.content[0].text, /跨会话校验失败/)
   const snapMissing = await toolsMod.callTool("team_snapshot", {}, noSession, deps)
-  assert.equal(snapMissing.isError, true)
-  assert.match(snapMissing.content[0].text, /归属校验失败/)
+  assert.equal(snapMissing.isError, undefined, JSON.stringify(snapMissing).slice(0, 300))
   const snapWrong = await toolsMod.callTool("team_snapshot", {}, wrongSession, deps)
-  assert.equal(snapWrong.isError, true)
-  assert.match(snapWrong.content[0].text, /归属校验失败/)
+  assert.equal(snapWrong.isError, undefined, JSON.stringify(snapWrong).slice(0, 300))
   const snapOk = await toolsMod.callTool("team_snapshot", {}, { additionalDirectories: [], sessionId: "sess_A" }, deps)
   assert.equal(snapOk.isError, undefined, JSON.stringify(snapOk))
 
@@ -438,7 +439,7 @@ test("V02/V08: 任务绑定 sessionId 后缺失或不匹配会话的敏感操作
   assert.equal(freeWait.isError, undefined, JSON.stringify(freeWait))
 })
 
-test("V02: team_snapshot 归属校验扫描全部任务而非最近 100 条", async (t) => {
+test("V02: team_snapshot 不因历史跨会话任务拒绝，仅拒绝 sessionId 与请求会话不一致", async (t) => {
   const { store, deps } = await createDeps("snapshot-all")
   t.after(() => store.releaseWriterLock())
   store.addTask(makeTask({ id: "t_old_cross_session", sessionId: "sess_other" }))
@@ -446,19 +447,116 @@ test("V02: team_snapshot 归属校验扫描全部任务而非最近 100 条", as
     store.addTask(makeTask({ id: `t_pad_${index}` }))
   }
   await store.flushAll()
-  const rejected = await toolsMod.callTool(
+  const current = await toolsMod.callTool(
     "team_snapshot",
     {},
     { additionalDirectories: [], sessionId: "sess_current" },
     deps,
   )
-  assert.equal(rejected.isError, true)
-  assert.match(rejected.content[0].text, /归属校验失败/)
-  const allowed = await toolsMod.callTool(
+  assert.equal(current.isError, undefined, JSON.stringify(current).slice(0, 300))
+  const other = await toolsMod.callTool(
     "team_snapshot",
     {},
     { additionalDirectories: [], sessionId: "sess_other" },
     deps,
   )
-  assert.equal(allowed.isError, undefined, JSON.stringify(allowed).slice(0, 300))
+  assert.equal(other.isError, undefined, JSON.stringify(other).slice(0, 300))
+  const sessionless = await toolsMod.callTool("team_snapshot", {}, { additionalDirectories: [] }, deps)
+  assert.equal(sessionless.isError, undefined, JSON.stringify(sessionless).slice(0, 300))
+  const mismatch = await toolsMod.callTool(
+    "team_snapshot",
+    { sessionId: "sess_other" },
+    { additionalDirectories: [], sessionId: "sess_current" },
+    deps,
+  )
+  assert.equal(mismatch.isError, true)
+  assert.match(mismatch.content[0].text, /跨会话校验失败/)
+})
+
+test("team_delegate: 宿主仅给出插件安装目录作为根时，回退到任务 cwd 而不是插件目录", { timeout: 30000 }, async (t) => {
+  const repo = await mkdtemp(path.join(tmpDir, "delegate-plugin-root-"))
+  const { store, deps } = await createDeps("delegate-plugin-root")
+  t.after(() => store.releaseWriterLock())
+  const cfg = store.config
+  const disabled = Object.fromEntries(Object.keys(cfg.providers).map((id) => [id, { enabled: false }]))
+  await store.setConfig({
+    ...cfg,
+    providers: {
+      ...disabled,
+      fakewrite: {
+        name: "Fake Write CLI",
+        executable: process.execPath,
+        enabled: true,
+        model: "",
+        color: "#123456",
+        custom: {
+          name: "Fake Write CLI",
+          executable: process.execPath,
+          args: [path.join(root, "tests/fixtures/fake-cli.mjs")],
+          promptMode: "arg",
+          outputFormat: "ndjson",
+          color: "#123456",
+        },
+      },
+    },
+  })
+  // CLI_TEAM_PLUGIN_ROOT=root 时 root 即插件根目录，模拟 Qoder 把插件目录当作宿主根返回。
+  const delegated = await toolsMod.callTool(
+    "team_delegate",
+    { tasks: [{ providerId: "fakewrite", title: "plugin-root", prompt: "hello", mode: "read", worktree: false, cwd: repo }] },
+    { cwd: root, additionalDirectories: [], workspaceRoots: [root] },
+    deps,
+  )
+  assert.equal(delegated.isError, undefined, JSON.stringify(delegated).slice(0, 400))
+  const task = store.getTask(delegated.structuredContent.tasks[0].id)
+  assert.equal(path.resolve(task.cwd), path.resolve(repo))
+  await waitFor(() => {
+    const current = store.getTask(task.id)
+    return current && ["succeeded", "failed", "cancelled", "interrupted"].includes(current.status) ? current : null
+  }, 20_000, "plugin-root delegate task")
+})
+
+test("team_playbook_run 与 team_delegate cwd 兜底口径一致（无有效宿主根时允许显式 cwd）", { timeout: 30000 }, async (t) => {
+  const repo = await mkdtemp(path.join(tmpDir, "playbook-cwd-"))
+  const { store, deps } = await createDeps("playbook-cwd")
+  t.after(() => store.releaseWriterLock())
+  const cfg = store.config
+  const disabled = Object.fromEntries(Object.keys(cfg.providers).map((id) => [id, { enabled: false }]))
+  await store.setConfig({
+    ...cfg,
+    providers: {
+      ...disabled,
+      fakewrite: {
+        name: "Fake Write CLI",
+        executable: process.execPath,
+        enabled: true,
+        model: "",
+        color: "#123456",
+        custom: {
+          name: "Fake Write CLI",
+          executable: process.execPath,
+          args: [path.join(root, "tests/fixtures/fake-cli.mjs")],
+          promptMode: "arg",
+          outputFormat: "ndjson",
+          color: "#123456",
+        },
+      },
+    },
+  })
+  const ran = await toolsMod.callTool(
+    "team_playbook_run",
+    { playbookId: "code-review-panel", prompt: "review", cwd: repo, providerIds: ["fakewrite"] },
+    { additionalDirectories: [], workspaceRoots: [] },
+    deps,
+  )
+  assert.equal(ran.isError, undefined, JSON.stringify(ran).slice(0, 400))
+  const taskIds = ran.structuredContent.tasks.map((item) => item.id)
+  assert.ok(taskIds.length >= 1)
+  for (const id of taskIds) {
+    assert.equal(path.resolve(store.getTask(id).cwd), path.resolve(repo))
+    await waitFor(() => {
+      const current = store.getTask(id)
+      return current && ["succeeded", "failed", "cancelled", "interrupted"].includes(current.status) ? current : null
+    }, 20_000, "playbook task")
+  }
 })

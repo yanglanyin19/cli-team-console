@@ -144,7 +144,7 @@ function codebuddyHelpScript() {
   ].join("\n")
 }
 
-test("opencode realtime models win and are not merged with the old cache snapshot", async (t) => {
+test("opencode realtime models win and are not merged with the old cache snapshot", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-opencode-realtime-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -179,7 +179,7 @@ test("opencode realtime models win and are not merged with the old cache snapsho
   assert.match(provider.detail ?? "", /实时列表/)
 })
 
-test("opencode with an empty auth list stays usable for free models", async (t) => {
+test("opencode with an empty auth list stays usable for free models", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-opencode-auth-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -208,7 +208,7 @@ test("opencode with an empty auth list stays usable for free models", async (t) 
   assert.match(health.authDetail ?? "", /免费模型/)
 })
 
-test("codebuddy parses --help support list and merges models.json custom models only", async (t) => {
+test("codebuddy parses --help support list and merges models.json custom models only", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-codebuddy-help-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -259,7 +259,7 @@ test("codebuddy parses --help support list and merges models.json custom models 
   assert.match(provider.detail ?? "", /实时列表/)
 })
 
-test("codebuddy help failure still returns models.json custom models", async (t) => {
+test("codebuddy help failure still returns models.json custom models", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-codebuddy-fail-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -335,7 +335,7 @@ test("qwen prefers settings modelProviders over the model-registry and snapshot"
   assert.equal(provider.models.every((model) => model.origin === "user"), true)
 })
 
-test("which prefers a real Windows launcher over an earlier extensionless shim", async (t) => {
+test("which prefers a real Windows launcher over an earlier extensionless shim", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-which-order-"))
   const pathA = path.join(temp, "pathA")
   const pathB = path.join(temp, "pathB")
@@ -365,7 +365,7 @@ test("which prefers a real Windows launcher over an earlier extensionless shim",
   assert.ok(ids.includes("gemini-test"), JSON.stringify(ids))
 })
 
-test("doubao front-loads native options before -p and passes the switched model", async (t) => {
+test("doubao front-loads native options before -p and passes the switched model", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-doubao-order-"))
   const binDir = path.join(temp, "bin")
   const record = path.join(temp, "argv.txt")
@@ -417,7 +417,7 @@ test("doubao front-loads native options before -p and passes the switched model"
   assert.equal(waited.structuredContent.tasks[0].result, "OK")
 })
 
-test("codebuddy/qwen/opencode pass the selected model through --model", async (t) => {
+test("codebuddy/qwen/opencode pass the selected model through --model", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-model-switch-"))
   const home = path.join(temp, "home")
   const binDir = path.join(temp, "bin")
@@ -496,7 +496,7 @@ test("codebuddy/qwen/opencode pass the selected model through --model", async (t
   }
 })
 
-test("argv built-in tasks close stdin so CLIs waiting for EOF can finish", async (t) => {
+test("argv built-in tasks close stdin so CLIs waiting for EOF can finish", { skip: process.platform !== "win32" }, async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-stdin-eof-"))
   const binDir = path.join(temp, "bin")
   await makeShim(binDir, "qwen", [

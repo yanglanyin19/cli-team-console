@@ -4,6 +4,18 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.22.1] - 2026-12-21
+
+### Fixed
+- **Fixed the 0.22.0 snapshot sync failure**: `team_snapshot` is no longer rejected wholesale when the shared task store contains historical tasks bound to other host sessions; it only rejects when `args.sessionId` disagrees with the request context session, while per-task reads and writes keep task-ownership checks.
+- **Fixed false cwd-range rejections in chat dispatch**: when the host reports the plugin install directory as a workspace root, the server no longer treats it as the default working directory or a cwd allowlist entry; dispatch falls back to the task's own `cwd` while keeping existence, directory and realpath validation.
+- **Fixed OpenCode `#variant` unavailable not triggering fallback retry**: widened startup-arg retry patterns to match `variant unavailable/not available/not supported/unsupported`, allowing a single `stripOptionalParams` retry before side effects and recording stripped `reasoningEffort`/`contextWindow` in `degradedParams` and the retry event.
+- **Fixed Linux / macOS treating `/` paths as WSL**: `isWslCommand`, `tasks.ts`, `resolveProviderEnv`, `task-recovery.ts`, `chooseAutoProvider`, and `health.ts` now infer WSL from `/` only on Windows hosts.
+- **Fixed Linux zombie processes reported as alive**: `isPidAlive` in `watchdog.ts` and `concurrency-guard.ts` checks `/proc/<pid>/stat` on Linux and treats `Z`/`X` states as dead.
+- **Fixed duplicate identical `error` events on failure**: `task-headless.ts` deduplicates the exit error event against the last appended `error` event.
+- **Unified `cwd` fallback between `team_playbook_run` and `team_delegate`**: both fall back to explicit task `cwd` when the host provides no valid root while keeping existence, directory, and realpath checks.
+- **Improved cross-platform gates and artifact budgets**: `scripts/smoke.mjs` waits for child exit and retries temp cleanup; `scripts/ui-check.mjs` supports `CHROME_PATH` plus macOS/Linux browser paths; updated budgets to `app.js <= 336 KiB` (`344,064 B`) and `dist <= 960,000 B`; precisely skipped Windows-only tests and non-Git `check-ignore` checks.
+
 ## [Unreleased / 0.22.0] - 2026-12-18
 
 ### Added & Improved

@@ -2,15 +2,32 @@
  * 并发与进程归属守卫：纯函数，不读写磁盘、不修改外部状态。
  */
 
-/** 判断 PID 是否对应一个存活进程（EPERM 表示存在但权限受限）。 */
+import { readFileSync } from "node:fs"
+
+/** 解析 Linux /proc/<pid>/stat，判断进程是否已处于僵尸（Z）或死亡（X）态。 */
+export function isLinuxProcStatDead(statText: string): boolean {
+  const closeParen = statText.lastIndexOf(")")
+  if (closeParen < 0) return false
+  const state = statText.slice(closeParen + 1).trimStart()[0]
+  return state === "Z" || state === "X"
+}
+
+/** 判断 PID 是否对应一个存活进程（EPERM 表示存在但权限受限；Linux 排除 Z/X 僵尸态）。 */
 export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
-    return true
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM"
   }
+  if (process.platform === "linux") {
+    try {
+      if (isLinuxProcStatDead(readFileSync(`/proc/${pid}/stat`, "utf8"))) return false
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 export interface ScopeOverlap {

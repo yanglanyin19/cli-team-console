@@ -8,17 +8,38 @@ import { startPreview } from "./preview.mjs"
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const artifacts = path.join(root, "artifacts")
 await mkdir(artifacts, { recursive: true })
+const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean)
+const chromeNames = process.platform === "win32"
+  ? ["chrome.exe", "msedge.exe"]
+  : ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
 const chromeCandidates = [
-  "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+  ...(process.env.CHROME_PATH?.trim() ? [process.env.CHROME_PATH.trim()] : []),
+  ...(process.platform === "win32"
+    ? [
+        "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+        "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+        "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+      ]
+    : process.platform === "darwin"
+      ? [
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          "/Applications/Chromium.app/Contents/MacOS/Chromium",
+          "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+      : [
+          "/usr/bin/google-chrome",
+          "/usr/bin/google-chrome-stable",
+          "/usr/bin/chromium",
+          "/usr/bin/chromium-browser",
+        ]),
+  ...pathDirs.flatMap((dir) => chromeNames.map((name) => path.join(dir, name))),
 ]
 let chrome = ""
 for (const candidate of chromeCandidates) {
   try { await access(candidate); chrome = candidate; break } catch {}
 }
-if (!chrome) throw new Error("Chrome or Edge not found")
+if (!chrome) throw new Error("Chrome/Chromium or Edge not found (set CHROME_PATH to override)")
 
 const preview = await startPreview(0)
 const profile = await mkdtemp(path.join(os.tmpdir(), "cli-team-cdp-"))

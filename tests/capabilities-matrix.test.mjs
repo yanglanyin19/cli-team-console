@@ -441,6 +441,10 @@ describe("isRetryableStartupArgError 严格白名单", () => {
     assert.equal(isRetryableStartupArgError("Unrecognized option: --effort"), true)
     assert.equal(isRetryableStartupArgError("unsupported reasoning effort"), true)
     assert.equal(isRetryableStartupArgError("flag provided but not defined: -effort"), true)
+    assert.equal(isRetryableStartupArgError("Variant unavailable for opencode/big-pickle: high"), true)
+    assert.equal(isRetryableStartupArgError("variant not available: max"), true)
+    assert.equal(isRetryableStartupArgError("variant not supported"), true)
+    assert.equal(isRetryableStartupArgError("variant unsupported"), true)
   })
 
   test("绝不命中 429 / quota / auth / timeout / permission", () => {

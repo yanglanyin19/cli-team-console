@@ -92,5 +92,15 @@ try {
 } finally {
   child.stdin.end()
   child.kill()
-  await rm(temp, { recursive: true, force: true })
+  if (child.exitCode === null && child.signalCode === null) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 3000)
+      timer.unref?.()
+      child.once("close", () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+  await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

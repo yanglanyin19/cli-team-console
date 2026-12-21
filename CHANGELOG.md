@@ -4,6 +4,18 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.22.1] - 2026-12-21
+
+### 修复
+- **修复 0.22.0 快照同步异常**：`team_snapshot` 不再因任务库中存在其他宿主会话的历史任务而整体拒绝；仅在 `args.sessionId` 与请求上下文会话不一致时拒绝，单任务读取与写操作仍按任务归属校验。
+- **修复对话发送目录范围误拒**：宿主把插件安装目录当作工作区根返回时，服务端不再将其当作默认工作目录或 cwd 白名单；派发回退到任务自身 `cwd`，并保留路径存在性、目录与 realpath 校验。
+- **修复 OpenCode `#variant` 不可用未降级重试**：启动参数白名单补充 `variant unavailable/not available/not supported/unsupported`，在无副作用前触发单次 `stripOptionalParams` 降级重试，并将被剥离的 `reasoningEffort`/`contextWindow` 写入 `degradedParams` 与重试事件。
+- **修复 Linux / macOS 将 `/` 路径误判为 WSL**：`isWslCommand`、`tasks.ts`、`resolveProviderEnv`、`task-recovery.ts`、`chooseAutoProvider` 与 `health.ts` 仅在 Windows 宿主下将 `/` 前缀识别为 WSL 命令/路径。
+- **修复 Linux 僵尸进程误判存活**：`watchdog.ts` 与 `concurrency-guard.ts` 的 `isPidAlive` 在 Linux 下额外读取 `/proc/<pid>/stat`，将 `Z`/`X` 态判为未存活。
+- **修复失败任务重复写入相同 `error` 事件**：`task-headless.ts` 追加退出错误前与末尾 `error` 事件去重。
+- **统一 `team_playbook_run` 与 `team_delegate` 的 `cwd` 口径**：无有效宿主根时均回退到显式传入的任务 `cwd`（仍保留存在性、目录与 realpath 校验）。
+- **改进跨平台门禁与预算**：`scripts/smoke.mjs` 等待子进程退出并带重试清理临时目录；`scripts/ui-check.mjs` 支持 `CHROME_PATH` 与 macOS/Linux 常见浏览器路径；调整产物预算 `app.js <= 336 KiB`（`344,064 B`）、`dist <= 960,000 B`；Windows 专属单测与非 Git 目录 `check-ignore` 校验增加精确跳过。
+
 ## [Unreleased / 0.22.0] - 2026-12-18
 
 ### 新增与优化

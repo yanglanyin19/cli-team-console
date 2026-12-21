@@ -4,7 +4,7 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.22.0`.
+Current version: `0.22.1`.
 
 ## Core Features
 

@@ -333,6 +333,7 @@ const EXTRA_STARTUP_ARG_PATTERNS: readonly RegExp[] = [
   /unknown (?:option|flag|argument)/i,
   /(?:unknown|invalid|unsupported|unrecognized).{0,48}--(?:thinking|standalone|reasoning-effort|context-window|effort|autocompact)/i,
   /invalid\s+(?:variant|model\s+variant)/i,
+  /variant\s+(?:unavailable|not\s+available|not\s+supported|unsupported)/i,
   /model\s+\S*#\S*\s+(?:is\s+)?(?:not\s+supported|invalid|unsupported|not\s+found|unknown)/i,
 ]
 

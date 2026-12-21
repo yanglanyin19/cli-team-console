@@ -16,6 +16,7 @@ let healthModule
 let recoveryModule
 let toolsModule
 let tasksModule
+let concurrencyModule
 
 function pathsFor(data) {
   return {
@@ -92,6 +93,7 @@ before(async () => {
       path.join(root, "src/server/task-recovery.ts"),
       path.join(root, "src/server/tools.ts"),
       path.join(root, "src/server/tasks.ts"),
+      path.join(root, "src/server/concurrency-guard.ts"),
     ],
     outdir: outDir,
     outExtension: { ".js": ".mjs" },
@@ -108,6 +110,7 @@ before(async () => {
   recoveryModule = await import(pathToFileURL(path.join(outDir, "task-recovery.mjs")).href)
   toolsModule = await import(pathToFileURL(path.join(outDir, "tools.mjs")).href)
   tasksModule = await import(pathToFileURL(path.join(outDir, "tasks.mjs")).href)
+  concurrencyModule = await import(pathToFileURL(path.join(outDir, "concurrency-guard.mjs")).href)
 })
 
 after(async () => {
@@ -722,4 +725,13 @@ test("coalesced frames flush before the terminal event on the watchdog timeout p
   assert.ok(stdoutPartial < timeout, "buffered stdout must land before the watchdog event")
   assert.ok(stderrPartial < timeout, "buffered stderr must land before the watchdog event")
   assert.ok(timeout < terminal, "the terminal error must be last")
+})
+
+test("Linux /proc/<pid>/stat parser treats zombie (Z) and dead (X) states as not alive", () => {
+  assert.equal(concurrencyModule.isLinuxProcStatDead("1234 (node (v26)) Z 1 1234 1234 0 -1 0 0"), true)
+  assert.equal(concurrencyModule.isLinuxProcStatDead("1234 (sh) X 1 1234 1234 0 -1 0 0"), true)
+  assert.equal(concurrencyModule.isLinuxProcStatDead("1234 (node) S 1 1234 1234 0 -1 0 0"), false)
+  assert.equal(concurrencyModule.isLinuxProcStatDead("1234 (node) R 1 1234 1234 0 -1 0 0"), false)
+  assert.equal(concurrencyModule.isLinuxProcStatDead("1234 (node) D 1 1234 1234 0 -1 0 0"), false)
+  assert.equal(concurrencyModule.isLinuxProcStatDead("malformed"), false)
 })

@@ -13,7 +13,7 @@ import { freezeMemberSnapshot } from "../shared/team-members.js"
 import { buildAcpBaselineKey } from "./acp-baseline.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
-import { killProcessTree } from "./process.js"
+import { isWslCommand, killProcessTree } from "./process.js"
 import { processStartTime } from "./process-identity.js"
 import type { SelectedSkill } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
@@ -248,7 +248,7 @@ export class TaskManager {
         if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
       }
 
-      const cwd = (provider.custom?.executable?.trim() || provider.executable)?.startsWith("/")
+      const cwd = isWslCommand(provider.custom?.executable?.trim() || provider.executable)
         ? await (await import("./wsl.js")).validateWslCwd(input.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])])
         : await validateCwd(input.cwd || context.cwd || process.cwd(), context)
       const requestedModel = typeof input.model === "string"
