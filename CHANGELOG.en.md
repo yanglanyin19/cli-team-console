@@ -4,6 +4,26 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.23.0] - 2026-12-21
+
+### Security & Protocol Fixes
+- **Fail-closed ACP approvals & fallback guards**: Single `allow` now matches only exact `allow_once` (never upgrades to `allow_always` or fuzzy substring matching) and fails closed instead of emitting hardcoded strings. `doubao` ACP uses its actual provider profile for effort degradation and login hints. `AcpAuthError` fails directly instead of silently falling back to potentially broader headless permissions. `permission_denials` are now collected across all providers.
+- **OpenCode retry & manifest alignment**: Fallback retries reuse the single computed `opencodeContextInjected` / `opencodeInjectedEnv`; aligned `doubao` to no-resume across both `provider-manifest.ts` and `capabilities.ts`.
+- **Context truncation & protocol drift baseline**: Truncation entity guard now preserves decimal/hex numeric entities (`&#123;` / `&#x1F;`). Added `capabilityVerified` (`captured` / `documented` / `unverified`) to `provider-manifest.ts`, forcing uncaptured providers to `usage: "unreported"`. Added read-only `protocolDrift` hints in `health.ts` (never mutating CLI flags) and honestly labeled synthesized NDJSON fixtures (`claude` / `codex` / `antigravity`).
+- **Takeover relay preview & session isolation**: Added pure `buildTakeoverRelay` (strict order: redact → `escapeDataAngles` → entity-safe truncate → wrap closing tag → `contextDigest`), persisted atomically with mode `0o600` (recording stripped env key names only). `team_task_detail` exposes read-only `takeoverPreview` (no `sessionNonce` required, allowed in `readOnlyMode`), and `team_task_takeover` verifies `contextDigest` against TOCTOU. `team_snapshot` defaults to same-session bodies plus lightweight `crossSessionSlots` counts (`includeCrossSession: true` tags foreign tasks `hostIsolated: true`). Standalone rejects host-owned tasks with clear isolation copy.
+- **Tool contracts & static gates**: Frozen at 40 MCP tools with explicit `appOnlyWrite: true` on all 16 appOnly write tools in both `_meta` and `TOOL_POLICIES`; fixed `team_provider_models` / `team_provider_check_updates` to `READ_POLICY`, deprecated 4 overlapping tools, and compressed verbose descriptions. Added single-source `SKILL.md` parity, server-chunk total (`<= 540,000 B`) and `core-*.js` (`<= 170,000 B`) caps, and non-fatal `store.ts` / `tools.ts` line-count warnings in `scripts/check.mjs`.
+
+### Performance, Storage & Cross-Platform
+- **Store cache & crash-flush fixes**: Kept `listCache` active with `evictedIds.size > 0` to avoid O(N) synchronous reloads; fixed inverted `flushAllSync()` check and cleaned `persistQueues` / `lastDeferSignalAt` so settled tasks are not rewritten to `.crash2.tmp` on exit.
+- **Audit log rotation & tail reads**: `approvals.jsonl` and `merges.jsonl` now rotate serially at 4 MB (keeping `.1.jsonl`) and read a 256 KB tail while staying fail-closed on I/O errors.
+- **macOS process identity & path warnings**: Added `darwin` `resolveProcessStartTime` via `ps -o lstart=` (with pure parser unit tests); `paths.ts` keeps `~/.qoder-cn` fallback with an explicit stderr warning; host configs and `sync-antigravity.mjs` preserve explicit `CLI_TEAM_DATA_DIR`.
+- **Dead-code cleanup & switch governance**: Removed unused `chunkBodies` (`ui.ts`), `UI_CHUNK_PATH_RE` (`standalone.ts`), duplicate ACP close in `tasks.ts`, duplicate auth checks in `tools.ts`, and redundant 500ms interval in `settings.ts`. Kept 25-switch backward compatibility in `features.ts` while adding a 5-switch user-facing subset and `resolveWatchdogMultiSignalMode()` (`off|shadow|enforce`). Added `--evict` (`taskCount=250`) to `scripts/bench.mjs`.
+
+### UI Copy & Lightweight Loops
+- **Plain-language receipt bar**: Added pure dictionary `src/shared/receipt-copy.ts` and a collapsible receipt bar in Chat / Task Detail (raw enums and drift hints stay inside collapsed details). Fixed duplicate `估算 tokens`, wrong WSL dir hint, and raw `mergeWorktreeReview` copy (now plain Chinese + jump-to-Settings button; default remains OFF). Added layer-1 banned-term regression checks in `scripts/ui-check.mjs`.
+- **Draft safety & recovery**: Per-session draft isolation, submit anti-double-click with draft preservation on failure (no auto-retry), clean `session_expired` input lock, `cancelled` / rate-limit retry & switch-CLI actions, reused `openWorktreeDiff` button in Chat, and read-only takeover relay preview bound to `contextDigest`.
+- **Single-IIFE budget discipline**: Dropped `src/shared/features.ts` from the browser bundle; `dist/app.js` is `320,913 B` (`+4,327 B`), `dist/app.css` is `90,217 B` (`+1,283 B`), combined net delta `+5,610 B` (`<= 6,144 B` limit).
+
 ## [0.22.1] - 2026-12-21
 
 ### Fixed

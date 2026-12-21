@@ -214,8 +214,17 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
 
       if (!featureOn) {
         mergeBtn.disabled = true
-        mergeBtn.title = "mergeWorktreeReview 开关当前关闭"
-        actions.append(mergeBtn, el("span", "muted-note", "mergeWorktreeReview 默认关闭，当前仅提供只读 Diff 与冲突预检。"))
+        mergeBtn.title = "「Worktree 合并审查」默认关闭，可在设置中开启"
+        const jump = document.createElement("button")
+        jump.type = "button"
+        jump.className = "btn btn-quiet btn-small"
+        jump.dataset.openMergeSettings = ""
+        jump.textContent = "去设置开启"
+        jump.addEventListener("click", () => {
+          close()
+          app.openFeatureSettings?.("mergeWorktreeReview")
+        })
+        actions.append(mergeBtn, el("span", "muted-note", "「Worktree 合并审查」默认关闭，当前仅提供只读差异与冲突预检。"), jump)
         preflightBox.appendChild(actions)
         return
       }

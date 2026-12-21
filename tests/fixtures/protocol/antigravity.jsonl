@@ -1,0 +1,6 @@
+{"_fixture":"synthesized-schema-derived","event":"init","init":{"cwd":"[REDACTED_CWD]","tools":["run_command","read_file"],"permission_mode":"request-review","model":"[REDACTED_MODEL]"}}
+{"_fixture":"synthesized-schema-derived","event":"auth","auth":{"authenticated":true,"method":"[REDACTED_AUTH_METHOD]"}}
+{"_fixture":"synthesized-schema-derived","event":"models","models":[{"id":"agy-example","name":"Antigravity (schema example)"}]}
+{"_fixture":"synthesized-schema-derived","event":"permission_denials","permission_denials":[{"action":"command","displayName":"Bash","tool":"run_command"}]}
+{"_fixture":"synthesized-schema-derived","event":"error","error":{"message":"[REDACTED_ERROR]","code":"example_error"}}
+{"_fixture":"synthesized-schema-derived","event":"result","result":{"status":"SUCCESS","response":"OK","usage":{"input_tokens":0,"output_tokens":0}}}

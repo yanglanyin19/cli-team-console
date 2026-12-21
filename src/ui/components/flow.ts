@@ -32,6 +32,8 @@ import { PHASE_STEPS, STATUS_META, phaseIndex } from "../status.js"
 import {
   cliErrorNote,
   emptyState,
+  isHostOwnedInStandalone,
+  isRateLimitTask,
   latestCliError,
   modelLabel,
   modeLabel,
@@ -420,8 +422,8 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   if (task.blockedByUpstream?.length) {
     const blocked = el("p", "flow-node-blocked")
     blocked.setAttribute("role", "alert")
-    blocked.textContent = `blocked_by_upstream：${task.blockedByUpstream.join(", ")}`
-    blocked.title = task.error ?? blocked.textContent
+    blocked.textContent = `前置任务未完成：${task.blockedByUpstream.join(", ")}`
+    blocked.title = task.error ?? `blocked_by_upstream: ${task.blockedByUpstream.join(", ")}`
     node.appendChild(blocked)
   }
 
@@ -464,6 +466,21 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
       void app.openWorktreeDiff(task, diffBtn)
     })
     actions.appendChild(diffBtn)
+  }
+  if (isRateLimitTask(task) && app.providers.some((p) => p.enabled && p.id !== task.providerId)) {
+    const switchBtn = document.createElement("button")
+    switchBtn.type = "button"
+    switchBtn.className = "btn btn-quiet btn-small"
+    switchBtn.dataset.ratelimitSwitch = task.id
+    switchBtn.textContent = "换个 CLI"
+    switchBtn.disabled =
+      isHostOwnedInStandalone(app, task) ||
+      (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
+    switchBtn.addEventListener("click", (event) => {
+      event.stopPropagation()
+      app.openTaskSession(task.id)
+    })
+    actions.appendChild(switchBtn)
   }
   if (isTaskActive(task)) {
     const stop = document.createElement("button")

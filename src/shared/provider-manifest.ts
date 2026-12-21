@@ -63,6 +63,8 @@ export interface ProviderUsagePolicy {
   strategy: ProviderUsageStrategy
 }
 
+export type CapabilityVerificationStatus = "captured" | "documented" | "unverified"
+
 export interface ProviderManifestEntry {
   id: string
   outputFormat: ProviderOutputFormat
@@ -71,6 +73,15 @@ export interface ProviderManifestEntry {
   prompt: ProviderPromptPolicy
   /** Host QODER_* variables are stripped for every provider, case-insensitively. */
   stripQoderHostEnv: boolean
+  /**
+   * Protocol verification level (0.23.0 P0-6):
+   * - `captured`: backed by sanitized real-machine fixture capture
+   * - `documented`: backed by partial capture / official schema documentation
+   * - `unverified`: no captured protocol fixture yet (usage treated as unreported)
+   */
+  capabilityVerified: CapabilityVerificationStatus
+  /** Version anchor from the captured/documented fixture for read-only drift detection. */
+  fixtureAnchor?: string
   usage: ProviderUsagePolicy
 }
 
@@ -136,6 +147,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("-r", null),
     prompt: { delivery: "stdin", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: {
       reported: "unverified",
       source: "result.usage",
@@ -150,6 +162,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("resume", null),
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: {
       reported: "unverified",
       source: "turn.completed.usage",
@@ -166,6 +179,8 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     // the prompt, so `--` is mandatory before the positional prompt (N1).
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "captured",
+    fixtureAnchor: "2.191.3",
     usage: {
       reported: true,
       source: "result.usage",
@@ -180,6 +195,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("--resume", "--continue"),
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: {
       reported: "unverified",
       source: null,
@@ -194,6 +210,8 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("--session", "--continue"),
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "captured",
+    fixtureAnchor: "v2.4.5",
     usage: {
       reported: true,
       source: "step_finish.part.tokens",
@@ -208,6 +226,9 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("--conversation", "-c"),
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    // ACP 1.5.25 is live-captured (acp-permission-capture.json); headless usage is uncaptured.
+    capabilityVerified: "documented",
+    fixtureAnchor: "1.5.25",
     usage: {
       reported: "unverified",
       source: "result.usage",
@@ -222,6 +243,8 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "captured",
+    fixtureAnchor: "2.40.2",
     usage: {
       reported: false,
       source: null,
@@ -236,6 +259,8 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: sessionResume("-r", "-c"),
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "captured",
+    fixtureAnchor: "1.1.112",
     usage: {
       reported: true,
       source: "result.usage",
@@ -250,6 +275,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -259,6 +285,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -268,6 +295,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -277,6 +305,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -286,6 +315,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "--message" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -295,6 +325,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -304,6 +335,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-t" },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -313,6 +345,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
   {
@@ -322,6 +355,7 @@ const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
     resume: NO_RESUME,
     prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
     stripQoderHostEnv: true,
+    capabilityVerified: "unverified",
     usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
   },
 ]
@@ -340,11 +374,22 @@ export const CUSTOM_PROVIDER_MANIFEST: ProviderManifestEntry = {
   resume: sessionResume("--resume", null),
   prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
   stripQoderHostEnv: true,
+  capabilityVerified: "unverified",
   usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
 }
 
 export function providerManifest(providerId: string): ProviderManifestEntry | undefined {
   return PROVIDER_MANIFEST[providerId]
+}
+
+/**
+ * Resolve effective usage reporting status.
+ * Uncaptured / unverified providers are forced to `"unreported"` so UI and
+ * diagnostics never imply live-verified token accounting without a fixture.
+ */
+export function effectiveUsageStatus(entry: ProviderManifestEntry | undefined): "reported" | "unreported" {
+  if (!entry || entry.capabilityVerified === "unverified") return "unreported"
+  return entry.usage.reported === true ? "reported" : "unreported"
 }
 
 /** All providers strip the Qoder desktop host variables; kept as a pure predicate for callers. */

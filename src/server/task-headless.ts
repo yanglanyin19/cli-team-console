@@ -55,6 +55,8 @@ export async function runHeadlessProcess(input: {
   keepStdinOpen: boolean
   unrestricted: boolean
   allowArgRetry?: boolean
+  /** Precomputed OpenCode context injection env from task-execution.ts (avoids duplicate calculation). */
+  opencodeContextEnv?: Record<string, string>
   /** Shared accumulator across retried invocations within the same attempt. */
   usageAccumulator?: UsageAccumulator
   finalizeInterrupted: (task: TeamTask, runtime: TaskRuntime) => Promise<void>
@@ -174,12 +176,10 @@ export async function runHeadlessProcess(input: {
     }
   }
 
-  // OpenCode standalone context injection (verified v2.4.5): merged env config,
-  // never writes user opencode.json; background service ignores this env so it
-  // is only applied when the provider explicitly uses --standalone. The helper
-  // merges into an existing OPENCODE_CONFIG_CONTENT instead of overwriting it,
-  // and returns {} when injection cannot be applied safely.
-  const opencodeContextEnv = (await import("./models.js")).buildOpenCodeContextEnv({
+  // OpenCode standalone context injection (verified v2.4.5): reuse the single
+  // env computed by task-execution.ts when provided; only compute here if a
+  // caller invoked runHeadlessProcess directly without passing it.
+  const opencodeContextEnv = input.opencodeContextEnv ?? (await import("./models.js")).buildOpenCodeContextEnv({
     providerId: task.providerId,
     standalone: store.config.providers.opencode?.opencodeStandalone === true,
     enabled: featureEnabled("opencodeContextInjection"),
@@ -268,7 +268,7 @@ export async function runHeadlessProcess(input: {
         hadSideEffects = true
       }
       appendTaskEvent(event)
-      if (task.providerId === "antigravity" && event.data?.kind === "permission_denied") {
+      if (event.data?.kind === "permission_denied") {
         const action = typeof event.data.action === "string" && event.data.action
           ? event.data.action
           : typeof event.data.tool === "string" && event.data.tool
@@ -278,12 +278,23 @@ export async function runHeadlessProcess(input: {
           ? event.data.displayName
           : undefined
         const tool = typeof event.data.tool === "string" && event.data.tool ? event.data.tool : undefined
+        const target = typeof event.data.target === "string" && event.data.target
+          ? event.data.target
+          : typeof event.data.command === "string" && event.data.command
+            ? event.data.command
+            : undefined
+        const suggestedRule = typeof event.data.suggestedRule === "string" && event.data.suggestedRule
+          ? event.data.suggestedRule
+          : undefined
+        const source = event.data.source === "stderr" ? "stderr" : "result"
         recordDenial({
           kind: "permission_denied",
           action,
-          displayName,
-          tool,
-          source: "result",
+          ...(displayName ? { displayName } : {}),
+          ...(tool ? { tool } : {}),
+          ...(target ? { target } : {}),
+          ...(suggestedRule ? { suggestedRule } : {}),
+          source,
           at: nowIso(),
         })
       }
@@ -457,11 +468,11 @@ export async function runHeadlessProcess(input: {
     ""
   let failure = formatProcessFailure(task.providerId, outcome, state.errorText)
   const denialCount = permissionDenials.length
+  if (!failure && !resultText && denialCount > 0) {
+    const tools = permissionDenials.map((item) => item.tool ?? item.action).join(", ")
+    failure = `headless 权限被拒且无产出（${denialCount} 项：${tools}）`
+  }
   if (task.providerId === "antigravity") {
-    if (!failure && !resultText && denialCount > 0) {
-      const tools = permissionDenials.map((item) => item.tool ?? item.action).join(", ")
-      failure = `headless 权限被拒且无产出（${denialCount} 项：${tools}）`
-    }
     if (unrestricted && denialCount > 0) {
       failure = "高权限免审下仍被拒，疑似全局 deny 或环境限制"
     }

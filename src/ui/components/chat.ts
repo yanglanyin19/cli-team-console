@@ -5,8 +5,8 @@ import {el,icon} from "../dom.js"
 import {isTaskActive,sessionScope} from "../model.js"
 import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
 import {planStreamUpdate} from "../stream-diff.js"
-import {buildTokenHud,cliErrorNote,providerAvatar} from "./shared.js"
-import {buildTaskRecoveryBar,buildWatchdogPromptBar} from "./task-session.js"
+import {buildHostIsolationBanner,buildReceiptBar,buildTokenHud,cliErrorNote,isHostOwnedInStandalone,isRateLimitTask,providerAvatar} from "./shared.js"
+import {buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData} from "./task-session.js"
 import {detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView} from "../slash.js"
 
 export interface ChatSkillItem { id:string; name:string; description:string; source:string; originLabel?:string; providerId?:string }
@@ -14,6 +14,8 @@ export interface ChatMcpItem { name:string; transport:string; source:string; sni
 export interface ChatResources { skills:ChatSkillItem[]; mcpServers:ChatMcpItem[]; workspaceRoots:string[] }
 export interface ChatHost {
   snapshot:TeamSnapshot|null
+  isStandalone?:boolean
+  sessionExpired?:boolean
   providers:ProviderConfig[]
   providerModels:Record<string,ProviderModels>
   chatResources?:ChatResources|null
@@ -30,7 +32,9 @@ export interface ChatHost {
   confirmCancelTask(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
   retryTask?(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
   decideWatchdog?(taskId:string,action:"continue"|"extend"|"terminate",extendMs?:number):Promise<boolean>
-  takeoverTask?(task:TeamTask,providerId:string,opener?:HTMLButtonElement):Promise<boolean>
+  takeoverTask?(task:TeamTask,providerId:string,opener?:HTMLButtonElement,contextDigest?:string):Promise<boolean>
+  previewTakeover?(taskId:string,providerId:string):Promise<TakeoverPreviewData>
+  openWorktreeDiff?(task:TeamTask,opener?:HTMLElement):Promise<void>
   respondApproval(task:TeamTask,decision:"allow"|"deny",opener?:HTMLButtonElement,command?:string,approvalId?:string):Promise<boolean>
   respondApprovalBatch?(input:{items:Array<{taskId:string;approvalId:string;command?:string}>;decision:"allow"|"deny";batchDigest:string;note?:string}):Promise<boolean>
   copyText(text:string,label:string):Promise<void>
@@ -167,6 +171,7 @@ export class ChatViewController {
   sendBtn!:HTMLButtonElement
   stopBtn!:HTMLButtonElement
   closeBtn!:HTMLButtonElement
+  diffBtn!:HTMLButtonElement
   sendKeySelect!:HTMLSelectElement
   delegateToggle!:HTMLInputElement
   moreBtn!:HTMLButtonElement
@@ -178,6 +183,8 @@ export class ChatViewController {
   slashOpen=false
   slashStart=-1
   private paramChipsSig=""
+  private drafts=new Map<string,string>()
+  private submitting=false
   editConfirmBanner!:HTMLElement
   showDelegateTasks=false
   moreOpen=false
@@ -207,6 +214,7 @@ export class ChatViewController {
   inspector:HTMLElement|null=null
   railKey=""
   inspectorKey=""
+  bannerKey=""
   approvalKey=""
   resourcesSig=""
   resourcesRequestedFor=""
@@ -248,11 +256,18 @@ export class ChatViewController {
   }
   private fallbackCli():string{return this.app.providers.find(p=>p.enabled)?.id??""}
 
+  private draftKey():string{return this.selectedTaskId??"__new__"}
+  private switchChatSession(nextId:string|null):void{
+    if(this.input)this.drafts.set(this.draftKey(),this.input.value)
+    this.selectedTaskId=nextId;this.syncedTaskKey="";this.closeSlash()
+    if(this.input)this.input.value=this.drafts.get(this.draftKey())??""
+    this.app.setActiveChatTask?.(nextId);this.patch(this.snap)
+  }
   private build():void{
     const bar=el("div","chat-toolbar")
     const sg=el("div","chat-group")
     this.sessionSelect=el("select","input input-compact");this.sessionSelect.id="chat-session";this.sessionSelect.setAttribute("aria-label","对话会话")
-    this.sessionSelect.addEventListener("change",()=>{this.selectedTaskId=this.sessionSelect.value||null;this.syncedTaskKey="";this.app.setActiveChatTask?.(this.selectedTaskId);this.patch(this.snap)})
+    this.sessionSelect.addEventListener("change",()=>this.switchChatSession(this.sessionSelect.value||null))
     const nbtn=el("button","btn btn-quiet btn-small");nbtn.type="button";nbtn.append(icon("plus",11),document.createTextNode("新对话"))
     nbtn.addEventListener("click",()=>this.resetNewChat())
     this.newChatBtn=nbtn
@@ -281,9 +296,11 @@ export class ChatViewController {
     chips.append(cliChip,modeChip,cwdChip);bar.appendChild(chips)
 
     const cg=el("div","chat-group")
+    this.diffBtn=el("button","btn btn-quiet btn-small");this.diffBtn.type="button";this.diffBtn.dataset.chatOpenDiff="";this.diffBtn.textContent="查看改动";this.diffBtn.hidden=true
+    this.diffBtn.addEventListener("click",()=>{const t=this.task();if(t?.worktreePath)void this.app.openWorktreeDiff?.(t,this.diffBtn)})
     this.moreBtn=el("button","btn btn-quiet btn-small");this.moreBtn.type="button";this.moreBtn.dataset.chatMoreToggle="";this.moreBtn.textContent="更多选项"
     this.moreBtn.addEventListener("click",()=>{this.moreOpen=!this.moreOpen;this.morePanel.hidden=!this.moreOpen;this.moreBtn.classList.toggle("is-active",this.moreOpen)})
-    cg.append(this.moreBtn);bar.appendChild(cg)
+    cg.append(this.diffBtn,this.moreBtn);bar.appendChild(cg)
     this.root.appendChild(bar)
 
     // 单套自适应参数条：只显示当前生效 chips（模型/上下文/模式），其余折进「更多选项」。
@@ -346,7 +363,7 @@ export class ChatViewController {
     const comp=el("div","chat-composer")
     this.slashPanel=el("div","chat-slash-panel");this.slashPanel.id="chat-slash-panel";this.slashPanel.hidden=true;this.slashPanel.setAttribute("role","listbox");this.slashPanel.setAttribute("aria-label","斜杠命令")
     this.input=el("textarea","input textarea chat-input");this.input.dataset.chatInput="";this.input.rows=2;this.input.spellcheck=false;this.input.setAttribute("aria-label","输入消息");this.input.setAttribute("aria-controls","chat-slash-panel");this.input.setAttribute("aria-autocomplete","list")
-    this.input.addEventListener("input",()=>{this.updateSlash()})
+    this.input.addEventListener("input",()=>{this.drafts.set(this.draftKey(),this.input.value);this.updateSlash()})
     this.input.addEventListener("keyup",e=>{if(["ArrowLeft","ArrowRight","Home","End"].includes(e.key)&&!e.isComposing)this.updateSlash()})
     this.input.addEventListener("keydown",e=>{
       if(e.isComposing||e.keyCode===229)return
@@ -421,7 +438,7 @@ export class ChatViewController {
   private envGuardMsg():string{
     const wsl=this.curIsWsl(),c=this.cwd.trim()
     if(wsl){
-      if(!c)return "当前为 WSL CLI（与 Windows 彻底隔离），请展开「更多选项」填写 Linux 目录（如 /root）。"
+      if(!c)return "当前为 WSL CLI（与 Windows 隔离），请在上方「目录」栏填写 Linux 目录（如 /root）。"
       if(!isValidLinuxCwd(c))return "当前为 WSL CLI（已与 Windows 目录隔离），不接受 Windows 或 /mnt 路径，请填写 Linux 路径（如 /root）或切回 Windows CLI。"
       return ""
     }
@@ -549,7 +566,7 @@ export class ChatViewController {
   private openMore():void{this.moreOpen=true;this.morePanel.hidden=false;this.moreBtn.classList.add("is-active")}
 
   private resetNewChat():void{
-    this.selectedTaskId=null;this.syncedTaskKey="";this.input.value="";this.skillIds.clear();this.onceEditAllowed=false;this.closeSlash();this.app.setActiveChatTask?.(null);this.patch(this.snap)
+    this.skillIds.clear();this.onceEditAllowed=false;this.switchChatSession(null)
   }
 
   private updateSlash():void{
@@ -686,16 +703,28 @@ export class ChatViewController {
   }
 
   private syncBanner():void{
-    const t=this.task();this.banner.replaceChildren()
+    const t=this.task()
     const envLabel=this.curIsWsl()?"WSL 独立环境":"Windows 本机"
-    if(!t){this.banner.appendChild(el("span","chat-badge is-idle",`新对话 · ${envLabel}`));this.banner.dataset.resume="none";return}
+    const hostOwned=isHostOwnedInStandalone(this.app,t)
+    const drift=t?this.snap.health?.[t.providerId]?.protocolDrift:undefined
+    const key=t
+      ?`${t.id}|${t.status}|${t.resumeMode}|${t.mode}|${t.model}|${t.worktreePath??""}|${hostOwned?1:0}|${t.usage?.status??""}|${t.usage?.output??0}|${t.degradedParams?.length??0}|${drift?.status??""}|${this.snap.features?.taskWatchdog?1:0}`
+      :`new|${envLabel}`
+    if(key===this.bannerKey)return
+    this.bannerKey=key;this.banner.replaceChildren()
+    if(!t){this.banner.appendChild(el("span","chat-badge is-idle",`新对话 · ${envLabel}`));this.banner.dataset.resume="none";this.diffBtn.hidden=true;return}
     const warm=(t as {acpWarmActive?:boolean}).acpWarmActive===true
     const label=warm?"ACP 热复用":t.resumeMode==="native"?"原生会话 · ID 续接":t.resumeMode==="context"?"非原生会话 · 摘要续接":"新会话"
     const badge=el("span","chat-badge",label);badge.dataset.resume=warm?"acp":t.resumeMode
     this.banner.append(badge,el("span","chat-banner-meta is-tabular",`${t.providerName||t.providerId} · ${t.mode==="edit"?"可写":"只读"} · ${t.model||"CLI 默认模型"}`))
     this.banner.appendChild(buildTokenHud(t))
     this.banner.dataset.resume=warm?"acp":t.resumeMode
-    if((t.status==="failed"||t.status==="interrupted")&&this.snap.features?.taskWatchdog===true){this.banner.appendChild(buildTaskRecoveryBar(this.app,t))}
+    this.diffBtn.hidden=!t.worktreePath
+    if(hostOwned)this.banner.appendChild(buildHostIsolationBanner())
+    this.banner.appendChild(buildReceiptBar(t,this.app.providers.find(p=>p.id===t.providerId),this.snap.health?.[t.providerId],{hostOwnedInStandalone:hostOwned}))
+    if(t.status==="cancelled"||isRateLimitTask(t)||((t.status==="failed"||t.status==="interrupted")&&this.snap.features?.taskWatchdog===true)){
+      this.banner.appendChild(buildTaskRecoveryBar(this.app,t))
+    }
   }
 
   private syncApprovals():void{
@@ -773,7 +802,7 @@ export class ChatViewController {
       const b=el("button","chat-rail-item");b.type="button";b.dataset.railTask=t.id
       if(t.id===this.selectedTaskId)b.classList.add("is-active")
       b.append(el("span","chat-rail-title",t.title.length>18?t.title.slice(0,17)+"…":t.title),el("span","chat-rail-meta",`${t.providerName||t.providerId} · ${t.status}`))
-      b.addEventListener("click",()=>{this.selectedTaskId=t.id;this.syncedTaskKey="";this.app.setActiveChatTask?.(t.id);this.patch(this.snap)})
+      b.addEventListener("click",()=>this.switchChatSession(t.id))
       list.appendChild(b)
     }
     if(ts.length===0)list.appendChild(el("p","chat-rail-empty","暂无会话"))
@@ -832,20 +861,31 @@ export class ChatViewController {
 
   private syncComposer():void{
     const t=this.task();const busy=Boolean(t&&isTaskActive(t))
+    const expired=this.app.sessionExpired===true
     const readOnly=this.snap.scheduler?.readOnlyMode===true
-    this.sendBtn.disabled=readOnly||busy||!this.providerId||!this.app.providers.some(p=>p.enabled)||Boolean(this.envGuardMsg())
-    this.sendBtn.title=readOnly?"只读模式：发送已禁用":""
-    this.stopBtn.hidden=!busy;this.stopBtn.disabled=readOnly
-    this.closeBtn.disabled=readOnly||!t
-    this.newChatBtn.disabled=readOnly
-    if(readOnly){
+    const hostOwned=isHostOwnedInStandalone(this.app,t)
+    const locked=expired||readOnly||hostOwned
+    this.input.disabled=expired||hostOwned
+    this.sendBtn.disabled=locked||busy||this.submitting||!this.providerId||!this.app.providers.some(p=>p.enabled)||Boolean(this.envGuardMsg())
+    this.sendBtn.textContent=this.submitting?"发送中…":"发送"
+    this.sendBtn.title=expired?"会话已过期，输入已锁定":hostOwned?"此任务归原宿主管理":readOnly?"只读模式：发送已禁用":""
+    this.stopBtn.hidden=!busy;this.stopBtn.disabled=locked
+    this.closeBtn.disabled=locked||!t
+    this.newChatBtn.disabled=expired||readOnly
+    if(expired){
+      this.readOnlyBar.hidden=false
+      this.readOnlyBar.textContent="会话已过期，输入已锁定，请从终端重新打开控制台链接。"
+    }else if(hostOwned){
+      this.readOnlyBar.hidden=false
+      this.readOnlyBar.textContent="此任务归原宿主管理，请回原窗口操作。"
+    }else if(readOnly){
       const reason=this.snap.scheduler?.readOnlyReason?.trim()
       this.readOnlyBar.hidden=false
       this.readOnlyBar.textContent=`只读模式：${reason||"写入已禁用"}，派发/发送/审批/取消/合并已禁用。`
     }else{this.readOnlyBar.hidden=true;this.readOnlyBar.textContent=""}
     const mode=this.sendKeyMode()
     if(this.sendKeySelect.value!==mode)this.sendKeySelect.value=mode
-    this.input.placeholder=mode==="enter"?"输入消息，Enter 发送 · Shift+Enter 换行（支持 @cli 与 /model）":"输入消息，Ctrl/Cmd+Enter 发送 · Enter 换行（支持 @cli 与 /model）"
+    this.input.placeholder=expired?"会话已过期，已锁定输入":mode==="enter"?"输入消息，Enter 发送 · Shift+Enter 换行（支持 @cli 与 /model）":"输入消息，Ctrl/Cmd+Enter 发送 · Enter 换行（支持 @cli 与 /model）"
   }
 
   private async closeSession():Promise<void>{
@@ -864,11 +904,13 @@ export class ChatViewController {
   }
 
   private async submit():Promise<void>{
+    if(this.submitting||this.app.sessionExpired)return
     this.closeSlash()
     let prompt=this.input.value.trim();if(!prompt)return
     const guard=this.envGuardMsg()
     if(guard){this.app.notify(guard,"warn");return}
     let t=this.task()
+    if(isHostOwnedInStandalone(this.app,t)){this.app.notify("此任务归原宿主管理，请回原窗口操作","warn");return}
     const mention=prompt.match(/^@([A-Za-z0-9._:-]+)\s+([\s\S]+)$/)
     if(mention){
       const target=this.app.providers.find(p=>p.enabled&&p.id.toLowerCase()===mention[1].toLowerCase())
@@ -888,12 +930,15 @@ export class ChatViewController {
       const matched=models.find(m=>m.id===arg)??models.find(m=>m.id.toLowerCase()===arg.toLowerCase()||(m.name&&m.name.toLowerCase()===arg.toLowerCase()))
       this.model=matched?matched.id:arg;this.syncParams();this.app.notify(`已切换模型为 ${this.model}`,"info")
       const rest=(modelCmd[2]??"").trim()
-      if(!rest){this.input.value="";return}
+      if(!rest){this.input.value="";this.drafts.delete(this.draftKey());return}
       prompt=rest
     }
     const skillIds=[...this.skillIds]
     const nextCwd=this.cwd.trim()
     const cwdChanged=Boolean(t&&t.cwd&&nextCwd&&nextCwd!==t.cwd)
+    const sentKey=this.draftKey()
+    this.submitting=true
+    this.syncComposer()
     try{
       if(t&&!cwdChanged){
         if(!this.app.sendChatTurn)throw new Error("sendChatTurn 尚未接线")
@@ -912,10 +957,18 @@ export class ChatViewController {
         }
         await this.app.startChatTurn({providerId:this.providerId,cwd:nextCwd||t?.cwd||"",mode:this.mode,model:this.model||undefined,reasoningEffort:this.effort||undefined,contextWindow:this.context||undefined,skillIds,prompt:finalPrompt})
       }
-      this.input.value=""
+      this.drafts.delete(sentKey)
+      if(this.draftKey()===sentKey||!t)this.input.value=""
       this.closeSlash()
       if(this.onceEditAllowed){this.onceEditAllowed=false;this.mode="read";this.syncCli();this.syncParams()}
-    }catch(err){this.app.notify(`发送失败：${err instanceof Error?err.message:String(err)}`,"error")}
+    }catch(err){
+      // 保留草稿不自动重试
+      this.drafts.set(sentKey,this.input.value||prompt)
+      this.app.notify(`发送失败（草稿已保留，未自动重试）：${err instanceof Error?err.message:String(err)}`,"error")
+    }finally{
+      this.submitting=false
+      this.syncComposer()
+    }
   }
 }
 

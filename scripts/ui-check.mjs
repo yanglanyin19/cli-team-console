@@ -784,7 +784,7 @@ try {
     name: "AGY-session-mode-downgraded",
     ok: await evaluateApp(`(() => {
       const bar=document.querySelector('.task-dialog [data-mode-downgraded]');
-      return !!bar && bar.textContent.includes('降级') && bar.textContent.includes('sandbox_unavailable');
+      return !!bar && bar.textContent.includes('降级') && !bar.textContent.includes('sandbox_unavailable') && bar.title.includes('sandbox_unavailable');
     })()`),
   })
   report.cases.push({
@@ -1082,6 +1082,35 @@ try {
         window.__recoveryCalls.push(m.params);
       }
     });
+    const origSend = window.send;
+    window.send = (msg) => {
+      const sc = msg?.result?.structuredContent;
+      if (msg?.id && sc && Object.keys(sc).length === 1 && sc.task?.id === 'task_demo_5') {
+        return origSend({
+          ...msg,
+          result: {
+            content: [],
+            structuredContent: {
+              ...sc,
+              takeoverRelay: {
+                taskId: 'task_demo_5',
+                text: '<relay-data>sanitized preview</relay-data>',
+                contextDigest: 'digest_preview_023',
+                includedTaskIds: ['task_demo_5'],
+                redactionCount: 2,
+                truncated: true,
+                charCount: 39,
+                createdAt: new Date().toISOString()
+              },
+              takeoverCheck: { canTakeover: true }
+            }
+          }
+        });
+      }
+      return origSend(msg);
+    };
+  })()`)
+  await evaluate(`(() => {
     snapshot.features = Object.assign({}, snapshot.features, { taskWatchdog: true });
     snapshot.revision = (snapshot.revision || 0) + 1;
     send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
@@ -1091,10 +1120,19 @@ try {
   await evaluateApp(`document.querySelector('[data-task-retry]')?.click()`)
   await waitFor(`document.querySelector('[data-task-retry]')?.disabled === false`, 8000)
   await evaluateApp(`document.querySelector('[data-task-takeover]')?.click()`)
-  await waitFor(`document.querySelector('[data-task-takeover]')?.disabled === false`, 8000)
+  await waitFor(`!!document.querySelector('[data-takeover-preview="task_demo_5"]') && !!document.querySelector('[data-takeover-confirm="task_demo_5"]')`, 8000).catch(async (e) => {
+    const info = await evaluateApp(`JSON.stringify({slot:document.querySelector('.takeover-preview-slot')?.innerHTML?.slice(0,300), saw:window.parent.__sawPreviewReq ?? null, calls:window.parent.__recoveryCalls ?? null, hasSend:typeof window.parent.send})`)
+    throw new Error(`${e.message} INFO=${info}`)
+  })
+  const previewOk = await evaluateApp(`(() => {
+    const p = document.querySelector('[data-takeover-preview="task_demo_5"]');
+    return !!p && p.textContent.includes('脱敏 2 处') && p.textContent.includes('已截断') && p.textContent.includes('digest_pre');
+  })()`)
+  await evaluateApp(`document.querySelector('[data-takeover-confirm="task_demo_5"]')?.click()`)
+  await waitFor(`document.querySelector('.takeover-preview-slot')?.hidden === true`, 8000)
   report.cases.push({
     name: "chat-task-watchdog-recovery-bar",
-    ok: await evaluate(`window.__recoveryCalls?.some(c => c.name === 'team_task_retry' && c.arguments?.taskId === 'task_demo_5') && window.__recoveryCalls?.some(c => c.name === 'team_task_takeover' && c.arguments?.taskId === 'task_demo_5')`),
+    ok: previewOk && await evaluate(`window.__recoveryCalls?.some(c => c.name === 'team_task_retry' && c.arguments?.taskId === 'task_demo_5') && window.__recoveryCalls?.some(c => c.name === 'team_task_takeover' && c.arguments?.taskId === 'task_demo_5' && c.arguments?.contextDigest === 'digest_preview_023')`),
   })
   await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
   await waitFor(`!!document.querySelector('.provider-card[data-provider-id="codex"]')`, 8000)
@@ -1274,6 +1312,139 @@ try {
       const poll=document.querySelector('.statusbar-poll')?.textContent ?? '';
       return !!dialog && txt.includes('会话已过期') && txt.includes('终端') && poll.includes('会话已过期');
     })()`) && (expiredCallsAfter - expiredCallsBefore) <= 1,
+  })
+
+  // ---- 0.23.0 P0-5 / F11 / F12 / D1 / D2 / D7 UI checks ----
+  const BANNED_LAYER1 = ["revision", "ui/initialize", "blocked_by_upstream", "sandbox_unavailable", "mergeWorktreeReview", "checkpoint/resume", "shadowActive", "估算 tokens"]
+  const collectVisibleTextExpr = `(() => {
+    const out = [];
+    const walk = (node) => {
+      if (!node) return;
+      if (node.nodeType === 3) { const t = node.textContent.trim(); if (t) out.push(t); return; }
+      if (node.nodeType !== 1) return;
+      if (node.hidden || node.getAttribute('aria-hidden') === 'true') return;
+      const tag = node.tagName;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE') return;
+      const cs = getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+      if (tag === 'DETAILS' && !node.open) {
+        const s = node.querySelector(':scope > summary');
+        if (s) walk(s);
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(document.body);
+    return out.join(' ');
+  })()`
+  const checkBanned = async (label) => {
+    const text = await evaluateApp(collectVisibleTextExpr)
+    const hit = BANNED_LAYER1.filter((term) => String(text).includes(term))
+    report.cases.push({ name: `layer1-no-banned-terms-${label}`, ok: hit.length === 0, ...(hit.length ? { hit } : {}) })
+  }
+
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`, 8000)
+  await checkBanned("flow")
+
+  // Diff drawer Settings jump + no visible mergeWorktreeReview
+  await evaluateApp(`document.querySelector('[data-open-diff="task_demo_1"]')?.click()`)
+  await waitFor(`!!document.querySelector('[data-diff-drawer="task_demo_1"] [data-open-merge-settings]')`, 8000)
+  await checkBanned("diff-drawer")
+  await evaluateApp(`document.querySelector('[data-open-merge-settings]')?.click()`)
+  await waitFor(`!!document.querySelector('[data-feature-switch="mergeWorktreeReview"]')`, 8000)
+  await checkBanned("settings")
+  report.cases.push({
+    name: "settings-max-5-user-switches",
+    ok: await evaluateApp(`document.querySelectorAll('.settings-switch-grid input[data-feature-switch]').length <= 5 && document.querySelectorAll('.settings-switch-grid input[data-feature-switch]').length >= 1`),
+  })
+
+  // Receipt bar + cancelled retry + draft isolation & preservation on mocked failure
+  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view')`, 8000)
+  await evaluate(`(() => {
+    const t = snapshot.tasks.find(x => x.id === 'task_demo_1');
+    if (t) t.status = 'cancelled';
+    snapshot.health.claude = Object.assign({}, snapshot.health.claude, {
+      protocolDrift: { status: 'drift', capabilityVerified: 'unverified', fixtureAnchor: '1.0.0', detectedVersion: '2.0.0', detail: 'version changed' }
+    });
+    snapshot.revision = (snapshot.revision || 0) + 1;
+    send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
+  })()`)
+  await evaluateApp(`(() => {
+    const inp = document.querySelector('textarea[data-chat-input]');
+    if (inp) { inp.value = '新对话草稿A'; inp.dispatchEvent(new Event('input', { bubbles: true })); }
+    const sel = document.querySelector('#chat-session');
+    if (sel) { sel.value = 'task_demo_1'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+  })()`)
+  await waitFor(`!!document.querySelector('[data-receipt-bar="task_demo_1"]') && !!document.querySelector('[data-task-retry="task_demo_1"]')`, 8000)
+  await checkBanned("chat-receipt")
+  const receiptInfo = await evaluateApp(`(() => {
+    const r = document.querySelector('[data-receipt-bar="task_demo_1"]');
+    const sum = r?.querySelector('summary')?.textContent || '';
+    const tech = r?.querySelector('.receipt-bar-tech')?.textContent || '';
+    const retry = document.querySelector('[data-task-retry="task_demo_1"]')?.textContent || '';
+    const takeover = document.querySelector('[data-task-takeover="task_demo_1"]')?.textContent || '';
+    const diffBtn = document.querySelector('[data-chat-open-diff]');
+    return {
+      ok: !!r && r.open === false && sum.includes('回执') && sum.includes('版本有偏移')
+        && tech.includes('resumeMode:') && tech.includes('protocolDrift:')
+        && retry.includes('再试一次') && takeover.includes('换个 CLI')
+        && !!diffBtn && diffBtn.hidden === false,
+      sum, retry, takeover, diffHidden: diffBtn?.hidden ?? null, hasTech: tech.includes('protocolDrift:')
+    };
+  })()`)
+  report.cases.push({ name: "receipt-bar-and-cancelled-recovery", ...receiptInfo })
+
+  // Draft isolation across sessions + preservation on mocked failure
+  const draftOk = await evaluateApp(`(() => {
+    const inp = document.querySelector('textarea[data-chat-input]');
+    const switchedEmpty = inp && inp.value === '';
+    if (inp) { inp.value = '会话1失败草稿'; inp.dispatchEvent(new Event('input', { bubbles: true })); }
+    const sel = document.querySelector('#chat-session');
+    if (sel) { sel.value = ''; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    const restoredNew = inp && inp.value === '新对话草稿A';
+    if (sel) { sel.value = 'task_demo_1'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    const restoredOne = inp && inp.value === '会话1失败草稿';
+    return switchedEmpty && restoredNew && restoredOne;
+  })()`)
+  await evaluate(`(() => {
+    const origSend = window.send;
+    window.send = (msg) => {
+      const sc = msg?.result?.structuredContent;
+      if (msg?.id && sc && Object.keys(sc).length === 1 && sc.task?.id === 'task_demo_1') {
+        return origSend({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: 'mock send failure' }] } });
+      }
+      return origSend(msg);
+    };
+  })()`)
+  await evaluateApp(`(() => {
+    const sendBtn = [...document.querySelectorAll('.chat-actions button')].find(b => b.textContent?.includes('发送'));
+    sendBtn?.click();
+  })()`)
+  await new Promise(resolve => setTimeout(resolve, 250))
+  const preservedOnFail = await evaluateApp(`document.querySelector('textarea[data-chat-input]')?.value === '会话1失败草稿'`)
+  report.cases.push({ name: "chat-draft-isolation-and-preserve-on-failure", ok: draftOk && preservedOnFail })
+
+  // D7 Standalone isolation banner for host-owned task
+  await evaluateApp(`(() => {
+    let m = document.querySelector('meta[name="cli-team-standalone"]');
+    if (!m) { m = document.createElement('meta'); m.name = 'cli-team-standalone'; document.head.appendChild(m); }
+    m.content = '1';
+  })()`)
+  await evaluate(`(() => {
+    snapshot.revision = (snapshot.revision || 0) + 1;
+    send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
+  })()`)
+  await waitFor(`!!document.querySelector('[data-standalone-host-banner]')`, 8000)
+  report.cases.push({
+    name: "standalone-d7-host-isolation-banner",
+    ok: await evaluateApp(`(() => {
+      const b = document.querySelector('[data-standalone-host-banner]');
+      const inp = document.querySelector('textarea[data-chat-input]');
+      const sendBtn = [...document.querySelectorAll('.chat-actions button')].find(x => x.textContent?.includes('发送'));
+      return !!b && b.textContent.includes('此任务归原宿主管理，请回原窗口操作') && inp?.disabled === true && sendBtn?.disabled === true;
+    })()`),
   })
 
   // 严格复现 Antigravity MCP App 沙箱 CSP：确认单文件内联脚本可正常挂载 DOM 且无安全报错

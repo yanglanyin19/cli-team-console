@@ -40,7 +40,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.22.1"
+  return "0.23.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -260,6 +260,7 @@ function tryEmptySnapshot(args: unknown): Record<string, unknown> | null {
     assets: { cats: {}, avatars: {} },
     cached: true,
     cachedAt: now,
+    ...(standaloneMode ? { standaloneMode: true } : {}),
     loading: true,
     _perf: { refreshMs: 0, snapshotMs: 0, totalMs: 0, taskCount: 0 },
   }
@@ -308,6 +309,7 @@ function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
     ...(sessionId ? { currentSessionId: sessionId } : {}),
     cached: true,
     cachedAt: savedAt,
+    ...(standaloneMode ? { standaloneMode: true } : {}),
     _perf: {
       refreshMs: 0,
       snapshotMs: 0,

@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
+import { providerManifest } from "../shared/provider-manifest.js"
 import { PROVIDER_CATALOG } from "../shared/providers.js"
 import { featureEnabled, getWslDistroConfig } from "./features.js"
 import { clearWhichCache, isWslCommand, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
@@ -231,6 +232,60 @@ function installChannel(provider: ProviderConfig): "npm" | "winget" | "powershel
   if (first === "winget") return "winget"
   if (first === "powershell" || first === "pwsh") return "powershell"
   return "other"
+}
+
+function normalizeAnchorVersion(version: string | undefined): string | undefined {
+  if (!version) return undefined
+  const match = /\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b/.exec(version.trim())
+  return match ? match[1] : version.trim().replace(/^v/i, "")
+}
+
+/**
+ * Compute a read-only protocol drift hint comparing the detected CLI version
+ * against the provider manifest fixture anchor. Never mutates CLI flags.
+ */
+export function computeProtocolDrift(
+  providerId: string,
+  detectedVersion?: string,
+): NonNullable<ProviderHealth["protocolDrift"]> {
+  const manifest = providerManifest(providerId)
+  const capabilityVerified = manifest?.capabilityVerified ?? "unverified"
+  const fixtureAnchor = manifest?.fixtureAnchor
+  const detected = detectedVersion?.trim() || undefined
+  if (capabilityVerified === "unverified" || !fixtureAnchor) {
+    return {
+      status: "unverified",
+      capabilityVerified,
+      ...(fixtureAnchor ? { fixtureAnchor } : {}),
+      ...(detected ? { detectedVersion: detected } : {}),
+      detail: "暂无实机采集的协议样本，能力与用量状态保持未验证",
+    }
+  }
+  if (!detected) {
+    return {
+      status: "unverified",
+      capabilityVerified,
+      fixtureAnchor,
+      detail: `基线版本 ${fixtureAnchor}，尚未检测到当前 CLI 版本`,
+    }
+  }
+  const normalizedAnchor = normalizeAnchorVersion(fixtureAnchor)
+  const normalizedDetected = normalizeAnchorVersion(detected)
+  if (normalizedAnchor && normalizedDetected && normalizedAnchor === normalizedDetected) {
+    return {
+      status: "aligned",
+      capabilityVerified,
+      fixtureAnchor,
+      detectedVersion: detected,
+    }
+  }
+  return {
+    status: "drift",
+    capabilityVerified,
+    fixtureAnchor,
+    detectedVersion: detected,
+    detail: `检测到 CLI 版本（${detected}）与协议基线（${fixtureAnchor}）不一致；仅作只读提示，不会自动改写调用参数`,
+  }
 }
 
 export interface ProbeOptions {
@@ -530,6 +585,7 @@ export class HealthService {
       installState: version ? "installed" : "broken",
       executablePath: found.path,
       version,
+      protocolDrift: computeProtocolDrift(providerId, version),
       auth: "unknown",
       authDetail: "WSL 探测未读取任何凭证",
       detectionNote: version ? undefined : `WSL 发行版 ${distro} 内命中 ${found.path}，但版本命令失败`,
@@ -655,6 +711,7 @@ export class HealthService {
       installState: "installed",
       executablePath,
       version,
+      protocolDrift: computeProtocolDrift(providerId, version),
       auth,
       authDetail,
       quota,

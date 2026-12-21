@@ -133,7 +133,7 @@ test("recovery tools are app-only and absent from the model-visible list", () =>
   for (const name of ["team_task_retry", "team_task_takeover"]) {
     const definition = definitions.find((item) => item.name === name)
     assert.ok(definition, `${name} must exist for the console channel`)
-    assert.deepEqual(definition._meta, { ui: { visibility: ["app"] } }, `${name} must reuse appOnlyMeta`)
+    assert.deepEqual(definition._meta, { ui: { visibility: ["app"] }, appOnlyWrite: true }, `${name} must use appOnlyWriteMeta`)
   }
   const modelVisible = definitions.filter((item) => {
     const visibility = item._meta?.ui?.visibility

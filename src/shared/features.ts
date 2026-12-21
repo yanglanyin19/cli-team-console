@@ -18,6 +18,29 @@ export interface FeatureSwitchDescriptor {
   defaultEnabled: boolean
   /** Declared for a later phase; no read or write path consumes it yet. */
   reserved?: boolean
+  /** Retained for backward compatibility; scheduled for removal in a later release. */
+  deprecated?: boolean
+  /** Controls whether the switch is surfaced in the Settings UI (<= 5 user-facing). */
+  tier?: "user" | "internal" | "legacy"
+}
+
+export type WatchdogMultiSignalMode = "off" | "shadow" | "enforce"
+
+/**
+ * Resolve watchdog multi-signal mode into a single enum (`off | shadow | enforce`).
+ * Prefers explicit `CLI_TEAM_WATCHDOG_MULTI_SIGNAL` when set; otherwise derives
+ * from the legacy `watchdogMultiSignalShadow` / `watchdogMultiSignalEnforce` booleans.
+ */
+export function resolveWatchdogMultiSignalMode(input: {
+  modeEnv?: string
+  shadow?: boolean
+  enforce?: boolean
+}): WatchdogMultiSignalMode {
+  const normalized = input.modeEnv?.trim().toLowerCase()
+  if (normalized === "off" || normalized === "shadow" || normalized === "enforce") return normalized
+  if (input.enforce) return "enforce"
+  if (input.shadow) return "shadow"
+  return "off"
 }
 
 export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
@@ -69,6 +92,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     label: "Antigravity ACP 通道",
     description: "关闭时走 headless；开启后启用 ACP 实时审批与单会话热复用。",
     defaultEnabled: false,
+    tier: "user",
   },
   {
     name: "doubaoAcpTransport",
@@ -76,6 +100,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     label: "豆包 ACP 通道",
     description: "关闭时走 headless；开启后启用 doubao acp serve 单会话热复用，失败自动回退 headless。",
     defaultEnabled: false,
+    tier: "user",
   },
   {
     name: "healthProbeCache",
@@ -111,6 +136,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     label: "任务看门狗与恢复",
     description: "监控 headless 子进程异常退出/长时无输出：默认只提示不自动终止（可等待/延长/终止），清理进程组，并启用原地重试与换人接盘工具；可设环境变量为 0 回退。",
     defaultEnabled: true,
+    tier: "user",
   },
   {
     name: "wslCliBridge",
@@ -118,13 +144,16 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     label: "WSL CLI 桥接",
     description: "开启后允许探测并执行 WSL 发行版内的 CLI（仅发行版本地路径，拒绝 /mnt 落点）；关闭时只走宿主链路。验收通过后默认开启。",
     defaultEnabled: false,
+    tier: "user",
   },
   {
     name: "sessionT3Layout",
     env: "CLI_TEAM_WORKBENCH_LAYOUT",
     label: "对话工作台三栏布局",
-    description: "开启后对话视图采用三栏工作台（左会话栏 / 中对话 / 右工具事件与审批检查器），窄屏自动折叠；关闭时保持单列布局。验收通过后默认开启。",
+    description: "已废弃兼容项：保留环境变量解析直至下个大版本移除；关闭时保持单列布局。",
     defaultEnabled: false,
+    deprecated: true,
+    tier: "legacy",
   },
   {
     name: "mergeWorktreeReview",
@@ -132,6 +161,7 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     label: "Worktree Diff 审查与合并",
     description: "开启后展示 Worktree Unified Diff 抽屉、merge-tree 冲突预检与安全本地合并闭环；关闭时保持只读隔离。",
     defaultEnabled: false,
+    tier: "user",
   },
   {
     name: "snapshotDiskCache",
@@ -197,6 +227,19 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     defaultEnabled: true,
   },
 ]
+
+export const USER_FACING_SWITCH_NAMES = [
+  "mergeWorktreeReview",
+  "wslCliBridge",
+  "antigravityAcpTransport",
+  "doubaoAcpTransport",
+  "taskWatchdog",
+] as const satisfies readonly FeatureSwitchName[]
+
+/** Settings UI exposes at most 5 user-facing switches (0.23.0 D1). */
+export function userFacingFeatureSwitches(): FeatureSwitchDescriptor[] {
+  return USER_FACING_SWITCH_NAMES.map((name) => featureSwitch(name))
+}
 
 export const LEGACY_020_ROLLBACK_SWITCHES = [
   "snapshotDiskCache",

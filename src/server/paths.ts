@@ -49,20 +49,42 @@ export function distDir(): string {
   return path.join(root, "dist")
 }
 
-function resolveDataDirInfo(): { dir: string; source: DataDirSource } {
-  const cliTeam = process.env.CLI_TEAM_DATA_DIR
+export interface ResolveDataDirOptions {
+  env?: NodeJS.ProcessEnv
+  home?: string
+  exists?: (candidate: string) => boolean
+  warn?: (message: string) => void
+}
+
+/**
+ * Resolve the data directory. Emits an explicit warning when falling back to
+ * legacy `~/.qoder-cn` without CLI_TEAM_DATA_DIR / CLI_TEAM_PROFILE_DIR / QODER_PLUGIN_DATA.
+ */
+export function resolveDataDirInfo(options: ResolveDataDirOptions = {}): { dir: string; source: DataDirSource } {
+  const env = options.env ?? process.env
+  const home = options.home ?? os.homedir()
+  const exists = options.exists ?? existsSync
+  const warn = options.warn ?? ((message: string) => {
+    process.stderr.write(`${message}\n`)
+  })
+  const cliTeam = env.CLI_TEAM_DATA_DIR
   if (cliTeam && cliTeam.trim()) return { dir: path.resolve(cliTeam.trim()), source: "env_cli_team" }
   // Portable pocket: one directory carries the whole profile (config, runs, tasks,
   // health and avatars), so it can be copied between machines. CLI_TEAM_DATA_DIR wins.
-  const profile = process.env.CLI_TEAM_PROFILE_DIR
+  const profile = env.CLI_TEAM_PROFILE_DIR
   if (profile && profile.trim()) return { dir: path.resolve(profile.trim()), source: "env_cli_team" }
-  const qoder = process.env.QODER_PLUGIN_DATA
+  const qoder = env.QODER_PLUGIN_DATA
   if (qoder && qoder.trim()) return { dir: path.resolve(qoder.trim()), source: "env_qoder" }
-  const home = os.homedir()
-  if (existsSync(path.join(home, ".qoder-cn"))) {
-    return { dir: path.join(home, ".qoder-cn", "plugins", "data", "cli-team-console"), source: "qoder_home" }
+  if (exists(path.join(home, ".qoder-cn"))) {
+    const dir = path.join(home, ".qoder-cn", "plugins", "data", "cli-team-console")
+    warn(
+      `cli-team-console: warning: falling back to legacy ~/.qoder-cn data dir (${dir}) because none of ` +
+        `CLI_TEAM_DATA_DIR, CLI_TEAM_PROFILE_DIR, or QODER_PLUGIN_DATA is set. ` +
+        `Set CLI_TEAM_DATA_DIR explicitly to avoid unintended cross-host sharing.`,
+    )
+    return { dir, source: "qoder_home" }
   }
-  const base = process.env.XDG_DATA_HOME || path.join(home, ".local", "share")
+  const base = env.XDG_DATA_HOME || path.join(home, ".local", "share")
   return { dir: path.join(base, "cli-team-console"), source: "xdg" }
 }
 

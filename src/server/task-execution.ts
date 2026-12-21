@@ -412,6 +412,7 @@ export class TaskExecutor {
         modelSnapshot: task.modelSnapshot,
         existing: process.env.OPENCODE_CONFIG_CONTENT,
       })
+      const opencodeContextInjected = Object.keys(opencodeInjectedEnv).length > 0
       const invocation = adapter.build({
         provider,
         prompt,
@@ -419,7 +420,7 @@ export class TaskExecutor {
         model: effectiveModel,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
-        opencodeContextInjected: Object.keys(opencodeInjectedEnv).length > 0,
+        opencodeContextInjected,
         providerVersion: store.health[provider.id]?.version,
         resumeSessionId,
         preferContinue,
@@ -513,6 +514,7 @@ export class TaskExecutor {
         keepStdinOpen,
         unrestricted: agyUnrestricted,
         allowArgRetry: hadOptionalParams,
+        opencodeContextEnv: opencodeInjectedEnv,
         usageAccumulator,
         finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
         finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),
@@ -565,6 +567,7 @@ export class TaskExecutor {
           model: effectiveModel,
           reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
           contextWindow: task.contextWindow || provider.contextWindow,
+          opencodeContextInjected,
           providerVersion: store.health[provider.id]?.version,
           stripOptionalParams: true,
           resumeSessionId,
@@ -588,6 +591,7 @@ export class TaskExecutor {
           keepStdinOpen,
           unrestricted: agyUnrestricted,
           allowArgRetry: false,
+          opencodeContextEnv: opencodeInjectedEnv,
           usageAccumulator,
           finalizeInterrupted: (t, r) => this.finalizeInterrupted(t, r),
           finalizeCancelled: (t, r, reason, code) => this.finalizeCancelled(t, r, reason, code),

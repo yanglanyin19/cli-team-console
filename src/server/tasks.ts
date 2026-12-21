@@ -761,11 +761,13 @@ export class TaskManager {
           orphanSweeps.push(sweepProviderOrphanPids(this.store.config.providers[task.providerId], [runtime.child.pid], sweepStart, 1000))
         }
       }
-      if (runtime.acp) {
-        if (runtime.acp.sessionId) {
-          acpCloses.push(runtime.acp.runner.cancel(runtime.acp.sessionId).catch(() => undefined))
+      const activeAcp = runtime.acp
+      runtime.acp = undefined
+      if (activeAcp) {
+        if (activeAcp.sessionId) {
+          acpCloses.push(activeAcp.runner.cancel(activeAcp.sessionId).catch(() => undefined))
         }
-        acpCloses.push(runtime.acp.runner.close().catch(() => undefined))
+        acpCloses.push(activeAcp.runner.close().catch(() => undefined))
       }
     }
     for (const runtime of this.runtimes.values()) {

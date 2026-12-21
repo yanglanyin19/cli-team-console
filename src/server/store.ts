@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readdir, readFile, stat, unlink } from "node:fs/promises"
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type {
@@ -338,6 +338,64 @@ async function readJsonFileWithStamp<T>(file: string): Promise<{ value: T | null
   return { value, stamp: 0 }
 }
 
+/** 审批/合并审计 JSONL 达 4MB 前预写轮转，至少保留一份 `.1.jsonl` 归档（D6）。 */
+export const AUDIT_LOG_MAX_BYTES = 4 * 1024 * 1024
+/** 审计列表只读取尾部 256KB，避免历史大文件阻塞。 */
+export const AUDIT_LOG_TAIL_BYTES = 256 * 1024
+
+export function auditArchivePath(file: string): string {
+  return file.endsWith(".jsonl") ? `${file.slice(0, -6)}.1.jsonl` : `${file}.1.jsonl`
+}
+
+/**
+ * 写前轮转 + 追加写入审计 JSONL（严格 fail-closed：rename / appendFile 失败必须抛错）。
+ * 并发调用由 Store 上的串行队列保证顺序。
+ */
+export async function appendAuditJsonlRotating(
+  file: string,
+  line: string,
+  maxBytes = AUDIT_LOG_MAX_BYTES,
+): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true })
+  const incoming = Buffer.byteLength(line, "utf8")
+  let currentSize = 0
+  try {
+    const info = await stat(file)
+    if (info.isDirectory()) {
+      const error = new Error(`EISDIR: 审计日志路径是目录而非文件: ${file}`) as NodeJS.ErrnoException
+      error.code = "EISDIR"
+      throw error
+    }
+    currentSize = info.size
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+  }
+  if (currentSize > 0 && currentSize + incoming > maxBytes) {
+    const archive = auditArchivePath(file)
+    await rename(file, archive)
+  }
+  await appendFile(file, line, { encoding: "utf8", mode: 0o600 })
+}
+
+/** 读取审计 JSONL 尾部最多 maxBytes（截断时丢弃首条可能残缺的半行）。 */
+export async function readAuditJsonlTail(
+  file: string,
+  maxBytes = AUDIT_LOG_TAIL_BYTES,
+): Promise<string> {
+  const info = await stat(file)
+  if (info.size <= maxBytes) return await readFile(file, "utf8")
+  const handle = await open(file, "r")
+  try {
+    const buffer = Buffer.alloc(maxBytes)
+    await handle.read(buffer, 0, maxBytes, info.size - maxBytes)
+    const text = buffer.toString("utf8")
+    const firstNewline = text.indexOf("\n")
+    return firstNewline >= 0 ? text.slice(firstNewline + 1) : ""
+  } finally {
+    await handle.close()
+  }
+}
+
 export class Store {
   readonly paths: ServerPaths
   config: TeamConfig = normalizeConfig(null)
@@ -379,6 +437,8 @@ export class Store {
   private revisionListeners = new Set<(revision: number) => void>()
   /** 待落盘任务集合（崩溃同步 flush 使用）。 */
   private dirtyTaskIds = new Set<string>()
+  /** 正在异步写盘中的任务集合（崩溃同步 flush 使用，避免退出时重写已落盘旧任务）。 */
+  private inflightPersistIds = new Set<string>()
   /** 写盘串行队列（watchdog 信号日志等）。 */
   private miscWriteQueues = new Map<string, Promise<void>>()
   private signalLogSizes = new Map<string, number>()
@@ -599,6 +659,13 @@ export class Store {
     }
   }
 
+  private pruneDeferSignalsForTask(id: string): void {
+    const prefix = `${id}|`
+    for (const key of this.lastDeferSignalAt.keys()) {
+      if (key.startsWith(prefix)) this.lastDeferSignalAt.delete(key)
+    }
+  }
+
   /** Hard-bounded hot cache: evict least-recently-used inactive tasks first. */
   private evictResidentTasks(): void {
     if (this.tasks.size <= MAX_RESIDENT_TASKS) return
@@ -613,6 +680,8 @@ export class Store {
       this.tasks.delete(id)
       this.evictedIds.add(id)
       this.loadedLogs.delete(id)
+      if (!this.inflightPersistIds.has(id)) this.persistQueues.delete(id)
+      this.pruneDeferSignalsForTask(id)
       evicted = true
     }
     if (evicted) this.listCache = null
@@ -952,7 +1021,9 @@ export class Store {
       }
     }
     const result = [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    if (!this.evictedIds.size) this.listCache = result
+    // 即使任务数超过 MAX_RESIDENT_TASKS 仍保留 listCache（在变更/驱逐/外部刷新时置空），
+    // 避免每次 listTasks() 都同步全量 readFileSync+JSON.parse 淘汰任务（F06）。
+    this.listCache = result
     return result
   }
 
@@ -1079,6 +1150,7 @@ export class Store {
     const snapshot: PersistedTask = { ...task, events: task.events.slice(-50) }
     const file = path.join(this.paths.tasks, `${id}.json`)
     const previous = this.persistQueues.get(id) ?? Promise.resolve()
+    this.inflightPersistIds.add(id)
     const next = previous
       .catch(() => undefined)
       .then(() => atomicWriteJson(file, snapshot))
@@ -1086,9 +1158,17 @@ export class Store {
         process.stderr.write(`cli-team-console: cannot persist task ${id}: ${formatError(error)}\n`)
       })
     this.persistQueues.set(id, next)
-    await next
-    this.taskStamps.set(`${id}.json`, await mtimeOf(file))
-    if (!this.persistTimers.has(id)) this.dirtyTaskIds.delete(id)
+    try {
+      await next
+      this.taskStamps.set(`${id}.json`, await mtimeOf(file))
+      if (!this.persistTimers.has(id)) this.dirtyTaskIds.delete(id)
+    } finally {
+      if (this.persistQueues.get(id) === next) {
+        this.persistQueues.delete(id)
+        this.inflightPersistIds.delete(id)
+      }
+      if (isTerminalStatus(task.status)) this.pruneDeferSignalsForTask(id)
+    }
   }
 
   private appendLog(id: string, event: TaskEvent): Promise<void> {
@@ -1119,6 +1199,7 @@ export class Store {
     if (this.readOnlyMode) return
     try {
       this.taskLog.flushAllSync()
+      const flushed = new Set<string>()
       for (const id of [...this.dirtyTaskIds]) {
         const timer = this.persistTimers.get(id)
         if (timer) clearTimeout(timer)
@@ -1134,16 +1215,17 @@ export class Store {
 `, { encoding: 'utf8', mode: 0o600 })
           renameSync(tmp, file)
           this.dirtyTaskIds.delete(id)
+          flushed.add(id)
         } catch (error) {
           try { unlinkSync(tmp) } catch {}
           process.stderr.write(`cli-team-console: crash flush task ${id} failed: ${formatError(error)}
 `)
         }
       }
-      // 在途异步写（persistQueues 尚未 settle）里的任务也要同步补写一次：
-      // 进程退出时那些 Promise 不会完成，仅靠 dirtyTaskIds 可能漏掉已排队但未落盘的任务。
-      for (const id of [...this.persistQueues.keys()]) {
-        if (!this.dirtyTaskIds.has(id) && this.persistTimers.has(id)) continue
+      // 仅对真正仍在途的异步写补写一次，绝不重写已落盘稳态旧任务（F06）。
+      for (const id of [...this.inflightPersistIds]) {
+        if (flushed.has(id)) continue
+        if (!this.dirtyTaskIds.has(id) && !this.persistTimers.has(id) && !this.persistQueues.has(id)) continue
         const task = this.tasks.get(id)
         if (!task) continue
         const file = path.join(this.paths.tasks, `${id}.json`)
@@ -1177,6 +1259,12 @@ export class Store {
       const now = Date.now()
       const last = this.lastDeferSignalAt.get(key) ?? Number.NEGATIVE_INFINITY
       if (now - last < DEFER_SIGNAL_MIN_INTERVAL_MS) return
+      if (this.lastDeferSignalAt.size >= MAX_RESIDENT_TASKS) {
+        const cutoff = now - DEFER_SIGNAL_MIN_INTERVAL_MS * 2
+        for (const [entryKey, ts] of this.lastDeferSignalAt) {
+          if (ts < cutoff) this.lastDeferSignalAt.delete(entryKey)
+        }
+      }
       this.lastDeferSignalAt.set(key, now)
     }
     const file = path.join(this.paths.logs, "watchdog-signals.jsonl")
@@ -1281,21 +1369,18 @@ export class Store {
     const auditFile = this.approvalAuditFile()
     const line = `${JSON.stringify(record)}\n`
     const previous = this.approvalAuditQueue
-    const write = previous.then(async () => {
-      await mkdir(path.dirname(auditFile), { recursive: true })
-      await appendFile(auditFile, line, { encoding: "utf8", mode: 0o600 })
-    })
+    const write = previous.then(() => appendAuditJsonlRotating(auditFile, line, AUDIT_LOG_MAX_BYTES))
     // 链本身吞掉单笔失败，避免污染后续写入；调用方 await 的 `write` 仍会拒绝。
     this.approvalAuditQueue = write.catch(() => undefined)
     await write
   }
 
-  /** 只读读取审批审计；文件不存在返回空数组，并截尾返回最后 limit 条有效记录。 */
+  /** 只读读取审批审计；文件不存在返回空数组，仅读尾部 256KB 并返回最后 limit 条有效记录。 */
   async listApprovalAudits(limit = 200): Promise<Array<Record<string, unknown>>> {
     if (limit <= 0) return []
     let text: string
     try {
-      text = await readFile(this.approvalAuditFile(), "utf8")
+      text = await readAuditJsonlTail(this.approvalAuditFile(), AUDIT_LOG_TAIL_BYTES)
     } catch {
       return []
     }
@@ -1323,10 +1408,7 @@ export class Store {
     const auditFile = this.mergeAuditFile()
     const line = `${JSON.stringify(record)}\n`
     const previous = this.mergeAuditQueue
-    const write = previous.then(async () => {
-      await mkdir(path.dirname(auditFile), { recursive: true })
-      await appendFile(auditFile, line, { encoding: "utf8", mode: 0o600 })
-    })
+    const write = previous.then(() => appendAuditJsonlRotating(auditFile, line, AUDIT_LOG_MAX_BYTES))
     this.mergeAuditQueue = write.catch(() => undefined)
     await write
   }
@@ -1335,7 +1417,7 @@ export class Store {
     if (limit <= 0) return []
     let text: string
     try {
-      text = await readFile(this.mergeAuditFile(), "utf8")
+      text = await readAuditJsonlTail(this.mergeAuditFile(), AUDIT_LOG_TAIL_BYTES)
     } catch {
       return []
     }

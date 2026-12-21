@@ -1,0 +1,33 @@
+{
+  "schemaVersion": "1.0",
+  "createdAt": "2026-12-21",
+  "origin": "synthesized-schema-derived",
+  "liveCaptured": false,
+  "disclaimer": "These minimal NDJSON fixtures are synthesized/schema-derived from repository adapter parsers and existing unit tests. They are NOT live-captured from real CLI binaries. Do NOT mark corresponding providers as capabilityVerified='captured' based on these files.",
+  "providers": {
+    "claude": {
+      "file": "claude.jsonl",
+      "origin": "synthesized-schema-derived",
+      "cliVersionAnchor": null,
+      "capabilityVerified": "unverified",
+      "covers": ["init", "auth", "models", "permission_denials", "error", "usage"],
+      "notes": "Derived from claude-compatible stream-json parser expectations in src/server/adapters.ts. Real CLI capture pending."
+    },
+    "codex": {
+      "file": "codex.jsonl",
+      "origin": "synthesized-schema-derived",
+      "cliVersionAnchor": null,
+      "capabilityVerified": "unverified",
+      "covers": ["init", "auth", "models", "permission_denials", "error", "usage"],
+      "notes": "Derived from codex NDJSON parser expectations in src/server/adapters.ts. Real CLI capture pending."
+    },
+    "antigravity": {
+      "file": "antigravity.jsonl",
+      "origin": "synthesized-schema-derived",
+      "cliVersionAnchor": "1.5.25",
+      "capabilityVerified": "documented",
+      "covers": ["init", "auth", "models", "permission_denials", "error", "usage"],
+      "notes": "ACP 1.5.25 permission/update frames are live-captured separately in ../acp-permission-capture.json; these headless NDJSON frames are synthesized/schema-derived for drift testing and do NOT certify headless usage."
+    }
+  }
+}

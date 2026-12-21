@@ -673,7 +673,7 @@ test("watchdog MCP flow: silent interval prompts (no auto-kill), signal log reco
   let snapshot
   const deadline = Date.now() + 12000
   while (Date.now() < deadline) {
-    const res = await client.request("tools/call", { name: "team_snapshot", arguments: { sessionId: "s1" } })
+    const res = await client.request("tools/call", { name: "team_snapshot", arguments: {} })
     snapshot = res.structuredContent
     const task = snapshot.tasks.find((item) => item.id === taskId)
     if (task?.watchdogPrompt) break

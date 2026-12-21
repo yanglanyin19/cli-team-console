@@ -1,10 +1,19 @@
 import type { ProviderConfig, TaskEvent, TeamTask } from "../../shared/types.js"
 import type { App } from "../app.js"
 import { confirmAction } from "./confirm.js"
-import { contextStats, formatTokens } from "../context.js"
+import { contextStats } from "../context.js"
 import { el, fmtTime, icon } from "../dom.js"
 import { STATUS_META } from "../status.js"
-import { buildTokenHud, cliErrorNote, eventTypeLabel, providerAvatar } from "./shared.js"
+import {
+  buildHostIsolationBanner,
+  buildReceiptBar,
+  buildTokenHud,
+  cliErrorNote,
+  eventTypeLabel,
+  isHostOwnedInStandalone,
+  isRateLimitTask,
+  providerAvatar,
+} from "./shared.js"
 
 function roleLabel(role: TaskEvent["role"]): string {
   if (role === "assistant") return "CLI"
@@ -206,13 +215,17 @@ export function renderTaskApproval(app: App, task: TeamTask): HTMLElement | null
   deny.appendChild(icon("close", 11))
   deny.appendChild(document.createTextNode("拒绝"))
   let busy = false
-  const readOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
+  const readOnly =
+    (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true ||
+    isHostOwnedInStandalone(app, task)
   if (readOnly) {
     allow.disabled = true
     deny.disabled = true
     const roNote = el("p", "inline-approval-note")
     roNote.dataset.readonlyApproval = ""
-    roNote.textContent = "只读模式：审批已禁用，请由终端恢复可写后重试。"
+    roNote.textContent = isHostOwnedInStandalone(app, task)
+      ? "此任务归原宿主管理，请回原窗口操作。"
+      : "只读模式：审批已禁用，请由终端恢复可写后重试。"
     panel.appendChild(roNote)
   }
   const respond = (decision: "allow" | "deny"): void => {
@@ -283,7 +296,7 @@ export function buildWatchdogPromptBar(
   stop.addEventListener("click", () => {
     void confirmAction({
       title: "终止静默任务？",
-      message: "将终止该任务的整个进程组，并保留完整日志与现场。插件不承诺 checkpoint/resume：仅当 CLI 原生支持 resume 时续接，否则请换 CLI 或重开。",
+      message: "将终止该任务的整个进程组，并保留完整日志与现场。插件不承诺断点续跑：仅当 CLI 原生支持续接时可接着跑，否则请换 CLI 或重开。",
       confirmLabel: "终止进程",
       danger: true,
     }).then((accepted) => {
@@ -292,7 +305,9 @@ export function buildWatchdogPromptBar(
       void host.decideWatchdog?.(task.id, "terminate").finally(() => { if (stop.isConnected) stop.disabled = false })
     })
   })
-  const watchReadOnly = ((host as unknown as { snapshot?: { scheduler?: { readOnlyMode?: boolean } } }).snapshot?.scheduler?.readOnlyMode) === true
+  const watchReadOnly =
+    ((host as unknown as { snapshot?: { scheduler?: { readOnlyMode?: boolean } } }).snapshot?.scheduler?.readOnlyMode) === true ||
+    isHostOwnedInStandalone(host as { isStandalone?: boolean; bridge?: { isStandalone?: boolean } }, task)
   if (watchReadOnly) {
     wait.disabled = true
     extend.disabled = true
@@ -302,26 +317,44 @@ export function buildWatchdogPromptBar(
   return bar
 }
 
-export function buildTaskRecoveryBar(
-  host: {
-    providers: ProviderConfig[]
-    retryTask?(task: TeamTask, opener?: HTMLButtonElement): Promise<boolean>
-    takeoverTask?(task: TeamTask, providerId: string, opener?: HTMLButtonElement): Promise<boolean>
-  },
-  task: TeamTask,
-): HTMLElement {
+export interface TakeoverPreviewData {
+  text: string
+  contextDigest: string
+  includedTaskIds?: string[]
+  redactionCount?: number
+  truncated?: boolean
+  charCount?: number
+  canTakeover?: boolean
+  reason?: string
+}
+
+export interface RecoveryHost {
+  providers: ProviderConfig[]
+  isStandalone?: boolean
+  bridge?: { isStandalone?: boolean }
+  snapshot?: { scheduler?: { readOnlyMode?: boolean }; standaloneMode?: boolean } | null
+  retryTask?(task: TeamTask, opener?: HTMLButtonElement): Promise<boolean>
+  takeoverTask?(task: TeamTask, providerId: string, opener?: HTMLButtonElement, contextDigest?: string): Promise<boolean>
+  previewTakeover?(taskId: string, providerId: string): Promise<TakeoverPreviewData>
+}
+
+export function buildTaskRecoveryBar(host: RecoveryHost, task: TeamTask): HTMLElement {
   const bar = el("div", "chat-recovery-bar")
   bar.dataset.taskRecovery = ""
-  const recoveryReadOnly = ((host as unknown as { snapshot?: { scheduler?: { readOnlyMode?: boolean } } }).snapshot?.scheduler?.readOnlyMode) === true
+  const readOnly = host.snapshot?.scheduler?.readOnlyMode === true
+  const hostOwned = isHostOwnedInStandalone(host, task)
+  const blocked = readOnly || hostOwned
+  const cancelled = task.status === "cancelled"
+
   const retry = document.createElement("button")
   retry.type = "button"
   retry.className = "btn btn-quiet btn-small"
   retry.dataset.taskRetry = task.id
-  retry.append(icon("refresh", 11), document.createTextNode("原地重试"))
+  retry.append(icon("refresh", 11), document.createTextNode(cancelled ? "再试一次" : "原地重试"))
   retry.addEventListener("click", () => {
     if (host.retryTask) void host.retryTask(task, retry)
   })
-  if (recoveryReadOnly) retry.disabled = true
+  if (blocked) retry.disabled = true
   bar.appendChild(retry)
 
   const others = host.providers.filter((p) => p.enabled && p.id !== task.providerId)
@@ -334,19 +367,79 @@ export function buildTaskRecoveryBar(
       opt.textContent = p.name || p.id
       select.appendChild(opt)
     }
+    const previewSlot = el("div", "takeover-preview-slot")
+    previewSlot.hidden = true
+
     const takeover = document.createElement("button")
     takeover.type = "button"
     takeover.className = "btn btn-quiet btn-small"
     takeover.dataset.taskTakeover = task.id
-    takeover.append(icon("users", 11), document.createTextNode("换人接盘"))
+    takeover.append(icon("users", 11), document.createTextNode(cancelled ? "换个 CLI" : "换人接盘"))
     takeover.addEventListener("click", () => {
-      if (host.takeoverTask && select.value) void host.takeoverTask(task, select.value, takeover)
+      if (!select.value) return
+      if (!host.previewTakeover) {
+        if (!blocked && host.takeoverTask) void host.takeoverTask(task, select.value, takeover)
+        return
+      }
+      // Show read-only takeover relay preview before confirming (never blocks read-only preview).
+      previewSlot.hidden = false
+      previewSlot.replaceChildren(el("p", "muted-note", "正在生成脱敏接力预览…"))
+      const targetId = select.value
+      void host.previewTakeover(task.id, targetId).then(
+        (preview) => {
+          const box = el("div", "takeover-preview")
+          box.dataset.takeoverPreview = task.id
+          const meta = el("div", "takeover-preview-meta")
+          const parts = [
+            `摘要 ${preview.contextDigest.slice(0, 10)}`,
+            `脱敏 ${preview.redactionCount ?? 0} 处`,
+            preview.truncated ? "已截断" : "未截断",
+            `关联 ${preview.includedTaskIds?.length ?? 1} 条任务`,
+          ]
+          const metaText = el("span", "mono", parts.join(" · "))
+          metaText.title = `contextDigest: ${preview.contextDigest}`
+          meta.appendChild(metaText)
+          const pre = el("pre", "takeover-preview-text", preview.text)
+          const acts = el("div", "diff-actions")
+          const confirmBtn = document.createElement("button")
+          confirmBtn.type = "button"
+          confirmBtn.className = "btn btn-primary btn-small"
+          confirmBtn.dataset.takeoverConfirm = task.id
+          confirmBtn.textContent = "确认换个 CLI 接盘"
+          const targetBlocked = preview.canTakeover === false
+          confirmBtn.disabled = blocked || targetBlocked
+          confirmBtn.addEventListener("click", () => {
+            if (blocked || targetBlocked || !host.takeoverTask) return
+            confirmBtn.disabled = true
+            void host.takeoverTask(task, targetId, confirmBtn, preview.contextDigest).then((ok) => {
+              if (ok) previewSlot.hidden = true
+              else if (confirmBtn.isConnected) confirmBtn.disabled = false
+            })
+          })
+          const cancelBtn = document.createElement("button")
+          cancelBtn.type = "button"
+          cancelBtn.className = "btn btn-quiet btn-small"
+          cancelBtn.textContent = "收起"
+          cancelBtn.addEventListener("click", () => { previewSlot.hidden = true })
+          acts.append(confirmBtn, cancelBtn)
+          if (blocked || targetBlocked) {
+            acts.appendChild(el("span", "muted-note", hostOwned ? "此任务归原宿主管理，仅可预览。" : targetBlocked ? (preview.reason || "目标 CLI 不可接管") : "只读模式：仅可预览，已禁用确认接盘。"))
+          }
+          box.append(meta, pre, acts)
+          previewSlot.replaceChildren(box)
+        },
+        (error) => {
+          previewSlot.replaceChildren(el("p", "settings-status tone-error", `预览失败：${error instanceof Error ? error.message : String(error)}`))
+        },
+      )
     })
-    if (recoveryReadOnly) takeover.disabled = true
-    bar.append(select, takeover)
+    if (blocked && !host.previewTakeover) takeover.disabled = true
+    bar.append(select, takeover, previewSlot)
   }
   const note = el("span", "chat-recovery-note")
-  note.textContent = "已保留完整日志与现场；不承诺 checkpoint/resume（仅 CLI 原生续接，否则换人接盘或重开）。"
+  note.textContent = cancelled
+    ? "任务已取消，现场已保留；可再试一次或换个 CLI 继续。"
+    : "已保留完整日志与现场；不承诺断点续跑（仅 CLI 原生续接，否则换人接盘或重开）。"
   bar.appendChild(note)
   return bar
 }
@@ -390,14 +483,14 @@ export function renderTaskSession(
     left.appendChild(badge)
   }
   const meta = el("span", "task-session-meta is-tabular")
-  meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 估算 ${formatTokens(stats.tokens)} tokens · 自动刷新`
+  meta.textContent = `${task.events.length} 事件 · ${stats.rounds} 轮 · 自动刷新`
   head.append(left, buildTokenHud(task))
   if (task.worktreePath) {
     const diffBtn = document.createElement("button")
     diffBtn.type = "button"
     diffBtn.className = "btn btn-quiet btn-small"
     diffBtn.dataset.openDiff = task.id
-    diffBtn.textContent = "查看 Diff"
+    diffBtn.textContent = "查看改动"
     diffBtn.addEventListener("click", () => {
       void app.openWorktreeDiff(task, diffBtn)
     })
@@ -411,10 +504,16 @@ export function renderTaskSession(
   head.appendChild(meta)
   section.appendChild(head)
 
-  if ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog) {
+  const hostOwned = isHostOwnedInStandalone(app, task)
+  if (hostOwned) section.appendChild(buildHostIsolationBanner())
+  section.appendChild(buildReceiptBar(task, provider, app.snapshot?.health?.[task.providerId], { hostOwnedInStandalone: hostOwned }))
+
+  if (task.status === "cancelled" || ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog)) {
     section.appendChild(buildTaskRecoveryBar(app, task))
     const wdPrompt = buildWatchdogPromptBar(app, task)
     if (wdPrompt) section.appendChild(wdPrompt)
+  } else if (isRateLimitTask(task)) {
+    section.appendChild(buildTaskRecoveryBar(app, task))
   }
 
   if (downgrade) {
@@ -434,7 +533,8 @@ export function renderTaskSession(
     const bar = el("p", "session-downgrade")
     bar.dataset.modeDowngraded = ""
     bar.setAttribute("role", "status")
-    bar.textContent = `请求 ${from} 但本机无沙箱，已降级为 ${to}（原因：${reason}）`
+    bar.textContent = `请求 ${from} 但本机无沙箱，已降级为 ${to}`
+    bar.title = `原因：${reason}`
     bar.style.background = "#3a3a3a"
     bar.style.color = "#d0d0d0"
     bar.style.padding = "6px 10px"

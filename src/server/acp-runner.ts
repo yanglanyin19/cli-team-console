@@ -46,7 +46,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.22.1"
+  return "0.23.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =
@@ -245,30 +245,34 @@ export function parseAcpPermissionRequest(
   }
 }
 
-/** Build the JSON-RPC `result` object for a `session/request_permission` response. */
+export type AcpPermissionResult =
+  | { outcome: { outcome: "selected"; optionId: string } }
+  | { outcome: { outcome: "cancelled" } }
+
+/**
+ * Build the JSON-RPC `result` object for a `session/request_permission` response.
+ * Fail-closed:
+ * - `allow` matches ONLY exact `kind === "allow_once"` (never upgrades to `allow_always`
+ *   and never uses loose substring matching); throws when missing.
+ * - `deny` matches exact `kind === "reject_once"` then `"reject_always"`, otherwise
+ *   returns `{ outcome: { outcome: "cancelled" } }` (never emits hardcoded `"allow"`/`"deny"`).
+ */
 export function buildAcpPermissionResult(
   options: readonly AcpPermissionOption[],
   decision: "allow" | "deny",
-): { outcome: { outcome: "selected"; optionId: string } } {
-  const matchers =
-    decision === "allow"
-      ? [
-          (o: AcpPermissionOption) => o.kind === "allow_once",
-          (o: AcpPermissionOption) => o.kind === "allow_always",
-          (o: AcpPermissionOption) => /allow|approve/i.test(`${o.kind ?? ""} ${o.optionId} ${o.name ?? ""}`),
-        ]
-      : [
-          (o: AcpPermissionOption) => o.kind === "reject_once",
-          (o: AcpPermissionOption) => o.kind === "reject_always",
-          (o: AcpPermissionOption) => /reject|deny|cancel/i.test(`${o.kind ?? ""} ${o.optionId} ${o.name ?? ""}`),
-        ]
-  let selected: AcpPermissionOption | undefined
-  for (const matcher of matchers) {
-    selected = options.find(matcher)
-    if (selected) break
+): AcpPermissionResult {
+  if (decision === "allow") {
+    const exactOnce = options.find((o) => o.kind === "allow_once" && o.optionId.trim().length > 0)
+    if (!exactOnce) {
+      throw new Error("ACP 授权选项缺少 allow_once，已拒绝自动升级为永久授权或模糊匹配")
+    }
+    return { outcome: { outcome: "selected", optionId: exactOnce.optionId } }
   }
-  const optionId = selected?.optionId ?? (decision === "allow" ? "allow" : "deny")
-  return { outcome: { outcome: "selected", optionId } }
+  const rejectOnce = options.find((o) => o.kind === "reject_once" && o.optionId.trim().length > 0)
+  if (rejectOnce) return { outcome: { outcome: "selected", optionId: rejectOnce.optionId } }
+  const rejectAlways = options.find((o) => o.kind === "reject_always" && o.optionId.trim().length > 0)
+  if (rejectAlways) return { outcome: { outcome: "selected", optionId: rejectAlways.optionId } }
+  return { outcome: { outcome: "cancelled" } }
 }
 
 function extractUpdateChunkText(update: Record<string, unknown>): string {
@@ -672,7 +676,8 @@ export class AcpSessionRunner extends EventEmitter {
         const code = typeof parsed.error.code === "number" ? parsed.error.code : undefined
         const message = typeof parsed.error.message === "string" ? parsed.error.message : "ACP RPC 错误"
         if (code === -32000 || /auth|login|unauthenticated/i.test(message)) {
-          entry.reject(new AcpAuthError(`${message}（请先运行 agy acp --login 完成登录）`))
+          const loginHint = this.opts.providerProfile === "doubao" ? "请先完成豆包 CLI 登录" : "请先运行 agy acp --login 完成登录"
+          entry.reject(new AcpAuthError(`${message}（${loginHint}）`))
         } else {
           entry.reject(new Error(code !== undefined ? `[${code}] ${message}` : message))
         }
@@ -771,7 +776,8 @@ export class AcpSessionRunner extends EventEmitter {
       : undefined
     const agentCapabilities = isRecord(raw.agentCapabilities) ? raw.agentCapabilities : {}
     if (authMethods.length === 0) {
-      throw new AcpAuthError("ACP 未返回可用认证方式，请先运行 agy acp --login")
+      const loginHint = this.opts.providerProfile === "doubao" ? "请先完成豆包 CLI 登录" : "请先运行 agy acp --login"
+      throw new AcpAuthError(`ACP 未返回可用认证方式，${loginHint}`)
     }
     this.handshake = {
       protocolVersion: 1,
@@ -951,7 +957,8 @@ export class AcpSessionRunner extends EventEmitter {
     // 3. 推理强度：走能力矩阵两级回退，绝不静默丢弃 minimal
     const targetEffort = prefs.reasoningEffort?.trim()
     if (targetEffort) {
-      const resolved = resolveEffortDegradation("antigravity", targetEffort)
+      const providerId = this.opts.providerProfile ?? "antigravity"
+      const resolved = resolveEffortDegradation(providerId, targetEffort)
       if (resolved.degraded) warnings.push(resolved.degraded.reason)
       const effortOpt = session.configOptions?.find((opt) =>
         /effort|reasoning|thought/i.test(`${opt.category ?? ""} ${opt.id}`),

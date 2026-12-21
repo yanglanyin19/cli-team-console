@@ -19,6 +19,9 @@ const SRC_BYTES_BASELINE = 1_650_000
 const SRC_BYTES_FACTOR = 1.15
 const SRC_BYTES_LIMIT = Math.floor(SRC_BYTES_BASELINE * SRC_BYTES_FACTOR)
 const SERVER_LIMIT = 350 * 1024
+const SERVER_CHUNKS_TOTAL_LIMIT = 540_000
+const SERVER_CHUNKS_WARN_LIMIT = 525_000
+const SERVER_CORE_LIMIT = 170_000
 const APP_JS_LIMIT = 336 * 1024
 const APP_CSS_LIMIT = 95 * 1024
 const DIST_TOTAL_LIMIT = 960_000
@@ -28,6 +31,13 @@ const FILE_LINE_LIMITS = {
   "src/server/tasks.ts": 1_200,
   "src/server/wsl.ts": 250,
 }
+const FILE_LINE_WARNINGS = {
+  "src/server/store.ts": 1_364,
+  "src/server/tools.ts": 2_045,
+}
+const SKILL_PARITY_PAIRS = [
+  ["skills/cli-team/SKILL.md", "claude-code-plugin/skills/cli-team/SKILL.md"],
+]
 
 async function walk(directory) {
   const entries = await readdir(directory, { withFileTypes: true })
@@ -70,6 +80,163 @@ async function distStats() {
     total += info.size
   }
   return { sizes, total, fileCount: files.length, missing: false }
+}
+
+/**
+ * Server chunk total & core chunk budget gate (fixes esbuild splitting:true blind spot).
+ * Counts every .js/.mjs artifact in dist excluding the browser bundle app.js.
+ */
+function evaluateServerChunks({
+  distSizes,
+  totalLimit = SERVER_CHUNKS_TOTAL_LIMIT,
+  warnLimit = SERVER_CHUNKS_WARN_LIMIT,
+  coreLimit = SERVER_CORE_LIMIT,
+}) {
+  const problems = []
+  const warnings = []
+  let totalBytes = 0
+  let fileCount = 0
+  let coreBytes = 0
+  const coreFiles = []
+  for (const [name, size] of Object.entries(distSizes || {})) {
+    if (!name.endsWith(".js") && !name.endsWith(".mjs")) continue
+    if (name === "app.js" || name.startsWith("assets/")) continue
+    if (!Number.isFinite(size)) continue
+    totalBytes += size
+    fileCount += 1
+    if (/^core-.*\.m?js$/.test(name)) {
+      coreBytes += size
+      coreFiles.push(name)
+    }
+  }
+  if (totalBytes > totalLimit) {
+    problems.push(`server chunks total ${totalBytes}B exceed ${totalLimit}B (${fileCount} files)`)
+  } else if (totalBytes > warnLimit) {
+    warnings.push(`server chunks total ${totalBytes}B exceed warning threshold ${warnLimit}B (${fileCount} files)`)
+  }
+  if (coreBytes > coreLimit) {
+    problems.push(`server core chunk (${coreFiles.join("+")}) ${coreBytes}B exceeds ${coreLimit}B`)
+  }
+  return { problems, warnings, totalBytes, coreBytes, coreFiles, fileCount }
+}
+
+/**
+ * Non-fatal line-count warnings for growing hotspot files (store.ts / tools.ts).
+ */
+function evaluateFileLineWarnings({ fileLines, limits = FILE_LINE_WARNINGS }) {
+  const warnings = []
+  for (const [name, baseline] of Object.entries(limits)) {
+    const lines = fileLines?.[name]
+    if (Number.isFinite(lines) && lines > baseline) {
+      warnings.push(`${name} physical lines ${lines} exceed baseline warning ${baseline} (+${lines - baseline})`)
+    }
+  }
+  return warnings
+}
+
+/**
+ * Single-source SKILL.md parity assertion (normalized LF line endings).
+ */
+function evaluateSkillParity({ primaryText, mirrorText, primaryLabel, mirrorLabel }) {
+  const norm = (text) => text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  const a = norm(primaryText)
+  const b = norm(mirrorText)
+  if (a === b) return []
+  return [`${mirrorLabel} differs from single source ${primaryLabel} (${Buffer.byteLength(a, "utf8")}B vs ${Buffer.byteLength(b, "utf8")}B)`]
+}
+
+/**
+ * Extract top-level { ... } object literals inside an array block (best-effort brace scan).
+ */
+function splitTopLevelObjects(block) {
+  const out = []
+  let depth = 0
+  let start = -1
+  let quote = null
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i]
+    if (quote) {
+      if (ch === "\\") { i += 1; continue }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "\"" || ch === "'" || ch === "`") { quote = ch; continue }
+    if (ch === "/" && block[i + 1] === "/") {
+      const nl = block.indexOf("\n", i)
+      i = nl < 0 ? block.length : nl
+      continue
+    }
+    if (ch === "/" && block[i + 1] === "*") {
+      const end = block.indexOf("*/", i + 2)
+      i = end < 0 ? block.length : end + 1
+      continue
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i
+      depth += 1
+    } else if (ch === "}") {
+      depth -= 1
+      if (depth === 0 && start >= 0) {
+        out.push(block.slice(start, i + 1))
+        start = -1
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Static gate ensuring every appOnly write tool in src/server/tools.ts is marked
+ * appOnlyWrite: true (either directly or via APP_ONLY_WRITE_POLICY which itself
+ * defines appOnlyWrite: true) and never downgraded to appOnlyWrite: false.
+ */
+function evaluateAppOnlyWritePolicies(toolsSource) {
+  const problems = []
+  const definitionStart = toolsSource.indexOf("export function toolDefinitions()")
+  const definitionEnd = toolsSource.indexOf("\nfunction fail(", definitionStart)
+  const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
+  const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
+  if ([definitionStart, definitionEnd, policyStart, policyEnd].some((index) => index < 0)) {
+    return problems
+  }
+  const policyConstMatch = /const\s+APP_ONLY_WRITE_POLICY[^=]*=\s*\{([^}]*)\}/.exec(toolsSource)
+  const policyConstValid = Boolean(policyConstMatch && /\bappOnlyWrite\s*:\s*true\b/.test(policyConstMatch[1]))
+
+  const defBlock = toolsSource.slice(definitionStart, definitionEnd)
+  const arrayStart = defBlock.indexOf("[")
+  const arrayBody = arrayStart >= 0 ? defBlock.slice(arrayStart + 1) : defBlock
+  const appOnlyWriteTools = new Set()
+  for (const obj of splitTopLevelObjects(arrayBody)) {
+    const nameMatch = /\bname:\s*"([^"]+)"/.exec(obj)
+    if (!nameMatch) continue
+    if (!/\b_meta:\s*appOnly(?:Write)?Meta\b/.test(obj)) continue
+    const readOnlyTrue = /\breadOnlyHint:\s*true\b/.test(obj)
+    if (!readOnlyTrue) appOnlyWriteTools.add(nameMatch[1])
+  }
+
+  const policyBlock = toolsSource.slice(policyStart, policyEnd)
+  const policyEntries = new Map()
+  for (const match of policyBlock.matchAll(/^\s{2}([a-z0-9_]+)\s*:\s*(.+?)(?:,\s*$|\s*$)/gm)) {
+    policyEntries.set(match[1], match[2])
+  }
+
+  for (const name of appOnlyWriteTools) {
+    const expr = policyEntries.get(name)
+    if (!expr) {
+      problems.push(`appOnly write tool ${name} missing from TOOL_POLICIES`)
+      continue
+    }
+    if (/\bappOnlyWrite\s*:\s*false\b/.test(expr)) {
+      problems.push(`appOnly write tool ${name} must not set appOnlyWrite: false`)
+      continue
+    }
+    const explicitTrue = /\bappOnlyWrite\s*:\s*true\b/.test(expr)
+    const viaValidConst = policyConstValid && /\bAPP_ONLY_WRITE_POLICY\b/.test(expr)
+    if (!explicitTrue && !viaValidConst) {
+      problems.push(`appOnly write tool ${name} must be marked appOnlyWrite: true`)
+    }
+  }
+  return problems
 }
 
 /**
@@ -122,6 +289,7 @@ function evaluateBudgets({ srcLines, srcBytes, distTotal, distSizes, fileLines }
       problems.push(`dist/${name} is empty (0B)`)
     }
   }
+  problems.push(...evaluateServerChunks({ distSizes }).problems)
   if (!Number.isFinite(distTotal) || distTotal > DIST_TOTAL_LIMIT) {
     problems.push(`dist total ${distTotal}B exceeds ${DIST_TOTAL_LIMIT}B`)
   }
@@ -317,6 +485,7 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
       for (const name of cases) {
         if (!definitions.has(name)) problems.push(`callTool case ${name} has no tool definition`)
       }
+      problems.push(...evaluateAppOnlyWritePolicies(toolsSource))
     }
   }
 
@@ -373,6 +542,12 @@ async function main() {
   // Plugin worktrees use task_* directory names, so accept the package name too.
   check(manifest.name === pkg.name || manifest.name === path.basename(root), "manifest.name must match the plugin directory or package name")
   check(/^\d+\.\d+\.\d+$/.test(manifest.version), "manifest.version must be semantic versioning")
+  check(manifest.version === pkg.version, `.qoder-plugin/plugin.json version ${manifest.version} must match package.json version ${pkg.version}`)
+  for (const rel of [".antigravity-plugin/plugin.json", "claude-code-plugin/.claude-plugin/plugin.json"]) {
+    if (!(await exists(rel))) continue
+    const extraManifest = JSON.parse(await readFile(path.join(root, rel), "utf8"))
+    check(extraManifest.version === pkg.version, `${rel} version ${extraManifest.version} must match package.json version ${pkg.version}`)
+  }
   check(typeof manifest.displayName === "string" && manifest.displayName.trim().length > 0, "manifest.displayName is required")
 
   const mcp = JSON.parse(await readFile(path.join(root, ".mcp.json"), "utf8"))
@@ -396,6 +571,17 @@ async function main() {
       check(/^description:\s*\S.+/m.test(match[1]), `SKILL.md missing description: ${path.relative(root, file)}`)
     }
   }
+  for (const [primaryLabel, mirrorLabel] of SKILL_PARITY_PAIRS) {
+    const hasPrimary = await exists(primaryLabel)
+    const hasMirror = await exists(mirrorLabel)
+    check(hasPrimary, `missing primary SKILL.md: ${primaryLabel}`)
+    check(hasMirror, `missing mirror SKILL.md: ${mirrorLabel}`)
+    if (hasPrimary && hasMirror) {
+      const primaryText = await readFile(path.join(root, primaryLabel), "utf8")
+      const mirrorText = await readFile(path.join(root, mirrorLabel), "utf8")
+      failures.push(...evaluateSkillParity({ primaryText, mirrorText, primaryLabel, mirrorLabel }))
+    }
+  }
 
   const runtimeFiles = [".mcp.json", ".qoder-plugin/plugin.json", "dist/server.mjs", "dist/app.html", "dist/app.js"]
   for (const relative of runtimeFiles) {
@@ -407,11 +593,17 @@ async function main() {
 
   const src = await srcStats()
   const fileLines = {}
-  for (const name of Object.keys(FILE_LINE_LIMITS)) {
+  for (const name of [...Object.keys(FILE_LINE_LIMITS), ...Object.keys(FILE_LINE_WARNINGS)]) {
     const text = (await readFile(path.join(root, name), "utf8")).replace(/\r\n/g, "\n")
     fileLines[name] = (text.match(/\n/g) || []).length
   }
   const dist = await distStats()
+  const serverChunks = evaluateServerChunks({ distSizes: dist.sizes })
+  const warnings = [
+    ...serverChunks.warnings,
+    ...evaluateFileLineWarnings({ fileLines }),
+  ]
+  for (const warning of warnings) console.warn(`warn: ${warning}`)
   failures.push(...evaluateBudgets({ srcLines: src.lines, srcBytes: src.bytes, distTotal: dist.total, distSizes: dist.sizes, fileLines }))
   const moduleFiles = {}
   for (const name of Object.keys(dist.sizes ?? {})) {
@@ -448,7 +640,7 @@ async function main() {
     console.error(failures.map(item => `- ${item}`).join("\n"))
     process.exit(1)
   }
-  console.log(`Static checks passed for ${manifest.name}@${manifest.version} (src ${src.lines} lines/${src.bytes}B, dist ${dist.total}B, app.css ${dist.sizes["app.css"]}B)`)
+  console.log(`Static checks passed for ${manifest.name}@${manifest.version} (src ${src.lines} lines/${src.bytes}B, dist ${dist.total}B, serverChunks ${serverChunks.totalBytes}B/${serverChunks.fileCount}f, core ${serverChunks.coreBytes}B, app.css ${dist.sizes["app.css"]}B)`)
 }
 
 const isMain = typeof import.meta.main === "boolean"
@@ -468,15 +660,24 @@ export {
   APP_CSS_LIMIT,
   APP_JS_LIMIT,
   FILE_LINE_LIMITS,
+  FILE_LINE_WARNINGS,
+  SERVER_CHUNKS_TOTAL_LIMIT,
+  SERVER_CHUNKS_WARN_LIMIT,
+  SERVER_CORE_LIMIT,
   SERVER_LIMIT,
+  SKILL_PARITY_PAIRS,
   SRC_BYTES_BASELINE,
   SRC_BYTES_LIMIT,
   SRC_LINE_LIMIT,
+  evaluateAppOnlyWritePolicies,
   evaluateArchitecture,
   evaluateBudgets,
   evaluateBuildProvenance,
   evaluateChunkGraph,
+  evaluateFileLineWarnings,
   evaluateFreshness,
+  evaluateServerChunks,
+  evaluateSkillParity,
   isPureReExportBarrel,
   TASKS_LINE_TARGET,
   UI_SERVER_TRANSITION_ALLOWLIST,

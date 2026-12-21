@@ -1,0 +1,6 @@
+{"_fixture":"synthesized-schema-derived","type":"thread.started","thread_id":"[REDACTED_THREAD_ID]","model":"[REDACTED_MODEL]"}
+{"_fixture":"synthesized-schema-derived","type":"auth.status","authenticated":true,"authMethod":"[REDACTED_AUTH_METHOD]"}
+{"_fixture":"synthesized-schema-derived","type":"models.list","models":[{"id":"codex-example","name":"Codex (schema example)"}]}
+{"_fixture":"synthesized-schema-derived","type":"item.completed","item":{"id":"item_1","type":"permission_denied","tool":"shell","command":"[REDACTED_CMD]","reason":"approval required"}}
+{"_fixture":"synthesized-schema-derived","type":"turn.failed","error":{"message":"[REDACTED_ERROR]"}}
+{"_fixture":"synthesized-schema-derived","type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}

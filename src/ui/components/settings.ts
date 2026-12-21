@@ -9,7 +9,6 @@ import type {
   TeamSnapshot,
 } from "../../shared/types.js"
 import { PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
-import { FEATURE_SWITCHES } from "../../shared/features.js"
 import { canonicalContextWindowValue, CONTEXT_WINDOW_LABELS, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import {
   buildGlobalRulesSnippet,
@@ -30,7 +29,7 @@ import { errorIsTimeout, errorText, extractCallToolError } from "../bridge.js"
 import { copyButton, modeLabel, providerAvatar, statusPill } from "./shared.js"
 import { el, icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
 import { confirmAction } from "./confirm.js"
-import { healthFromToolResult } from "../model.js"
+import { healthFromToolResult, UI_USER_SWITCHES } from "../model.js"
 import { STATUS_META } from "../status.js"
 import { THEME_OPTIONS } from "../theme.js"
 
@@ -161,7 +160,6 @@ function autosavePill(app: App, scope = "global"): HTMLElement {
   pill.dataset.autosaveState = current.state
   pill.setAttribute("role", "status")
   pill.textContent = current.text || AUTOSAVE_TEXT[current.state]
-  startAutosaveSync(app)
   return pill
 }
 
@@ -171,32 +169,6 @@ function scopeNote(): HTMLParagraphElement {
   strong.textContent = "仅对新派发任务生效"
   note.append(strong, document.createTextNode("，不追溯运行中任务"))
   return note
-}
-
-let autosaveTimer: number | null = null
-
-/**
- * App updates the auto-save state outside this module, so mounted pills are
- * polled instead of rebuilt. The timer stops itself once settings unmounts.
- */
-function startAutosaveSync(app: App): void {
-  if (autosaveTimer !== null) return
-  const timer = window.setInterval(() => {
-    const pills = document.querySelectorAll<HTMLElement>(".autosave-pill[data-autosave-state]")
-    if (pills.length === 0) {
-      window.clearInterval(timer)
-      autosaveTimer = null
-      return
-    }
-    for (const pill of Array.from(pills)) {
-      const scope = pill.dataset.autosaveScope || "global"
-      const current = app.getAutoSaveStatus(scope)
-      const text = current.text || AUTOSAVE_TEXT[current.state]
-      if (pill.dataset.autosaveState !== current.state) pill.dataset.autosaveState = current.state
-      if (pill.textContent !== text) pill.textContent = text
-    }
-  }, 500)
-  autosaveTimer = timer
 }
 
 function authLabel(health: ProviderHealth | undefined): string {
@@ -1414,7 +1386,7 @@ function buildProviderCard(app: App, provider: ProviderConfig, health: ProviderH
     void app.flushPendingConfig()
   })
   const policy = el("p", "settings-note model-policy")
-  policy.textContent = "设置页模型优先：主控任务参数里的旧 model 不会覆盖这里保存的值。"
+  policy.textContent = "模型优先级：显式任务参数 > 这里保存的默认模型 > CLI 默认。"
   const autosaveMeta = el("div", "model-autosave")
   autosaveMeta.append(autosavePill(app, `provider:${provider.id}`), scopeNote())
   modelForm.append(modelLabel, autosaveMeta, combobox, modelHint, reloadModels, advancedRow, modelWarning, policy)
@@ -1908,11 +1880,11 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   secondsField("acpIdleTimeoutMs", "ACP 热会话空闲（秒）", watchdog.acpIdleTimeoutMs ?? 300_000, false)
   section.appendChild(row)
 
-  const switchHead = el("p", "settings-note", "运行开关（持久化到 TeamConfig.featureOverrides；关闭只降级对应读/装配路径，不改变写路径）")
+  const switchHead = el("p", "settings-note", "常用运行开关（仅展示用户级开关；关闭只降级对应能力，不改变写路径）")
   section.appendChild(switchHead)
   const grid = el("div", "settings-switch-grid")
   const overrides = snapshot.config.featureOverrides ?? {}
-  for (const descriptor of FEATURE_SWITCHES) {
+  for (const descriptor of UI_USER_SWITCHES) {
     const current = app.features[descriptor.name] !== false
     const item = el("label", "settings-switch")
     const box = document.createElement("input")
@@ -3037,6 +3009,15 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   container.appendChild(view)
 
+  const focusSwitch = app.settingsFocusFeatureSwitch
+  if (focusSwitch) {
+    app.settingsFocusFeatureSwitch = null
+    requestAnimationFrame(() => {
+      const target = view.querySelector<HTMLElement>(`[data-feature-switch="${CSS.escape(focusSwitch)}"]`)
+      target?.scrollIntoView({ block: "center", behavior: "smooth" })
+      target?.focus({ preventScroll: true })
+    })
+  }
   const focusId = app.settingsFocusProviderId
   if (focusId) {
     app.settingsFocusProviderId = null

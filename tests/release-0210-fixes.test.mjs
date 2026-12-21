@@ -437,9 +437,9 @@ test("incremental snapshot keeps all waiting_approval tasks synchronized with la
   await store.init()
   const approvalA = { id: "app_a", requestedAt: "2026-01-01T00:00:00.000Z", question: "run A?", command: "npm test", status: "pending", riskLevel: "low_risk" }
   const approvalB = { id: "app_b", requestedAt: "2026-01-01T00:00:01.000Z", question: "run B?", command: "git status", status: "pending", riskLevel: "low_risk" }
-  store.addTask(makeTask({ id: "task_a", status: "waiting_approval", approval: approvalA, pendingApprovals: [approvalA] }))
+  store.addTask(makeTask({ id: "task_a", sessionId: "s1", status: "waiting_approval", approval: approvalA, pendingApprovals: [approvalA] }))
   const revAfterA = store.revision
-  store.addTask(makeTask({ id: "task_b", status: "waiting_approval", approval: approvalB, pendingApprovals: [approvalB] }))
+  store.addTask(makeTask({ id: "task_b", sessionId: "s1", status: "waiting_approval", approval: approvalB, pendingApprovals: [approvalB] }))
   const health = new mod.health.HealthService(store)
   const tasks = new mod.tasks.TaskManager(store, health)
   const snapRes = await mod.tools.callTool(

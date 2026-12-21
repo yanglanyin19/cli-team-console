@@ -165,12 +165,12 @@ export class HostBridge {
       this.setConnection("disconnected", "当前页面不在宿主 iframe 中")
       throw new BridgeError("当前页面不在宿主 iframe 中，无法连接 MCP Apps 桥接", "no_parent")
     }
-    this.setConnection("connecting", "正在握手 ui/initialize")
+    this.setConnection("connecting", "正在与宿主建立连接")
     const result = await this.request<InitializeResult>(
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.22.1" },
+        appInfo: { name: "cli-team-console", version: "0.23.0" },
         appCapabilities: {
           tools: { listChanged: false },
         },
@@ -178,7 +178,7 @@ export class HostBridge {
       { timeoutMs: INIT_TIMEOUT_MS, label: "ui/initialize" },
     )
     if (!isRecord(result)) {
-      throw new BridgeError("宿主返回的 ui/initialize 结果无效", "bad_initialize", false, result)
+      throw new BridgeError("宿主返回的连接初始化结果无效", "bad_initialize", false, result)
     }
     this.initialized = true
     if (isRecord(result.hostInfo)) {

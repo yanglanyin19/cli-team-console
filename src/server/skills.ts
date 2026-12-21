@@ -1,9 +1,9 @@
-import { lstatSync, readdirSync, realpathSync } from "node:fs"
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import type { TeamConfig } from "../shared/types.js"
-import { builtinSkillBundlesDir } from "./paths.js"
+import { builtinSkillBundlesDir, pluginRoot } from "./paths.js"
 import {
   formatError,
   isPathInside,
@@ -14,6 +14,24 @@ import {
 
 const MAX_SKILL_BYTES = 256 * 1024
 const MAX_INLINE_SKILL_BYTES = 48 * 1024
+let cachedPluginVersion: string | null = null
+
+function pluginBundleVersion(): string {
+  if (cachedPluginVersion) return cachedPluginVersion
+  for (const rel of [path.join("dist", "build.json"), "package.json"]) {
+    try {
+      const parsed = JSON.parse(readFileSync(path.join(pluginRoot(), rel), "utf8")) as { version?: unknown }
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        cachedPluginVersion = parsed.version.trim()
+        return cachedPluginVersion
+      }
+    } catch {
+      // Try next source.
+    }
+  }
+  cachedPluginVersion = "0.23.0"
+  return cachedPluginVersion
+}
 const FORBIDDEN_FRONTMATTER_KEYS = new Set([
   "allowed-tools",
   "allowedtools",
@@ -684,7 +702,7 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
       await mkdir(path.join(pluginRoot, ".codebuddy-plugin"), { recursive: true })
       await writeFile(
         path.join(pluginRoot, ".codebuddy-plugin", "plugin.json"),
-        `${JSON.stringify({ name: `cli-team-task-${taskId}`, version: "0.12.1", description: "Task-scoped skills injected by CLI Team Console." }, null, 2)}\n`,
+        `${JSON.stringify({ name: `cli-team-task-${taskId}`, version: pluginBundleVersion(), description: "Task-scoped skills injected by CLI Team Console." }, null, 2)}\n`,
         "utf8",
       )
       for (const skill of skills) {

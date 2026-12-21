@@ -1,10 +1,8 @@
-import { readdir, readFile, stat } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { distDir } from "./paths.js"
 import { markUiNonceIssued, runtimeSessionNonce } from "./runtime-auth.js"
 import { formatError } from "./util.js"
-
-const UI_CHUNK_RE = /^ui-[A-Za-z0-9._-]+\.js$/
 
 interface CachedUiBuild {
   key: string
@@ -62,22 +60,19 @@ body{margin:0}#app{padding:24px;line-height:1.6}.hint{color:#9aa0a6}
 </html>`
 }
 
-/** Build a self-contained HTML document from dist/app.html, app.css, app.js and lazy ui-*.js chunks. */
+/** Build a self-contained HTML document from dist/app.html, app.css and app.js. */
 export async function buildUiHtml(): Promise<string> {
   markUiNonceIssued()
   const dist = distDir()
   const htmlPath = path.join(dist, "app.html")
   const cssPath = path.join(dist, "app.css")
   const jsPath = path.join(dist, "app.js")
-  const entries = await readdir(dist).catch(() => [] as string[])
-  const chunkNames = entries.filter((name) => UI_CHUNK_RE.test(name)).sort()
-  const [htmlStamp, cssStamp, jsStamp, ...chunkStamps] = await Promise.all([
+  const [htmlStamp, cssStamp, jsStamp] = await Promise.all([
     fileStamp(htmlPath),
     fileStamp(cssPath),
     fileStamp(jsPath),
-    ...chunkNames.map((name) => fileStamp(path.join(dist, name))),
   ])
-  const cacheKey = `${dist}|${htmlStamp}|${cssStamp}|${jsStamp}|${chunkNames.map((n, i) => `${n}=${chunkStamps[i]}`).join(",")}`
+  const cacheKey = `${dist}|${htmlStamp}|${cssStamp}|${jsStamp}`
   if (cachedUiBuild && cachedUiBuild.key === cacheKey && htmlStamp !== "missing") {
     return cachedUiBuild.html
   }
@@ -88,10 +83,9 @@ export async function buildUiHtml(): Promise<string> {
     process.stderr.write(`cli-team-console: cannot read ${htmlPath}: ${formatError(error)}\n`)
     return fallbackHtml(`缺少 dist/app.html（${formatError(error)}）`)
   }
-  const [css, js, ...chunkBodies] = await Promise.all([
+  const [css, js] = await Promise.all([
     readOptional(cssPath),
     readOptional(jsPath),
-    ...chunkNames.map((name) => readOptional(path.join(dist, name))),
   ])
   const nonceMeta = `<meta name="cli-team-nonce" content="${runtimeSessionNonce()}" />`
   const styleTag = css ? `${nonceMeta}\n<style>\n${escapeInlineStyle(css)}\n</style>` : nonceMeta

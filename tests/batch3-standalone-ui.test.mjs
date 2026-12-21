@@ -245,9 +245,10 @@ test("capabilities no longer depends on provider-manifest (5.3KB kept out of app
 
 test("read-only mode disables write buttons across chat / approval / merge / settings", async () => {
   const chat = await readFile(path.join(root, "src/ui/components/chat.ts"), "utf8")
-  assert.match(chat, /this\.sendBtn\.disabled=readOnly/)
-  assert.match(chat, /this\.stopBtn\.disabled=readOnly/)
-  assert.match(chat, /this\.closeBtn\.disabled=readOnly/)
+  assert.match(chat, /const locked=expired\|\|readOnly\|\|hostOwned/)
+  assert.match(chat, /this\.sendBtn\.disabled=locked\|\|busy\|\|this\.submitting\|\|/)
+  assert.match(chat, /this\.stopBtn\.disabled=locked/)
+  assert.match(chat, /this\.closeBtn\.disabled=locked\|\|!t/)
   assert.match(chat, /this\.readOnlyBar\.hidden=false/)
 
   const taskSession = await readFile(path.join(root, "src/ui/components/task-session.ts"), "utf8")

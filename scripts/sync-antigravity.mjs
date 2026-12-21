@@ -26,6 +26,9 @@ const server = mcpConfig.mcpServers?.["cli-team-console"]
 if (!server || typeof server !== "object") {
   throw new Error(".antigravity-plugin/mcp_config.json is missing mcpServers.cli-team-console")
 }
+if (!server.env || typeof server.env.CLI_TEAM_DATA_DIR !== "string" || !server.env.CLI_TEAM_DATA_DIR.trim()) {
+  throw new Error(".antigravity-plugin/mcp_config.json must explicitly preserve env.CLI_TEAM_DATA_DIR")
+}
 server.command = process.execPath.replace(/\\/g, "/")
 await writeFile(path.join(target, "mcp_config.json"), `${JSON.stringify(mcpConfig, null, 2)}\n`, "utf8")
 console.log(`Synced cli-team-console to ${target}`)

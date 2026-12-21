@@ -6,7 +6,8 @@
         "${CLAUDE_PLUGIN_ROOT}/../dist/server.mjs"
       ],
       "env": {
-        "CLI_TEAM_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}/.."
+        "CLI_TEAM_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}/..",
+        "CLI_TEAM_DATA_DIR": "${CLAUDE_PLUGIN_DATA}"
       }
     }
   }

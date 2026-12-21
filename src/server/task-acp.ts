@@ -5,6 +5,7 @@ import type {
   AcpContextUsage,
   AcpTurnUsage,
   AntigravityPermissionProfile,
+  PermissionDenial,
   ProviderConfig,
   TaskMode,
   TeamTask,
@@ -214,6 +215,63 @@ export interface AcpExecutionInput {
   worktreePath?: string
 }
 
+export interface AcpFallbackDecision {
+  allowed: boolean
+  reason: "ok" | "auth_error" | "non_handshake_error" | "permission_widening"
+  detail?: string
+}
+
+const ACP_PROTOCOL_UNSUPPORTED_RE =
+  /握手版本不兼容|unsupported|not implemented|method not found|-32601|unknown (?:option|flag|command)|unrecognized option|invalid option|enoent|ACP 进程启动失败/i
+
+/**
+ * Cross-bundle-safe check for AcpAuthError (survives duplicate module evaluation
+ * while still requiring both name and isAuthError marker).
+ */
+export function isAcpAuthError(error: unknown): boolean {
+  return (
+    error instanceof AcpAuthError ||
+    (isRecord(error) && error.name === "AcpAuthError" && error.isAuthError === true)
+  )
+}
+
+/**
+ * Decide whether an ACP startup failure may safely fall back to headless.
+ * Never falls back on auth errors, non-handshake failures (other than explicit
+ * protocol-unsupported errors), or when headless permissions would widen.
+ */
+export function evaluateAcpFallback(input: {
+  providerProfile: AcpProviderProfile
+  error: unknown
+  phase: "handshake" | "session_setup"
+  mode: TaskMode
+  scopedHeadlessEnabled: boolean
+  unrestricted: boolean
+}): AcpFallbackDecision {
+  if (isAcpAuthError(input.error)) {
+    return { allowed: false, reason: "auth_error", detail: "ACP 认证失败，禁止静默回退到 headless" }
+  }
+  const message = formatError(input.error)
+  if (input.phase !== "handshake" && !ACP_PROTOCOL_UNSUPPORTED_RE.test(message)) {
+    return { allowed: false, reason: "non_handshake_error", detail: "仅握手失败或协议不支持时允许回退 headless" }
+  }
+  if (input.providerProfile === "antigravity" && input.mode === "edit" && !input.scopedHeadlessEnabled && !input.unrestricted) {
+    return {
+      allowed: false,
+      reason: "permission_widening",
+      detail: "antigravityScopedHeadless 关闭时回退 headless 会放宽编辑权限，已阻止回退",
+    }
+  }
+  if (input.providerProfile === "doubao" && input.mode === "edit") {
+    return {
+      allowed: false,
+      reason: "permission_widening",
+      detail: "豆包 headless 编辑模式使用 always_allow（宽于 ACP auto），已阻止自动回退",
+    }
+  }
+  return { allowed: true, reason: "ok" }
+}
+
 export async function tryRunAntigravityAcp(input: AcpExecutionInput): Promise<"handled" | "fallback"> {
   return tryRunAcpWithProfile("antigravity", input)
 }
@@ -347,8 +405,10 @@ async function tryRunAcpWithProfile(
     })
     runner = created
     runtime.acp = { runner: created }
+    let startupPhase: "handshake" | "session_setup" = "handshake"
     try {
       handshake = await created.start()
+      startupPhase = "session_setup"
       const sessionResult = resumeSessionId
         ? await created.loadSession(resumeSessionId).catch(() => created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs }))
         : await created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
@@ -374,17 +434,44 @@ async function tryRunAcpWithProfile(
       }
     } catch (error) {
       const reason = formatError(error)
-      const authError = error instanceof AcpAuthError
+      const authError = isAcpAuthError(error)
       await created.close().catch(() => undefined)
       runtime.acp = undefined
       if (runtime.cancelRequested || runtime.interruptReason || shuttingDown()) {
         throw error
       }
+      const fallbackDecision = evaluateAcpFallback({
+        providerProfile,
+        error,
+        phase: startupPhase,
+        mode: task.mode,
+        scopedHeadlessEnabled: featureEnabled("antigravityScopedHeadless"),
+        unrestricted,
+      })
+      if (!fallbackDecision.allowed) {
+        const eventKind = authError ? "acp_auth_failed" : "acp_fallback_blocked"
+        const failureText = authError
+          ? `ACP 认证失败：${reason}`
+          : `ACP 启动失败且已阻止回退 headless（${fallbackDecision.detail ?? fallbackDecision.reason}）：${reason}`
+        store.appendEvent(task.id, {
+          type: "error",
+          role: "system",
+          text: failureText,
+          data: {
+            kind: eventKind,
+            reason,
+            authError,
+            fallbackBlockedReason: fallbackDecision.reason,
+          },
+        })
+        await failTask(task, failureText)
+        return "handled"
+      }
       store.appendEvent(task.id, {
         type: "status",
         role: "system",
         text: `ACP 通道不可用，已回退到 headless：${reason}`,
-        data: { kind: "acp_fallback", reason, authError },
+        data: { kind: "acp_fallback", reason, authError: false },
       })
       return "fallback"
     }
@@ -392,6 +479,8 @@ async function tryRunAcpWithProfile(
   if (!sessionInfo) throw new Error("ACP 会话未返回有效会话信息")
 
   const promptedToolCalls = new Set<string>()
+  const permissionDenials: PermissionDenial[] = []
+  const denialKeys = new Set<string>()
   let assistantText = ""
   let ruleDeniedReason: string | undefined
   let contextUsage: AcpContextUsage | undefined
@@ -468,6 +557,19 @@ async function tryRunAcpWithProfile(
       const { toolCallId, tool, target } = mapped.deniedWithoutPrompt
       if (!toolCallId || !promptedToolCalls.has(toolCallId)) {
         ruleDeniedReason = `命令被全局权限规则直接拒绝：${target ?? tool}`
+        const denialKey = `${tool}:${target ?? ""}`
+        if (!denialKeys.has(denialKey)) {
+          denialKeys.add(denialKey)
+          permissionDenials.push({
+            kind: "permission_denied",
+            action: tool,
+            tool,
+            ...(target ? { target } : {}),
+            source: "result",
+            at: nowIso(),
+          })
+          task.permissionDenials = [...permissionDenials]
+        }
         appendTaskEvent({
           type: "status",
           role: "system",
@@ -612,6 +714,7 @@ async function tryRunAcpWithProfile(
         current.result = resultText ? truncateBytes(resultText, 512 * 1024) : undefined
         current.error = failedByRule ? ruleDeniedReason : failedByEmpty ? emptyFailureReason : undefined
         current.progress = { phase: "done", label: failed ? "失败" : "已完成" }
+        if (permissionDenials.length > 0) current.permissionDenials = [...permissionDenials]
         current.usage = usageAccumulator.finalize(failed ? "failed" : "completed")
       },
       true,

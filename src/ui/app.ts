@@ -1,5 +1,4 @@
 import type { ChatSendKey, FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
-import { DEFAULT_FEATURE_FLAGS } from "../shared/features.js"
 import { avatarResourceUri } from "../shared/avatars.js"
 import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
 import { providerCatalogEntry } from "../shared/providers.js"
@@ -16,6 +15,7 @@ import {
   type IconName,
 } from "./dom.js"
 import {
+  DEFAULT_UI_FEATURES,
   DataError,
   applySnapshotDelta,
   normalizeSnapshot,
@@ -120,7 +120,14 @@ export class App implements ChatHost {
   private dialogOpener: HTMLElement | null = null
   private dialogScrollTop = 0
   settingsFocusProviderId: string | null = null
+  settingsFocusFeatureSwitch: string | null = null
   settingsOpenAgySnippet = false
+  get isStandalone(): boolean {
+    return this.bridge.isStandalone
+  }
+  get sessionExpired(): boolean {
+    return this.bridge.sessionExpired
+  }
   providerModels: Record<string, ProviderModels> = {}
   readonly expandedProviders = new Set<string>()
   /** Loaded custom avatar data URLs, keyed by providerId. */
@@ -201,7 +208,7 @@ export class App implements ChatHost {
   }
   /** Runtime switches; every flag falls back to its documented default. */
   get features(): FeatureFlags {
-    return this.snapshot?.features ?? DEFAULT_FEATURE_FLAGS
+    return this.snapshot?.features ?? DEFAULT_UI_FEATURES
   }
 
   private readonly mainEl: HTMLElement
@@ -450,7 +457,7 @@ export class App implements ChatHost {
     try {
       if (!this.bridgeReady) {
         this.connection = "connecting"
-        this.connectionDetail = "正在握手 ui/initialize"
+        this.connectionDetail = "正在与宿主建立连接"
         this.renderHeader()
         await this.bridge.initialize()
         if (this.disposed) return
@@ -733,6 +740,7 @@ export class App implements ChatHost {
       this.eventChangeTimer = null
     }
     this.pollEl.textContent = "会话已过期 · 已停止自动刷新"
+    this.chatController?.patch(this.snapshot ?? ({} as TeamSnapshot))
     if (this.sessionExpiredShown) return
     this.sessionExpiredShown = true
     const backdrop = el("div", "session-expired-backdrop")
@@ -1136,6 +1144,14 @@ export class App implements ChatHost {
     this.openProviderSettings("antigravity")
   }
 
+  openFeatureSettings(name: string): void {
+    if (this.disposed) return
+    this.fullTaskId = null
+    this.settingsTab = "advanced"
+    this.settingsFocusFeatureSwitch = name
+    this.openSettings()
+  }
+
   private shouldDeferSettingsRender(): boolean {
     if (!this.settingsOpen) return true
     const active = document.activeElement
@@ -1297,16 +1313,38 @@ export class App implements ChatHost {
     }
   }
 
-  async takeoverTask(task: TeamTask, providerId: string, opener?: HTMLButtonElement): Promise<boolean> {
+  async previewTakeover(taskId: string, providerId: string): Promise<import("./components/task-session.js").TakeoverPreviewData> {
+    const result = await this.tool<unknown>(
+      "team_task_detail",
+      { taskId, takeoverPreview: true, takeoverProviderId: providerId },
+      "read",
+    )
+    const sc = unwrapStructured(result)
+    const rec = isRecord(sc) ? sc : {}
+    const data = isRecord(rec.takeoverRelay) ? rec.takeoverRelay : rec
+    const check = isRecord(rec.takeoverCheck) ? rec.takeoverCheck : undefined
+    const text = asString(data.text)
+    const contextDigest = asString(data.contextDigest)
+    if (!contextDigest) throw new Error("接力预览缺少 contextDigest")
+    return {
+      text,
+      contextDigest,
+      includedTaskIds: Array.isArray(data.includedTaskIds) ? data.includedTaskIds.filter((x): x is string => typeof x === "string") : undefined,
+      redactionCount: typeof data.redactionCount === "number" ? data.redactionCount : 0,
+      truncated: data.truncated === true,
+      charCount: typeof data.charCount === "number" ? data.charCount : text.length,
+      ...(check ? { canTakeover: check.canTakeover !== false, reason: asString(check.reason) || undefined } : {}),
+    }
+  }
+
+  async takeoverTask(task: TeamTask, providerId: string, opener?: HTMLButtonElement, contextDigest?: string): Promise<boolean> {
     if (this.disposed || !providerId || this.recoveryPending.has(task.id)) return false
     this.recoveryPending.add(task.id)
     if (opener) opener.disabled = true
     try {
-      const result = await this.tool<unknown>(
-        "team_task_takeover",
-        { taskId: task.id, providerId, reason: `控制台用户改派 ${providerId} 接盘` },
-        "write",
-      )
+      const args: Record<string, unknown> = { taskId: task.id, providerId, reason: `控制台用户改派 ${providerId} 接盘` }
+      if (contextDigest) args.contextDigest = contextDigest
+      const result = await this.tool<unknown>("team_task_takeover", args, "write")
       const updated = taskDetailFromResult(result, task)
       if (updated) this.mergeTaskIntoSnapshot(updated)
       this.notify(`已切换由 ${providerId} 接盘并重新排队`, "success")
@@ -1937,16 +1975,16 @@ export class App implements ChatHost {
     const h2 = el("h2")
     h2.textContent = "正在连接 MCP Apps 宿主"
     const p = el("p")
-    p.textContent = this.connectionDetail || "message 监听已注册，等待 ui/initialize 握手。"
+    p.textContent = this.connectionDetail || "正在等待宿主完成连接初始化。"
     p.setAttribute("role", "status")
     const track = el("div", "loading-track")
     track.setAttribute("aria-hidden", "true")
     track.appendChild(document.createElement("span"))
     const steps = el("ol", "boot-steps")
     const items = [
-      { text: "注册 host message 监听", done: true },
-      { text: "ui/initialize 握手", done: this.bridgeReady, active: !this.bridgeReady },
-      { text: "调用 team_snapshot 并渲染", done: this.snapshot !== null, active: this.bridgeReady && !this.snapshot },
+      { text: "注册宿主消息监听", done: true },
+      { text: "与宿主建立连接", done: this.bridgeReady, active: !this.bridgeReady },
+      { text: "读取团队快照并渲染", done: this.snapshot !== null, active: this.bridgeReady && !this.snapshot },
     ]
     for (const item of items) {
       const li = el("li")
@@ -2038,7 +2076,7 @@ export class App implements ChatHost {
   private renderStatusbar(): void {
     if (this.disposed) return
     const parts: string[] = []
-    if (this.snapshot) parts.push(`revision ${this.snapshot.revision}`)
+    if (this.snapshot) parts.push(`第 ${this.snapshot.revision} 次同步`)
     if (this.snapshot?.cached) parts.push("缓存快照 · 后台刷新中")
     if (this.lastSyncAt) parts.push(`上次同步 ${fmtTime(this.lastSyncAt.toISOString())}`)
     parts.push(this.eventDrivenActive() ? "事件驱动刷新" : "页面隐藏时暂停轮询")

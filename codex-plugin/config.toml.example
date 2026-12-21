@@ -8,3 +8,5 @@ args = ["<REPO_ROOT>/dist/server.mjs"]
 
 [mcp_servers.cli-team-console.env]
 CLI_TEAM_PLUGIN_ROOT = "<REPO_ROOT>"
+# 强烈建议显式指定数据目录，避免宿主切换或升级时回退到旧 ~/.qoder-cn 路径
+CLI_TEAM_DATA_DIR = "<DATA_DIR>"

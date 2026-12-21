@@ -42,7 +42,6 @@ const MIME: Record<string, string> = {
   js: "text/javascript; charset=utf-8",
   svg: "image/svg+xml",
 }
-const UI_CHUNK_PATH_RE = /^\/(ui-[A-Za-z0-9._-]+\.js)$/
 const CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
 
 /** SSE frame telling the client its idle session has expired (D3 / V17). */
@@ -175,10 +174,8 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
 
     if (request.method !== "GET") return deny(response, 405)
     const staticName = STATIC_FILES[url.pathname]
-    const chunkMatch = !staticName ? UI_CHUNK_PATH_RE.exec(url.pathname) : null
     let file = ""
     if (staticName) file = path.join(distDir, staticName)
-    else if (chunkMatch) file = path.join(distDir, chunkMatch[1])
     else if (url.pathname.startsWith("/assets/")) {
       const relative = url.pathname.slice("/assets/".length)
       if (!relative || relative.includes("..") || relative.includes(String.fromCharCode(92))) return deny(response)

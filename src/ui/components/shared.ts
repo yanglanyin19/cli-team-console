@@ -1,8 +1,10 @@
 import type { CliInvocationError, ProviderConfig, TaskEvent, TeamTask } from "../../shared/types.js"
 import { cliErrorHeadline } from "../../shared/cli-error.js"
+import { buildReceiptCopy, buildReceiptDetailLines, type ReceiptCapabilityVerified, type ReceiptDriftHint } from "../../shared/receipt-copy.js"
+import { providerCatalogEntry } from "../../shared/providers.js"
 import { tokenHudText } from "../../shared/usage-hud.js"
 import type { App } from "../app.js"
-import { icon, iconButton, skillLabel, fmtTime, type IconName } from "../dom.js"
+import { el, icon, iconButton, skillLabel, fmtTime, type IconName } from "../dom.js"
 import { avatarFallbackChain, providerColor } from "../assets.js"
 import { PHASE_STEPS, STATUS_META, phaseIndex, progressTone } from "../status.js"
 
@@ -99,20 +101,6 @@ export function modelLabel(task: TeamTask, provider: ProviderConfig | undefined)
 
 export function modeLabel(task: TeamTask): string {
   return task.mode === "edit" ? "可写" : "只读"
-}
-
-/** Compact token count for HUD text (never an estimate; purely formats reported values). */
-function compactTokens(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "0"
-  if (value >= 1_000_000) {
-    const n = value / 1_000_000
-    return `${Number.isInteger(n) ? n : n.toFixed(1)}M`
-  }
-  if (value >= 1000) {
-    const n = value / 1000
-    return `${Number.isInteger(n) ? n : n.toFixed(1)}K`
-  }
-  return String(Math.round(value))
 }
 
 /**
@@ -290,4 +278,85 @@ export function cliErrorNote(error: CliInvocationError | undefined, className: s
   note.textContent = cliErrorHeadline(error)
   note.title = error.rawSummary ?? error.message
   return note
+}
+
+/** True when the task's latest CLI error is a rate-limit or quota exhaustion. */
+export function isRateLimitTask(task: TeamTask): boolean {
+  const cat = latestCliError(task)?.category
+  return cat === "rate_limit" || cat === "quota_exhausted"
+}
+
+/** True in Standalone mode when viewing a task owned by a host window (D7). */
+export function isHostOwnedInStandalone(
+  host: { isStandalone?: boolean; bridge?: { isStandalone?: boolean }; snapshot?: { standaloneMode?: boolean } | null } | undefined,
+  task: TeamTask | undefined,
+): boolean {
+  if (!task) return false
+  if (task.hostIsolated === true) return true
+  if (!task.sessionId) return false
+  return host?.isStandalone === true || host?.bridge?.isStandalone === true || host?.snapshot?.standaloneMode === true
+}
+
+/** D7 Standalone isolation banner for host-owned tasks. */
+export function buildHostIsolationBanner(): HTMLElement {
+  const bar = el("div", "host-isolation-bar", "此任务归原宿主管理，请回原窗口操作")
+  bar.dataset.standaloneHostBanner = ""
+  bar.setAttribute("role", "alert")
+  return bar
+}
+
+type HealthWithDrift = {
+  protocolDrift?: ReceiptDriftHint
+} | undefined
+
+/**
+ * Compact collapsible "传话回执条" shown at the top of task/conversation views.
+ * Layer-1 summary uses plain Chinese only; raw technical keys live inside `<details>`.
+ */
+export function buildReceiptBar(
+  task: TeamTask,
+  provider: ProviderConfig | undefined,
+  health: HealthWithDrift,
+  opts?: { hostOwnedInStandalone?: boolean; redactionCount?: number; truncated?: boolean },
+): HTMLDetailsElement {
+  const entry = providerCatalogEntry(provider?.id ?? task.providerId)
+  const drift = health?.protocolDrift
+  const capabilityVerified: ReceiptCapabilityVerified | undefined =
+    drift?.capabilityVerified
+  const degraded = task.degradedParams ?? []
+  const input = {
+    resumeMode: task.resumeMode,
+    mode: task.mode,
+    hasWorktree: Boolean(task.worktreePath),
+    acpWarmActive: (task as { acpWarmActive?: boolean }).acpWarmActive === true,
+    degradedCount: degraded.length,
+    redactionCount: opts?.redactionCount ?? 0,
+    truncated: Boolean(opts?.truncated || task.promptTruncated || task.resultTruncated),
+    capabilityVerified,
+    integration: entry?.integration,
+    protocolDrift: drift,
+    status: task.status,
+    hostOwnedInStandalone: opts?.hostOwnedInStandalone,
+    degradedParams: degraded,
+  }
+  const copy = buildReceiptCopy(input)
+  const details = document.createElement("details")
+  details.className = "receipt-bar"
+  details.dataset.receiptBar = task.id
+  const summary = el("summary", "receipt-bar-summary")
+  summary.append(
+    el("span", "receipt-bar-title", "回执"),
+    el("span", "receipt-bar-headline", copy.headline),
+    el("span", "receipt-bar-dir", copy.touchesOriginalDir),
+  )
+  for (const text of copy.badges) summary.appendChild(el("span", "receipt-bar-badge", text))
+  details.appendChild(summary)
+
+  const body = el("div", "receipt-bar-body")
+  body.appendChild(el("p", "receipt-bar-next", copy.nextAction))
+  const tech = el("pre", "receipt-bar-tech")
+  tech.textContent = buildReceiptDetailLines(input).join("\n")
+  body.appendChild(tech)
+  details.appendChild(body)
+  return details
 }

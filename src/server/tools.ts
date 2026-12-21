@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs"
 import path from "node:path"
 import type {
+  CrossSessionSlots,
   DelegateInput,
   DelegateTaskInput,
   ProviderHealth,
   ProviderModels,
   SnapshotPerf,
+  TakeoverRelaySnapshot,
   TaskEvent,
   TaskExecutionMode,
   TeamSnapshot,
@@ -42,6 +44,7 @@ import { assertValidAppNonce } from "./runtime-auth.js"
 import { providerCatalogEntry } from "../shared/providers.js"
 import { dualSourceSkillCatalog, invalidateSkillCatalogCache, skillCatalogEntries } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
+import { buildTakeoverRelay, validateTakeoverTarget } from "./task-recovery.js"
 import type { RequestContext, TaskManager, DelegateResult } from "./tasks.js"
 import { taskSummary } from "./tasks.js"
 import { readUiResource, uiResourceListEntry, UI_RESOURCE_URI, UI_MIME_TYPE } from "./ui.js"
@@ -89,6 +92,7 @@ export interface ToolDefinition {
 const emptySchema: JsonSchema = { type: "object", properties: {}, additionalProperties: false }
 
 const appOnlyMeta = { ui: { visibility: ["app"] } }
+const appOnlyWriteMeta = { ui: { visibility: ["app"] }, appOnlyWrite: true }
 
 let cachedEntryIcons: Array<{ src: string; mimeType: string; theme: "light" | "dark" }> | null = null
 
@@ -130,16 +134,17 @@ export function toolDefinitions(): ToolDefinition[] {
       name: "team_snapshot",
       title: "团队快照",
       description:
-        "读取 CLI 团队当前快照：配置、任务与 run、provider 健康状态、技能目录和自定义素材。开始编排前先调用；默认不触发网络检查。App 可传当前 sessionId 以标记会话。",
+        "读取当前会话快照（配置、任务、健康与技能目录）；默认不含其他会话任务正文，仅返回 crossSessionSlots 计数。传 includeCrossSession=true 可显式拉取跨会话只读列表。",
       inputSchema: {
         type: "object",
         properties: {
-          refreshHealth: { type: "boolean", description: "为 true 时并行探测 provider 版本与认证状态（只读命令）。" },
-          sessionId: { type: "string", maxLength: 200, description: "App 传入当前宿主会话 ID，用于仅返回该会话任务。" },
-          sinceRevision: { type: "integer", minimum: 0, description: "App 传入上次已知 revision；若服务端状态未变更，仅返回 unchanged=true 与当前 revision。" },
-          sinceEpoch: { type: "string", maxLength: 120, description: "App 传入上次快照的进程纪元；与 sinceRevision 一起判定无变化，重启/换进程后必不会误判 unchanged。" },
-          incremental: { type: "boolean", description: "为 true 且带 sinceRevision 时只返回变更任务增量（delta），客户端合并失败会自动全量对账。" },
-          eventLimit: { type: "integer", minimum: 1, maximum: 200, description: "每个任务在快照中保留的尾部事件条数，默认 80（轮询可传更小值）。" },
+          refreshHealth: { type: "boolean", description: "并行探测 provider 版本与登录状态（只读）。" },
+          sessionId: { type: "string", maxLength: 200, description: "当前宿主会话 ID。" },
+          includeCrossSession: { type: "boolean", description: "显式拉取跨会话只读任务列表（标记 hostIsolated=true）；默认 false 仅返回计数。" },
+          sinceRevision: { type: "integer", minimum: 0, description: "上次已知 revision。" },
+          sinceEpoch: { type: "string", maxLength: 120, description: "上次快照的进程纪元。" },
+          incremental: { type: "boolean", description: "带 sinceRevision 时仅返回变更任务增量。" },
+          eventLimit: { type: "integer", minimum: 1, maximum: 200, description: "尾部事件条数，默认 80。" },
         },
         additionalProperties: false,
       },
@@ -149,16 +154,18 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_task_detail",
       title: "任务详情",
-      description: "读取单个任务的完整状态、会话 ID、注入技能、结果正文与分页事件日志（支持完整结果读取与显式截断元数据）。",
+      description: "读取单任务完整状态、分页结果/事件；传 takeoverPreview=true 可只读预览换人接盘上下文与摘要（无需 sessionNonce，只读模式可用）。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
           eventLimit: { type: "integer", minimum: 1, maximum: 2000, description: "事件条数上限，默认 200。" },
-          eventOffset: { type: "integer", minimum: 0, description: "事件分页偏移（0-based）；省略时返回尾部最新事件。" },
-          resultOffset: { type: "integer", minimum: 0, description: "结果正文读取起始字节偏移，默认 0。" },
-          resultLimit: { type: "integer", minimum: 1024, maximum: 524288, description: "结果正文单次读取字节上限，默认 65536。" },
-          fullResult: { type: "boolean", description: "为 true 时尽量返回完整结果正文（最高 512KB）。" },
+          eventOffset: { type: "integer", minimum: 0, description: "事件分页偏移（0-based）。" },
+          resultOffset: { type: "integer", minimum: 0, description: "结果读取字节偏移，默认 0。" },
+          resultLimit: { type: "integer", minimum: 1024, maximum: 524288, description: "结果字节上限，默认 65536。" },
+          fullResult: { type: "boolean", description: "尽量返回完整结果（最高 512KB）。" },
+          takeoverPreview: { type: "boolean", description: "为 true 时附带只读 takeoverRelay 预览快照（脱敏/转义/截断/contextDigest）。" },
+          takeoverProviderId: { type: "string", description: "可选：预览接盘目标 providerId 以校验跨环境兼容性。" },
         },
         required: ["taskId"],
         additionalProperties: false,
@@ -192,15 +199,15 @@ export function toolDefinitions(): ToolDefinition[] {
       name: "team_delegate",
       title: "派发任务",
       description:
-        "把任务派发给本机已启用的编程 CLI。每个任务需 providerId、title、prompt；可指定 mode、model、skillIds、skillPaths、cwd、worktree。写任务默认创建独立 Git worktree，不自动提交或合并。可选 executionMode：serial 按数组顺序链式依赖并串行执行，parallel 无依赖并发，standalone（默认）独立派发；可用 dependsOnIndexes（同批索引）或 dependsOnTaskIds（已有任务）声明显式依赖，依赖成环会被拒绝。",
+        "派发任务给本机已启用 CLI；写任务默认隔离 Git worktree，不自动 commit/merge。executionMode 支持 serial/parallel/standalone（默认），可用 dependsOnIndexes/dependsOnTaskIds 声明无环依赖。",
       inputSchema: {
         type: "object",
         properties: {
-          title: { type: "string", maxLength: 200, description: "本次 run 标题。" },
+          title: { type: "string", maxLength: 200, description: "run 标题。" },
           executionMode: {
             type: "string",
             enum: ["serial", "parallel", "standalone"],
-            description: "本批默认执行模式；默认 standalone（各自独立派发）。",
+            description: "默认 standalone。",
           },
           tasks: {
             type: "array",
@@ -209,42 +216,42 @@ export function toolDefinitions(): ToolDefinition[] {
             items: {
               type: "object",
               properties: {
-                providerId: { type: "string", description: "claude/codex/codebuddy/qwen/kimi/stepcode/opencode 及已添加的可选 id 或 auto。" },
-                memberId: { type: "string", description: "可选团队成员 id；派发时解析为该成员的 providerId 并把成员快照冻结到任务。角色/能力/默认技能只是推荐，不会扩大工具审批或沙箱权限。" },
+                providerId: { type: "string", description: "已启用 providerId 或 auto。" },
+                memberId: { type: "string", description: "可选成员 id（仅提示词模板，不扩权）。" },
                 title: { type: "string", maxLength: 200 },
-                prompt: { type: "string", description: "完整任务提示词，含验收标准与验证方式。" },
+                prompt: { type: "string", description: "任务提示词与验收标准。" },
                 mode: { type: "string", enum: ["read", "edit"], description: "默认 read。" },
-                model: { type: "string", description: "可选单次模型；显式提供时优先于设置页模型。" },
+                model: { type: "string", description: "可选单次模型覆盖（优先于设置页）。" },
                 skillIds: { type: "array", items: { type: "string" }, maxItems: 16 },
                 skillPaths: { type: "array", items: { type: "string" }, maxItems: 16 },
                 cwd: { type: "string" },
-                worktree: { type: "boolean", description: "写任务默认 true；false 时在 cwd 串行执行。" },
+                worktree: { type: "boolean", description: "写任务默认 true。" },
                 executionMode: {
                   type: "string",
                   enum: ["serial", "parallel", "standalone"],
-                  description: "覆盖本批执行模式；serial 无显式依赖时自动依赖同批上一个任务。",
+                  description: "覆盖本批执行模式。",
                 },
                 dependsOnIndexes: {
                   type: "array",
                   items: { type: "integer", minimum: 0 },
                   maxItems: 12,
-                  description: "同批上游任务的索引（0 起）；不能指向自身。",
+                  description: "同批上游索引（0 起）。",
                 },
                 dependsOnTaskIds: {
                   type: "array",
                   items: { type: "string" },
                   maxItems: 12,
-                  description: "已存在的上游任务 ID。",
+                  description: "已有上游任务 ID。",
                 },
                 scopePaths: {
                   type: "array",
                   items: { type: "string" },
                   maxItems: 32,
-                  description: "可选：预计改动的文件或目录前缀（用于并发 edit 范围重叠预警）。",
+                  description: "预计改动路径前缀（并发重叠预警）。",
                 },
-                reasoningEffort: { type: "string", description: "可选：单次任务的思考强度覆盖。" },
-                contextWindow: { type: "string", description: "可选：单次任务的上下文窗口覆盖。" },
-                origin: { type: "string", enum: ["delegate", "chat"], description: "派发来源（delegate 或 chat）。" },
+                reasoningEffort: { type: "string", description: "可选思考强度覆盖。" },
+                contextWindow: { type: "string", description: "可选上下文窗口覆盖。" },
+                origin: { type: "string", enum: ["delegate", "chat"], description: "来源。" },
               },
               required: ["providerId", "title", "prompt"],
               additionalProperties: false,
@@ -293,12 +300,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_task_retry",
       title: "原地重试",
-      description: "仅控制台用户显式触发：失败/中断任务保留事件与半截输出，原 provider、原模型、原权限重新排队；不自动批准。",
+      description: "仅 UI 显式触发：失败/中断任务按原 provider/模型/权限重新排队。",
       inputSchema: {
         type: "object",
         properties: {
@@ -309,50 +316,49 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_task_takeover",
       title: "换人接盘",
-      description: "仅控制台用户显式触发：失败/中断任务改由另一已启用 provider 接盘；复用 team-context 白名单/脱敏/只读数据块，模型与权限不自动改变。",
+      description: "仅 UI 显式触发：失败/中断任务改由另一已启用 provider 接盘；可选 contextDigest 校验防 TOCTOU，模型与权限不变。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
           providerId: { type: "string" },
           reason: { type: "string", maxLength: 500 },
+          contextDigest: { type: "string", maxLength: 128, description: "来自只读预览的上下文摘要（校验防 TOCTOU）。" },
         },
         required: ["taskId", "providerId"],
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_approve",
       title: "回传授权",
-      description:
-        "把用户在控制台中的允许/拒绝决定写回正在等待授权的 CLI（支持 ACP 与标准输入）。支持可选 approvalId 指定多槽队列中的某一条；仅限控制台用户操作，不绕过 CLI 权限。",
+      description: "仅 UI 触发：将用户允许/拒绝决定写回等待授权的 CLI（可选 approvalId）。",
       inputSchema: {
         type: "object",
         properties: {
           taskId: { type: "string" },
-          approvalId: { type: "string", description: "可选：多槽排队时的特定审批请求 ID，默认队头。" },
+          approvalId: { type: "string", description: "多槽队列中的特定审批 ID。" },
           decision: { type: "string", enum: ["allow", "deny"] },
           note: { type: "string", maxLength: 500 },
-          command: { type: "string", maxLength: 4000, description: "可选：修改后的命令；仅对支持命令输入的 CLI 生效。" },
+          command: { type: "string", maxLength: 4000, description: "可选：修改后的命令。" },
         },
         required: ["taskId", "decision"],
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_approve_batch",
       title: "批量审批",
-      description:
-        "仅限控制台用户对同批等待授权的请求进行一次性允许/拒绝，必须匹配当前批次摘要 batchDigest，先审计再写入。",
+      description: "仅 UI 触发：按 batchDigest 批量回传允许/拒绝决定，先审计再写入。",
       inputSchema: {
         type: "object",
         properties: {
@@ -379,13 +385,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_host_review_approval",
       title: "宿主一审授权",
-      description:
-        "由宿主代理对 CLI 发起的待审请求执行一审：工作区内低风险可放行（allow），跑偏可直接驳回（deny），高危或权限外操作必须附中文风险研判升级用户（escalate）。服务端高危栅栏不可绕过，宿主试图放行高危请求会被拦截并记录审计。",
+      description: "宿主一审待审请求：低危 allow、偏离 deny、高危/越权必须 escalate 升级用户；服务端硬栅栏拦截高危放行。",
       inputSchema: {
         type: "object",
         properties: {
@@ -437,23 +442,23 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_provider_models",
       title: "读取 CLI 模型",
-      description: "优先读取模型缓存、用户配置、厂商缓存与内置模型目录，并支持按需或强制刷新 CLI 实时模型列表；不读取或返回 API Key、Token、请求地址等配置值。",
+      description: "只读获取 provider 可用模型列表（缓存/配置/实时），不返回凭证。",
       inputSchema: {
         type: "object",
         properties: {
           providerId: { type: "string", description: "省略时读取全部 provider。" },
-          force: { type: "boolean", description: "为 true 时跳过缓存与冷却，强制执行实时 CLI 模型命令。" },
-          cachedOnly: { type: "boolean", description: "为 true 时仅返回缓存与本地配置，不启动子进程。" },
+          force: { type: "boolean", description: "跳过缓存并执行实时查询。" },
+          cachedOnly: { type: "boolean", description: "仅返回缓存与本地配置。" },
         },
         additionalProperties: false,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
+      _meta: {},
     },
     {
       name: "team_provider_install",
       title: "安装 CLI",
-      description: "启动该 provider 配置的安装命令，返回安装任务；流式输出通过 team_snapshot.installJobs 返回。由 App 页面在用户单击“一键安装”后调用；Server 不会自动重试。",
+      description: "仅 UI 触发：启动 provider 安装命令，输出写入 team_snapshot.installJobs。",
       inputSchema: {
         type: "object",
         properties: { providerId: { type: "string" } },
@@ -461,12 +466,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_provider_update",
       title: "更新 CLI",
-      description: "启动该 provider 配置的更新命令，返回更新任务；流式输出通过 team_snapshot.installJobs 返回。由 App 页面在用户单击“一键更新”后调用；Server 不会自动重试。",
+      description: "仅 UI 触发：启动 provider 更新命令，输出写入 team_snapshot.installJobs。",
       inputSchema: {
         type: "object",
         properties: { providerId: { type: "string" } },
@@ -474,12 +479,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_provider_check_updates",
       title: "检查 CLI 更新",
-      description: "对已启用 provider 执行只读的版本检查，比较本地版本与 npm registry、GitHub Releases、PyPI 或官方版本源；离线或查询失败时返回降级状态，不阻断使用。",
+      description: "[已弃用，请改用 team_provider_probe(checkUpdate=true)] 只读检查已启用 provider 的最新版本。",
       inputSchema: {
         type: "object",
         properties: {
@@ -493,12 +498,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
-      _meta: appOnlyMeta,
+      _meta: {},
     },
     {
       name: "team_provider_add",
       title: "添加可选 CLI",
-      description: "从内置可选 CLI 目录添加一个工具到当前配置。仅 App 页面使用。",
+      description: "仅 UI 触发：从可选目录添加一个 CLI。",
       inputSchema: {
         type: "object",
         properties: { providerId: { type: "string" } },
@@ -506,12 +511,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_provider_remove",
       title: "移除可选 CLI",
-      description: "从当前配置移除一个可选 CLI；常规列表中的内置 CLI 不可移除。仅 App 页面使用。",
+      description: "仅 UI 触发：移除一个可选 CLI（核心 CLI 不可移除）。",
       inputSchema: {
         type: "object",
         properties: { providerId: { type: "string" } },
@@ -519,12 +524,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_config_get",
       title: "读取配置",
-      description: "读取完整 TeamConfig（App 页面使用；模型可改用 team_snapshot）。",
+      description: "[已弃用，请改用 team_snapshot] 读取完整 TeamConfig。",
       inputSchema: emptySchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
       _meta: appOnlyMeta,
@@ -532,7 +537,7 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_config_set",
       title: "更新配置",
-      description: "按补丁更新配置：selectionMode、maxParallel、defaultView、dialogLayout、chatSendKey、wsl、trustedSkillDirectories、appearance、providers。App 页面使用。",
+      description: "仅 UI 触发：按补丁更新 TeamConfig。",
       inputSchema: {
         type: "object",
         properties: {
@@ -542,7 +547,7 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_wsl_discover",
@@ -593,12 +598,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_asset_upload",
       title: "上传素材",
-      description: "上传 PNG/WebP（magic bytes 校验，≤2MB）作为 provider 动物素材，保存到插件数据目录并更新 appearance。App 页面使用。",
+      description: "[已弃用，请改用 team_avatar_upload] 仅 UI 触发：上传 PNG/WebP 动物素材（≤2MB）。",
       inputSchema: {
         type: "object",
         properties: {
@@ -611,49 +616,46 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_avatar_upload",
       title: "上传自定义头像",
-      description:
-        "为单个 CLI 上传自定义头像（PNG/JPEG/WebP，或通过严格白名单校验的静态 SVG）。服务端强制重命名为 <providerId>_<sha256前16位>.<ext>，原子写入并清理该 CLI 的旧头像；文件不超过 2MB，光栅图不超过 1024×1024，SVG 不超过 256KB。插件不内置任何厂商 Logo，上传图片的版权与合规由用户自行负责。App 页面使用。",
+      description: "仅 UI 触发：为单个 CLI 上传自定义头像（PNG/JPEG/WebP/静态 SVG，≤2MB，SVG ≤256KB）。",
       inputSchema: {
         type: "object",
         properties: {
           providerId: { type: "string", description: "要更换头像的 provider。" },
           dataBase64: { type: "string", maxLength: 2_900_000, description: "纯 base64 或 data URL。" },
-          fileName: { type: "string", maxLength: 200, description: "原始文件名；仅用于交叉校验扩展名。" },
-          mime: { type: "string", maxLength: 100, description: "可选的声明 MIME，必须与实际内容一致。" },
+          fileName: { type: "string", maxLength: 200, description: "原始文件名。" },
+          mime: { type: "string", maxLength: 100, description: "可选声明 MIME。" },
         },
         required: ["providerId", "dataBase64"],
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_avatar_select",
       title: "选择内置动物头像",
-      description:
-        "把某个 CLI 的头像切换为指定的内置动物形象；省略 builtinId 时恢复该 CLI 的默认内置动物形象，并删除其自定义头像文件。App 页面使用。",
+      description: "仅 UI 触发：切换某个 CLI 的内置动物头像（省略 builtinId 恢复默认）。",
       inputSchema: {
         type: "object",
         properties: {
           providerId: { type: "string" },
-          builtinId: { type: "string", description: "内置动物形象 id；省略表示恢复默认。" },
+          builtinId: { type: "string", description: "内置动物形象 id。" },
         },
         required: ["providerId"],
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_avatar_read",
       title: "读取自定义头像",
-      description:
-        "受控读取某个 CLI 已保存的自定义头像，返回 base64 与安全响应头；文件缺失、损坏或校验失败时返回错误，由前端回退到内置动物形象。App 页面使用。",
+      description: "[已弃用，请改用资源 ui://cli-team-console/avatar/{fileName}] 受控读取某个 CLI 的自定义头像。",
       inputSchema: {
         type: "object",
         properties: { providerId: { type: "string" } },
@@ -738,12 +740,12 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_merge_undo",
       title: "撤销本地 Worktree 合并",
-      description: "在 24 小时安全窗口内撤销已合并的 Worktree 变更（默认 git revert -m 1），仅限 App 页面触发。",
+      description: "仅 UI 触发：在 24 小时安全窗口内撤销已合并的 Worktree 变更。",
       inputSchema: {
         type: "object",
         properties: {
@@ -754,7 +756,7 @@ export function toolDefinitions(): ToolDefinition[] {
         additionalProperties: false,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      _meta: appOnlyMeta,
+      _meta: appOnlyWriteMeta,
     },
     {
       name: "team_playbook_list",
@@ -893,7 +895,6 @@ interface ToolPolicy {
 
 const READ_POLICY: ToolPolicy = { mutating: false, appOnlyWrite: false, owner: "none" }
 const WRITE_POLICY: ToolPolicy = { mutating: true, appOnlyWrite: false, owner: "none" }
-const APP_ONLY_WRITE_POLICY: ToolPolicy = { mutating: true, appOnlyWrite: true, owner: "none" }
 
 /** 集中式工具策略表：统一分发层据此强制 appOnly nonce、只读写保护与跨会话归属校验。 */
 const TOOL_POLICIES: Record<string, ToolPolicy> = {
@@ -902,52 +903,84 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   team_wait: { ...READ_POLICY, owner: "wait" },
   team_delegate: WRITE_POLICY,
   team_send: { ...WRITE_POLICY, owner: "task" },
-  team_watchdog_decision: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_task_retry: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_task_takeover: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_approve: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_approve_batch: { ...APP_ONLY_WRITE_POLICY, owner: "batch" },
+  team_watchdog_decision: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_task_retry: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_task_takeover: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_approve: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_approve_batch: { mutating: true, appOnlyWrite: true, owner: "batch" },
   team_host_review_approval: { ...WRITE_POLICY, owner: "task" },
   team_cancel: { ...WRITE_POLICY, owner: "task" },
   team_provider_probe: READ_POLICY,
   team_provider_models: READ_POLICY,
-  team_provider_install: APP_ONLY_WRITE_POLICY,
-  team_provider_update: APP_ONLY_WRITE_POLICY,
+  team_provider_install: { mutating: true, appOnlyWrite: true, owner: "none" },
+  team_provider_update: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_provider_check_updates: READ_POLICY,
-  team_provider_add: APP_ONLY_WRITE_POLICY,
-  team_provider_remove: APP_ONLY_WRITE_POLICY,
+  team_provider_add: { mutating: true, appOnlyWrite: true, owner: "none" },
+  team_provider_remove: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_config_get: READ_POLICY,
-  team_config_set: APP_ONLY_WRITE_POLICY,
+  team_config_set: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_wsl_discover: READ_POLICY,
   team_skill_catalog: READ_POLICY,
   team_chat_resources: READ_POLICY,
-  team_chat_close: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_asset_upload: APP_ONLY_WRITE_POLICY,
-  team_avatar_upload: APP_ONLY_WRITE_POLICY,
-  team_avatar_select: APP_ONLY_WRITE_POLICY,
+  team_chat_close: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_asset_upload: { mutating: true, appOnlyWrite: true, owner: "none" },
+  team_avatar_upload: { mutating: true, appOnlyWrite: true, owner: "none" },
+  team_avatar_select: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_avatar_read: READ_POLICY,
   open_team_dashboard: READ_POLICY,
   open_team_global: READ_POLICY,
   open_team_thread: READ_POLICY,
   team_review_changes: { ...READ_POLICY, owner: "task" },
   team_merge_preview: { ...READ_POLICY, owner: "task" },
-  team_merge_apply: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
-  team_merge_undo: { ...APP_ONLY_WRITE_POLICY, owner: "task" },
+  team_merge_apply: { mutating: true, appOnlyWrite: true, owner: "task" },
+  team_merge_undo: { mutating: true, appOnlyWrite: true, owner: "task" },
   team_playbook_list: READ_POLICY,
   team_playbook_run: WRITE_POLICY,
   team_doctor: READ_POLICY,
   team_settings: READ_POLICY,
 }
 
-function assertTaskOwner(store: Store, taskId: string, context: RequestContext, toolName: string): void {
+function isStandaloneContext(context?: RequestContext): boolean {
+  return Boolean((context as { standalone?: boolean } | undefined)?.standalone ?? process.argv.includes("--mode=standalone"))
+}
+
+function isSameSessionTask(task: TeamTask, currentSessionId?: string): boolean {
+  const taskSession = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
+  const callerSession = typeof currentSessionId === "string" ? currentSessionId.trim() : ""
+  if (!callerSession) return !taskSession
+  return taskSession === callerSession
+}
+
+function computeCrossSessionSlots(tasks: readonly TeamTask[], currentSessionId?: string): CrossSessionSlots {
+  const byStatus: Record<string, number> = {}
+  const sessions = new Set<string>()
+  let total = 0
+  let active = 0
+  for (const task of tasks) {
+    if (isSameSessionTask(task, currentSessionId)) continue
+    total += 1
+    byStatus[task.status] = (byStatus[task.status] ?? 0) + 1
+    if (task.status === "queued" || task.status === "running" || task.status === "waiting_approval") {
+      active += 1
+    }
+    const sid = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
+    sessions.add(sid || "__sessionless__")
+  }
+  return { total, active, sessionCount: sessions.size, byStatus }
+}
+
+function assertTaskOwner(store: Store, taskId: string, context: RequestContext): void {
   const task = store.getTask(taskId)
   if (!task) return
   const taskSession = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
   if (!taskSession) return
   const callerSession = typeof context.sessionId === "string" ? context.sessionId.trim() : ""
-  // D5 分级 fail-closed：任务已绑定 sessionId 时，缺失或不匹配一律拒绝；双方均无 sessionId 时放行。
+  // D5/D7 分级 fail-closed：任务已绑定 sessionId 时，缺失或不匹配一律拒绝；Standalone 不得接管宿主任务。
   if (!callerSession || callerSession !== taskSession) {
-    throw new Error(`${toolName} 任务归属校验失败：仅允许创建该任务的宿主会话执行`)
+    const reason = !callerSession
+      ? "此任务归原宿主管理，请回原窗口操作"
+      : "仅允许创建该任务的宿主会话执行"
+    throw new Error(`任务归属校验失败：${reason}`)
   }
 }
 
@@ -992,7 +1025,7 @@ function assertToolPolicy(
     return
   }
   for (const taskId of policyTaskIds(policy.owner, args, deps.store)) {
-    assertTaskOwner(deps.store, taskId, context, name)
+    assertTaskOwner(deps.store, taskId, context)
   }
 }
 
@@ -1032,24 +1065,35 @@ async function buildSnapshot(
   currentSessionId?: string,
   refreshMs = 0,
   workspaceRoots?: string[],
-  deltaOptions?: { sinceRevision?: number; incremental?: boolean },
+  deltaOptions?: { sinceRevision?: number; incremental?: boolean; includeCrossSession?: boolean; standaloneMode?: boolean },
 ): Promise<TeamSnapshot> {
   const started = performance.now()
-  const recentTasks = deps.store.listTasks().slice(-100)
+  const allRecentTasks = deps.store.listTasks().slice(-100)
+  const includeCrossSession = deltaOptions?.includeCrossSession === true
+  const crossSessionSlots = computeCrossSessionSlots(allRecentTasks, currentSessionId)
+  const visibleTasks = includeCrossSession
+    ? allRecentTasks
+    : allRecentTasks.filter((task) => isSameSessionTask(task, currentSessionId))
   const incremental = deltaOptions?.incremental === true &&
     featureEnabled("incrementalSnapshot") &&
     typeof deltaOptions?.sinceRevision === "number" &&
     deltaOptions.sinceRevision > 0 &&
     deltaOptions.sinceRevision < deps.store.revision
-  const order = recentTasks.map((task) => task.id)
+  const order = visibleTasks.map((task) => task.id)
   const pendingSeed = collectPendingSeed(deps.store)
   const selectedTasks = incremental
-    ? recentTasks.filter((task) =>
+    ? visibleTasks.filter((task) =>
         deps.store.taskRevision(task.id) > (deltaOptions?.sinceRevision ?? 0) ||
         (pendingSeed.length > 0 && task.status === "waiting_approval"),
       )
-    : recentTasks
-  const taskList = selectedTasks.map((task) => publicTask(task, eventLimit, { compact: true }))
+    : visibleTasks
+  const taskList = selectedTasks.map((task) => {
+    const projected = publicTask(task, eventLimit, { compact: true })
+    if (includeCrossSession && !isSameSessionTask(task, currentSessionId)) {
+      projected.hostIsolated = true
+    }
+    return projected
+  })
   // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
   // 增量分支同步包含全部 waiting_approval 任务，避免未变更的待审任务在客户端保留旧摘要。
   if (pendingSeed.length > 0) {
@@ -1083,9 +1127,11 @@ async function buildSnapshot(
     // Read-only shadow compare: both projections are derived from the same
     // task facts, the differences are reported and never written back.
     flowDiagnostics: buildFlowDiagnostics(
-      recentTasks,
+      visibleTasks,
       deps.store.runs.slice(-50).flatMap((run) => run.taskIds),
     ),
+    ...(deltaOptions?.standaloneMode ? { standaloneMode: true } : {}),
+    crossSessionSlots,
     scheduler: deps.tasks.schedulerInfo(),
     skillCatalog,
     ...(workspaceRoots?.length ? { workspaceRoots } : {}),
@@ -1154,7 +1200,14 @@ function snapshotText(snapshot: TeamSnapshot): string {
 }
 
 async function openSnapshot(deps: ToolDependencies, label: string, context?: RequestContext): Promise<ToolCallResult> {
-  const snapshot = await buildSnapshot(deps, 80, context?.sessionId, 0, workspaceRootsFromContext(context))
+  const snapshot = await buildSnapshot(
+    deps,
+    80,
+    context?.sessionId,
+    0,
+    workspaceRootsFromContext(context),
+    { standaloneMode: isStandaloneContext(context) },
+  )
   return ok(`${label}。${snapshotText(snapshot)}`, { ...snapshot, view: label })
 }
 
@@ -1290,8 +1343,9 @@ export async function callTool(
     assertToolPolicy(name, policy, args, context, deps)
     switch (name) {
       case "team_snapshot": {
-        assertKeys(args, ["refreshHealth", "sessionId", "sinceRevision", "sinceEpoch", "incremental", "eventLimit"], name)
+        assertKeys(args, ["refreshHealth", "sessionId", "includeCrossSession", "sinceRevision", "sinceEpoch", "incremental", "eventLimit"], name)
         if (args.refreshHealth !== undefined && typeof args.refreshHealth !== "boolean") throw new Error("refreshHealth 必须是布尔值")
+        if (args.includeCrossSession !== undefined && typeof args.includeCrossSession !== "boolean") throw new Error("includeCrossSession 必须是布尔值")
         if (args.incremental !== undefined && typeof args.incremental !== "boolean") throw new Error("incremental 必须是布尔值")
         const requestedSession = args.sessionId === undefined ? undefined : assertPlainText(args.sessionId, "sessionId", 200).trim()
         let sinceRevision: number | undefined
@@ -1331,7 +1385,12 @@ export async function callTool(
           requestedSession || context.sessionId,
           refreshMs,
           workspaceRootsFromContext(context),
-          { sinceRevision, incremental: args.incremental === true },
+          {
+            sinceRevision,
+            incremental: args.incremental === true,
+            includeCrossSession: args.includeCrossSession === true,
+            standaloneMode: isStandaloneContext(context),
+          },
         )
         const perf = snapshot._perf
         recordMetric(deps.store.paths, "team_snapshot_served", {
@@ -1346,7 +1405,7 @@ export async function callTool(
         return ok(snapshotText(snapshot), { ...snapshot })
       }
       case "team_task_detail": {
-        assertKeys(args, ["taskId", "eventLimit", "eventOffset", "resultOffset", "resultLimit", "fullResult"], name)
+        assertKeys(args, ["taskId", "eventLimit", "eventOffset", "resultOffset", "resultLimit", "fullResult", "takeoverPreview", "takeoverProviderId"], name)
         const taskId = assertId(args.taskId, "taskId")
         const eventLimit = args.eventLimit === undefined ? 200 : Number(args.eventLimit)
         if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 2000) throw new Error("eventLimit 必须是 1..2000 的整数")
@@ -1359,6 +1418,10 @@ export async function callTool(
           throw new Error("resultLimit 必须是 1024..524288 的整数")
         }
         const fullResult = args.fullResult === true
+        const takeoverPreview = args.takeoverPreview === true
+        const takeoverProviderId = args.takeoverProviderId === undefined
+          ? undefined
+          : assertPlainText(args.takeoverProviderId, "takeoverProviderId", 80).trim()
         const page = await deps.tasks.detailPage(taskId, { eventLimit, eventOffset, resultOffset, resultLimit, fullResult })
         if (!page) return fail(`任务不存在: ${taskId}`)
         let { task } = page
@@ -1392,7 +1455,26 @@ export async function callTool(
         const header = explicitSlice
           ? `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${task.result ? `\n结果: ${task.result}` : ""}${task.error ? `\n错误: ${truncateBytes(task.error, 800)}` : ""}`
           : taskStatusSummary(task)
-        return ok(`${header}${pendingNote}${tail ? `\n最近事件：\n${tail}` : ""}${truncNote}`, { task, run, truncation })
+        let takeoverRelay: TakeoverRelaySnapshot | undefined
+        let takeoverCheck: { canTakeover: boolean; reason?: string } | undefined
+        if (takeoverPreview) {
+          const rawTask = deps.store.getTask(taskId) ?? task
+          const built = buildTakeoverRelay(rawTask, deps.store.listTasks())
+          takeoverRelay = { taskId: rawTask.id, ...built, createdAt: new Date().toISOString() }
+          if (takeoverProviderId) {
+            takeoverCheck = validateTakeoverTarget(deps.store, rawTask, takeoverProviderId as TeamTask["providerId"])
+          }
+        }
+        const previewNote = takeoverRelay
+          ? `\n接盘预览：included=${takeoverRelay.includedTaskIds.length}, redactions=${takeoverRelay.redactionCount}, truncated=${takeoverRelay.truncated}, digest=${takeoverRelay.contextDigest.slice(0, 12)}`
+          : ""
+        return ok(`${header}${pendingNote}${tail ? `\n最近事件：\n${tail}` : ""}${truncNote}${previewNote}`, {
+          task,
+          run,
+          truncation,
+          ...(takeoverRelay ? { takeoverRelay } : {}),
+          ...(takeoverCheck ? { takeoverCheck } : {}),
+        })
       }
       case "team_wait": {
         assertKeys(args, ["taskIds", "runId", "timeoutMs", "waitFor", "sinceSeq"], name)
@@ -1501,11 +1583,8 @@ export async function callTool(
         return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_watchdog_decision": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["taskId", "action", "extendMs"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const action = args.action
         if (action !== "continue" && action !== "extend" && action !== "terminate") throw new Error("action 只能是 continue、extend 或 terminate")
         const extendMs = args.extendMs === undefined ? 300_000 : Number(args.extendMs)
@@ -1514,23 +1593,26 @@ export async function callTool(
         return ok(`看门狗决定已应用：${action}`, { task: taskSummary(task) })
       }
       case "team_task_retry": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["taskId", "reason"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const reason = optionalString(args.reason, "reason", 500)
         const task = await deps.tasks.retry(taskId, reason)
         return ok(`已原地重试并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
       }
       case "team_task_takeover": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
-        assertKeys(args, ["taskId", "providerId", "reason"], name)
+        assertKeys(args, ["taskId", "providerId", "reason", "contextDigest"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const providerId = assertPlainText(args.providerId, "providerId", 80).trim() as TeamTask["providerId"]
         const reason = optionalString(args.reason, "reason", 500)
+        if (args.contextDigest !== undefined) {
+          const expectedDigest = assertPlainText(args.contextDigest, "contextDigest", 128).trim()
+          const targetTask = deps.store.getTask(taskId)
+          if (!targetTask) throw new Error(`任务不存在: ${taskId}`)
+          const fresh = buildTakeoverRelay(targetTask, deps.store.listTasks())
+          if (!expectedDigest || expectedDigest !== fresh.contextDigest) {
+            throw new Error("接盘上下文摘要不匹配（TOCTOU），请重新预览后再确认接盘")
+          }
+        }
         const result = await deps.tasks.takeover(taskId, providerId, reason)
         return ok(`已换人接盘并重新排队：\n${taskStatusSummary(result.task)}`, {
           task: taskSummary(result.task),
@@ -1538,11 +1620,8 @@ export async function callTool(
         })
       }
       case "team_approve": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["taskId", "approvalId", "decision", "note", "command"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const approvalId = args.approvalId === undefined ? undefined : assertId(args.approvalId, "approvalId")
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
@@ -1558,8 +1637,6 @@ export async function callTool(
         return ok(`已回传授权决定：${decision}\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
       }
       case "team_approve_batch": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["decision", "batchDigest", "items", "note"], name)
         const decision = args.decision
         if (decision !== "allow" && decision !== "deny") throw new Error("decision 只能是 allow 或 deny")
@@ -1572,7 +1649,6 @@ export async function callTool(
           if (!isRecord(rawItem)) throw new Error(`items[${index}] 必须是对象`)
           assertKeys(rawItem, ["taskId", "approvalId", "command"], `items[${index}]`)
           const taskId = assertId(rawItem.taskId, `items[${index}].taskId`)
-          assertTaskOwner(deps.store, taskId, context, name)
           const approvalId = assertId(rawItem.approvalId, `items[${index}].approvalId`)
           const command = optionalString(rawItem.command, `items[${index}].command`, 4000)
           return { taskId, approvalId, ...(command ? { command } : {}) }
@@ -1883,11 +1959,8 @@ export async function callTool(
         )
       }
       case "team_merge_apply": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["taskId", "confirmToken", "commitMessage", "removeWorktree", "confirmRemoveWorktree"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const confirmToken = assertPlainText(args.confirmToken, "confirmToken", 200).trim()
         const commitMessage = optionalString(args.commitMessage, "commitMessage", 500)
         const removeWorktree = args.removeWorktree === true
@@ -1906,11 +1979,8 @@ export async function callTool(
         )
       }
       case "team_merge_undo": {
-        assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
-        deps.store.assertWritable()
         assertKeys(args, ["taskId", "preferFastReset"], name)
         const taskId = assertId(args.taskId, "taskId")
-        assertTaskOwner(deps.store, taskId, context, name)
         const preferFastReset = args.preferFastReset === true
         const { undoWorktreeMerge } = await import("./worktree-merge.js")
         const undone = await undoWorktreeMerge(deps.store, { taskId, preferFastReset })

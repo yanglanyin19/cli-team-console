@@ -13,7 +13,7 @@
  *   distBytes               every file under dist/ (main artifacts, assets, build.json)
  *
  * Usage:
- *   node scripts/bench.mjs [--quick] [--max-dist-bytes=N] [iterations] [output.json]
+ *   node scripts/bench.mjs [--quick] [--evict] [--tasks=N] [--max-dist-bytes=N] [iterations] [output.json]
  */
 import { spawn } from "node:child_process"
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
@@ -27,11 +27,23 @@ const DIST_FILES = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_FILES, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
 
 function parseArgs(argv) {
-  const options = { quick: false, maxDistBytes: null, iterations: 7, output: "" }
+  const options = { quick: false, evict: false, tasks: null, maxDistBytes: null, iterations: 7, output: "" }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === "--quick") options.quick = true
-    else if (arg.startsWith("--max-dist-bytes=")) {
+    else if (arg === "--evict") options.evict = true
+    else if (arg.startsWith("--tasks=")) {
+      const raw = arg.slice("--tasks=".length)
+      const value = raw.trim() === "" ? NaN : Number(raw)
+      if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`invalid --tasks value: ${raw}`)
+      options.tasks = value
+    } else if (arg === "--tasks") {
+      const next = argv[index + 1]
+      const value = next === undefined ? NaN : Number(next)
+      if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`invalid --tasks value: ${String(next)}`)
+      options.tasks = value
+      index += 1
+    } else if (arg.startsWith("--max-dist-bytes=")) {
       const raw = arg.slice("--max-dist-bytes=".length)
       options.maxDistBytes = raw.trim() === "" ? NaN : Number(raw)
     } else if (arg === "--max-dist-bytes") {
@@ -206,7 +218,7 @@ function createClient(child) {
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   options.maxDistBytes = options.maxDistBytes === null ? 0 : validateMaxDistBytes(options.maxDistBytes)
-  const taskCount = options.quick ? 15 : 100
+  const taskCount = options.tasks ?? (options.evict ? 250 : options.quick ? 15 : 100)
   const iterations = Math.max(1, options.quick ? Math.min(options.iterations, 3) : options.iterations)
 
   const serverPath = path.join(dist, "server.mjs")
@@ -265,6 +277,7 @@ async function main() {
     const summary = {
       _perf: true,
       quick: options.quick,
+      evictTier: taskCount > 200,
       taskCount,
       iterations,
       initializeMs: round(initialize.ms),

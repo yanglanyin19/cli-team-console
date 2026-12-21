@@ -11,10 +11,10 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 
 ## 工作流
 
-1. 调用 `team_snapshot`，读取已启用 CLI、安装/登录状态、模型配置、全局与单 CLI 并行上限（`maxParallel` 1–32 / `maxParallelPerProvider` 1–16，默认 2）、只读降级状态（`scheduler.readOnlyMode`）和技能目录。
-2. 默认不要在 `team_delegate` 里传 `model`；模型由插件设置页的 provider.model 决定。
-3. 只有用户在当前请求中明确要求临时覆盖模型时才传 `model`；显式 `model` 优先于设置页，但必须来自 `team_provider_models` 的本机列表，否则派发会明确失败，不会静默回退。
-4. 需要查看模型列表时调用 `team_provider_models`，只使用返回的模型 ID；不得凭记忆或旧上下文填写模型。
+1. 调用 `team_snapshot`，读取当前会话的已启用 CLI、安装/登录状态、模型配置、并行上限（`maxParallel` 1–32 / `maxParallelPerProvider` 1–16，默认 2）、只读降级状态（`scheduler.readOnlyMode`）、跨会话计数（`crossSessionSlots`）和技能目录。默认不混入其他会话任务正文；如需只读查看跨会话列表，显式传 `includeCrossSession: true`（Standalone 下宿主任务标记为 `hostIsolated=true`，不得接管）。
+2. 默认不要在 `team_delegate` 里传 `model`；模型由插件设置页的 `provider.model` 决定。
+3. 只有用户在当前请求中明确要求临时覆盖模型时才传 `model`；服务端实际优先顺序为「显式任务 `model` > 设置页 `provider.model` > CLI 默认」，且显式 `model` 必须来自 `team_provider_models` 的本机列表，否则派发会明确失败，不会静默回退。
+4. 需要查看模型列表时调用只读工具 `team_provider_models`（模型与控制台均可调用），只使用返回的模型 ID；不得凭记忆或旧上下文填写模型。
 5. 常驻主列表为 Claude Code、Codex、CodeBuddy、QwenCode、豆包 CLI、Kimi Code、Step Code、OpenCode、Antigravity、Qoder CLI（Qoder CLI 非交互入口为 `-p`，可用 `-o stream-json`）；MiniMax Code、小米 MiMo Code、Aider、GitHub Copilot CLI、Goose、Factory Droid、Cline 属于可选 CLI，只有已启用时才可派发。
 6. **个人可用性（如实告知）**：豆包 CLI 个人用户可直接注册使用；Antigravity 在中国大陆不支持，香港/澳门及台湾可使用，官方条款允许通过 CLI headless 作为工具/子代理调用，但禁止转售或共享个人权益。TRAE CLI 已从本插件移除，不可派发。
 7. 将需求拆成可独立验收的任务。默认选择 1–3 个最合适的 CLI（单宿主进程单写入者内允许同 CLI 并发多实例，受 `maxParallel` 与 `maxParallelPerProvider` 约束）；用户指定 CLI、数量时严格服从。
@@ -25,10 +25,10 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 12. 若任务进入 `waiting_approval` 授权等待：可先调用 `team_host_review_approval` 进行宿主一审——工作区内常规构建、只读检查与单测等低风险请求可调 `action="allow"`；明显偏离任务可直接 `action="deny"`；**任何高危或权限外操作（工作区外路径、`git push`/强改历史、`rm -rf`、全局安装、敏感凭证）严禁放行（服务端硬栅栏也会拦截），必须调 `action="escalate"` 附中文风险研判升级由用户在控制台人工确认**。
 13. 汇总各 CLI 的结果、修改文件、验证证据、失败原因和未完成项。需要追加指令时调用 `team_send`；需要停止时调用 `team_cancel`。
 14. `team_send` 支持单轮覆写 `model`、`reasoningEffort`、`contextWindow`、`skillIds` 与 `mode`。这些字段只作用于当前追加轮；未提供的字段沿用任务或设置页默认值。`model` 必须来自 `team_provider_models`，`skillIds` 必须来自可见技能目录，`mode` 只能为 `read` 或 `edit`，不得借单轮覆写绕过权限、审批或 scope 边界。
-15. 若 CLI 未安装或未登录，可先调用 `team_doctor` 汇总脱敏环境健康与认证诊断，并给出官方安装/登录入口；用户明确要求安装或更新时，可调用 `team_provider_install` / `team_provider_update`，并用 `team_snapshot.installJobs` 报告流式输出。不要读取凭证文件。
+15. 若 CLI 未安装或未登录，可先调用 `team_doctor` 汇总脱敏环境健康与认证诊断，并给出官方安装/登录入口。`team_provider_install`、`team_provider_update`、`team_provider_add`、`team_provider_remove`、`team_config_set` 均为 `appOnly` UI 写工具（需运行期 `sessionNonce`），**模型侧不得直接调用**，请提示用户前往控制台设置页点击操作；安装/更新进度可通过 `team_snapshot.installJobs` 读取。不要读取凭证文件。
 16. **Playbooks 与 Worktree 审查**：需要多 CLI 并行评审、方案对比或「规划→实现→审查」流水线时，可调用 `team_playbook_list` 与 `team_playbook_run`。写任务完成后，可调用 `team_review_changes` 与 `team_merge_preview` 做只读 Diff 与冲突预检；真实本地合并（`team_merge_apply`）与撤销（`team_merge_undo`）仅限用户在控制台 UI 抽屉触发，禁止由模型侧擅自代执行。
-17. **看门狗只提示不自动杀（0.21.0）**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision` 为 appOnly 工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
-18. 更新检测可调用 `team_provider_check_updates`；离线或查询失败时说明降级状态，不阻断任务。
+17. **看门狗只提示不自动杀与接盘预览**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision`、`team_task_retry`、`team_task_takeover`、`team_approve`、`team_approve_batch` 均为 `appOnly` UI 写工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。需要只读预览换人接盘上下文与摘要时，可调用 `team_task_detail({ taskId, takeoverPreview: true })`（无需 `sessionNonce`，只读模式可用）；确认接盘需带 `contextDigest` 在 UI 触发以防 TOCTOU。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
+18. 更新检测优先调用 `team_provider_probe({ checkUpdate: true })`（`team_provider_check_updates` 为已弃用兼容只读入口）；离线或查询失败时说明降级状态，不阻断任务。
 19. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
 
 ## 宿主主导的多轮讨论与总结协议

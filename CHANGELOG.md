@@ -4,6 +4,26 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.23.0] - 2026-12-21
+
+### 安全与协议修复
+- **ACP 授权 fail-closed 与降级修正**：单次 `allow` 仅精确匹配 `allow_once`，严禁升级至 `allow_always` 或按子串模糊命中；缺少匹配项时拒绝/取消而不硬编码发字符串。`doubao` ACP 路径改用实际 provider 做思考强度降级与登录提示。ACP 鉴权错误（`AcpAuthError`）直接失败，不再静默回退至可能放宽权限的 headless；跨厂统一收集 `permission_denials` 至任务字段。
+- **OpenCode 重试与能力表对齐**：降级重试复用单次计算的 `opencodeContextInjected` 与 `opencodeInjectedEnv`；统一 `doubao` 在 `provider-manifest.ts` 与 `capabilities.ts` 的无 resume 声明。
+- **上下文截断与协议漂移基线**：截断实体保护正则补齐十进制/十六进制数字实体（`&#123;` / `&#x1F;`）；`provider-manifest.ts` 新增 `capabilityVerified`（`captured` / `documented` / `unverified`）并将未抓包厂商 `usage` 强制标为 `unreported`；`health.ts` 输出只读 `protocolDrift` 提示（绝不自动改写 CLI 参数），新增诚实标注来源的合成 NDJSON 协议夹具（`claude` / `codex` / `antigravity`）。
+- **接力预览与会话隔离**：新增纯函数 `buildTakeoverRelay`（严格执行脱敏 → 转义 → 实体安全预算截断 → 包裹闭合标签 → `contextDigest`），以 `0o600` 原子落盘并仅记录被剥离的 env 键名；`team_task_detail` 支持只读 `takeoverPreview`（无需 `sessionNonce`，只读模式可见），`team_task_takeover` 校验 `contextDigest` 防 TOCTOU。`team_snapshot` 默认仅返回同会话正文及跨会话 `crossSessionSlots` 轻量计数（`includeCrossSession: true` 时外会话标记 `hostIsolated: true`）；Standalone 无 `sessionId` 时明确拒管宿主任务并提示「此任务归原宿主管理，请回原窗口操作」。
+- **工具契约与门禁**：冻结 MCP 工具数为 40 个，16 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true`；修正 `team_provider_models` / `team_provider_check_updates` 为普通读策略，标弃用 4 个重叠工具并压缩冗余描述；同步根目录与 `claude-code-plugin` 的 `SKILL.md` 单一源并在 `scripts/check.mjs` 加入一致性断言；补齐 `serverChunks` 总量（`<= 540,000 B`）与 `core-*.js`（`<= 170,000 B`）硬门禁及 `store.ts` / `tools.ts` 行数警戒。
+
+### 性能、存储与跨平台
+- **Store 缓存与退出崩溃刷盘修复**：超过 200 任务存在 `evictedIds` 时保留 `listCache` 热缓存，避免 `listTasks()` 退化为 O(N) 同步重载；修复 `flushAllSync()` 反条件并清理 `persistQueues` 与 `lastDeferSignalAt`，退出不再重写已落盘老任务至 `.crash2.tmp`。
+- **审计日志自动轮转与尾读**：`approvals.jsonl` 与 `merges.jsonl` 统一执行 4 MB 串行写前轮转（保留 `.1.jsonl`）与 256 KB 尾读，轮转/写入失败仍严格 fail-closed。
+- **macOS 进程身份与路径告警**：`process-identity.ts` 补齐 `darwin` 下基于 `ps -o lstart=` 的进程启动时间解析；`paths.ts` 保留 `~/.qoder-cn` 兼容回退并显式 stderr 告警；`claude-code-plugin/.mcp.json`、`codex-plugin/config.toml.example` 与 `sync-antigravity.mjs` 统一显式保留/校验 `CLI_TEAM_DATA_DIR`。
+- **死代码清理与开关治理**：移除 `ui.ts` 废弃 `chunkBodies`、`standalone.ts` 死正则 `UI_CHUNK_PATH_RE`、`tasks.ts` `shutdown()` 双关 ACP、`tools.ts` 重复鉴权与 `settings.ts` 冗余 500ms 轮询；`features.ts` 保留 25 项注册表兼容并新增 5 项用户可见开关子集及 `resolveWatchdogMultiSignalMode()`（`off|shadow|enforce`）；`bench.mjs` 新增 `--evict`（`taskCount=250`）。
+
+### 界面体验与直白回执
+- **第一层人话化与传话回执条**：新增纯映射字典 `src/shared/receipt-copy.ts`，对话与任务详情顶部挂载可折叠「传话回执条」（原始枚举/技术键与版本漂移提示收进折叠详情）；修复重复「估算 tokens」、WSL 目录提示与 `diff-drawer` 原生开关名（改为白话 + 一键跳设置页，`mergeWorktreeReview` 保持默认关闭）；`ui-check.mjs` 加入 8 项第一层禁词回归断言。
+- **防丢轻闭环**：按会话隔离输入草稿、提交防双击并在失败时保留草稿（零自动重试）；`session_expired` 干净锁定输入；`cancelled` 与限流卡片补充「再试一次 / 换个 CLI」入口；对话栏复用「查看改动」打开 Diff 抽屉；接盘面板接入只读接力预览并绑定 `contextDigest`。
+- **单 IIFE 严控体积**：浏览器包移除 `features.ts` 依赖，`dist/app.js` `320,913 B`（`+4,327 B`）、`dist/app.css` `90,217 B`（`+1,283 B`），合计净增 `+5,610 B`（严守 `<= 6,144 B` 预算）。
+
 ## [0.22.1] - 2026-12-21
 
 ### 修复

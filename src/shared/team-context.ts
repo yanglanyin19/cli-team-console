@@ -170,8 +170,8 @@ function truncateToBudget(body: string, maxChars: number, maxTokens: number): { 
   while (end > 0 && estimateTokens(body.slice(0, end)) > tokenLimit) {
     end = Math.floor(end * 0.8)
   }
-  // Never cut an escaped entity in half.
-  const cut = body.slice(0, end).replace(/&[A-Za-z]{0,4}$/, "")
+  // Never cut an escaped named or numeric HTML/XML entity (e.g. &lt;, &#123;, &#x1F;) in half.
+  const cut = body.slice(0, end).replace(/&(?:#[xX][0-9A-Fa-f]{0,8}|#\d{0,10}|[A-Za-z]{0,8})$/, "")
   return { text: `${cut}${marker}`, truncated: true }
 }
 

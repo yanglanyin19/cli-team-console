@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.22.1）
+# 架构说明（0.23.0）
 
 ## 目标
 
@@ -14,9 +14,10 @@
 ### shared
 
 - `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、Worktree Diff/Merge、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：25 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（0.21.0 新增首屏磁盘快照缓存、增量快照、事件驱动刷新、UI 流式合帧、写盘崩溃保护、看门狗多信号影子/强制执行、会话进程复用、OpenCode 上下文注入），以及 `switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`：25 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（含 `USER_FACING_SWITCH_NAMES` 5 个设置页用户可见开关：`mergeWorktreeReview`、`wslCliBridge`、`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；`sessionT3Layout` 标记为 `deprecated: true, tier: "legacy"` 兼容保留），提供 `resolveWatchdogMultiSignalMode()`（`off|shadow|enforce`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/receipt-copy.ts`：0.23.0 新增纯函数人话字典，导出 `buildReceiptCopy()`（返回 `{ headline, touchesOriginalDir, nextAction, badges }`）与仅进折叠详情的 `buildReceiptDetailLines()`，避免第一层 UI 暴露原始枚举/技术键。
 - `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。0.22.0 起把 provider 专属启动参数降级正则内联于此，断开对 `provider-manifest.ts` 的依赖，避免 5.3KB 纯数据被打入浏览器 `app.js`。
-- `src/shared/provider-manifest.ts`：内置 CLI 调用/解析策略的纯数据清单（resume/continue 策略、位置提示符 `--` 分隔、宿主环境变量剔除、usage 上报元数据）与 `assertArgvBounds()`；0.22.0 起仅服务端使用，不进入浏览器包。
+- `src/shared/provider-manifest.ts`：内置 CLI 调用/解析策略的纯数据清单（resume/continue 策略、位置提示符 `--` 分隔、宿主环境变量剔除、usage 上报元数据、0.23.0 新增 `capabilityVerified: "captured" | "documented" | "unverified"` 与可选 `fixtureAnchor`、`effectiveUsageStatus()`）与 `assertArgvBounds()`；0.22.0 起仅服务端使用，不进入浏览器包。
 - `src/shared/usage.ts`：Token 用量归一化与 `UsageAccumulator`（三态 `verified`/`partial`/`unreported`、`cacheHitRate`，绝不估算），供 headless/ACP 汇总。
 - `src/shared/usage-hud.ts`：无 DOM 依赖的 Token HUD 文本格式器 `tokenHudText()`，UI 与测试共享三态契约。
 - `src/shared/antigravity-policy.ts`：Antigravity 权限策略纯装配的规范实现（沙箱探测、会话级 `--settings`、内置 Deny、额外放行校验、`unrestricted` 门禁、只读全局片段）；`src/server/antigravity-policy.ts` 仅为兼容 re-export。
@@ -40,7 +41,7 @@
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
 - `src/server/antigravity-policy.ts`：0.22.0 兼容 re-export（`export * from ../shared/antigravity-policy.js`）；规范实现已迁至 `src/shared/antigravity-policy.ts`，使 UI 不再依赖 server 层。
 - `src/server/acp-runner.ts`：通用 ACP v1 NDJSON 客户端（支持 `antigravity` `acp --stdio` 与 `doubao` `acp serve` 两类 Profile，永不自动绕过权限），维护 generation 与单会话热复用状态机，失败时确定性回退 headless。
-- `src/server/tools.ts`：MCP 工具定义、参数校验、`team_snapshot` 条件响应（0.21.0 支持 `incremental` 增量 delta 与磁盘快照缓存写入）、`team_watchdog_decision`、`team_task_detail` 分页读取、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`，以及运行期 `sessionNonce` 对 `appOnlyMeta` 工具的防混淆代理校验。
+- `src/server/tools.ts`：冻结 40 个 MCP 工具定义、参数校验、`team_snapshot` 条件响应（默认仅返回同会话任务正文与 `crossSessionSlots` 轻量占槽计数，`includeCrossSession: true` 标记外会话任务 `hostIsolated: true`）、`team_watchdog_decision`、`team_task_detail` 分页及只读 `takeoverPreview`、`team_task_takeover`（校验 `contextDigest` 防 TOCTOU）、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`；16 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true` 并由运行期 `sessionNonce` + `assertTaskOwner` 强校验（Standalone 拒管宿主带 `sessionId` 任务）。
 - `src/server/tasks.ts`：薄编排门面（`<= 800` 行硬预算，0.22.0 解耦目标），将调度（`task-scheduler.ts`）、执行细节（`task-execution.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
 - `src/server/worktree-merge.ts`：按需加载的 Worktree Unified Diff 审查、`git merge-tree --write-tree` 零副作用预检、5 分钟一次性 `confirmToken`、`--no-ff` 安全合并、备份引用 `refs/cli-team-backup/<taskId>`、先写 `<data>/audit/merges.jsonl` 审计、24 小时 `git revert -m 1` 撤销与二次确认清理。
 - `src/server/runtime-auth.ts`：运行期每进程 256-bit `sessionNonce` 生成、UI HTML `<meta name="cli-team-nonce">` 注入追踪与恒定时间校验。
@@ -49,7 +50,7 @@
 - `src/server/task-watchdog-control.ts`：看门狗用户决定（continue/extend/terminate）模块，独立于 tasks.ts 行数预算之外。
 - `src/server/acp-baseline.ts`：ACP 基线键独立小模块，供 tasks.ts 零成本 re-export，避免启动时加载 ACP 运行时。
 - `src/server/task-deps.ts`：TaskManager 重模块（adapters/models/skills/task-acp/task-headless）懒加载封装。
-- `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；复用 `buildTeamContext` 白名单/脱敏/只读数据块，不自动换模型或扩权。
+- `src/server/task-recovery.ts`：用户触发的原地重试与换人接盘；0.23.0 抽出唯一纯函数 `buildTakeoverRelay(task, tasks, options?)`（严格顺序：投影 → 脱敏与仅记已剥离 env 键名 → `escapeDataAngles` → 实体安全预算截断 → 包裹 `</team-readonly-context>` → sha256 `contextDigest`），以 `0o600` 原子落盘 `<dataDir>/relays/<taskId>.json` 替代易失内存 Map，并提供 `previewTakeover` 与 `expectedContextDigest` TOCTOU 校验；不自动换模型或扩权。
 - `src/server/concurrency-guard.ts`：进程存活性判定与 `scopePaths` / `modifiedFiles` 交叉重叠纯函数检测。
 - `src/server/adapters.ts`：CLI 参数构建与输出解析的聚合入口；具体实现在 `src/server/adapters/*.ts`（`catalog.ts` 及各 CLI 适配器）。通用文本 CLI 复用目录 `promptArgs`；结构化错误解析受 `adapter.structuredErrors` 门控。
 - `src/server/adapters/`（`*.ts`）：0.22.0 按 provider 拆分的适配器实现（antigravity/claude/codebuddy/codex/doubao/opencode/qoder/qwen + catalog/common），保持 `adapters.ts` 聚合语义不变。
@@ -63,7 +64,7 @@
 - `src/server/health.ts`：版本、认证、额度与更新探测（三者并发只读执行）；安装/更新任务状态、流式行缓冲、损坏启动器识别与 Python 解释器解析；`health.probeCache` 开启时带来源/时间戳与失败退避。
 - `src/server/models.ts`：只读模型发现与内存/磁盘双层 SWR 缓存，支持 `cachedOnly` 秒返与 `force` 强制重扫；0.21.0 为 OpenCode 增加可核验 `billing`（免费/付费/未知）、`contextMax`/`contextSource`（用户覆盖 > `limit.context` > 未知）、任务级 `resolveModelSnapshot` 冻结与 `OPENCODE_CONFIG_CONTENT` 最小合并注入（仅 standalone，已验证，不改 `opencode.json`）。0.22.0 增加按 `provider + cacheFile` 的实时发现单飞（并发共享一次 CLI 启动）、进程级持久化失败冷却（`cooldowns` / `forcedCooldowns`，重启后仍生效）、`cachedOnly` 无缓存时只返回本地配置/内置模型或空结果且绝不后台启动 CLI、以及仅在已有旧缓存且非冷却时才执行的 SWR 后台刷新。
 - `src/server/config.ts`：默认配置、Provider 目录映射、配置补丁校验（0.21.0 新增 `watchdog` 校验与 `modelContextOverrides` 净化）与目录外 provider 过滤。
-- `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁与 fail-closed 中断恢复守卫；revision 递增与 `onRevision` 订阅（standalone 事件驱动刷新）、每任务 `taskRevision`（增量快照）、按任务串行写队列与原子写、`flushAllSync()` 崩溃同步 flush、看门狗信号 JSONL 串行追加，以及 `.jsonl` 懒加载与旧 task JSON 兼容读。
+- `src/server/store.ts`：配置、任务、Run 与健康快照持久化；启动写锁与 fail-closed 中断恢复守卫；revision 递增与 `onRevision` 订阅、每任务 `taskRevision`（增量快照）、`evictedIds` 下保持 `listCache` 热缓存、按任务串行写队列与原子写、修正后的 `flushAllSync()` 崩溃同步 flush（`inflightPersistIds` 追踪且清理完成队列）、`approvals.jsonl` / `merges.jsonl` 统一 4MB 串行写前轮转（保留 `.1.jsonl`）与 256KB 尾读（fail-closed），看门狗信号 JSONL 串行追加，以及 `.jsonl` 懒加载与旧 task JSON 兼容读。
 - `src/server/assets.ts` / `src/server/ui.ts`：图片 DataURL、自包含 UI HTML 与按需 MCP 资源读取。
 - `src/server/skills.ts`：内置与可信技能目录保持兼容；双源目录汇总宿主与目标或已启用 CLI 的全局技能，只接受严格 `skills/*/SKILL.md` 边界，并对子目录、文件、realpath 与符号链接做复核。
 - `src/server/mcp-discovery.ts`：纯只读 MCP 发现模块，只读取白名单配置，输出安全来源名与零凭证脱敏 JSON 摘要；不写入、不启动子进程。
@@ -223,7 +224,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（0.22.0 解耦目标）、`server.mjs <= 350 KiB`、`app.js <= 336 KiB`、`app.css <= 95 KiB` 与总 `dist <= 960 KB`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 350 KiB`、服务端全分块 `serverChunks <= 540,000 B`（`> 525,000 B` 告警）、`core-*.js <= 170,000 B`、`app.js <= 336 KiB`、`app.css <= 95 KiB` 与总 `dist <= 960 KB`，并对 `store.ts`（基线 1,364 行）/`tools.ts`（基线 2,045 行）输出非致命增长告警，同时校验单一 `SKILL.md` 源一致性、版本一致性与 16 个 appOnly 写工具显式 `appOnlyWrite: true`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

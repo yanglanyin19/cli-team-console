@@ -70,8 +70,9 @@ const CAPABILITY_MATRIX: Record<string, CapabilityEntry> = {
   doubao: {
     reasoningEfforts: DOUBAO_EFFORTS,
     contextWindows: EMPTY_LIST,
-    supportsNativeResume: true,
-    supportsContinue: true,
+    // 与 provider-manifest.ts (NO_RESUME) 及 headless 适配器对齐：豆包 headless 不使用 --resume/-c/--continue。
+    supportsNativeResume: false,
+    supportsContinue: false,
   },
   opencode: {
     // opencode v2.4.5 支持 --model provider/model#variant + --thinking + --standalone

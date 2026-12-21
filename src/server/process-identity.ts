@@ -66,17 +66,77 @@ export function sameProcessStartTime(a: unknown, b: unknown, toleranceMs = 2000)
   return Math.abs(left - right) <= toleranceMs
 }
 
-function runExecutable(file: string, args: string[], timeoutMs = 3000): Promise<string | null> {
+const DARWIN_MONTHS: Record<string, number> = {
+  Jan: 0,
+  Feb: 1,
+  Mar: 2,
+  Apr: 3,
+  May: 4,
+  Jun: 5,
+  Jul: 6,
+  Aug: 7,
+  Sep: 8,
+  Oct: 9,
+  Nov: 10,
+  Dec: 11,
+}
+
+const DARWIN_LSTART_RE = /^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)\s+([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})$/
+
+/**
+ * Pure parser for macOS `ps -o lstart= -p <pid>` output (run with LC_ALL=C).
+ * Format example: `Mon Dec 21 20:53:16 2026` or `Mon Dec  1 08:05:09 2026`.
+ * Interpreted in local time (matching `ps` output) and returned as ISO UTC.
+ */
+export function parseDarwinPsLstart(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null
+  const match = DARWIN_LSTART_RE.exec(raw.trim())
+  if (!match) return null
+  const month = DARWIN_MONTHS[match[1]]
+  if (month === undefined) return null
+  const day = Number(match[2])
+  const hour = Number(match[3])
+  const minute = Number(match[4])
+  const second = Number(match[5])
+  const year = Number(match[6])
+  if (year < 1970 || year > 9999) return null
+  if (day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null
+  const date = new Date(year, month, day, hour, minute, second)
+  // Reject calendar rollovers such as Feb 31.
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month ||
+    date.getDate() !== day ||
+    date.getHours() !== hour ||
+    date.getMinutes() !== minute ||
+    date.getSeconds() !== second
+  ) {
+    return null
+  }
+  return date.toISOString()
+}
+
+function runExecutable(
+  file: string,
+  args: string[],
+  timeoutMs = 3000,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | null> {
   return new Promise((resolve) => {
     try {
-      execFile(file, args, { timeout: timeoutMs, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
-        if (error) {
-          resolve(null)
-          return
-        }
-        const text = String(stdout ?? "").trim()
-        resolve(text || null)
-      })
+      execFile(
+        file,
+        args,
+        { timeout: timeoutMs, windowsHide: true, encoding: "utf8", ...(env ? { env } : {}) },
+        (error, stdout) => {
+          if (error) {
+            resolve(null)
+            return
+          }
+          const text = String(stdout ?? "").trim()
+          resolve(text || null)
+        },
+      )
     } catch {
       resolve(null)
     }
@@ -120,6 +180,15 @@ export async function resolveProcessStartTime(pid: number): Promise<string | nul
     } catch {
       return null
     }
+  }
+  if (process.platform === "darwin") {
+    const raw = await runExecutable(
+      "ps",
+      ["-o", "lstart=", "-p", String(pid)],
+      3000,
+      { ...process.env, LC_ALL: "C" },
+    )
+    return parseDarwinPsLstart(raw)
   }
   return null
 }

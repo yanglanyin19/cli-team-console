@@ -5,6 +5,7 @@ import type {
   CustomProviderConfig,
   DataDirSource,
   DialogLayout,
+  FeatureFlags,
   MemberSnapshot,
   PermissionDenial,
   ProviderCommands,
@@ -35,8 +36,64 @@ import { extractCallToolError, unwrapStructured } from "./bridge.js"
 import { BUILTIN_PROVIDER_ORDER } from "./assets.js"
 import { asArray, asNumber, asString, isRecord } from "./dom.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
-import { normalizeFeatureFlags } from "../shared/features.js"
 import type { TaskUsageSummary } from "../shared/usage.js"
+
+/** Browser-side default flags (keeps internal pipeline switch prose out of app.js). */
+export const DEFAULT_UI_FEATURES: FeatureFlags = {
+  avatarCustomUpload: true,
+  adapterStructuredErrors: true,
+  flowDataSource: true,
+  flowCanvas: true,
+  memberView: true,
+  antigravityScopedHeadless: true,
+  antigravityAcpTransport: false,
+  doubaoAcpTransport: false,
+  healthProbeCache: true,
+  storeIdleSkipScan: true,
+  eventFrameCoalesce: true,
+  capabilityNegotiation: true,
+  taskWatchdog: true,
+  wslCliBridge: false,
+  sessionT3Layout: false,
+  mergeWorktreeReview: false,
+  snapshotDiskCache: true,
+  incrementalSnapshot: true,
+  eventDrivenRefresh: true,
+  uiStreamFrameCoalesce: true,
+  storeCrashFlush: true,
+  watchdogMultiSignalShadow: true,
+  watchdogMultiSignalEnforce: false,
+  sessionProcessReuse: false,
+  opencodeContextInjection: true,
+}
+
+/** At most 5 user-facing switches exposed in Settings (synced with USER_FACING_SWITCH_NAMES). */
+export const UI_USER_SWITCHES: ReadonlyArray<{
+  name: keyof FeatureFlags
+  label: string
+  description: string
+  defaultEnabled: boolean
+}> = [
+  { name: "mergeWorktreeReview", label: "Worktree 合并审查", description: "开启差异审查与本地合并；默认关闭仅只读预检。", defaultEnabled: false },
+  { name: "wslCliBridge", label: "WSL CLI 桥接", description: "允许探测并执行 WSL 内的 CLI（与 Windows 目录隔离）。", defaultEnabled: false },
+  { name: "antigravityAcpTransport", label: "Antigravity ACP 通道", description: "开启实时审批与单会话热复用。", defaultEnabled: false },
+  { name: "doubaoAcpTransport", label: "豆包 ACP 通道", description: "开启单会话热复用，不支持时回退。", defaultEnabled: false },
+  { name: "taskWatchdog", label: "任务看门狗与恢复", description: "静默只提示不自动杀，保留现场供重试或接盘。", defaultEnabled: true },
+]
+
+function normalizeUiFeatures(value: unknown): FeatureFlags {
+  const out: FeatureFlags = { ...DEFAULT_UI_FEATURES }
+  if (!isRecord(value)) return out
+  for (const key of Object.keys(DEFAULT_UI_FEATURES) as Array<keyof FeatureFlags>) {
+    const raw = value[key]
+    if (typeof raw === "boolean") out[key] = raw
+    else if (typeof raw === "string") {
+      const s = raw.trim().toLowerCase()
+      if (s) out[key] = !(s === "0" || s === "false" || s === "off")
+    }
+  }
+  return out
+}
 
 export class DataError extends Error {
   constructor(message: string) {
@@ -489,6 +546,7 @@ function normalizeTask(value: unknown, fallback?: TeamTask): UiTask | null {
           ? { watchdogPrompt: fallback.watchdogPrompt }
           : {}),
     ...(value.watchdogTerminated === true ? { watchdogTerminated: true } : {}),
+    ...(value.hostIsolated === true ? { hostIsolated: true } : {}),
     ...(isRecord(value.modelSnapshot) && typeof value.modelSnapshot.model === "string"
       ? { modelSnapshot: value.modelSnapshot as unknown as TeamTask["modelSnapshot"] }
       : fallback?.modelSnapshot
@@ -579,6 +637,19 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
     sourceRaw === "host" || sourceRaw === "live" || sourceRaw === "cache" || sourceRaw === "stale-cache" || sourceRaw.startsWith("wsl:")
       ? (sourceRaw as ProviderHealth["source"])
       : undefined
+  const driftRaw = isRecord(record.protocolDrift) ? record.protocolDrift : undefined
+  const protocolDrift =
+    driftRaw && (driftRaw.status === "aligned" || driftRaw.status === "drift" || driftRaw.status === "unverified")
+      ? {
+          status: driftRaw.status as "aligned" | "drift" | "unverified",
+          capabilityVerified: (driftRaw.capabilityVerified === "captured" || driftRaw.capabilityVerified === "documented" || driftRaw.capabilityVerified === "unverified"
+            ? driftRaw.capabilityVerified
+            : "unverified") as "captured" | "documented" | "unverified",
+          fixtureAnchor: asString(driftRaw.fixtureAnchor) || undefined,
+          detectedVersion: asString(driftRaw.detectedVersion) || undefined,
+          detail: asString(driftRaw.detail) || undefined,
+        }
+      : undefined
   return {
     providerId,
     installed: record.installed === true,
@@ -599,6 +670,7 @@ function normalizeHealth(value: unknown, providerId: string): ProviderHealth {
     checkedAt: asString(record.checkedAt) || undefined,
     ...(source ? { source } : {}),
     ...(asString(record.cachedAt) ? { cachedAt: asString(record.cachedAt) } : {}),
+    ...(protocolDrift ? { protocolDrift } : {}),
   }
 }
 
@@ -784,10 +856,11 @@ export function normalizeSnapshot(value: unknown): TeamSnapshot {
       cats,
       avatars,
     },
-    features: normalizeFeatureFlags(value.features),
+    features: normalizeUiFeatures(value.features),
     serverIdentity: normalizeServerIdentity(value.serverIdentity),
     ...(value.cached === true ? { cached: true } : {}),
     ...(asString(value.cachedAt) ? { cachedAt: asString(value.cachedAt) } : {}),
+    ...(value.standaloneMode === true ? { standaloneMode: true } : {}),
     ...(normalizeDelta(value.delta) ? { delta: normalizeDelta(value.delta) } : {}),
   }
 }

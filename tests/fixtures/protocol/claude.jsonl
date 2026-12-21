@@ -1,0 +1,5 @@
+{"_fixture":"synthesized-schema-derived","type":"system","subtype":"init","session_id":"[REDACTED_SESSION_ID]","cwd":"[REDACTED_CWD]","model":"[REDACTED_MODEL]","tools":["Read","Edit","Bash"]}
+{"_fixture":"synthesized-schema-derived","type":"system","subtype":"auth","authenticated":true,"authMethod":"[REDACTED_AUTH_METHOD]"}
+{"_fixture":"synthesized-schema-derived","type":"system","subtype":"models","models":[{"id":"claude-sonnet-example","name":"Claude Sonnet (schema example)"}]}
+{"_fixture":"synthesized-schema-derived","type":"result","subtype":"success","is_error":false,"session_id":"[REDACTED_SESSION_ID]","result":"OK","permission_denials":[{"tool":"Bash","command":"[REDACTED_CMD]"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}
+{"_fixture":"synthesized-schema-derived","type":"result","subtype":"error_during_execution","is_error":true,"session_id":"[REDACTED_SESSION_ID]","errors":["[REDACTED_ERROR]"]}

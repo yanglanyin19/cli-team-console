@@ -578,8 +578,33 @@ export interface TeamTask {
   watchdogTerminated?: boolean
   /** 派发时冻结的模型元数据（计费/上下文上限/来源），不改变默认模型。 */
   modelSnapshot?: TaskModelSnapshot
+  /** True when viewed from a different session / Standalone without ownership (read-only D7 isolation). */
+  hostIsolated?: boolean
   /** 流式 token 用量汇总（三态诚实契约：verified / partial / unreported）。 */
   usage?: TaskUsageSummary
+}
+
+/** Read-only takeover relay snapshot persisted with mode 0o600 (0.23.0 P0-4). */
+export interface TakeoverRelaySnapshot {
+  taskId: string
+  text: string
+  contextDigest: string
+  includedTaskIds: string[]
+  redactionCount: number
+  truncated: boolean
+  charCount: number
+  estimatedTokens?: number
+  /** Stripped environment variable key names ONLY (never values). */
+  strippedEnvKeys?: string[]
+  createdAt?: string
+}
+
+/** Lightweight cross-session slot counts (no foreign task bodies in default snapshot). */
+export interface CrossSessionSlots {
+  total: number
+  active: number
+  sessionCount: number
+  byStatus: Record<string, number>
 }
 
 export interface TeamRun {
@@ -646,6 +671,14 @@ export interface ProviderHealth {
   cachedAt?: string
   /** Runtime capabilities probed for this provider (e.g. native sandbox). */
   capabilities?: { sandbox?: SandboxCapability }
+  /** Read-only protocol drift hint comparing detected CLI version to fixture anchor (0.23.0). */
+  protocolDrift?: {
+    status: "aligned" | "drift" | "unverified"
+    capabilityVerified: "captured" | "documented" | "unverified"
+    fixtureAnchor?: string
+    detectedVersion?: string
+    detail?: string
+  }
 }
 
 export interface ProviderModelOption {
@@ -819,6 +852,10 @@ export interface TeamSnapshot {
   /** 本快照直接来自首屏磁盘缓存（后台仍在刷新）。 */
   cached?: boolean
   cachedAt?: string
+  /** True when served from standalone browser mode (D7 isolation). */
+  standaloneMode?: boolean
+  /** Lightweight counts of tasks owned by other host sessions (no bodies in default snapshot). */
+  crossSessionSlots?: CrossSessionSlots
   /** 增量快照元数据（incrementalSnapshot）：任务只含变更项，前端按 order 合并。 */
   delta?: {
     incremental: true
