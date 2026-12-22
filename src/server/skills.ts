@@ -29,7 +29,7 @@ function pluginBundleVersion(): string {
       // Try next source.
     }
   }
-  cachedPluginVersion = "0.23.0"
+  cachedPluginVersion = "0.24.0"
   return cachedPluginVersion
 }
 const FORBIDDEN_FRONTMATTER_KEYS = new Set([

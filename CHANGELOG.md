@@ -4,6 +4,25 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.24.0] - 2026-12-22
+
+### 新增
+- **统一设置中心（Master-Detail）**：设置页重构为单页分区导航（CLI 与模型 / 外观与主题 / 调度与并发 / 安全与审批 / 看门狗与运行 / 环境与诊断）+ 跨分区即时搜索，取代旧「常用 / 进阶 / 高级」三档结构；首屏聚焦已安装并启用的 CLI。
+- **四套新材质主题**：新增液态玻璃、磨砂玻璃、羊皮纸、棱镜暗曜；正文与次级文字（含 `--text-3` / `--text-4`）对比度均 ≥ 4.5:1，并在 `prefers-reduced-motion` / `prefers-reduced-transparency` / `data-reduced-effects` 下自动降级为高不透明度纯色表面。
+- **命令面板与脱敏复盘导出**：新增 `Ctrl/Cmd+K` 命令面板（模糊切换视图与 11 套主题、打开设置分区、刷新快照、打开活跃任务 Diff、运行 Doctor）；一键导出当前会话/Run 脱敏复盘（Markdown/JSON，纯客户端 Blob 下载，零服务端调用，内容经二次脱敏与字节上限截断）。
+- **对话与任务增强**：事件分类过滤、按文件折叠 Diff 与上下文水位条；另预留独立的无副作用 Git 检查点模块 `checkpoints.ts`（尚未接入 MCP 工具或 UI）。
+
+### 性能与存储
+- **硬预算 +20%**：源码行数/字节、`app.js`、`app.css`、`server.mjs`、server chunks、core chunk 与 dist 总量统一上调 20%（`1.15 × 1.2 = 1.38`），并同步 `scripts/check.mjs` 与 `docs/agent/architecture.json`。
+- **热点拆模块**：新增 `store-audit.ts`、`store-codec.ts`、`src/server/tools/*`、`opencode-daemon.ts`、`worktree-pool.ts`、`checkpoints.ts` 与 `src/shared/export-bundle.ts`、`command-palette.ts`、`styles-hub.css`、`styles-features.css`，整体开关增至 26 项（新增内部开关 `opencodeDaemonPool`，默认关闭）。
+- **冷启与热路径**：紧凑单行任务 JSON（旧美化 JSON 仍可读）、`tasks-index.json` 索引、按 revision 冻结的快照片段缓存、`opencodeDaemonPool` 守护进程池，以及预留的 `WorktreeWarmPool` 工作树预热池（尚未自动调用 `warm()` 预热，恒定确定性回退 `prepareExecutionWorktree`）；入口保留 `setTimeout(..., 60)` 延迟加载 `core.js` 以保护冷启 `emptySnapshot <= 15ms` 快路径。
+
+### 修复
+- **降级重试自相矛盾**：修复降级参数重试仍输出「不会自动重试 / CLI 调用失败」的矛盾错误事件；`waitForProcess` 抛错时也通过 try/finally 补齐首错，避免丢失。
+- **`_appNonce` 兼容补丁**：当宿主剥离 `_meta` 时按工具名单回退 `_appNonce`，保持恒定时间校验与 fail-closed，不向只读/非 appOnlyWrite 工具注入。
+- **跨平台测试夹具**：修复 9 个跨平台（Windows / Linux / macOS）测试夹具。
+- **更新链路三项修复**：`health.ts` `commandArgv()` 对与 `provider.executable` / 自定义可执行路径同名的首个 token 去重（修复 `qodercli qodercli update` 等自更新 CLI 误把命令当提示词执行）；`checkAllUpdates()` 改调 `team_provider_probe({ checkUpdate: true, allProviders: true })` 取代已弃用且被宿主禁用的 `team_provider_check_updates`；新增 `buildNpmNoUserconfigRetryArgs()` 在 `npm` 命中 `is not a legal HTTP header value` 时自动跳过无效 userconfig 重试一次。
+
 ## [0.23.0] - 2026-12-21
 
 ### 安全与协议修复

@@ -7,6 +7,7 @@
  * dynamic import that starts right after stdin listeners are attached.
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs"
+import * as nodeModule from "node:module"
 import path from "node:path"
 import { freezeDataDirInfo, serverPaths } from "./paths.js"
 import type { CoreApi } from "./core.js"
@@ -40,13 +41,33 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.23.0"
+  return "0.24.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
 // fast path below reads straight from this frozen location.
 freezeDataDirInfo()
 const entryPaths = serverPaths()
+
+// V8 code/bytecode compile cache (Node >= 22.8 native `module.enableCompileCache`).
+//
+// Cold starts of the bundled server re-parse every lazily-imported chunk. The
+// cache persists compiled V8 code for the next process so subsequent starts
+// skip the parse cost. Guarded with a runtime `typeof` check plus try/catch so
+// Node 22.0~22.7 (no API) and unwritable/read-only data dirs never break
+// startup; `CLI_TEAM_DISABLE_COMPILE_CACHE=1` opts out. The call is a cheap
+// synchronous directory probe, so module evaluation stays light and no work is
+// moved onto the initialize hot path.
+if ((process.env.CLI_TEAM_DISABLE_COMPILE_CACHE ?? "").trim() !== "1") {
+  try {
+    if (typeof nodeModule.enableCompileCache === "function") {
+      nodeModule.enableCompileCache(path.join(entryPaths.tmp, "v8-cache"))
+    }
+  } catch {
+    // Older Node or an unwritable cache dir must never block startup.
+  }
+}
+
 // Version is read lazily on the first initialize so module evaluation does no
 // synchronous disk I/O before stdin listeners are attached.
 let serverVersionCache: string | null = null
@@ -379,8 +400,10 @@ async function handleRequest(request: unknown): Promise<void> {
           if (core) core.markInitializeServedAt(initializeServedAt)
         }
         // Reply first, then start loading the core graph in the background so
-        // the handshake is never delayed by heavy module parsing. A short delay
-        // lets a same-turn cold snapshot answer from the empty-data fast path.
+        // the handshake is never delayed by heavy module parsing. Keep a 60ms
+        // unref'd delay so a same-turn cold team_snapshot wins the emptySnapshot
+        // fast path (<=15ms) instead of blocking behind core.js evaluation;
+        // tryEmptySnapshot immediately schedules loadCore() at 0ms once replied.
         const preloadTimer = setTimeout(() => void loadCore(), 60)
         preloadTimer.unref()
         return

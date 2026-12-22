@@ -82,6 +82,15 @@ function hasStandaloneMeta(): boolean {
   return document.querySelector('meta[name="cli-team-standalone"]')?.getAttribute("content") === "1"
 }
 
+function readRuntimeNonce(): string {
+  const fromGlobal = (globalThis as { __CLI_TEAM_NONCE__?: unknown }).__CLI_TEAM_NONCE__
+  if (typeof fromGlobal === "string" && fromGlobal.trim()) return fromGlobal.trim()
+  if (typeof document !== "undefined") {
+    return document.querySelector('meta[name="cli-team-nonce"]')?.getAttribute("content")?.trim() || ""
+  }
+  return ""
+}
+
 export class HostBridge {
   private readonly callbacks: BridgeCallbacks
   private readonly pending = new Map<string | number, PendingRequest>()
@@ -100,6 +109,8 @@ export class HostBridge {
   private eventsHealthy = false
   /** standalone 会话过期后进入终态：停止重连/轮询，等待用户从终端重开。 */
   private expired = false
+  /** 记录转发 tools/call 时剥离 _meta 的 appOnlyWrite 工具，避免影响非 appOnlyWrite 工具的严格参数校验。 */
+  private readonly argNonceTools = new Set<string>()
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
@@ -170,7 +181,7 @@ export class HostBridge {
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.23.0" },
+        appInfo: { name: "cli-team-console", version: "0.24.0" },
         appCapabilities: {
           tools: { listChanged: false },
         },
@@ -240,17 +251,39 @@ export class HostBridge {
     mode: "read" | "write" = "read",
   ): Promise<T> {
     const timeoutMs = mode === "write" ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS
-    const nonce = typeof document !== "undefined"
-      ? document.querySelector('meta[name="cli-team-nonce"]')?.getAttribute("content")?.trim() || ""
-      : ""
-    const result = await this.request<T>(
-      "tools/call",
-      { name, arguments: args, ...(nonce ? { _meta: { sessionNonce: nonce } } : {}) },
-      { timeoutMs, label: `tools/call ${name}` },
-    )
-    const toolError = extractCallToolError(result)
-    if (toolError) throw new BridgeError(toolError, "tool_error", false, result)
-    return result
+    const nonce = readRuntimeNonce()
+    const send = async (useArgFallback: boolean): Promise<T> => {
+      const payloadArgs = useArgFallback && nonce ? { ...args, _appNonce: nonce } : args
+      const meta = !useArgFallback && nonce ? { _meta: { sessionNonce: nonce } } : {}
+      const result = await this.request<T>(
+        "tools/call",
+        { name, arguments: payloadArgs, ...meta },
+        { timeoutMs, label: `tools/call ${name}` },
+      )
+      const toolError = extractCallToolError(result)
+      if (toolError) throw new BridgeError(toolError, "tool_error", false, result)
+      return result
+    }
+    const useArg = mode === "write" && !this.isStandalone && this.argNonceTools.has(name) && Boolean(nonce)
+    try {
+      return await send(useArg)
+    } catch (error) {
+      // 某些 MCP Apps 宿主会剥离 iframe tools/call 的自定义 _meta；
+      // 仅在服务端写前明确报“缺少运行期 sessionNonce”（非错值、非超时、零副作用）时改走 _appNonce 重试一次。
+      if (
+        !useArg &&
+        mode === "write" &&
+        !this.isStandalone &&
+        Boolean(nonce) &&
+        error instanceof BridgeError &&
+        error.code === "tool_error" &&
+        /需要有效的运行期 sessionNonce/.test(error.message)
+      ) {
+        this.argNonceTools.add(name)
+        return await send(true)
+      }
+      throw error
+    }
   }
 
   async openLink(url: string): Promise<boolean> {
@@ -559,6 +592,18 @@ export function errorText(error: unknown): string {
 
 export function errorIsTimeout(error: unknown): boolean {
   return error instanceof BridgeError && error.timeout
+}
+
+/** 将保存成功态文案（如「模型设置已保存」「已启用 X」）转为自然失败标题，避免「已保存失败」。 */
+export function configFailureLabel(label: string): string {
+  if (label === "已自动保存") return "自动保存失败"
+  if (label.endsWith("已保存")) return `${label.slice(0, -3)}保存失败`
+  if (label.endsWith("已开启")) return `${label.slice(0, -3)}开启失败`
+  if (label.endsWith("已关闭")) return `${label.slice(0, -3)}关闭失败`
+  if (label.includes("已切换为")) return `${label.replace("已切换为", "切换为")}失败`
+  if (label.includes("已恢复")) return `${label.replace("已恢复", "恢复")}失败`
+  if (label.startsWith("已")) return `${label.slice(1)}失败`
+  return `${label}失败`
 }
 
 export function resultRevision(result: unknown): number {

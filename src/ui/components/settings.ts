@@ -27,11 +27,47 @@ import {
 } from "../assets.js"
 import { errorIsTimeout, errorText, extractCallToolError } from "../bridge.js"
 import { copyButton, modeLabel, providerAvatar, statusPill } from "./shared.js"
-import { el, icon, skillLabel, truncateMiddle, type IconName } from "../dom.js"
+import { el, icon, prefersReducedMotion, skillLabel, truncateMiddle, type IconName } from "../dom.js"
 import { confirmAction } from "./confirm.js"
 import { healthFromToolResult, UI_USER_SWITCHES } from "../model.js"
 import { STATUS_META } from "../status.js"
 import { THEME_OPTIONS } from "../theme.js"
+import "../styles-hub.css"
+
+/**
+ * Unified Settings Hub (0.24.0 Phase 3B): single-page Master-Detail layout.
+ * The six anchors below drive both the sticky sidebar nav and the panel stack.
+ * Themed preview swatches stay ahead of theme.ts: when the 3A merge adds
+ * liquid-glass / frosted-glass / parchment / prism, the matching cards light up
+ * automatically because we iterate THEME_OPTIONS dynamically.
+ */
+interface HubSection { key: string; label: string; icon: IconName }
+const HUB_SECTIONS: ReadonlyArray<HubSection> = [
+  { key: "providers", label: "CLI 与模型", icon: "cpu" }, { key: "appearance", label: "外观与主题", icon: "sparkle" },
+  { key: "execution", label: "调度与并发", icon: "branch" }, { key: "safety", label: "安全与审批", icon: "shield" },
+  { key: "runtime", label: "看门狗与运行", icon: "clock" }, { key: "environment", label: "环境与诊断", icon: "terminal" },
+]
+const HUB_SEARCH_ALIAS: Record<string, string> = {
+  providers: "providers provider cli model 模型 提供商 启用 安装 自定义 头像 思考 上下文",
+  appearance: "appearance theme color 外观 主题 配色 强调色 背景色 表面色 动效 透明",
+  execution: "execution concurrency scheduler parallel routing 调度 并发 路由 工作模式 视图",
+  safety: "safety approval worktree trust 安全 审批 合并 信任 目录 成员 权限",
+  runtime: "runtime watchdog 看门狗 运行 开关 阈值 静默 多信号 专家覆盖",
+  environment: "environment wsl doctor 环境 诊断 桥接 扫描 windows linux",
+}
+interface ThemeSwatch { bg: string; surface: string; line: string; accent: string; ink: string }
+const THEME_SWATCH: Record<string, ThemeSwatch> = {
+  system: { bg: "#141517", surface: "#1e2023", line: "#2c2f33", accent: "#5fd6ae", ink: "#e8eee9" }, dark: { bg: "#141517", surface: "#1e2023", line: "#2c2f33", accent: "#5fd6ae", ink: "#e8eee9" },
+  light: { bg: "#f6f1e7", surface: "#fffdf8", line: "#e4dccb", accent: "#2f8f6b", ink: "#241f18" }, midnight: { bg: "#0d1b2a", surface: "#152a3e", line: "#1f3a54", accent: "#4fd1c5", ink: "#e2edf5" },
+  forest: { bg: "#0f1f17", surface: "#16301f", line: "#24402e", accent: "#e0a63c", ink: "#e7f0e6" }, sand: { bg: "#efe6d6", surface: "#faf3e6", line: "#e0d2b8", accent: "#b8813f", ink: "#2c2417" },
+  sakura: { bg: "#fbeef1", surface: "#fff6f8", line: "#f2d7dd", accent: "#d6517e", ink: "#2e1b21" },
+  "liquid-glass": { bg: "#0b1220", surface: "rgba(140,180,255,0.18)", line: "rgba(160,190,255,0.28)", accent: "#7cc4ff", ink: "#eaf2ff" }, "frosted-glass": { bg: "#eef1f5", surface: "rgba(255,255,255,0.55)", line: "rgba(255,255,255,0.7)", accent: "#5b8def", ink: "#1e2733" },
+  parchment: { bg: "#efe4c9", surface: "#f7efdb", line: "#ddcda6", accent: "#8a6d3b", ink: "#332a1b" }, prism: { bg: "#12101c", surface: "#1d1930", line: "#2f2a46", accent: "#b07cff", ink: "#efe9ff" },
+}
+function themeSwatch(id: string): ThemeSwatch { return THEME_SWATCH[id] ?? THEME_SWATCH.dark }
+let cleanupSettingsScroll: (() => void) | null = null
+const hubDirtySections = new Set<string>()
+try { if (typeof document !== "undefined" && window.localStorage.getItem("cli-team-reduced-effects") === "true") document.documentElement.dataset.reducedEffects = "true" } catch { /* storage may be blocked in sandboxed webviews */ }
 
 const EFFORT_OPTION_LABEL: Record<string, string> = {
   none: "无",
@@ -1808,6 +1844,47 @@ function buildConcurrencySection(app: App, snapshot: TeamSnapshot): HTMLElement 
     "单 CLI 并发上限已保存",
   )
   section.appendChild(row)
+
+  // 自动路由策略 & 默认工作模式（白话文案，直接写回 TeamConfig）。
+  const routeRow = el("div", "provider-advanced")
+  const selectField = (
+    id: string,
+    label: string,
+    current: string,
+    options: Array<[string, string]>,
+    key: "selectionMode" | "defaultView",
+    toast: string,
+  ): void => {
+    const field = el("div", "field")
+    const name = el("label", "field-label")
+    name.htmlFor = id
+    name.textContent = label
+    const sel = document.createElement("select")
+    sel.className = "input input-compact"
+    sel.id = id
+    for (const [value, text] of options) sel.append(new Option(text, value))
+    sel.value = current
+    sel.addEventListener("change", () => app.queueConfigPatch({ [key]: sel.value }, toast))
+    field.append(name, sel)
+    routeRow.appendChild(field)
+  }
+  selectField(
+    "setting-selection-mode",
+    "自动路由策略",
+    snapshot.config.selectionMode === "manual" ? "manual" : "auto",
+    [["auto", "自动挑选已启用的 CLI"], ["manual", "每次手动指定 CLI"]],
+    "selectionMode",
+    "路由策略已保存",
+  )
+  selectField(
+    "setting-default-view",
+    "默认工作模式",
+    snapshot.config.defaultView === "chat" ? "chat" : "flow",
+    [["flow", "任务流程图"], ["chat", "对话工作台"]],
+    "defaultView",
+    "默认工作模式已保存",
+  )
+  section.appendChild(routeRow)
   return section
 }
 
@@ -1880,11 +1957,29 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   secondsField("acpIdleTimeoutMs", "ACP 热会话空闲（秒）", watchdog.acpIdleTimeoutMs ?? 300_000, false)
   section.appendChild(row)
 
-  const switchHead = el("p", "settings-note", "常用运行开关（仅展示用户级开关；关闭只降级对应能力，不改变写路径）")
+  // 多信号判活模式（off / shadow / enforce），底层写入两个灰度开关。
+  const multiField = el("div", "field")
+  const multiLabel = el("label", "field-label", "多信号判活模式")
+  const multiSelect = document.createElement("select")
+  multiSelect.className = "input input-compact"
+  multiSelect.dataset.watchdogMultiSignal = ""
+  multiSelect.append(new Option("关闭（仅单信号）", "off"), new Option("影子（只记录）", "shadow"), new Option("强制执行", "enforce"))
+  const featFlags = app.features as unknown as Record<string, boolean>
+  multiSelect.value = featFlags.watchdogMultiSignalEnforce === true ? "enforce" : featFlags.watchdogMultiSignalShadow !== false ? "shadow" : "off"
+  multiSelect.addEventListener("change", () => {
+    const mode = multiSelect.value
+    app.queueConfigPatch({ featureOverrides: { watchdogMultiSignalShadow: mode !== "off", watchdogMultiSignalEnforce: mode === "enforce" } }, "多信号判活模式已保存")
+  })
+  multiField.append(multiLabel, multiSelect)
+  section.appendChild(multiField)
+
+  const switchHead = el("p", "settings-note", "常用运行开关（仅展示用户级开关；关闭只降级对应能力，不改变写路径。Worktree 合并审查已上移到「安全与审批」）")
   section.appendChild(switchHead)
   const grid = el("div", "settings-switch-grid")
   const overrides = snapshot.config.featureOverrides ?? {}
   for (const descriptor of UI_USER_SWITCHES) {
+    // 合并审查开关在安全分区以白话文案单独呈现，避免重复控件。
+    if (descriptor.name === "mergeWorktreeReview") continue
     const current = app.features[descriptor.name] !== false
     const item = el("label", "settings-switch")
     const box = document.createElement("input")
@@ -2048,9 +2143,11 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const themeField = el("div", "field")
   const themeLabel = el("label", "field-label")
   themeLabel.htmlFor = "setting-theme"
-  themeLabel.textContent = "主题预设"
-  const themeSelect = el("select", "input")
+  themeLabel.textContent = "主题预设（点击卡片即时切换）"
+  // 隐藏但保留的 <select id="setting-theme">：兼容旧脚本、无障碍与键盘操作。
+  const themeSelect = el("select", "input sr-only")
   themeSelect.id = "setting-theme"
+  themeSelect.setAttribute("aria-label", "主题预设")
   for (const theme of THEME_OPTIONS) {
     const option = document.createElement("option")
     option.value = theme.id
@@ -2058,11 +2155,57 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
     option.selected = snapshot.config.appearance.theme === theme.id
     themeSelect.appendChild(option)
   }
-  themeSelect.addEventListener("change", () => {
-    app.queueConfigPatch({ appearance: { theme: themeSelect.value } }, "主题已保存")
-  })
   themeField.append(themeLabel, themeSelect)
   section.appendChild(themeField)
+
+  // 可视化主题卡片网格：动态遍历 THEME_OPTIONS，迷你预览缩略图 + 中文名 + 点击切换。
+  const activeTheme = snapshot.config.appearance.theme
+  const themeGrid = el("div", "theme-card-grid")
+  themeGrid.setAttribute("role", "radiogroup")
+  themeGrid.setAttribute("aria-label", "主题预设")
+  const themeCards: Array<{ id: string; card: HTMLButtonElement }> = []
+  const syncThemeCards = (id: string): void => {
+    for (const entry of themeCards) {
+      const on = entry.id === id
+      entry.card.classList.toggle("is-active", on)
+      entry.card.setAttribute("aria-checked", String(on))
+    }
+  }
+  for (const theme of THEME_OPTIONS) {
+    const sw = themeSwatch(theme.id)
+    const card = document.createElement("button")
+    card.type = "button"
+    card.className = "theme-card"
+    card.dataset.themeCard = theme.id
+    card.setAttribute("role", "radio")
+    card.setAttribute("aria-checked", String(theme.id === activeTheme))
+    card.title = `${theme.label} · ${theme.hint}`
+    const preview = el("span", "theme-card-preview")
+    preview.style.setProperty("--sw-bg", sw.bg)
+    preview.style.setProperty("--sw-surface", sw.surface)
+    preview.style.setProperty("--sw-line", sw.line)
+    preview.style.setProperty("--sw-accent", sw.accent)
+    preview.style.setProperty("--sw-ink", sw.ink)
+    preview.append(el("span", "theme-swatch-bar"), el("span", "theme-swatch-bar short"), el("span", "theme-swatch-dot"))
+    const name = el("span", "theme-card-name", theme.label)
+    const check = el("span", "theme-card-check")
+    check.appendChild(icon("check", 12))
+    card.append(preview, name, check)
+    if (theme.id === activeTheme) card.classList.add("is-active")
+    card.addEventListener("click", () => {
+      if (themeSelect.value === theme.id) return
+      themeSelect.value = theme.id
+      syncThemeCards(theme.id)
+      app.queueConfigPatch({ appearance: { theme: theme.id } }, "主题已保存")
+    })
+    themeGrid.appendChild(card)
+    themeCards.push({ id: theme.id, card })
+  }
+  themeSelect.addEventListener("change", () => {
+    syncThemeCards(themeSelect.value)
+    app.queueConfigPatch({ appearance: { theme: themeSelect.value } }, "主题已保存")
+  })
+  section.appendChild(themeGrid)
 
   const colors = el("div", "theme-colors")
   type ThemeColorKey = "accentColor" | "backgroundColor" | "surfaceColor"
@@ -2125,6 +2268,36 @@ function buildAppearance(app: App, snapshot: TeamSnapshot): HTMLElement {
   const note = el("p", "settings-note")
   note.textContent = "主题与配色立即生效。自定义颜色留空时使用当前主题预设。"
   section.appendChild(note)
+
+  // 动效/透明降级开关：纯客户端偏好，写入 <html data-reduced-effects> 并由 localStorage 记忆。
+  const effectsRow = el("label", "settings-switch settings-reduced-effects")
+  const effectsBox = document.createElement("input")
+  effectsBox.type = "checkbox"
+  effectsBox.dataset.reducedEffects = ""
+  let reducedPref = document.documentElement.dataset.reducedEffects === "true"
+  try {
+    reducedPref = reducedPref || window.localStorage.getItem("cli-team-reduced-effects") === "true"
+  } catch {
+    /* ignore storage blocks */
+  }
+  effectsBox.checked = reducedPref
+  effectsBox.addEventListener("change", () => {
+    const on = effectsBox.checked
+    document.documentElement.dataset.reducedEffects = on ? "true" : ""
+    try {
+      window.localStorage.setItem("cli-team-reduced-effects", on ? "true" : "")
+    } catch {
+      /* ignore storage blocks */
+    }
+    app.notify(on ? "已开启动效与透明降级" : "已恢复默认动效", "info")
+  })
+  const effectsText = el("span", "settings-switch-text")
+  effectsText.append(
+    el("strong", "", "动效与透明降级"),
+    el("span", "settings-switch-desc", "降低渐变、模糊与透明动效；弱机或视觉敏感时更舒适。仅影响本机界面。"),
+  )
+  effectsRow.append(effectsBox, effectsText)
+  section.appendChild(effectsRow)
 
   const cats = el("div", "asset-block")
   const catHead = el("div", "asset-head")
@@ -2695,6 +2868,68 @@ function buildTrust(app: App, snapshot: TeamSnapshot): HTMLElement {
   return details
 }
 
+/** Safety panel: two-tier approval explainer + plain-language worktree merge switch. */
+function buildApprovalSafety(app: App): HTMLElement {
+  const section = el("section", "settings-section safety-approval-section")
+  section.dataset.settingsSection = "approval"
+  section.appendChild(sectionHead("安全与审批", "两级审批：低风险只读自动放行；高风险写操作必须由你显式确认。", "shield"))
+  const box = el("div", "trust-box")
+  box.appendChild(icon("shield", 15))
+  const text = document.createElement("div")
+  const title = document.createElement("strong")
+  title.textContent = "两级审批策略"
+  const body = el("p")
+  body.textContent = "第一级（低风险）：只读探测、列目录、查看版本等由宿主自动放行，不打断工作流。第二级（高风险）：写入、删除、运行外部命令等一律暂停，等你逐次确认；每次批准仅对当次生效，不会扩大沙箱或复用给其它任务。"
+  text.append(title, body)
+  box.appendChild(text)
+  section.appendChild(box)
+  // Worktree 合并开关（白话文案）；写入 featureOverrides.mergeWorktreeReview。
+  const overrides = app.snapshot?.config.featureOverrides ?? {}
+  const current = app.features.mergeWorktreeReview !== false
+  const mergeItem = el("label", "settings-switch settings-merge-switch")
+  const mergeBox = document.createElement("input")
+  mergeBox.type = "checkbox"
+  mergeBox.checked = current
+  mergeBox.dataset.featureSwitch = "mergeWorktreeReview"
+  mergeBox.addEventListener("change", () => app.queueConfigPatch({ featureOverrides: { mergeWorktreeReview: mergeBox.checked } }, `已${mergeBox.checked ? "开启" : "关闭"} Worktree 合并审查`))
+  const mergeText = el("span", "settings-switch-text")
+  mergeText.append(el("strong", "", "允许把任务分支合并回工作目录"), el("span", "settings-switch-desc", "默认关闭：只做只读差异预检，绝不自动合并。开启后可在差异审查里手动把改动合并回主目录，合并前始终有一次确认。"))
+  mergeItem.append(mergeBox, mergeText)
+  if (overrides["mergeWorktreeReview"] === undefined && current !== false) { mergeBox.disabled = true; mergeItem.classList.add("is-overridden") }
+  section.appendChild(mergeItem)
+  return section
+}
+
+/** Runtime panel footer: expert overrides fold holding every non-user-facing switch. */
+function buildExpertOverrides(app: App): HTMLElement {
+  const details = el("details", "settings-fold expert-overrides")
+  details.dataset.expertOverrides = ""
+  const userNames = new Set<string>((UI_USER_SWITCHES as ReadonlyArray<{ name: string }>).map((d) => d.name))
+  const features = app.features as unknown as Record<string, boolean>
+  // 多信号两项由运行分区的「多信号判活模式」下拉统一管理，专家区不再重复。
+  const multiSignal = new Set<string>(["watchdogMultiSignalShadow", "watchdogMultiSignalEnforce"])
+  const keys = Object.keys(features).filter((key) => !userNames.has(key) && !multiSignal.has(key))
+  const summary = document.createElement("summary")
+  summary.className = "settings-fold-summary"
+  summary.textContent = `专家覆盖（其余运行开关 ${keys.length}）`
+  details.append(summary, el("p", "settings-note", "进阶运行开关，默认值适合绝大多数用法；除非明确需要请保持默认，环境变量仍然优先。"))
+  const grid = el("div", "settings-switch-grid")
+  for (const name of keys) {
+    const item = el("label", "settings-switch")
+    const box = document.createElement("input")
+    box.type = "checkbox"
+    box.checked = features[name] !== false
+    box.dataset.featureSwitch = name
+    box.addEventListener("change", () => app.queueConfigPatch({ featureOverrides: { [name]: box.checked } }, `已${box.checked ? "开启" : "关闭"} ${name}`))
+    const text = el("span", "settings-switch-text")
+    text.append(el("strong", "", name), el("span", "settings-switch-desc", "进阶开关（默认即可）"))
+    item.append(box, text)
+    grid.appendChild(item)
+  }
+  details.appendChild(grid)
+  return details
+}
+
 export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
   const view = el("div", "settings-view")
 
@@ -2727,37 +2962,27 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     view.appendChild(ro)
   }
 
-  const tabs = el("div", "settings-tabs")
-  tabs.setAttribute("role", "tablist")
-  const mkTab = (key: "basic" | "intermediate" | "advanced", label: string): HTMLButtonElement => {
-    const tab = document.createElement("button")
-    tab.type = "button"
-    tab.className = `btn btn-small settings-tab${app.settingsTab === key ? " is-active" : ""}`
-    tab.dataset.settingsTab = key
-    tab.setAttribute("role", "tab")
-    tab.textContent = label
-    return tab
-  }
-  const basicTab = mkTab("basic", "常用")
-  const midTab = mkTab("intermediate", "进阶")
-  const advTab = mkTab("advanced", "高级")
+  // ── 顶部全局即时搜索 ──────────────────────────────────────────
+  const toolbar = el("div", "settings-hub-toolbar")
+  const searchWrap = el("div", "settings-hub-search")
+  const searchIcon = el("span", "settings-hub-search-icon")
+  searchIcon.appendChild(icon("search", 14))
   const searchInput = document.createElement("input")
   searchInput.type = "search"
   searchInput.className = "input input-compact settings-search"
   searchInput.dataset.settingsSearch = ""
-  searchInput.placeholder = "搜索设置项…"
+  searchInput.placeholder = "搜索设置项（中/英文、Provider、开关名）…"
   searchInput.setAttribute("aria-label", "搜索设置项")
   // 从 App 上恢复搜索词：1s 轮询会整页重建，状态必须存在 App 而不是 DOM。
   searchInput.value = app.settingsSearch
-  tabs.append(basicTab, midTab, advTab, searchInput)
-  view.appendChild(tabs)
+  searchWrap.append(searchIcon, searchInput)
+  toolbar.appendChild(searchWrap)
+  view.appendChild(toolbar)
   const settingsEmpty = el("p", "muted-note settings-empty")
   settingsEmpty.dataset.settingsEmpty = ""
   settingsEmpty.hidden = true
   settingsEmpty.textContent = "没有匹配的设置项，请换个关键词试试。"
   view.appendChild(settingsEmpty)
-
-  const layout = el("div", "settings-layout")
   const providers = el("section", "settings-section providers-section")
   const activeProviders = app.providers.filter((provider) => isActiveCli(provider, snapshot.health[provider.id]))
   const inactiveProviders = app.providers
@@ -2873,15 +3098,17 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     addRow.appendChild(done)
   }
   providers.appendChild(addRow)
-  layout.appendChild(providers)
-
-  const side = el("div", "settings-side")
+  // ── 分区构建：沿用既有 section builder，重新组织为 6 大统一分区 ──
   const appearanceSec = buildAppearance(app, snapshot)
   const concurrencySec = buildConcurrencySection(app, snapshot)
   const wslSec = buildWslSection(app, snapshot)
   const customSec = buildCustomForm(app)
   const membersSec = buildMembers(app, snapshot)
   const trustSec = buildTrust(app, snapshot)
+  const approvalSec = buildApprovalSafety(app)
+  const watchdogSec = buildWatchdogSection(app, snapshot)
+  const expertSec = buildExpertOverrides(app)
+
   const doctorSec = el("section", "settings-section")
   doctorSec.dataset.doctorSection = ""
   const doctorHead = el("div", "settings-section-head")
@@ -2929,78 +3156,154 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   doctorActions.append(runDoctorBtn, copyDoctorBtn)
   doctorSec.append(doctorHead, doctorActions, doctorOut)
 
-  side.append(wslSec, appearanceSec, concurrencySec, customSec)
-  layout.appendChild(side)
+  // 兼容旧定位：保留内部 section dataset 键。
+  providers.dataset.settingsSection = "providers"
+  customSec.dataset.settingsSection = "custom"
+  appearanceSec.dataset.settingsSection = "appearance"
+  concurrencySec.dataset.settingsSection = "concurrency"
+  trustSec.dataset.settingsSection = "trust"
+  membersSec.dataset.settingsSection = "members"
+  watchdogSec.dataset.settingsSection = "watchdog"
+  wslSec.dataset.settingsSection = "wsl"
+  doctorSec.dataset.settingsSection = "doctor"
 
-  view.appendChild(layout)
-  view.appendChild(membersSec)
-  view.appendChild(trustSec)
-  const watchdogSec = buildWatchdogSection(app, snapshot)
-  view.appendChild(watchdogSec)
-  view.appendChild(doctorSec)
-
-  const sectionList: Array<[HTMLElement, string]> = [
-    [providers, "providers"],
-    [wslSec, "wsl"],
-    [appearanceSec, "appearance"],
-    [concurrencySec, "concurrency"],
-    [customSec, "custom"],
-    [membersSec, "members"],
-    [trustSec, "trust"],
-    [watchdogSec, "watchdog"],
-    [doctorSec, "doctor"],
-  ]
-  for (const [node, key] of sectionList) node.dataset.settingsSection = key
-
-  const applySettingsTab = (tab: "basic" | "intermediate" | "advanced"): void => {
-    app.settingsTab = tab
-    basicTab.classList.toggle("is-active", tab === "basic")
-    midTab.classList.toggle("is-active", tab === "intermediate")
-    advTab.classList.toggle("is-active", tab === "advanced")
-    applyVisibility()
+  // 分区级「已保存」微提示（复用全局自动保存状态）。
+  const attachSectionPill = (section: HTMLElement): void => {
+    const head = section.querySelector(".settings-section-head")
+    if (head) head.appendChild(autosavePill(app, "global"))
   }
-  const applyVisibility = (): void => {
-    const query = searchInput.value.trim().toLowerCase()
-    if (query) {
-      // 搜索命中折叠卡片时自动展开内部折叠区，否则用户只看到标题看不到命中项。
-      const cards = view.querySelectorAll(".provider-card[data-provider-id]")
-      for (let index = 0; index < cards.length; index += 1) {
-        const card = cards[index] as HTMLElement
-        const hit = (card.textContent ?? "").toLowerCase().includes(query)
-        if (!hit) continue
+  for (const sec of [providers, appearanceSec, concurrencySec, approvalSec, watchdogSec, wslSec]) attachSectionPill(sec)
+
+  // ── Master-Detail 骨架：左侧锚点导航 + 右侧单页分区 ─────────────
+  const hub = el("div", "settings-hub")
+  const nav = el("nav", "settings-hub-nav")
+  nav.setAttribute("aria-label", "设置分区导航")
+  const content = el("div", "settings-hub-content")
+  const panels: Array<{ key: string; node: HTMLElement }> = []
+  const panelByKey = new Map<string, HTMLElement>()
+  const navByKey = new Map<string, HTMLButtonElement>()
+  const navDotByKey = new Map<string, HTMLElement>()
+  const setActiveNav = (key: string): void => {
+    for (const [k, item] of navByKey) item.classList.toggle("is-active", k === key)
+  }
+  const addPanel = (key: string, sections: HTMLElement[]): void => {
+    const panel = el("section", "settings-hub-panel")
+    panel.dataset.settingsPanel = key
+    panel.dataset.searchAlias = HUB_SEARCH_ALIAS[key] ?? key
+    for (const sec of sections) panel.appendChild(sec)
+    content.appendChild(panel)
+    panelByKey.set(key, panel)
+    panels.push({ key, node: panel })
+  }
+  for (const s of HUB_SECTIONS) {
+    const item = document.createElement("button")
+    item.type = "button"
+    item.className = "settings-hub-nav-item"
+    item.dataset.settingsNav = s.key
+    const mark = el("span", "settings-hub-nav-icon")
+    mark.appendChild(icon(s.icon, 14))
+    const label = el("span", "settings-hub-nav-label", s.label)
+    const dot = el("span", "settings-hub-dot")
+    dot.hidden = !hubDirtySections.has(s.key)
+    item.append(mark, label, dot)
+    item.addEventListener("click", () => {
+      setActiveNav(s.key)
+      panelByKey.get(s.key)?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" })
+    })
+    nav.appendChild(item)
+    navByKey.set(s.key, item)
+    navDotByKey.set(s.key, dot)
+  }
+  addPanel("providers", [providers, customSec])
+  addPanel("appearance", [appearanceSec])
+  addPanel("execution", [concurrencySec])
+  addPanel("safety", [approvalSec, trustSec, membersSec])
+  addPanel("runtime", [watchdogSec, expertSec])
+  addPanel("environment", [wslSec, doctorSec])
+  hub.append(nav, content)
+  view.appendChild(hub)
+
+  // ── 跨分区即时搜索：自动展开命中的折叠卡片并保存展开前快照 ──────
+  let prevOpenDetails: Set<HTMLDetailsElement> | null = null
+  let prevExpandedProviders: Set<string> | null = null
+  const setNavDim = (key: string, dim: boolean): void => { navByKey.get(key)?.classList.toggle("is-filtered-out", dim) }
+  const expandMatches = (panel: HTMLElement, q: string): void => {
+    panel.querySelectorAll("details").forEach((d) => { const det = d as HTMLDetailsElement; if ((det.textContent ?? "").toLowerCase().includes(q)) det.open = true })
+    panel.querySelectorAll<HTMLElement>(".provider-card[data-provider-id]").forEach((card) => {
+      if (!(card.textContent ?? "").toLowerCase().includes(q)) return
+      const body = card.querySelector(".provider-body") as HTMLElement | null
+      if (body && body.hidden) { body.hidden = false; card.classList.add("is-expanded"); card.querySelector(".provider-head-toggle")?.setAttribute("aria-expanded", "true"); app.expandedProviders.add(card.dataset.providerId ?? "") }
+    })
+  }
+  const restoreExpansion = (): void => {
+    if (prevOpenDetails) view.querySelectorAll("details").forEach((d) => { (d as HTMLDetailsElement).open = prevOpenDetails!.has(d as HTMLDetailsElement) })
+    if (prevExpandedProviders) {
+      app.expandedProviders.clear(); for (const pid of prevExpandedProviders) app.expandedProviders.add(pid)
+      view.querySelectorAll<HTMLElement>(".provider-card[data-provider-id]").forEach((card) => {
+        const on = prevExpandedProviders!.has(card.dataset.providerId ?? "")
+        card.classList.toggle("is-expanded", on)
         const body = card.querySelector(".provider-body") as HTMLElement | null
-        const toggle = card.querySelector(".provider-head-toggle") as HTMLElement | null
-        if (body && body.hidden) {
-          body.hidden = false
-          card.classList.add("is-expanded")
-          toggle?.setAttribute("aria-expanded", "true")
-        }
-      }
-      let shown = 0
-      for (const [node] of sectionList) {
-        const hit = (node.textContent ?? "").toLowerCase().includes(query)
-        node.hidden = !hit
-        if (hit) shown += 1
-      }
-      settingsEmpty.hidden = shown > 0
+        if (body) body.hidden = !on
+        card.querySelector(".provider-head-toggle")?.setAttribute("aria-expanded", String(on))
+      })
+    }
+    prevOpenDetails = null; prevExpandedProviders = null
+  }
+  const applyFilter = (): void => {
+    const q = searchInput.value.trim().toLowerCase()
+    if (!q) {
+      settingsEmpty.hidden = true
+      for (const p of panels) p.node.hidden = false
+      for (const s of HUB_SECTIONS) setNavDim(s.key, false)
+      restoreExpansion()
       return
     }
-    settingsEmpty.hidden = true
-    const tab = app.settingsTab
-    for (const [node, key] of sectionList) {
-      if (tab === "advanced") node.hidden = false
-      else if (tab === "basic") node.hidden = !(key === "providers" || key === "wsl" || key === "appearance")
-      else node.hidden = !["providers", "wsl", "appearance", "concurrency", "custom", "members", "trust", "watchdog"].includes(key)
+    if (!prevOpenDetails) {
+      prevOpenDetails = new Set<HTMLDetailsElement>()
+      view.querySelectorAll("details").forEach((d) => { if ((d as HTMLDetailsElement).open) prevOpenDetails!.add(d as HTMLDetailsElement) })
+      prevExpandedProviders = new Set(app.expandedProviders)
     }
+    let shown = 0
+    for (const p of panels) {
+      const hit = `${p.node.textContent ?? ""} ${p.node.dataset.searchAlias ?? ""}`.toLowerCase().includes(q)
+      p.node.hidden = !hit; setNavDim(p.key, !hit)
+      if (hit) { shown += 1; expandMatches(p.node, q) }
+    }
+    settingsEmpty.hidden = shown > 0
   }
-  basicTab.addEventListener("click", () => applySettingsTab("basic"))
-  midTab.addEventListener("click", () => applySettingsTab("intermediate"))
-  advTab.addEventListener("click", () => applySettingsTab("advanced"))
-  searchInput.addEventListener("input", () => {
-    app.settingsSearch = searchInput.value
-    applyVisibility()
-  })
-  applySettingsTab(app.settingsTab === "advanced" || app.settingsTab === "intermediate" ? app.settingsTab : "basic")
+  searchInput.addEventListener("input", () => { app.settingsSearch = searchInput.value; applyFilter() })
+
+  // ── 导航小红点：改动过该分区时点亮，全局保存后复位 ─────────────
+  const markDirty = (target: EventTarget | null): void => {
+    if (!(target instanceof Element)) return
+    const panel = target.closest("[data-settings-panel]") as HTMLElement | null
+    if (!panel) return
+    const key = panel.dataset.settingsPanel ?? ""
+    hubDirtySections.add(key)
+    const dot = navDotByKey.get(key); if (dot) dot.hidden = false
+  }
+  content.addEventListener("input", (event) => markDirty(event.target))
+  content.addEventListener("change", (event) => markDirty(event.target))
+  // ── 滚动高亮（滚动容器是 mainEl）：先移除旧监听避免累积 ─────────
+  const onScroll = (): void => {
+    if (!nav.isConnected || searchInput.value.trim()) return
+    const cTop = container.getBoundingClientRect().top + 10
+    let bestKey = ""; let bestDist = Infinity
+    for (const s of HUB_SECTIONS) {
+      const node = panelByKey.get(s.key); if (!node) continue
+      const rect = node.getBoundingClientRect()
+      if (rect.bottom < cTop + 12) continue
+      const dist = Math.abs(rect.top - cTop)
+      if (dist < bestDist) { bestDist = dist; bestKey = s.key }
+    }
+    if (bestKey) setActiveNav(bestKey)
+  }
+  container.addEventListener("scroll", onScroll, { passive: true })
+  cleanupSettingsScroll = () => container.removeEventListener("scroll", onScroll)
+
+  if (app.settingsSearch.trim()) applyFilter()
+  setActiveNav(HUB_SECTIONS[0].key)
+  requestAnimationFrame(onScroll)
 
   const foot = el("p", "settings-footnote")
   foot.textContent =
@@ -3014,7 +3317,8 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     app.settingsFocusFeatureSwitch = null
     requestAnimationFrame(() => {
       const target = view.querySelector<HTMLElement>(`[data-feature-switch="${CSS.escape(focusSwitch)}"]`)
-      target?.scrollIntoView({ block: "center", behavior: "smooth" })
+      target?.closest("details")?.setAttribute("open", "")
+      target?.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" })
       target?.focus({ preventScroll: true })
     })
   }
@@ -3023,8 +3327,15 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     app.settingsFocusProviderId = null
     requestAnimationFrame(() => {
       const target = view.querySelector<HTMLElement>(`.provider-card[data-provider-id="${CSS.escape(focusId)}"]`)
-      target?.scrollIntoView({ block: "center", behavior: "smooth" })
+      target?.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" })
       target?.focus({ preventScroll: true })
+    })
+  }
+  const focusSection = app.settingsFocusSection
+  if (focusSection) {
+    app.settingsFocusSection = null
+    requestAnimationFrame(() => {
+      navByKey.get(focusSection)?.click()
     })
   }
 }

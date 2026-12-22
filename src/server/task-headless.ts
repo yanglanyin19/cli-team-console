@@ -61,7 +61,7 @@ export async function runHeadlessProcess(input: {
   usageAccumulator?: UsageAccumulator
   finalizeInterrupted: (task: TeamTask, runtime: TaskRuntime) => Promise<void>
   finalizeCancelled: (task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null) => Promise<void>
-}): Promise<{ deferredRetry: boolean; failureText: string }> {
+}): Promise<{ deferredRetry: boolean; failureText: string; rejectionText?: string }> {
   const {
     store,
     health,
@@ -93,6 +93,9 @@ export async function runHeadlessProcess(input: {
   let hadToolCalls = false
   let doubaoNoiseCount = 0
   let doubaoNoiseLastEvent = ""
+  // 适配器解析到的 error 事件先挂起：只有确认本次不会触发“剥离可选参数重试”时
+  // 才按终态落盘，避免重试前先写一条“不会自动重试”的自相矛盾文案。
+  const deferredErrorEvents: ReturnType<ProviderAdapter["parseLine"]>[number][] = []
   const runStartedAt = Date.now()
   const permissionDenials: PermissionDenial[] = []
   const denialByKey = new Map<string, PermissionDenial>()
@@ -103,6 +106,27 @@ export async function runHeadlessProcess(input: {
     )
   }, featureEnabled("eventFrameCoalesce"))
   const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => eventSink.push(event)
+  /**
+   * 判断某条 error 事件是否属于“可能被剥离可选参数重试”的启动参数拒绝。
+   * P2-7：触发降级重试的 stderr 行可能晚于 error 事件到达，因此此刻“还没能确认
+   * 不可重试”的 error（unknown/process_error）也要先挂起；明确不可重试的类别
+   * （限流/配额/鉴权/超时/权限/0xC000013A）仍立即落盘，保持错误可见性。
+   */
+  const DEFINITIVE_NON_RETRY_CATEGORIES = new Set(["rate_limit", "quota_exhausted", "auth", "timeout"])
+  const shouldDeferError = (event: ReturnType<ProviderAdapter["parseLine"]>[number]): boolean => {
+    if (!allowArgRetry || hadSideEffects) return false
+    const category = event.cliError?.category
+    if (category && DEFINITIVE_NON_RETRY_CATEGORIES.has(category)) return false
+    if (/0xC000013A|3221225786/.test(event.text)) return false
+    if (event.data?.kind === "permission_denied") return false
+    return true
+  }
+  // 被挂起的 error 事件必须在任何提前返回（中断/取消/终态）前落盘，否则会丢事实。
+  const flushDeferredErrors = (): void => {
+    if (!deferredErrorEvents.length) return
+    const pending = deferredErrorEvents.splice(0, deferredErrorEvents.length)
+    for (const event of pending) appendTaskEvent(event)
+  }
   const flushDoubaoNoise = (): void => {
     if (doubaoNoiseCount <= 0) return
     const count = doubaoNoiseCount
@@ -267,7 +291,14 @@ export async function runHeadlessProcess(input: {
       if (event.type === "tool" || (event.type === "message" && event.role === "assistant")) {
         hadSideEffects = true
       }
-      appendTaskEvent(event)
+      if (event.type === "error" && shouldDeferError(event)) {
+        // 只有“可能剥离可选参数重试”的 error 才需要挂起：适配器此刻给出的文案
+        // （如“不会自动重试”）是终态结论，而本进程随后可能被降级重试。其余错误
+        // （限流/配额/鉴权等不可重试）保持原来的即时落盘，不拖慢错误可见性。
+        deferredErrorEvents.push(event)
+      } else {
+        appendTaskEvent(event)
+      }
       if (event.data?.kind === "permission_denied") {
         const action = typeof event.data.action === "string" && event.data.action
           ? event.data.action
@@ -405,6 +436,8 @@ export async function runHeadlessProcess(input: {
     child.stdin?.end()
   }
 
+  let suppressDeferredFlush = false
+  try {
   const outcome = await waitForProcess(child, watchdog)
   runtime.watchdog = undefined
   runtime.pendingApprovals = []
@@ -448,15 +481,18 @@ export async function runHeadlessProcess(input: {
 
   if (runtime.interruptReason) {
     task.usage = usageAccumulator.finalize("interrupted")
+    flushDeferredErrors()
     await finalizeInterrupted(task, runtime)
     return { deferredRetry: false, failureText: "" }
   }
   if (runtime.cancelRequested) {
     task.usage = usageAccumulator.finalize("cancelled")
+    flushDeferredErrors()
     await finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消", outcome.code)
     return { deferredRetry: false, failureText: "" }
   }
   if (task.status === "interrupted" || task.status === "cancelled") {
+    flushDeferredErrors()
     return { deferredRetry: false, failureText: "" }
   }
 
@@ -511,9 +547,29 @@ export async function runHeadlessProcess(input: {
     categoryAllowsArgRetry &&
     isRetryableStartupArgError(`${failure}\n${stderrTail}`)
   ) {
-    return { deferredRetry: true, failureText: failure }
+    // 这次失败只是“参数被拒”，马上会剥离可选参数重试一次；把适配器给的终态
+    // 结论（如“不会自动重试”“CLI 调用失败”）从回传文案里去掉，交给调用方按
+    // 重试事实措辞，避免同一次运行先宣告失败又自动重试。
+    // P2-8：全局剥离“CLI 调用失败”及相邻分隔符，覆盖 `HTTP 4xx/5xx · CLI 调用
+    // 失败：...` 这类非行首出现，而不是只锚定行首。
+    const rejectionText = failure
+      .replace(/\s*[·•]\s*不会自动重试/g, "")
+      .replace(/\s*[·•]\s*CLI\s*调用失败\s*[:：]?\s*/g, " · ")
+      .replace(/CLI\s*调用失败\s*[:：]?\s*/g, "")
+      .replace(/(?:\s*[·•]\s*)+/g, " · ")
+      .replace(/^\s*[·•]\s*/, "")
+      .replace(/\s*[·•]\s*$/, "")
+      .trim() || failure
+    // 首轮触发降级重试：首轮 error 事件不落盘，交由 startup_arg_rejected 留痕，
+    // 避免既宣告终态失败又自动重试的自相矛盾文案。
+    suppressDeferredFlush = true
+    return { deferredRetry: true, failureText: failure, rejectionText }
   }
   const result = resultText || (succeeded ? "编辑任务已完成（检测到文件/工具变更，CLI 未返回总结文本）。" : "")
+  // 到这里已确认本次不会触发降级重试：把挂起的 error 事件按产生顺序补写，
+  // 与最终任务状态保持一致（终态失败时仍由下面的去重逻辑合并同文案事件）。
+  flushDeferredErrors()
+
   const error = failure
     ? `${failure}${stderrTail.trim() ? `\n${truncateBytes(stderrTail.trim(), 4000)}` : ""}`
     : undefined
@@ -575,4 +631,16 @@ export async function runHeadlessProcess(input: {
     void health.probeProvider(task.providerId, { force: false }).catch(() => undefined)
   }
   return { deferredRetry: false, failureText: failure }
+  } catch (error) {
+    // P2-6：waitForProcess 抛错或后续处理异常退出时，try/finally 确保挂起的
+    // error 事件不静默丢弃。注意：触发降级重试时首轮 error 事件刻意不落盘，
+    // 由 task-execution 的 startup_arg_rejected 事件留痕（suppressDeferredFlush）。
+    if (!suppressDeferredFlush) flushDeferredErrors()
+    throw error
+  } finally {
+    runtime.watchdog = undefined
+    runtime.pendingApprovals = []
+    try { eventSink.close() } catch { /* ignore */ }
+    if (!suppressDeferredFlush) flushDeferredErrors()
+  }
 }

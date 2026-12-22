@@ -55,7 +55,7 @@ export interface HostMcpServerSummary {
   source: string
   snippet: string
 }
-export type ThemePreset = "system" | "dark" | "light" | "midnight" | "forest" | "sand" | "sakura"
+export type ThemePreset = "system" | "dark" | "light" | "midnight" | "forest" | "sand" | "sakura" | "liquid-glass" | "frosted-glass" | "parchment" | "prism"
 export type ApprovalDecision = "allow" | "deny"
 export type ApprovalStatus = "pending" | "approved" | "denied"
 export type ApprovalRiskLevel = "low_risk" | "high_risk"
@@ -797,6 +797,8 @@ export interface FeatureFlags {
   sessionProcessReuse: boolean
   /** OpenCode standalone 会话上下文注入（已技术验证；关闭回退只展示+自填）。 */
   opencodeContextInjection: boolean
+  /** 内部开关：OpenCode 派发复用 `opencode serve` 守护进程池（关闭回退普通 headless）。 */
+  opencodeDaemonPool: boolean
 }
 
 export interface SnapshotPerf {

@@ -1,39 +1,38 @@
-import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink } from "node:fs/promises"
+import { readdir, stat, unlink } from "node:fs/promises"
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import type {
-  CliInvocationError,
-  ParamDegradation,
-  PermissionDenial,
   ProviderHealth,
-  TaskApproval,
   TaskEvent,
-  TaskModelSnapshot,
   TeamConfig,
   TeamRun,
   TeamTask,
-  WatchdogPrompt,
-  WorktreeMergeState,
 } from "../shared/types.js"
-import { normalizeCliInvocationError } from "../shared/cli-error.js"
-import { normalizeTaskUsage, type TaskUsageSummary } from "../shared/usage.js"
-import { normalizeMemberSnapshot } from "../shared/team-members.js"
-import {
-  normalizeAttempt,
-  normalizeDependsOn,
-  normalizeExecutionMode,
-} from "../shared/task-dag.js"
+import type { TaskUsageSummary } from "../shared/usage.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
 import { isPidAlive } from "./concurrency-guard.js"
 import { featureEnabled, setFeatureRuntimeOverrides, setWslRuntimeConfig } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
+  appendAuditJsonlRotating,
+  AUDIT_LOG_MAX_BYTES,
+  AUDIT_LOG_TAIL_BYTES,
+  readAuditJsonlTail,
+} from "./store-audit.js"
+import {
+  isTerminalStatus,
+  MAX_STORED_RESULT_BYTES,
+  normalizeRun,
+  normalizeTask,
+  publicTask,
+  type PersistedTask,
+} from "./store-codec.js"
+import {
   appendJsonlRotating,
   boundEvent,
   DEFER_SIGNAL_MIN_INTERVAL_MS,
   MAX_EVENTS,
-  parseLogEvents,
   TASK_LOG_TAIL_BYTES,
   TaskLogManager,
   WATCHDOG_SIGNAL_LOG_MAX_BYTES,
@@ -41,6 +40,7 @@ import {
 import { StoreWriterLock, writerLockFileFor } from "./store-writer-lock.js"
 import {
   atomicWriteJson,
+  atomicWriteText,
   formatError,
   isRecord,
   nowIso,
@@ -48,270 +48,11 @@ import {
   truncateBytes,
 } from "./util.js"
 
-const MAX_TASK_RESULT_BYTES = 64 * 1024
-export const MAX_STORED_RESULT_BYTES = 512 * 1024
 /** In-memory hot cache bound; least-recently-used tasks are reloaded from disk on demand (V15). */
 export const MAX_RESIDENT_TASKS = 200
 
 /** Repeated snapshot polls within this window reuse the last disk scan. */
 const REFRESH_DEBOUNCE_MS = 250
-/** Compact projection bounds for snapshot payloads. */
-export const COMPACT_PROMPT_CHARS = 200
-export const COMPACT_RESULT_CHARS = 1000
-
-type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
-
-
-function normalizeTask(raw: unknown): TeamTask | null {
-  if (!isRecord(raw)) return null
-  if (typeof raw.id !== "string" || typeof raw.runId !== "string" || typeof raw.providerId !== "string") return null
-  if (typeof raw.title !== "string" || typeof raw.prompt !== "string" || typeof raw.cwd !== "string") return null
-  const status = raw.status
-  const allowed = new Set(["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"])
-  const events = Array.isArray(raw.events)
-    ? raw.events.filter(isRecord).map((item) => ({
-        seq: typeof item.seq === "number" ? item.seq : 0,
-        at: typeof item.at === "string" ? item.at : nowIso(),
-        type: (typeof item.type === "string" ? item.type : "raw") as TaskEvent["type"],
-        role: typeof item.role === "string" ? (item.role as TaskEvent["role"]) : undefined,
-        text: typeof item.text === "string" ? item.text : "",
-        data: isRecord(item.data) ? item.data : undefined,
-        cliError: normalizeCliInvocationError(item.cliError),
-      }))
-    : []
-  const progress = isRecord(raw.progress) ? raw.progress : {}
-  const phase = ["queued", "starting", "working", "reviewing", "finishing", "done"].includes(String(progress.phase))
-    ? (progress.phase as TeamTask["progress"]["phase"])
-    : "queued"
-  const task: TeamTask = {
-    id: raw.id,
-    runId: raw.runId,
-    sessionId: typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId.slice(0, 200) : undefined,
-    providerId: raw.providerId,
-    providerName: typeof raw.providerName === "string" ? raw.providerName : raw.providerId,
-    title: typeof raw.title === "string" ? raw.title : "",
-    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
-    mode: raw.mode === "edit" ? "edit" : "read",
-    model: typeof raw.model === "string" ? raw.model : "",
-    reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : undefined,
-    contextWindow: typeof raw.contextWindow === "string" ? raw.contextWindow : undefined,
-    status: allowed.has(String(status)) ? (status as TeamTask["status"]) : "interrupted",
-    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
-    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
-    finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : undefined,
-    cwd: raw.cwd,
-    worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
-    branch: typeof raw.branch === "string" ? raw.branch : undefined,
-    providerSessionId: typeof raw.providerSessionId === "string" ? raw.providerSessionId : undefined,
-    resumeMode: raw.resumeMode === "native" || raw.resumeMode === "context" ? raw.resumeMode : "none",
-    skillIds: Array.isArray(raw.skillIds) ? raw.skillIds.filter((id): id is string => typeof id === "string") : [],
-    injectedSkills: Array.isArray(raw.injectedSkills)
-      ? raw.injectedSkills.filter((id): id is string => typeof id === "string")
-      : [],
-    events,
-    approval: normalizeApproval(raw.approval),
-    pendingApprovals: Array.isArray(raw.pendingApprovals)
-      ? raw.pendingApprovals.map(normalizeApproval).filter((item): item is TaskApproval => item !== undefined)
-      : undefined,
-    degradedParams: normalizeDegradedParams(raw.degradedParams),
-    result: typeof raw.result === "string" ? raw.result : undefined,
-    error: typeof raw.error === "string" ? raw.error : undefined,
-    exitCode: typeof raw.exitCode === "number" ? raw.exitCode : undefined,
-    progress: {
-      phase,
-      label: typeof progress.label === "string" ? progress.label : "",
-    },
-    // Legacy records have no dependency data: empty deps, standalone, first attempt.
-    dependsOn: normalizeDependsOn(raw.dependsOn),
-    order: typeof raw.order === "number" && Number.isInteger(raw.order) ? raw.order : undefined,
-    executionMode: normalizeExecutionMode(raw.executionMode),
-    attempt: normalizeAttempt(raw.attempt),
-    blockedByUpstream: Array.isArray(raw.blockedByUpstream)
-      ? normalizeDependsOn(raw.blockedByUpstream)
-      : undefined,
-    permissionDenials: normalizePermissionDenials(raw.permissionDenials),
-    // Frozen member facts of the dispatch; later member edits never rewrite them.
-    memberSnapshot: normalizeMemberSnapshot(raw.memberSnapshot),
-  }
-  // 0.14.0：兼容保留尚未进入共享类型的归属/作用域字段。
-  if (typeof raw.ownerPid === "number") task.ownerPid = raw.ownerPid
-  if (typeof raw.ownerStartTime === "string") task.ownerStartTime = raw.ownerStartTime
-  if (typeof raw.instanceNumber === "number") task.instanceNumber = raw.instanceNumber
-  const strings = (value: unknown): string[] | undefined =>
-    Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined
-  const scopePaths = strings(raw.scopePaths)
-  const modifiedFiles = strings(raw.modifiedFiles)
-  const crossModifiedFiles = strings(raw.crossModifiedFiles)
-  if (scopePaths) task.scopePaths = scopePaths
-  if (modifiedFiles) task.modifiedFiles = modifiedFiles
-  if (crossModifiedFiles) task.crossModifiedFiles = crossModifiedFiles
-  if (isRecord(raw.mergeState) && (raw.mergeState.status === "merged" || raw.mergeState.status === "reverted")) {
-    task.mergeState = raw.mergeState as unknown as WorktreeMergeState
-  }
-  // 0.21.0：看门狗提示、终止标记与模型元数据快照；旧 task JSON 缺省时保持未设置。
-  // 只有“仍在等待决定”的任务才允许带提示：取消/中断/失败/已完成的任务即使旧
-  // JSON 里残留 watchdogPrompt 也要丢弃，否则重启后旧按钮会误杀进程。
-  const pendingStatuses: TeamTask["status"][] = ["running", "waiting_approval"]
-  if (isRecord(raw.watchdogPrompt) && typeof raw.watchdogPrompt.id === "string" && pendingStatuses.includes(task.status)) {
-    const prompt = raw.watchdogPrompt
-    if (
-      typeof prompt.requestedAt === "string" &&
-      typeof prompt.idleMs === "number" &&
-      typeof prompt.idleTimeoutMs === "number" &&
-      isRecord(prompt.snapshot)
-    ) {
-      task.watchdogPrompt = prompt as unknown as WatchdogPrompt
-    }
-  }
-  if (raw.watchdogTerminated === true) task.watchdogTerminated = true
-  if (isRecord(raw.modelSnapshot) && typeof raw.modelSnapshot.model === "string") {
-    const ms = raw.modelSnapshot
-    const billing = ms.billing === "free" || ms.billing === "paid" || ms.billing === "unknown" ? ms.billing : undefined
-    const contextSource = ms.contextSource === "user" || ms.contextSource === "config" || ms.contextSource === "unknown" ? ms.contextSource : undefined
-    const snapshot: TaskModelSnapshot = {
-      model: String(ms.model),
-      ...(billing ? { billing } : {}),
-      ...(typeof ms.billingSource === "string" ? { billingSource: ms.billingSource } : {}),
-      ...(typeof ms.contextMax === "number" && Number.isFinite(ms.contextMax) ? { contextMax: ms.contextMax } : {}),
-      ...(contextSource ? { contextSource } : {}),
-      ...(typeof ms.source === "string" ? { source: ms.source } : {}),
-      ...(typeof ms.frozenAt === "string" ? { frozenAt: ms.frozenAt } : {}),
-    }
-    task.modelSnapshot = snapshot
-  }
-  // S2-3：旧任务没有 usage 字段时保持 undefined，不强填假零。
-  const usage = normalizeTaskUsage(raw.usage)
-  if (usage) task.usage = usage
-  return task
-}
-
-function normalizePermissionDenials(raw: unknown): PermissionDenial[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const denials: PermissionDenial[] = []
-  for (const item of raw) {
-    if (!isRecord(item) || typeof item.action !== "string" || !item.action.trim()) continue
-    denials.push({
-      kind: "permission_denied",
-      action: item.action,
-      displayName: typeof item.displayName === "string" ? item.displayName : undefined,
-      tool: typeof item.tool === "string" ? item.tool : undefined,
-      target: typeof item.target === "string" ? item.target : undefined,
-      suggestedRule: typeof item.suggestedRule === "string" ? item.suggestedRule : undefined,
-      source: item.source === "stderr" ? "stderr" : "result",
-      at: typeof item.at === "string" ? item.at : nowIso(),
-    })
-  }
-  return denials.length ? denials : undefined
-}
-
-function normalizeDegradedParams(raw: unknown): ParamDegradation[] | undefined {
-  if (!Array.isArray(raw)) return undefined
-  const list: ParamDegradation[] = []
-  for (const item of raw) {
-    if (!isRecord(item)) continue
-    if (item.field !== "reasoningEffort" && item.field !== "contextWindow") continue
-    if (typeof item.from !== "string" || !item.from) continue
-    list.push({
-      field: item.field,
-      from: item.from,
-      to: typeof item.to === "string" ? item.to : "",
-      reason: typeof item.reason === "string" ? item.reason : "",
-    })
-  }
-  return list.length ? list : undefined
-}
-
-function normalizeApproval(raw: unknown): TaskApproval | undefined {
-  if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.question !== "string") return undefined
-  const status = raw.status === "approved" || raw.status === "denied" ? raw.status : "pending"
-  const decision = raw.decision === "allow" || raw.decision === "deny" ? raw.decision : undefined
-  const riskLevel = raw.riskLevel === "low_risk" || raw.riskLevel === "high_risk" ? raw.riskLevel : undefined
-  const actor = raw.actor === "host" || raw.actor === "user" ? raw.actor : undefined
-  const riskReasons = Array.isArray(raw.riskReasons)
-    ? raw.riskReasons.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : undefined
-  return {
-    id: raw.id,
-    question: raw.question,
-    command: typeof raw.command === "string" ? raw.command.slice(0, 4000) : undefined,
-    status,
-    requestedAt: typeof raw.requestedAt === "string" ? raw.requestedAt : nowIso(),
-    resolvedAt: typeof raw.resolvedAt === "string" ? raw.resolvedAt : undefined,
-    decision,
-    ...(riskLevel ? { riskLevel } : {}),
-    ...(riskReasons?.length ? { riskReasons } : {}),
-    ...(typeof raw.hostAssessment === "string" && raw.hostAssessment ? { hostAssessment: raw.hostAssessment } : {}),
-    ...(actor ? { actor } : {}),
-    ...(raw.escalatedToUser === true ? { escalatedToUser: true } : {}),
-    ...(typeof raw.batchDigest === "string" && raw.batchDigest ? { batchDigest: raw.batchDigest } : {}),
-  }
-}
-
-function normalizeRun(raw: unknown): TeamRun | null {
-  if (!isRecord(raw)) return null
-  if (typeof raw.id !== "string") return null
-  const status = ["running", "completed", "failed", "cancelled"].includes(String(raw.status))
-    ? (raw.status as TeamRun["status"])
-    : "running"
-  return {
-    id: raw.id,
-    title: typeof raw.title === "string" ? raw.title : raw.id,
-    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
-    taskIds: Array.isArray(raw.taskIds) ? raw.taskIds.filter((id): id is string => typeof id === "string") : [],
-    status,
-    executionMode: normalizeExecutionMode(raw.executionMode),
-  }
-}
-
-export function isTerminalStatus(status: TeamTask["status"]): boolean {
-  return (
-    status === "succeeded" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "interrupted" ||
-    status === "blocked_by_upstream"
-  )
-}
-
-export type PublicTask = TeamTask
-
-/** Third argument of `publicTask`: a bare boolean or `{ compact?: boolean }`. */
-export type PublicTaskOptions = boolean | { compact?: boolean }
-
-function resolveCompact(options?: PublicTaskOptions): boolean {
-  if (typeof options === "boolean") return options
-  return options?.compact === true
-}
-
-/**
- * Outbound task projection. `compact` bounds the prompt/result to snapshot
- * budgets and marks the truncated fields; the default keeps the full prompt
- * and the usual 64KB result bound.
- */
-export function publicTask(task: TeamTask, eventLimit = 80, options?: PublicTaskOptions): PublicTask {
-  const compact = resolveCompact(options)
-  const events = task.events.slice(-Math.max(0, eventLimit))
-  if (!compact) {
-    const rawResult = task.result
-    const resultExceeded = Boolean(rawResult && Buffer.byteLength(rawResult, "utf8") > MAX_TASK_RESULT_BYTES)
-    return {
-      ...task,
-      result: rawResult ? truncateBytes(rawResult, MAX_TASK_RESULT_BYTES) : rawResult,
-      ...(resultExceeded ? { resultTruncated: true } : {}),
-      events,
-    }
-  }
-  const projected: PublicTask = { ...task, events }
-  if (task.prompt.length > COMPACT_PROMPT_CHARS) {
-    projected.prompt = task.prompt.slice(0, COMPACT_PROMPT_CHARS)
-    projected.promptTruncated = true
-  }
-  if (task.result && task.result.length > COMPACT_RESULT_CHARS) {
-    projected.result = task.result.slice(0, COMPACT_RESULT_CHARS)
-    projected.resultTruncated = true
-  }
-  return projected
-}
 
 async function mtimeOf(file: string): Promise<number> {
   try {
@@ -338,61 +79,69 @@ async function readJsonFileWithStamp<T>(file: string): Promise<{ value: T | null
   return { value, stamp: 0 }
 }
 
-/** 审批/合并审计 JSONL 达 4MB 前预写轮转，至少保留一份 `.1.jsonl` 归档（D6）。 */
-export const AUDIT_LOG_MAX_BYTES = 4 * 1024 * 1024
-/** 审计列表只读取尾部 256KB，避免历史大文件阻塞。 */
-export const AUDIT_LOG_TAIL_BYTES = 256 * 1024
-
-export function auditArchivePath(file: string): string {
-  return file.endsWith(".jsonl") ? `${file.slice(0, -6)}.1.jsonl` : `${file}.1.jsonl`
+/** `<data>/tasks-index.json` lightweight metadata cache (0.24.0 Phase 2B). */
+export interface TasksIndexEntry {
+  id: string
+  runId: string
+  sessionId?: string
+  providerId: string
+  providerName: string
+  title: string
+  mode: string
+  model: string
+  status: string
+  createdAt: string
+  startedAt?: string
+  finishedAt?: string
+  cwd: string
+  worktreePath?: string
+  branch?: string
+  attempt: number
+  executionMode: string
+  dependsOn: string[]
+  taskRevision: number
+  eventCount: number
+  lastSeq: number
 }
 
-/**
- * 写前轮转 + 追加写入审计 JSONL（严格 fail-closed：rename / appendFile 失败必须抛错）。
- * 并发调用由 Store 上的串行队列保证顺序。
- */
-export async function appendAuditJsonlRotating(
-  file: string,
-  line: string,
-  maxBytes = AUDIT_LOG_MAX_BYTES,
-): Promise<void> {
-  await mkdir(path.dirname(file), { recursive: true })
-  const incoming = Buffer.byteLength(line, "utf8")
-  let currentSize = 0
-  try {
-    const info = await stat(file)
-    if (info.isDirectory()) {
-      const error = new Error(`EISDIR: 审计日志路径是目录而非文件: ${file}`) as NodeJS.ErrnoException
-      error.code = "EISDIR"
-      throw error
-    }
-    currentSize = info.size
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-  }
-  if (currentSize > 0 && currentSize + incoming > maxBytes) {
-    const archive = auditArchivePath(file)
-    await rename(file, archive)
-  }
-  await appendFile(file, line, { encoding: "utf8", mode: 0o600 })
+export interface TasksIndex {
+  version: 1
+  /** mtime of `tasks/` directory when the index was written. */
+  dirMtimeMs: number
+  entries: TasksIndexEntry[]
 }
 
-/** 读取审计 JSONL 尾部最多 maxBytes（截断时丢弃首条可能残缺的半行）。 */
-export async function readAuditJsonlTail(
-  file: string,
-  maxBytes = AUDIT_LOG_TAIL_BYTES,
-): Promise<string> {
-  const info = await stat(file)
-  if (info.size <= maxBytes) return await readFile(file, "utf8")
-  const handle = await open(file, "r")
-  try {
-    const buffer = Buffer.alloc(maxBytes)
-    await handle.read(buffer, 0, maxBytes, info.size - maxBytes)
-    const text = buffer.toString("utf8")
-    const firstNewline = text.indexOf("\n")
-    return firstNewline >= 0 ? text.slice(firstNewline + 1) : ""
-  } finally {
-    await handle.close()
+interface FrozenFragment {
+  rev: number
+  eventLimit: number
+  compact: boolean
+  usage: TeamTask["usage"]
+  summary: Readonly<TeamTask>
+}
+
+function buildTasksIndexEntry(task: TeamTask, taskRevision: number): TasksIndexEntry {
+  return {
+    id: task.id,
+    runId: task.runId,
+    ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+    providerId: task.providerId,
+    providerName: task.providerName,
+    title: task.title,
+    mode: task.mode,
+    model: task.model,
+    status: task.status,
+    createdAt: task.createdAt,
+    ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+    ...(task.finishedAt ? { finishedAt: task.finishedAt } : {}),
+    cwd: task.cwd,
+    ...(task.worktreePath ? { worktreePath: task.worktreePath } : {}),
+    ...(task.branch ? { branch: task.branch } : {}),
+    attempt: task.attempt,
+    executionMode: task.executionMode,
+    dependsOn: task.dependsOn,
+    taskRevision,
+    eventCount: task.events.length,
+    lastSeq: task.events.at(-1)?.seq ?? 0,
   }
 }
 
@@ -443,6 +192,17 @@ export class Store {
   private miscWriteQueues = new Map<string, Promise<void>>()
   private signalLogSizes = new Map<string, number>()
   private lastDeferSignalAt = new Map<string, number>()
+  /** Lightweight tasks-index metadata cache: build/hit counters (diagnostics + tests). */
+  private tasksIndexRebuildCount = 0
+  private tasksIndexHitCount = 0
+  /**
+   * Per-task frozen wire fragment cache. A terminal task is immutable, so once
+   * its `taskRevision` has a cached compact projection we can return the same
+   * frozen object on every subsequent `buildSnapshot`, skipping the per-poll
+   * clone/spread. Non-terminal tasks are never cached (usage/permission fields
+   * mutate in place without a revision bump, so a cached summary could go stale).
+   */
+  private frozenFragments = new Map<string, FrozenFragment>()
 
   constructor(paths: ServerPaths = serverPaths()) {
     this.paths = paths
@@ -529,6 +289,81 @@ export class Store {
 
   taskRevision(id: string): number {
     return this.taskRevisions.get(id) ?? 0
+  }
+
+  /**
+   * Per-task frozen wire fragment. When the task's `taskRevision` is unchanged
+   * and the projection parameters match, the same `Object.freeze`d summary is
+   * returned (no re-clone). Only terminal tasks are cached; non-terminal tasks
+   * return a fresh (mutable) projection so callers like dispatch.ts can overlay
+   * batch digests / hostIsolated flags without mutating a frozen object.
+   */
+  frozenPublicTask(task: TeamTask, eventLimit: number, compact: boolean): Readonly<TeamTask> {
+    const rev = this.taskRevisions.get(task.id) ?? 0
+    const cached = this.frozenFragments.get(task.id)
+    if (
+      cached &&
+      cached.rev === rev &&
+      cached.eventLimit === eventLimit &&
+      cached.compact === compact &&
+      cached.usage === task.usage
+    ) {
+      return cached.summary
+    }
+    const summary = publicTask(task, eventLimit, { compact })
+    if (!isTerminalStatus(task.status)) {
+      this.frozenFragments.delete(task.id)
+      return summary
+    }
+    Object.freeze(summary)
+    this.frozenFragments.set(task.id, { rev, eventLimit, compact, usage: task.usage, summary })
+    return summary
+  }
+
+  /** Diagnostic counter: number of tasks-index rebuilds (mismatch/corrupt/missing). */
+  getTasksIndexRebuildCount(): number {
+    return this.tasksIndexRebuildCount
+  }
+
+  /** Diagnostic counter: number of tasks-index fast-path validations that matched. */
+  getTasksIndexHitCount(): number {
+    return this.tasksIndexHitCount
+  }
+
+  private tasksIndexFile(): string {
+    return path.join(this.paths.data, "tasks-index.json")
+  }
+
+  /**
+   * Validate `<data>/tasks-index.json` against the live `tasks/` directory:
+   * version, directory mtime, entry count and the exact filename set. Any
+   * mismatch (add/remove/rename, stale mtime) or corruption returns `false` so
+   * the caller falls back to a full scan and atomically rebuilds the index.
+   */
+  private async readTasksIndex(jsonEntries: string[], dirMtimeMs: number): Promise<boolean> {
+    const raw = await readJsonFile<unknown>(this.tasksIndexFile())
+    if (!isRecord(raw) || raw.version !== 1 || raw.dirMtimeMs !== dirMtimeMs) return false
+    if (!Array.isArray(raw.entries)) return false
+    if (raw.entries.length !== jsonEntries.length) return false
+    const indexedFiles = new Set<string>()
+    for (const entry of raw.entries) {
+      if (!isRecord(entry) || typeof entry.id !== "string") return false
+      indexedFiles.add(`${entry.id}.json`)
+    }
+    if (indexedFiles.size !== jsonEntries.length) return false
+    for (const name of jsonEntries) {
+      if (!indexedFiles.has(name)) return false
+    }
+    return true
+  }
+
+  private async writeTasksIndex(dirMtimeMs: number, entries: TasksIndexEntry[]): Promise<void> {
+    const index: TasksIndex = { version: 1, dirMtimeMs, entries }
+    try {
+      await atomicWriteText(this.tasksIndexFile(), `${JSON.stringify(index)}\n`)
+    } catch (error) {
+      process.stderr.write(`cli-team-console: cannot write tasks-index: ${formatError(error)}\n`)
+    }
   }
 
   /** Diagnostic counter: number of full tasks-directory scans performed. */
@@ -646,7 +481,7 @@ export class Store {
     const tmp = `${file}.${process.pid}.evict.tmp`
     try {
       mkdirSync(path.dirname(file), { recursive: true })
-      writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { encoding: "utf8", mode: 0o600 })
+      writeFileSync(tmp, `${JSON.stringify(snapshot)}\n`, { encoding: "utf8", mode: 0o600 })
       renameSync(tmp, file)
       this.taskStamps.set(`${id}.json`, statSync(file).mtimeMs)
       const timer = this.persistTimers.get(id)
@@ -680,6 +515,7 @@ export class Store {
       this.tasks.delete(id)
       this.evictedIds.add(id)
       this.loadedLogs.delete(id)
+      this.frozenFragments.delete(id)
       if (!this.inflightPersistIds.has(id)) this.persistQueues.delete(id)
       this.pruneDeferSignalsForTask(id)
       evicted = true
@@ -725,10 +561,18 @@ export class Store {
     }
     this.listCache = null
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
+    // tasks-index fast-path metadata validation (dir mtime + count + filename
+    // set). A match records a hit and leaves the file untouched; any mismatch /
+    // corruption falls through to a full scan + atomic rebuild below. Bodies are
+    // always loaded through the normal resident/eviction path so V15/V16/V19
+    // semantics stay identical.
+    const dirMtimeMs = await mtimeOf(this.paths.tasks)
+    const indexHit = await this.readTasksIndex(jsonEntries, dirMtimeMs)
     // V19: always fill taskStamps on startup (including with storeIdleSkipScan)
     // so the first post-restart write only reloads the changed task, never all.
     const BATCH_SIZE = 128
     const loadedIds: string[] = []
+    const entryById = new Map<string, TasksIndexEntry>()
     for (let index = 0; index < jsonEntries.length; index += BATCH_SIZE) {
       const batch = jsonEntries.slice(index, index + BATCH_SIZE)
       const loaded = await Promise.all(
@@ -746,6 +590,7 @@ export class Store {
         this.tasks.set(task.id, task)
         this.touchResident(task.id)
         this.taskRevisions.set(task.id, this.revision)
+        entryById.set(task.id, buildTasksIndexEntry(task, 0))
         loadedIds.push(task.id)
         this.evictResidentTasks()
       }
@@ -757,6 +602,14 @@ export class Store {
     for (const id of this.tasks.keys()) this.taskRevisions.set(id, this.revision)
     for (const id of this.evictedIds) this.taskRevisions.set(id, this.revision)
     this.listCache = null
+    if (indexHit) {
+      this.tasksIndexHitCount += 1
+    } else {
+      const writeEntries = [...entryById.values()]
+      for (const entry of writeEntries) entry.taskRevision = this.revision
+      await this.writeTasksIndex(dirMtimeMs, writeEntries)
+      this.tasksIndexRebuildCount += 1
+    }
   }
 
   /** Lazy-load full `.jsonl` tail events for a task when detailed history is needed. */
@@ -1153,7 +1006,7 @@ export class Store {
     this.inflightPersistIds.add(id)
     const next = previous
       .catch(() => undefined)
-      .then(() => atomicWriteJson(file, snapshot))
+      .then(() => atomicWriteText(file, `${JSON.stringify(snapshot)}\n`))
       .catch((error) => {
         process.stderr.write(`cli-team-console: cannot persist task ${id}: ${formatError(error)}\n`)
       })
@@ -1211,7 +1064,7 @@ export class Store {
         const tmp = `${file}.${process.pid}.crash.tmp`
         try {
           mkdirSync(path.dirname(file), { recursive: true })
-          writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}
+          writeFileSync(tmp, `${JSON.stringify(snapshot)}
 `, { encoding: 'utf8', mode: 0o600 })
           renameSync(tmp, file)
           this.dirtyTaskIds.delete(id)
@@ -1232,7 +1085,7 @@ export class Store {
         const tmp = `${file}.${process.pid}.crash2.tmp`
         try {
           mkdirSync(path.dirname(file), { recursive: true })
-          writeFileSync(tmp, `${JSON.stringify({ ...task, events: task.events.slice(-50) }, null, 2)}
+          writeFileSync(tmp, `${JSON.stringify({ ...task, events: task.events.slice(-50) })}
 `, { encoding: 'utf8', mode: 0o600 })
           renameSync(tmp, file)
         } catch (error) {
@@ -1435,7 +1288,23 @@ export class Store {
   }
 }
 
-export type { PersistedTask }
+// 兼容层：编解码/审计实现已拆到 store-codec.ts 与 store-audit.ts，
+// 这里保持原有公开导出名不变，外部调用方与测试无需改动。
+export type { PersistedTask, PublicTask, PublicTaskOptions } from "./store-codec.js"
+export {
+  COMPACT_PROMPT_CHARS,
+  COMPACT_RESULT_CHARS,
+  isTerminalStatus,
+  MAX_STORED_RESULT_BYTES,
+  publicTask,
+} from "./store-codec.js"
+export {
+  appendAuditJsonlRotating,
+  AUDIT_LOG_MAX_BYTES,
+  AUDIT_LOG_TAIL_BYTES,
+  auditArchivePath,
+  readAuditJsonlTail,
+} from "./store-audit.js"
 export {
   boundEvent,
   MAX_EVENTS,

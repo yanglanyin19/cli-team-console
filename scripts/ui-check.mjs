@@ -203,7 +203,7 @@ try {
       return !!inactive && inactive.open===false && !!inactive.querySelector('.provider-card[data-provider-id="opencode"]') && shortNames;
     })()`),
   })
-  await evaluateApp(`document.querySelector('[data-settings-tab="advanced"]')?.click()`)
+  await evaluateApp(`document.querySelector('[data-settings-nav="environment"]')?.click()`)
   await waitFor(`!document.querySelector('[data-wsl-settings]')?.hidden`)
   report.cases.push({
     name: "settings-wsl-card-and-fold-sections",
@@ -239,7 +239,7 @@ try {
     const addBtn = [...document.querySelectorAll('.wsl-discover-item button')].find(b => b.textContent?.includes('加入团队'));
     addBtn?.click();
   })()`)
-  await evaluateApp(`document.querySelector('[data-settings-tab="basic"]')?.click()`)
+  await evaluateApp(`document.querySelector('[data-settings-nav="providers"]')?.click()`)
   await waitFor(`!!document.querySelector('[data-cli-group="wsl"] .provider-card')`, 8000)
   report.cases.push({
     name: "settings-windows-wsl-grouped",
@@ -490,7 +490,7 @@ try {
   await waitFor(`!!document.querySelector('.flow-root')`)
   await evaluateApp(`document.querySelector('.settings-btn').click()`)
   await waitFor(`document.body.textContent.includes('团队设置')`)
-  await evaluateApp(`document.querySelector('[data-settings-tab="advanced"]')?.click()`)
+  await evaluateApp(`document.querySelector('[data-settings-nav="safety"]')?.click()`)
   report.cases.push({
     name: "switch-member-view-off-provider-fallback",
     ok: await evaluateApp(`(() => {
@@ -1232,8 +1232,8 @@ try {
   await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
   await waitFor(`!!document.querySelector('.settings-btn')`, 8000)
   await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
-  await waitFor(`!!document.querySelector('[data-settings-tab="advanced"]')`, 8000)
-  await evaluateApp(`document.querySelector('[data-settings-tab="advanced"]')?.click()`)
+  await waitFor(`!!document.querySelector('[data-settings-nav="environment"]')`, 8000)
+  await evaluateApp(`document.querySelector('[data-settings-nav="environment"]')?.click()`)
   await waitFor(`!!document.querySelector('[data-doctor-run]')`, 8000)
   await evaluateApp(`document.querySelector('[data-doctor-run]')?.click()`)
   await waitFor(`document.querySelector('[data-doctor-output]')?.textContent?.includes('环境诊断（healthy）')`, 8000)
@@ -1356,7 +1356,10 @@ try {
   await checkBanned("settings")
   report.cases.push({
     name: "settings-max-5-user-switches",
-    ok: await evaluateApp(`document.querySelectorAll('.settings-switch-grid input[data-feature-switch]').length <= 5 && document.querySelectorAll('.settings-switch-grid input[data-feature-switch]').length >= 1`),
+    ok: await evaluateApp(`(() => {
+      const user = [...document.querySelectorAll('input[data-feature-switch]')].filter((el) => !el.closest('[data-expert-overrides]'));
+      return user.length >= 1 && user.length <= 5;
+    })()`),
   })
 
   // Receipt bar + cancelled retry + draft isolation & preservation on mocked failure
@@ -1446,6 +1449,103 @@ try {
       return !!b && b.textContent.includes('此任务归原宿主管理，请回原窗口操作') && inp?.disabled === true && sendBtn?.disabled === true;
     })()`),
   })
+
+  // ---- 0.24.0 Phase 4: styles-features.css mounted + layer1 checks on chat/task-session ----
+  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view')`, 8000)
+  await evaluate(`(() => {
+    const t = snapshot.tasks.find(x => x.id === 'task_demo_1');
+    if (t) {
+      t.usage = { status: 'verified', providerId: t.providerId || 'claude', input: 12000, cacheRead: 8000, cacheCreation: 0, output: 1000, cacheHitRate: 0.4 };
+      t.modelSnapshot = Object.assign({}, t.modelSnapshot || {}, { model: t.model || 'claude-sonnet-4', contextMax: 100000 });
+    }
+    snapshot.revision = (snapshot.revision || 0) + 1;
+    send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
+  })()`)
+  await evaluateApp(`(() => {
+    const sel = document.querySelector('#chat-session');
+    if (sel) { sel.value = 'task_demo_1'; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+  })()`)
+  await waitFor(`!!document.querySelector('.ctx-budget-bar')`, 8000)
+  await checkBanned("chat")
+  const ctxBarStyle = await evaluateApp(`(() => {
+    const bar = document.querySelector('.ctx-budget-bar');
+    if (!bar) return { ok: false, reason: 'missing' };
+    const cs = getComputedStyle(bar);
+    return {
+      ok: cs.width === '96px' && cs.height === '6px' && parseFloat(cs.borderTopLeftRadius) >= 100,
+      width: cs.width, height: cs.height, radius: cs.borderTopLeftRadius,
+    };
+  })()`)
+  report.cases.push({ name: "features-css-ctx-budget-bar-styled", ...ctxBarStyle })
+
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-node[data-task-id="task_demo_1"]')`, 8000)
+  await evaluateApp(`document.querySelector('.flow-node[data-task-id="task_demo_1"] .flow-node-title')?.click()`)
+  await waitFor(`!!document.querySelector('.task-dialog .event-filter-bar')`, 8000)
+  await checkBanned("task-session")
+  const filterBarStyle = await evaluateApp(`(() => {
+    const bar = document.querySelector('.task-dialog .event-filter-bar');
+    if (!bar) return { ok: false, reason: 'missing' };
+    const cs = getComputedStyle(bar);
+    return {
+      ok: cs.display === 'flex' && cs.paddingTop === '6px' && cs.paddingLeft === '8px' && cs.borderTopLeftRadius === '8px',
+      display: cs.display, padding: cs.padding, radius: cs.borderTopLeftRadius,
+    };
+  })()`)
+  report.cases.push({ name: "features-css-event-filter-bar-styled", ...filterBarStyle })
+  await evaluateApp(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))`)
+  await waitFor(`!document.querySelector('.task-dialog')`, 8000)
+
+  // ---- 0.24.0 Phase 3: four new material themes + narrow settings hub ----
+  const themeContrastExpr = `(() => {
+    const cs = getComputedStyle(document.documentElement);
+    const parse = (input) => {
+      const text = String(input).trim();
+      if (text.indexOf('rgb') === 0) {
+        const inner = text.slice(text.indexOf('(') + 1, text.lastIndexOf(')'));
+        const p = inner.split(',').map((x) => parseFloat(x.trim()));
+        return { rgb: [p[0], p[1], p[2]], a: p.length > 3 ? p[3] : 1 };
+      }
+      const h = text.replace('#', '');
+      const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+      return { rgb: [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16)), a: 1 };
+    };
+    const comp = (c, base) => (c.a >= 1 ? c.rgb : c.rgb.map((v, i) => v * c.a + base[i] * (1 - c.a)));
+    const lum = (rgb) => { const l = rgb.map((v) => { const ch = v / 255; return ch <= 0.03928 ? ch / 12.92 : ((ch + 0.055) / 1.055) ** 2.4; }); return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]; };
+    const contrast = (a, b) => { const la = lum(a), lb = lum(b); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+    const bg = parse(cs.getPropertyValue('--bg'));
+    const surface = comp(parse(cs.getPropertyValue('--surface')), bg.rgb);
+    const text = parse(cs.getPropertyValue('--text')).rgb;
+    return { theme: document.documentElement.dataset.theme, vsSurface: contrast(text, surface), vsBg: contrast(text, bg.rgb) };
+  })()`
+  const NEW_THEMES_0240 = ["liquid-glass", "frosted-glass", "parchment", "prism"]
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`, 8000)
+  await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
+  await waitFor(`!!document.querySelector('#setting-theme')`, 8000)
+  for (const themeId of NEW_THEMES_0240) {
+    await evaluateApp(`(() => { const sel = document.querySelector('#setting-theme'); if (!sel) return false; sel.value = ${JSON.stringify(themeId)}; sel.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`)
+    await waitFor(`document.documentElement.dataset.theme === ${JSON.stringify(themeId)}`, 8000)
+    const measured = await evaluateApp(themeContrastExpr)
+    const themeOk = measured && measured.theme === themeId && measured.vsSurface >= 4.5 && measured.vsBg >= 4.5
+    report.cases.push({
+      name: `theme-${themeId}-applied-and-contrast`,
+      ok: themeOk,
+      ...(themeOk ? {} : { detail: measured }),
+    })
+    const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId)
+    await writeFile(path.join(artifacts, `theme-${themeId}.png`), Buffer.from(shot.data, "base64"))
+  }
+  await evaluateApp(`(() => { const sel = document.querySelector('#setting-theme'); if (sel) { sel.value = 'dark'; sel.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
+  await waitFor(`document.documentElement.dataset.theme === 'dark'`, 8000)
+
+  // 480px (< 580px) narrow sidebar: settings hub must not overflow horizontally
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 480, 900)
+  await waitFor(`!!document.querySelector('.flow-root')`, 8000)
+  await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
+  await waitFor(`!!document.querySelector('.settings-hub')`, 8000)
+  report.cases.push({ name: "settings-hub-narrow-480-no-overflow", noOverflow: await noOverflow() })
 
   // 严格复现 Antigravity MCP App 沙箱 CSP：确认单文件内联脚本可正常挂载 DOM 且无安全报错
   const cspBefore = securityErrors.length

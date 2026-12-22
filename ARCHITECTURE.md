@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.23.0）
+# 架构说明（0.24.0）
 
 ## 目标
 
@@ -14,7 +14,7 @@
 ### shared
 
 - `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、Worktree Diff/Merge、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：25 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（含 `USER_FACING_SWITCH_NAMES` 5 个设置页用户可见开关：`mergeWorktreeReview`、`wslCliBridge`、`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；`sessionT3Layout` 标记为 `deprecated: true, tier: "legacy"` 兼容保留），提供 `resolveWatchdogMultiSignalMode()`（`off|shadow|enforce`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`：26 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（含 `USER_FACING_SWITCH_NAMES` 5 个设置页用户可见开关：`mergeWorktreeReview`、`wslCliBridge`、`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；`sessionT3Layout` 标记为 `deprecated: true, tier: "legacy"` 兼容保留；0.24.0 新增内部开关 `opencodeDaemonPool`，`tier: "internal"`，默认关闭、不对用户暴露），提供 `resolveWatchdogMultiSignalMode()`（`off|shadow|enforce`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
 - `src/shared/receipt-copy.ts`：0.23.0 新增纯函数人话字典，导出 `buildReceiptCopy()`（返回 `{ headline, touchesOriginalDir, nextAction, badges }`）与仅进折叠详情的 `buildReceiptDetailLines()`，避免第一层 UI 暴露原始枚举/技术键。
 - `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。0.22.0 起把 provider 专属启动参数降级正则内联于此，断开对 `provider-manifest.ts` 的依赖，避免 5.3KB 纯数据被打入浏览器 `app.js`。
 - `src/shared/provider-manifest.ts`：内置 CLI 调用/解析策略的纯数据清单（resume/continue 策略、位置提示符 `--` 分隔、宿主环境变量剔除、usage 上报元数据、0.23.0 新增 `capabilityVerified: "captured" | "documented" | "unverified"` 与可选 `fixtureAnchor`、`effectiveUsageStatus()`）与 `assertArgvBounds()`；0.22.0 起仅服务端使用，不进入浏览器包。
@@ -29,6 +29,7 @@
 - `src/shared/team-members.ts` / `src/shared/team-context.ts`：成员白名单归一化、权限字段守卫、`freezeMemberSnapshot()`、`buildMemberBrief()`，以及只读上下文的可见范围、脱敏、预算截断与非指令数据块封装。
 - `src/shared/avatars.ts`：头像配置归一化、内置形象 ID 解析、路径与文件名安全校验。
 - `src/shared/providers.ts`：17 个内置 CLI 的单一目录来源，包含可执行文件、安装/更新/检测命令、模型发现、颜色、分组、headless 参数与个人可用性说明。
+- `src/shared/export-bundle.ts`：0.24.0 新增的纯客户端脱敏复盘导出构造器 `buildSessionExportBundle()`（DAG 拓扑 + 每任务耗时 + 脱敏事件流 + 审批/合并审计，`markdown`/`json` 双格式，`MAX_BUNDLE_BYTES` 字节上限截断），UI 与测试共享；`src/server/export-bundle.ts` 仅为纯 re-export barrel。
 
 ### server
 
@@ -71,18 +72,26 @@
 - `src/server/process.ts`：Windows shim、Node 入口、进程树管理与流式命令执行；`which()` 使用进程内缓存（上限 512）和去重的单飞 PATH 刷新，并提供启动预热 `prewarmCommandCache()`。
 - `src/server/wsl-cache.ts`：WSL 探测与路径解析的共享内存缓存（`TtlSingleFlightCache`，默认 5 分钟 TTL、同 key 并发单飞、容量 512 上限，配置变更时可 `clearWslCache()` 清空）；`wsl.ts` 的 `wsl.exe`/发行版发现/`find`/`readlink` 结果统一经此缓存，避免健康检查与派发重复跨边界启动进程。
 - `src/server/roots.ts`：记录客户端 roots 能力并消费 `roots/list` 响应，为宿主上下文解析提供支持。
+- `src/server/store-audit.ts`：0.24.0 抽出的审计日志模块，`approvals.jsonl` / `merges.jsonl` 4MB 串行写前轮转（保留 `.1.jsonl`）、256KB 尾读与 fail-closed，从 `store.ts` 拆分以控制热点文件体积。
+- `src/server/store-codec.ts`：0.24.0 抽出的任务序列化编解码模块，单行紧凑 JSON 写出、旧美化 JSON 兼容读，承接 `store.ts` 的读写细节。
+- `src/server/tools/`（`schemas.ts` / `dispatch.ts` / `review.ts` / `admin.ts` / `shared.ts`）：0.24.0 按职责拆分的 MCP 工具层，`tools.ts` 保留 `toolDefinitions`/`TOOL_POLICIES`/`callTool` 门面并由 `check.mjs` 校验定义/策略/分派三者一致。
+- `src/server/opencode-daemon.ts`：0.24.0 新增 OpenCode 守护进程池 `opencodeDaemonPool`（内部开关默认关闭），以 `run --server <url>` 复用服务；租约失败确定性回退 headless。
+- `src/server/worktree-pool.ts`：0.24.0 新增预留的 `WorktreeWarmPool` 工作树预热池（尚未自动调用 `warm()` 预热，`claim` 恒定/失败回退标准 `prepareExecutionWorktree`）。
+- `src/server/checkpoints.ts`：0.24.0 新增预留独立模块，提供无副作用 Git 检查点原语 `createGitCheckpoint` / `diffGitCheckpoints` / `restoreGitCheckpoint`（`git stash create` 不入 stash 栈，拒绝 `-` 开头标签，主工作区恢复 fail-closed，十六进制 OID 校验；尚未接入 MCP 工具或 UI）。
 
 ### ui
 
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
-- `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、localStorage 首屏快照缓存、增量 delta 合并与全量对账回退、standalone SSE 事件驱动刷新（断线自动回退 `sinceRevision` 1s/4s 轮询）、rAF 流式合帧、跨会话看门狗顶部条刷新、`eventLimit=20`、任务详情懒加载、审批动作与主题应用。
+- `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、localStorage 首屏快照缓存、增量 delta 合并与全量对账回退、standalone SSE 事件驱动刷新（断线自动回退 `sinceRevision` 1s/4s 轮询）、rAF 流式合帧、跨会话看门狗顶部条刷新、`eventLimit=20`、任务详情懒加载、审批动作与主题应用。0.24.0 新增：`Ctrl/Cmd+K` 命令面板接线（`bindCommandPaletteShortcut`，模糊切换视图/11 套主题/设置分区/刷新/Diff/Doctor）、纯客户端脱敏复盘导出（`buildSessionExportBundle` + Blob 下载）、`requestIdleCallback` 空闲快照缓存写入、启动恢复 `data-reduced-effects` 偏好，以及品牌图标统一通过 `isLightTheme` 判定。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态；批量审批走 `confirmAction`（`danger: true`）。
 - `src/ui/components/chat.ts`：单套自适应布局（保留 `session.t3Layout` 切换）、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护；只读模式下禁用发送/停止/新建/审批等写操作并显示常驻提示；Chat 头部状态芯片展示轻量纯文本 Token HUD（缓存读(命中)/输入(新/写)/输出 + `cacheHitRate`，三态 `verified`/`partial`/`unreported`，未上报绝不显示估算值）。
 - `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、看门狗提示条（继续等待 / 延长 / 终止二次确认，不承诺 checkpoint/resume）、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
-- `src/ui/components/settings.ts`：「常用 / 进阶 / 高级」三档页签 + 搜索（持久化且自动展开命中卡片）、删除调试行与重复发送快捷键、合并头像入口、OpenCode `--standalone`/可核验计费与上下文档位、Qoder `400K`/`1M` 标签、看门狗阈值与运行开关入口（持久化 `TeamConfig.featureOverrides`，env 优先）、危险操作二次确认（`confirmAction`）、高级页 Doctor 环境诊断卡。
+- `src/ui/components/settings.ts`：0.24.0 统一设置中心（Master-Detail）——左侧 6 分区锚点导航（CLI 与模型 / 外观与主题 / 调度与并发 / 安全与审批 / 看门狗与运行 / 环境与诊断）+ 跨分区即时搜索（命中自动展开折叠卡片）、分区改动小红点与滚动高亮；含删除调试行与重复发送快捷键、合并头像入口、OpenCode `--standalone`/可核验计费与上下文档位、Qoder `400K`/`1M` 标签、看门狗阈值与运行开关入口（持久化 `TeamConfig.featureOverrides`，env 优先）、危险操作二次确认（`confirmAction`）与 Doctor 环境诊断卡；外观分区含 11 套主题（含 4 套新材质）与动效/透明降级开关。
 - `src/ui/components/diff-drawer.ts`：按需打开抽屉（单文件安全内联，兼容 MCP App 沙箱 CSP），展示 Worktree Unified Diff、`merge-tree` 冲突预检、脏工作区引导（禁自动 stash）、一键 `--no-ff` 合并、二次确认清理 worktree 与 24h 撤销合并。
 - `src/ui/components/playbooks.ts`：协作模板抽屉组件，提供 3 套内置协作模板启动器与共享结论卡（Conclusion Card）。
+- `src/ui/components/command-palette.ts`：0.24.0 零依赖命令面板（`Ctrl/Cmd+K`），纯逻辑 `fuzzyScore` / `filterCommands`（固定分类排序、关键词模糊匹配）无 DOM 依赖可单测，DOM 控制器只用原生 API（无 `innerHTML`/内联处理器/eval，严格 CSP 安全）。
+- `src/ui/styles-hub.css` / `src/ui/styles-features.css`：0.24.0 拆分的设置中心与特性样式表（`styles-hub.css` 由 `settings.ts` 引入，`styles-features.css` 由 `src/ui/main.ts` 引入），含 Master-Detail 布局、分区导航、事件过滤栏、折叠 Diff、上下文水位条与动效/透明降级（`prefers-reduced-motion` / `prefers-reduced-transparency` / `[data-reduced-effects="true"]`），从 `styles.css` 拆分以控制单文件体积。
 - `src/ui/slash.ts`：斜杠面板纯逻辑：`/` 触发、路径字面量（如 `/usr/bin`）不拦截、模糊分组过滤（控制台内置 / CLI 原生透传 / 技能挂载）、IME 与修饰键防误触。
 - `src/ui/model.ts`：快照归一化、会话范围、Provider 排序、安装任务归一化、结构化错误与开关归一化。
 - `src/ui/theme.ts` / `src/ui/assets.ts`：主题预设、自定义颜色、内置动物头像与安全素材解析。
@@ -224,7 +233,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 48,000` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 350 KiB`、服务端全分块 `serverChunks <= 540,000 B`（`> 525,000 B` 告警）、`core-*.js <= 170,000 B`、`app.js <= 336 KiB`、`app.css <= 95 KiB` 与总 `dist <= 960 KB`，并对 `store.ts`（基线 1,364 行）/`tools.ts`（基线 2,045 行）输出非致命增长告警，同时校验单一 `SKILL.md` 源一致性、版本一致性与 16 个 appOnly 写工具显式 `appOnlyWrite: true`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB` 与总 `dist <= 1,152,000 B`（0.24.0 相对 0.23.0 整体上调 +20%），并对 `store.ts`（基线 1,364 行）/`tools.ts`（基线 2,045 行）输出非致命增长告警，同时校验单一 `SKILL.md` 源一致性、版本一致性与 16 个 appOnly 写工具显式 `appOnlyWrite: true`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

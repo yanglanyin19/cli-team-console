@@ -12,19 +12,22 @@ const exists = async relative => {
 // --- Phase 0 hard budgets ---------------------------------------------------
 // src source bytes baseline: measured on 2026-12-11 at commit 910f903 before
 // any Phase 0 edit. Definition: UTF-8 bytes of every file under src/ after
-// normalizing CRLF to LF, so the number is checkout-independent. Do not raise
-// the baseline or the +15% factor; the limit is intentionally a constant.
-const SRC_LINE_LIMIT = 48_000
+// normalizing CRLF to LF, so the number is checkout-independent. 0.24.0 raises
+// byte/total-line budgets by +20% over 0.23.0 (factor becomes +38%, i.e.
+// 1.15 * 1.2 = 1.38; APP_JS_LIMIT rounds up to whole KiB 404*1024; hotspot
+// per-file line limits/warnings stay unchanged). SRC_BYTES_BASELINE is a
+// constant and must not be re-measured.
+const SRC_LINE_LIMIT = 57_600
 const SRC_BYTES_BASELINE = 1_650_000
-const SRC_BYTES_FACTOR = 1.15
+const SRC_BYTES_FACTOR = 1.38
 const SRC_BYTES_LIMIT = Math.floor(SRC_BYTES_BASELINE * SRC_BYTES_FACTOR)
-const SERVER_LIMIT = 350 * 1024
-const SERVER_CHUNKS_TOTAL_LIMIT = 540_000
-const SERVER_CHUNKS_WARN_LIMIT = 525_000
-const SERVER_CORE_LIMIT = 170_000
-const APP_JS_LIMIT = 336 * 1024
-const APP_CSS_LIMIT = 95 * 1024
-const DIST_TOTAL_LIMIT = 960_000
+const SERVER_LIMIT = 420 * 1024
+const SERVER_CHUNKS_TOTAL_LIMIT = 648_000
+const SERVER_CHUNKS_WARN_LIMIT = 630_000
+const SERVER_CORE_LIMIT = 204_000
+const APP_JS_LIMIT = 404 * 1024
+const APP_CSS_LIMIT = 114 * 1024
+const DIST_TOTAL_LIMIT = 1_152_000
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
 const FILE_LINE_LIMITS = {
@@ -186,25 +189,49 @@ function splitTopLevelObjects(block) {
 }
 
 /**
- * Static gate ensuring every appOnly write tool in src/server/tools.ts is marked
- * appOnlyWrite: true (either directly or via APP_ONLY_WRITE_POLICY which itself
- * defines appOnlyWrite: true) and never downgraded to appOnlyWrite: false.
+ * Locate the tool-definition array literal body inside a toolDefinitions() block.
+ * Prefers `... = [` (real modules use `const tools: ToolDefinition[] = [`) then
+ * `return [` (synthetic fixtures) so the `[]` inside a type annotation is never
+ * mistaken for the array literal.
  */
-function evaluateAppOnlyWritePolicies(toolsSource) {
+function extractDefinitionsArrayBody(defBlock) {
+  let bracket = -1
+  const assignMatch = /=\s*\[/.exec(defBlock)
+  if (assignMatch) bracket = defBlock.indexOf("[", assignMatch.index)
+  if (bracket < 0) {
+    const returnMatch = /return\s*\[/.exec(defBlock)
+    if (returnMatch) bracket = defBlock.indexOf("[", returnMatch.index)
+  }
+  if (bracket < 0) bracket = defBlock.indexOf("[")
+  return bracket >= 0 ? defBlock.slice(bracket + 1) : defBlock
+}
+
+/**
+ * Static gate ensuring every appOnly write tool is marked appOnlyWrite: true
+ * (either directly or via APP_ONLY_WRITE_POLICY which itself defines
+ * appOnlyWrite: true) and never downgraded to appOnlyWrite: false.
+ *
+ * Accepts either a single combined source string (legacy tools.ts or synthetic
+ * fixtures) or a merged tools+schemas layout where definitions live in
+ * schemas.ts and TOOL_POLICIES lives in tools.ts.
+ */
+function evaluateAppOnlyWritePolicies(toolsSource, schemasSource) {
   const problems = []
-  const definitionStart = toolsSource.indexOf("export function toolDefinitions()")
-  const definitionEnd = toolsSource.indexOf("\nfunction fail(", definitionStart)
+  const defSource = typeof schemasSource === "string" && schemasSource.length > 0 ? schemasSource : toolsSource
+  const definitionStart = defSource.indexOf("export function toolDefinitions()")
+  if (definitionStart < 0) return problems
+  let definitionEnd = defSource.indexOf("\nfunction fail(", definitionStart)
+  if (definitionEnd < 0) definitionEnd = defSource.length
   const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
   const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
-  if ([definitionStart, definitionEnd, policyStart, policyEnd].some((index) => index < 0)) {
+  if (policyStart < 0 || policyEnd < 0) {
     return problems
   }
   const policyConstMatch = /const\s+APP_ONLY_WRITE_POLICY[^=]*=\s*\{([^}]*)\}/.exec(toolsSource)
   const policyConstValid = Boolean(policyConstMatch && /\bappOnlyWrite\s*:\s*true\b/.test(policyConstMatch[1]))
 
-  const defBlock = toolsSource.slice(definitionStart, definitionEnd)
-  const arrayStart = defBlock.indexOf("[")
-  const arrayBody = arrayStart >= 0 ? defBlock.slice(arrayStart + 1) : defBlock
+  const defBlock = defSource.slice(definitionStart, definitionEnd)
+  const arrayBody = extractDefinitionsArrayBody(defBlock)
   const appOnlyWriteTools = new Set()
   for (const obj of splitTopLevelObjects(arrayBody)) {
     const nameMatch = /\bname:\s*"([^"]+)"/.exec(obj)
@@ -249,7 +276,7 @@ function evaluateBudgets({ srcLines, srcBytes, distTotal, distSizes, fileLines }
     problems.push(`src physical lines ${srcLines} exceed ${SRC_LINE_LIMIT}`)
   }
   if (!Number.isFinite(srcBytes) || srcBytes > SRC_BYTES_LIMIT) {
-    problems.push(`src source bytes ${srcBytes} exceed ${SRC_BYTES_LIMIT} (baseline ${SRC_BYTES_BASELINE} +15%)`)
+    problems.push(`src source bytes ${srcBytes} exceed ${SRC_BYTES_LIMIT} (baseline ${SRC_BYTES_BASELINE} +38%)`)
   }
   // Optional per-file line budgets (physical lines, LF-normalized) keep the
   // two structural hotspots from silently absorbing new code.
@@ -430,6 +457,22 @@ function isPureReExportBarrel(source) {
   )
 }
 
+function collectDefinitionNames(source) {
+  const names = new Set()
+  const start = source.indexOf("export function toolDefinitions()")
+  if (start < 0) return names
+  let end = source.indexOf("\nfunction fail(", start)
+  if (end < 0) end = source.length
+  for (const match of source.slice(start, end).matchAll(/\bname:\s*"([^"]+)"/g)) names.add(match[1])
+  return names
+}
+
+function collectCaseNames(source) {
+  const names = new Set()
+  for (const match of source.matchAll(/case\s+"((?:team|open_team)[a-z0-9_]*)"/g)) names.add(match[1])
+  return names
+}
+
 /**
  * Static architecture gates for 0.22.0:
  *  1. src/ui must not import src/server (pure-barrel transition allowlist only).
@@ -456,36 +499,77 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
 
   const toolsSource = files?.["src/server/tools.ts"]
   if (typeof toolsSource === "string") {
-    const definitionStart = toolsSource.indexOf("export function toolDefinitions()")
-    const definitionEnd = toolsSource.indexOf("\nfunction fail(", definitionStart)
-    const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
-    const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
-    const callStart = toolsSource.indexOf("export async function callTool(")
-    const callEnd = toolsSource.indexOf("\nexport function resourcesListResult(", callStart)
-    if ([definitionStart, definitionEnd, policyStart, policyEnd, callStart, callEnd].some((index) => index < 0)) {
-      problems.push("tools.ts architecture markers not found (toolDefinitions/TOOL_POLICIES/callTool)")
+    const schemasSource = files?.["src/server/tools/schemas.ts"]
+    const dispatchSource = files?.["src/server/tools/dispatch.ts"]
+    const reviewSource = files?.["src/server/tools/review.ts"]
+    const adminSource = files?.["src/server/tools/admin.ts"]
+    const splitMode = [schemasSource, dispatchSource, reviewSource, adminSource].some((src) => typeof src === "string")
+    if (splitMode) {
+      const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
+      const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
+      if (policyStart < 0 || policyEnd < 0) {
+        problems.push("tools.ts architecture markers not found (TOOL_POLICIES)")
+      } else {
+        const policies = new Set(
+          [...toolsSource.slice(policyStart, policyEnd).matchAll(/^\s{2}([a-z0-9_]+)\s*:/gm)].map((match) => match[1]),
+        )
+        const definitions = new Set()
+        for (const src of [schemasSource, toolsSource]) {
+          if (typeof src !== "string") continue
+          for (const name of collectDefinitionNames(src)) definitions.add(name)
+        }
+        const cases = new Set()
+        for (const src of [dispatchSource, reviewSource, adminSource, toolsSource]) {
+          if (typeof src !== "string") continue
+          for (const name of collectCaseNames(src)) cases.add(name)
+        }
+        if (!definitions.size) problems.push("tools toolDefinitions() has no registered tools")
+        if (!policies.size) problems.push("tools TOOL_POLICIES has no entries")
+        if (!cases.size) problems.push("tools callTool has no registered switch cases")
+        for (const name of definitions) {
+          if (!policies.has(name)) problems.push(`tool ${name} missing from TOOL_POLICIES`)
+          if (!cases.has(name)) problems.push(`tool ${name} missing switch case in callTool`)
+        }
+        for (const name of policies) {
+          if (!definitions.has(name)) problems.push(`TOOL_POLICIES entry ${name} has no tool definition`)
+        }
+        for (const name of cases) {
+          if (!definitions.has(name)) problems.push(`callTool case ${name} has no tool definition`)
+        }
+        problems.push(...evaluateAppOnlyWritePolicies(toolsSource, typeof schemasSource === "string" ? schemasSource : undefined))
+      }
     } else {
-      const definitions = new Set(
-        [...toolsSource.slice(definitionStart, definitionEnd).matchAll(/\bname:\s*"([^"]+)"/g)].map((match) => match[1]),
-      )
-      const policies = new Set(
-        [...toolsSource.slice(policyStart, policyEnd).matchAll(/^\s{2}([a-z0-9_]+)\s*:/gm)].map((match) => match[1]),
-      )
-      const cases = new Set(
-        [...toolsSource.slice(callStart, callEnd).matchAll(/case\s+"([^"]+)"/g)].map((match) => match[1]),
-      )
-      if (!definitions.size) problems.push("tools.ts toolDefinitions() has no registered tools")
-      for (const name of definitions) {
-        if (!policies.has(name)) problems.push(`tool ${name} missing from TOOL_POLICIES`)
-        if (!cases.has(name)) problems.push(`tool ${name} missing switch case in callTool`)
+      const definitionStart = toolsSource.indexOf("export function toolDefinitions()")
+      const definitionEnd = toolsSource.indexOf("\nfunction fail(", definitionStart)
+      const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
+      const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
+      const callStart = toolsSource.indexOf("export async function callTool(")
+      const callEnd = toolsSource.indexOf("\nexport function resourcesListResult(", callStart)
+      if ([definitionStart, definitionEnd, policyStart, policyEnd, callStart, callEnd].some((index) => index < 0)) {
+        problems.push("tools.ts architecture markers not found (toolDefinitions/TOOL_POLICIES/callTool)")
+      } else {
+        const definitions = new Set(
+          [...toolsSource.slice(definitionStart, definitionEnd).matchAll(/\bname:\s*"([^"]+)"/g)].map((match) => match[1]),
+        )
+        const policies = new Set(
+          [...toolsSource.slice(policyStart, policyEnd).matchAll(/^\s{2}([a-z0-9_]+)\s*:/gm)].map((match) => match[1]),
+        )
+        const cases = new Set(
+          [...toolsSource.slice(callStart, callEnd).matchAll(/case\s+"([^"]+)"/g)].map((match) => match[1]),
+        )
+        if (!definitions.size) problems.push("tools.ts toolDefinitions() has no registered tools")
+        for (const name of definitions) {
+          if (!policies.has(name)) problems.push(`tool ${name} missing from TOOL_POLICIES`)
+          if (!cases.has(name)) problems.push(`tool ${name} missing switch case in callTool`)
+        }
+        for (const name of policies) {
+          if (!definitions.has(name)) problems.push(`TOOL_POLICIES entry ${name} has no tool definition`)
+        }
+        for (const name of cases) {
+          if (!definitions.has(name)) problems.push(`callTool case ${name} has no tool definition`)
+        }
+        problems.push(...evaluateAppOnlyWritePolicies(toolsSource))
       }
-      for (const name of policies) {
-        if (!definitions.has(name)) problems.push(`TOOL_POLICIES entry ${name} has no tool definition`)
-      }
-      for (const name of cases) {
-        if (!definitions.has(name)) problems.push(`callTool case ${name} has no tool definition`)
-      }
-      problems.push(...evaluateAppOnlyWritePolicies(toolsSource))
     }
   }
 

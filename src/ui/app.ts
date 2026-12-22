@@ -1,8 +1,8 @@
-import type { ChatSendKey, FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask } from "../shared/types.js"
+import type { ChatSendKey, FeatureFlags, ProviderConfig, ProviderHealth, ProviderModels, TeamConfig, TeamSnapshot, TeamTask, ThemePreset } from "../shared/types.js"
 import { avatarResourceUri } from "../shared/avatars.js"
 import { normalizeViewport, type FlowViewport } from "../shared/flow-canvas.js"
 import { providerCatalogEntry } from "../shared/providers.js"
-import { HostBridge, errorIsTimeout, errorText, extractCallToolError, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
+import { HostBridge, configFailureLabel, errorIsTimeout, errorText, extractCallToolError, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
 import { ENTRY_ICONS } from "./assets.js"
 import {
   copyText as copyToClipboard,
@@ -31,7 +31,9 @@ import { renderChat, type ChatHost, type ChatMcpItem, type ChatResources, type C
 import { renderSettings } from "./components/settings.js"
 import { buildWatchdogPromptBar, renderTaskSession } from "./components/task-session.js"
 import { confirmAction } from "./components/confirm.js"
-import { applyTheme } from "./theme.js"
+import { bindCommandPaletteShortcut, type CommandItem } from "./components/command-palette.js"
+import { applyTheme, isLightTheme, THEME_OPTIONS } from "./theme.js"
+import { buildSessionExportBundle } from "../shared/export-bundle.js"
 
 type ToastTone = "success" | "warn" | "error" | "info"
 type AppView = "flow" | "chat"
@@ -121,6 +123,8 @@ export class App implements ChatHost {
   private dialogScrollTop = 0
   settingsFocusProviderId: string | null = null
   settingsFocusFeatureSwitch: string | null = null
+  /** Hub section key the command palette asked to scroll to (consumed by renderSettings). */
+  settingsFocusSection: string | null = null
   settingsOpenAgySnippet = false
   get isStandalone(): boolean {
     return this.bridge.isStandalone
@@ -281,6 +285,8 @@ export class App implements ChatHost {
   private pendingChatSnapshot: TeamSnapshot | null = null
   private fullReconcileNeeded = false
   private clientCacheWriteTimer: number | null = null
+  /** Ctrl/Cmd+K command palette teardown; unsubscribed on teardown. */
+  private commandPaletteUnsubscribe: (() => void) | null = null
 
   constructor(root: HTMLElement) {
     this.root = root
@@ -404,10 +410,12 @@ export class App implements ChatHost {
       onTeardown: () => this.teardown(),
       onSessionExpired: (detail) => this.handleSessionExpired(detail),
     })
+    this.restoreReducedEffectsPreference()
     this.applyTheme()
     this.renderHeader()
     this.renderStatusbar()
     this.renderNotice()
+    this.commandPaletteUnsubscribe = bindCommandPaletteShortcut(() => this.commandItems())
   }
 
   private buildStat(parent: HTMLElement, label: string, tone: string): StatRef {
@@ -820,6 +828,17 @@ export class App implements ChatHost {
     if (this.clientCacheWriteTimer !== null) window.clearTimeout(this.clientCacheWriteTimer)
     this.clientCacheWriteTimer = window.setTimeout(() => {
       this.clientCacheWriteTimer = null
+      this.scheduleIdleSnapshotWrite(snapshot)
+    }, 30)
+  }
+
+  /**
+   * 0.24.0 Phase 2 B5: move the cache serialize + localStorage write off the
+   * critical path via requestIdleCallback({ timeout: 500 }) so it never competes
+   * with a render frame; fall back to setTimeout where the API is missing.
+   */
+  private scheduleIdleSnapshotWrite(snapshot: TeamSnapshot): void {
+    const write = (): void => {
       try {
         const compact = {
           ...snapshot,
@@ -833,7 +852,13 @@ export class App implements ChatHost {
       } catch {
         // localStorage may be disabled or full; caching is best-effort.
       }
-    }, 30)
+    }
+    const win = window as Window & { requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number }
+    if (typeof win.requestIdleCallback === "function") {
+      win.requestIdleCallback(write, { timeout: 500 })
+    } else {
+      window.setTimeout(write, 0)
+    }
   }
 
   private handleVisibility(): void {
@@ -876,7 +901,7 @@ export class App implements ChatHost {
     if (this.disposed || this.updateCheckInFlight) return
     this.updateCheckInFlight = true
     try {
-      await this.tool<unknown>("team_provider_check_updates", {}, "read")
+      await this.tool<unknown>("team_provider_probe", { checkUpdate: true, allProviders: true }, "read")
       await this.refreshNow(true)
       if (!silent) this.notify("更新检查完成", "success")
     } catch (error) {
@@ -1631,7 +1656,7 @@ export class App implements ChatHost {
         } catch (error) {
           this.configBusyFlag = false
           ok = false
-          const msg = `${label}失败：${errorText(error)}`
+          const msg = `${configFailureLabel(label)}：${errorText(error)}`
           for (const s of scopes) this.setAutoSaveStatus("error", msg, s)
           this.notify(msg, errorIsTimeout(error) ? "warn" : "error")
           break
@@ -1663,7 +1688,7 @@ export class App implements ChatHost {
     } catch (error) {
       this.configBusyFlag = false
       const timeout = errorIsTimeout(error)
-      this.notify(`${label}失败：${errorText(error)}${timeout ? " 未自动重试。" : ""}`, timeout ? "warn" : "error")
+      this.notify(`${configFailureLabel(label)}：${errorText(error)}${timeout ? " 未自动重试。" : ""}`, timeout ? "warn" : "error")
       if (timeout) await this.refreshNow(true)
       return false
     }
@@ -2043,6 +2068,7 @@ export class App implements ChatHost {
 
   private renderHeader(): void {
     if (this.disposed) return
+    this.markDirtyViewSlice("header")
     const labels: Record<ConnectionState, string> = {
       connecting: "连接中",
       connected: "已连接",
@@ -2068,13 +2094,15 @@ export class App implements ChatHost {
       stat.node.title = `${stat.node.querySelector(".stat-label")?.textContent ?? key}：${value}`
       stat.node.setAttribute("aria-label", `${stat.node.querySelector(".stat-label")?.textContent ?? key} ${value}`)
     }
-    const light = document.documentElement.dataset.theme === "light"
+    const theme = document.documentElement.dataset.theme as ThemePreset | undefined
+    const light = Boolean(theme && isLightTheme(theme))
     const nextIcon = light ? ENTRY_ICONS.light : ENTRY_ICONS.dark
     if (this.brandIcon.getAttribute("src") !== nextIcon) this.brandIcon.src = nextIcon
   }
 
   private renderStatusbar(): void {
     if (this.disposed) return
+    this.markDirtyViewSlice("statusbar")
     const parts: string[] = []
     if (this.snapshot) parts.push(`第 ${this.snapshot.revision} 次同步`)
     if (this.snapshot?.cached) parts.push("缓存快照 · 后台刷新中")
@@ -2146,8 +2174,186 @@ export class App implements ChatHost {
 
   private applyTheme(): void {
     applyTheme(this.snapshot?.config, this.hostTheme, this.themeQuery?.matches ?? false)
-    const theme = document.documentElement.dataset.theme
-    this.brandIcon.src = theme === "light" || theme === "sand" || theme === "sakura" ? ENTRY_ICONS.light : ENTRY_ICONS.dark
+    const theme = document.documentElement.dataset.theme as import("../shared/types.js").ThemePreset | undefined
+    this.brandIcon.src = theme && isLightTheme(theme) ? ENTRY_ICONS.light : ENTRY_ICONS.dark
+  }
+
+  /**
+   * Qoder P2-1: restore the client-only "reduced effects" preference from
+   * localStorage at startup (same key settings.ts writes). No stored value keeps
+   * the attribute unset so prefers-reduced-motion / prefers-reduced-transparency
+   * can still drive CSS.
+   */
+  private restoreReducedEffectsPreference(): void {
+    try {
+      if (typeof document === "undefined" || typeof window === "undefined") return
+      if (window.localStorage.getItem("cli-team-reduced-effects") === "true") {
+        document.documentElement.dataset.reducedEffects = "true"
+      }
+    } catch {
+      // Storage may be blocked in sandboxed webviews; keep the attribute unset.
+    }
+  }
+
+  /**
+   * Coarse view-slice dirty markers for the local refresh paths. The expensive
+   * full rebuilds are already guarded by shouldDeferRender() (focused input /
+   * canvas drag) and scheduleChatPatch() (rAF-coalesced chat stream patch); this
+   * set only records which slices last mutated so future partial refreshes can
+   * stay minimal without a large refactor.
+   */
+  readonly dirtyViewSlices = new Set<string>()
+  private markDirtyViewSlice(slice: "flow" | "chat" | "header" | "statusbar" | "settings"): void {
+    this.dirtyViewSlices.add(slice)
+  }
+
+  /** Command palette item set (Ctrl/Cmd+K). Pure builder; safe to call repeatedly. */
+  private commandItems(): CommandItem[] {
+    const items: CommandItem[] = []
+    // 视图：流程 / 对话 / 设置
+    items.push({ id: "view-flow", title: "切换到流程视图", category: "视图", keywords: ["flow", "liucheng"], run: () => this.switchView("flow") })
+    items.push({ id: "view-chat", title: "切换到对话视图", category: "视图", keywords: ["chat", "duihua"], run: () => this.switchView("chat") })
+    items.push({ id: "view-settings", title: "打开设置中心", category: "视图", keywords: ["settings", "shezhi"], run: () => this.openSettings() })
+    // 主题：全部 11 套（含跟随系统/新增 4 套材质）
+    for (const option of THEME_OPTIONS) {
+      items.push({
+        id: `theme-${option.id}`,
+        title: `切换主题：${option.label}`,
+        category: "主题",
+        hint: option.hint,
+        keywords: ["theme", "zhuti", option.id],
+        run: () => this.queueConfigPatch({ appearance: { theme: option.id } }, "主题已保存"),
+      })
+    }
+    // 设置分区快捷入口
+    for (const section of [
+      { key: "providers", label: "CLI 与模型" },
+      { key: "appearance", label: "外观与主题" },
+      { key: "execution", label: "调度与并发" },
+      { key: "safety", label: "安全与审批" },
+      { key: "runtime", label: "看门狗与运行" },
+      { key: "environment", label: "环境与诊断" },
+    ] as const) {
+      items.push({
+        id: `settings-${section.key}`,
+        title: `打开设置分区：${section.label}`,
+        category: "设置",
+        keywords: ["settings", "shezhi", section.key],
+        run: () => this.openSettingsSection(section.key),
+      })
+    }
+    // 操作
+    items.push({ id: "refresh", title: "刷新快照", category: "操作", keywords: ["refresh", "shuaxin"], run: () => void this.manualRefresh() })
+    items.push({ id: "open-diff", title: "打开活跃任务 Diff 抽屉", category: "操作", keywords: ["diff", "worktree"], run: () => this.openActiveTaskDiff() })
+    items.push({ id: "doctor", title: "运行 Doctor 环境诊断", category: "操作", keywords: ["doctor", "diagnostic", "zhenduan"], run: () => void this.runDoctorFromCommand() })
+    items.push({ id: "export-md", title: "导出脱敏复盘（Markdown）", category: "操作", keywords: ["export", "markdown", "fupan"], run: () => this.exportSessionBundle("markdown") })
+    items.push({ id: "export-json", title: "导出脱敏复盘（JSON）", category: "操作", keywords: ["export", "json", "fupan"], run: () => this.exportSessionBundle("json") })
+    return items
+  }
+
+  /** Open the settings hub and scroll to a section nav anchor (consumed by renderSettings). */
+  private openSettingsSection(key: string): void {
+    this.settingsFocusSection = key
+    this.openSettings()
+  }
+
+  /** Open the worktree diff drawer for the current/active task if one exists. */
+  private openActiveTaskDiff(): void {
+    const preferredId = this.activeChatTaskId ?? this.selectedTaskId
+    const task =
+      (preferredId ? this.tasks.find((item) => item.id === preferredId) : undefined) ??
+      this.tasks.find((item) => item.status === "running" || item.status === "waiting_approval") ??
+      this.tasks[0]
+    if (!task) {
+      this.notify("当前没有可查看改动的任务", "warn")
+      return
+    }
+    void this.openWorktreeDiff(task)
+  }
+
+  private async runDoctorFromCommand(): Promise<void> {
+    try {
+      const res = await this.tool<unknown>("team_doctor", {}, "read")
+      const rec = (res && typeof res === "object" ? res : {}) as Record<string, unknown>
+      const sc = (rec.structuredContent && typeof rec.structuredContent === "object" ? rec.structuredContent : rec) as Record<string, unknown>
+      const summary = typeof sc.sanitizedTextSummary === "string" ? sc.sanitizedTextSummary : ""
+      const headline = summary.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "环境诊断已完成"
+      this.notify(headline.slice(0, 120), "success")
+    } catch (error) {
+      this.notify(`诊断失败：${errorText(error)}`, "warn")
+    }
+  }
+
+  /** Build a redacted, server-free export bundle for the current session/run and download it. */
+  private exportSessionBundle(format: "markdown" | "json"): void {
+    const snapshot = this.snapshot
+    if (!snapshot) {
+      this.notify("暂无快照可导出", "warn")
+      return
+    }
+    const tasks = this.scopedTasks
+    if (!tasks.length) {
+      this.notify("当前会话没有任务可导出", "warn")
+      return
+    }
+    const runId = snapshot.currentSessionId || tasks[0]?.runId || "session"
+    const bundle = buildSessionExportBundle({
+      run: {
+        id: runId,
+        title: `会话 ${runId}`,
+        executionMode: tasks[0]?.executionMode,
+        taskIds: tasks.map((task) => task.id),
+      },
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        providerName: task.providerName,
+        providerId: task.providerId,
+        status: task.status,
+        createdAt: task.createdAt,
+        startedAt: task.startedAt,
+        finishedAt: task.finishedAt,
+        attempt: task.attempt,
+        dependsOn: task.dependsOn,
+        result: task.result,
+        error: task.error,
+        events: task.events.map((event) => ({ seq: event.seq, at: event.at, type: event.type, role: event.role, text: event.text })),
+      })),
+      approvals: tasks.flatMap((task) => {
+        const list = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
+        return list.map((approval) => ({
+          id: approval.id,
+          taskId: task.id,
+          question: approval.question,
+          status: approval.status,
+          decision: approval.decision,
+          riskLevel: approval.riskLevel,
+          actor: approval.actor,
+          requestedAt: approval.requestedAt,
+          resolvedAt: approval.resolvedAt,
+        }))
+      }),
+      format,
+    })
+    this.downloadText(bundle.filename, bundle.mimeType, bundle.content)
+    this.notify(
+      `已导出脱敏复盘：${bundle.filename}（脱敏 ${bundle.redactionCount} 处${bundle.truncated ? "，已截断" : ""}）`,
+      "success",
+    )
+  }
+
+  /** Trigger a Blob download without any server round-trip. */
+  private downloadText(filename: string, mimeType: string, content: string): void {
+    const blob = new Blob([content], { type: `${mimeType};charset=utf-8` })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement("a")
+    anchor.href = url
+    anchor.download = filename
+    anchor.rel = "noopener"
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   private handleToolResult(params: unknown): void {
@@ -2235,6 +2441,8 @@ export class App implements ChatHost {
     document.removeEventListener("visibilitychange", this.onVisibility)
     document.removeEventListener("keydown", this.onKeydown)
     this.themeQuery?.removeEventListener?.("change", this.onThemeChange)
+    this.commandPaletteUnsubscribe?.()
+    this.commandPaletteUnsubscribe = null
     for (const timer of this.toastTimers) window.clearTimeout(timer)
     this.toastTimers.clear()
     if (this.autoSaveTimer !== null) {

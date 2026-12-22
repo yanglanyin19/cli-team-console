@@ -65,6 +65,7 @@ export const DEFAULT_UI_FEATURES: FeatureFlags = {
   watchdogMultiSignalEnforce: false,
   sessionProcessReuse: false,
   opencodeContextInjection: true,
+  opencodeDaemonPool: false,
 }
 
 /** At most 5 user-facing switches exposed in Settings (synced with USER_FACING_SWITCH_NAMES). */
@@ -344,7 +345,7 @@ function normalizeConfig(value: unknown): UiConfig {
       if (typeof source === "string") catAssets[id] = source
     }
   }
-  const themeValues = ["system", "dark", "light", "midnight", "forest", "sand", "sakura"] as const
+  const themeValues = ["system", "dark", "light", "midnight", "forest", "sand", "sakura", "liquid-glass", "frosted-glass", "parchment", "prism"] as const
   const theme = themeValues.includes(appearance.theme as typeof themeValues[number])
     ? (appearance.theme as typeof themeValues[number])
     : "system"

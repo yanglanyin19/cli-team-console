@@ -508,11 +508,14 @@ test("TaskRecovery.takeover rejects cross-environment Windows/WSL task handoff",
       "wsl-doubao": { ...store.config.providers["wsl-doubao"], enabled: true, env: { host: "wsl", distro: "Ubuntu" } },
     },
   })
-  store.addTask(makeTask({ id: "t_win", providerId: "qoder", providerName: "Qoder CLI", status: "failed", cwd: root }))
+  store.addTask(makeTask({ id: "t_win", providerId: "qoder", providerName: "Qoder CLI", status: "failed", cwd: process.platform === "win32" ? root : "C:\\repo\\win" }))
   store.addTask(makeTask({ id: "t_wsl", providerId: "wsl-doubao", providerName: "豆包 WSL", status: "failed", cwd: "/home/user/proj" }))
   const recovery = new mod.taskrecovery.TaskRecovery(store, () => {})
   await assert.rejects(() => recovery.takeover("t_win", "wsl-doubao"), /WSL CLI 不支持接管 Windows/)
-  await assert.rejects(() => recovery.takeover("t_wsl", "qoder"), /Windows CLI 不支持接管 WSL/)
+  // 0.22.1 收窄：仅 win32 下禁止非 WSL provider 接管 "/" 路径任务（Linux 下 "/" 为原生路径）。
+  if (process.platform === "win32") {
+    await assert.rejects(() => recovery.takeover("t_wsl", "qoder"), /Windows CLI 不支持接管 WSL/)
+  }
   await store.releaseWriterLock()
 })
 

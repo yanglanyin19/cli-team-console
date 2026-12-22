@@ -71,3 +71,8 @@ promo-video/
 
 # Rigor 规格与任务跟踪（本地）
 .rigor/
+
+# 本地生成 / 历史材料，不推送
+.qoder/
+publish/
+dsh-plugin/

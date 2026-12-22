@@ -1,0 +1,330 @@
+/* ===========================================================================
+   Unified Settings Hub (0.24.0 Phase 3B)
+   Master-Detail layout · sticky anchor sidebar · top instant search ·
+   capsule segmented bar on narrow widths · visual theme-card grid ·
+   reduced-effects support.  Kept separate from styles.css so the main
+   workspace merge can fold this file into styles.css without conflicts.
+   --------------------------------------------------------------------------- */
+
+/* ---- top instant search ------------------------------------------------ */
+.settings-hub-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 10px;
+  min-width: 0;
+}
+
+.settings-hub-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 460px;
+}
+
+.settings-hub-search-icon {
+  position: absolute;
+  left: 9px;
+  display: inline-flex;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.settings-hub-search .settings-search {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  margin: 0;
+  padding-left: 30px;
+}
+
+.settings-empty {
+  margin: 10px 0;
+  padding: 18px 12px;
+  text-align: center;
+}
+
+/* ---- master-detail shell ---------------------------------------------- */
+.settings-hub {
+  display: grid;
+  grid-template-columns: 156px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  min-width: 0;
+}
+
+.settings-hub-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  position: sticky;
+  top: 8px;
+  align-self: start;
+  min-width: 0;
+}
+
+.settings-hub-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.settings-hub-nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.settings-hub-nav-item.is-active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.settings-hub-nav-item.is-filtered-out {
+  opacity: 0.42;
+}
+
+.settings-hub-nav-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+
+.settings-hub-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* autosave red-dot on a section with unsaved changes */
+.settings-hub-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--danger, #e5544b);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger, #e5544b) 22%, transparent);
+}
+
+.settings-hub-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.settings-hub-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  scroll-margin-top: 10px;
+}
+
+.settings-hub-panel[hidden] {
+  display: none !important;
+}
+
+/* section heads may host a live autosave pill on the trailing edge */
+.settings-section-head .autosave-pill {
+  margin-left: auto;
+  align-self: flex-start;
+  flex: 0 0 auto;
+}
+
+/* ---- visual theme-card grid ------------------------------------------- */
+.theme-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  margin: 4px 0 2px;
+}
+
+.theme-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
+}
+
+.theme-card:hover {
+  border-color: var(--accent-line);
+  transform: translateY(-1px);
+}
+
+.theme-card.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.theme-card-preview {
+  position: relative;
+  display: block;
+  height: 42px;
+  border-radius: 6px;
+  border: 1px solid var(--sw-line, var(--line));
+  background: linear-gradient(135deg, var(--sw-bg, #141517) 0%, var(--sw-surface, #1e2023) 100%);
+  overflow: hidden;
+}
+
+/* two surface bars + an accent dot to hint the palette */
+.theme-card-preview .theme-swatch-bar {
+  position: absolute;
+  left: 7px;
+  right: 22px;
+  top: 9px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--sw-ink, #e8eee9);
+  opacity: 0.55;
+}
+
+.theme-card-preview .theme-swatch-bar.short {
+  top: 20px;
+  right: 38px;
+  background: var(--sw-surface, #1e2023);
+  border: 1px solid var(--sw-line, #2c2f33);
+  opacity: 0.9;
+}
+
+.theme-card-preview .theme-swatch-dot {
+  position: absolute;
+  right: 8px;
+  top: 9px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--sw-accent, #5fd6ae);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--sw-accent, #5fd6ae) 60%, transparent);
+}
+
+.theme-card-name {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.theme-card-check {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  display: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-ink, #101512);
+}
+
+.theme-card.is-active .theme-card-check {
+  display: inline-grid;
+}
+
+/* ---- effect / merge toggle rows --------------------------------------- */
+.settings-reduced-effects,
+.settings-merge-switch {
+  align-items: flex-start;
+  padding: 8px 0 2px;
+}
+
+.settings-reduced-effects .settings-switch-text,
+.settings-merge-switch .settings-switch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* ---- narrow width: collapse sidebar into a horizontal capsule bar ------ */
+@container (max-width: 579px) {
+  .settings-hub {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .settings-hub-nav {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    flex-direction: row;
+    gap: 6px;
+    padding: 5px 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    flex-wrap: nowrap;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(4px);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    scrollbar-width: none;
+  }
+
+  .settings-hub-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .settings-hub-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+    border-radius: 999px;
+    padding: 5px 11px;
+  }
+
+  .settings-hub-nav-label {
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .settings-hub-nav-item .settings-hub-nav-icon {
+    display: none;
+  }
+
+  .settings-hub-dot {
+    position: static;
+    margin-left: 2px;
+  }
+}
+
+/* ---- reduced-effects honouring (opt-in via <html data-reduced-effects>) - */
+html[data-reduced-effects="true"] * {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+html[data-reduced-effects="true"] .theme-card-preview,
+html[data-reduced-effects="true"] .settings-hub-nav {
+  backdrop-filter: none !important;
+}

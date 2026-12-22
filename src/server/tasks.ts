@@ -1,57 +1,45 @@
 import type { ChildProcess } from "node:child_process"
 import type {
   ApprovalDecision,
-  ProviderConfig,
   TaskMode,
   TaskModelSnapshot,
-  TeamMember,
-  TeamRun,
   TeamTask,
 } from "../shared/types.js"
-import { normalizeAttempt, normalizeExecutionMode } from "../shared/task-dag.js"
-import { freezeMemberSnapshot } from "../shared/team-members.js"
+import { normalizeAttempt } from "../shared/task-dag.js"
 import { buildAcpBaselineKey } from "./acp-baseline.js"
-import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
-import { isWslCommand, killProcessTree } from "./process.js"
-import { processStartTime } from "./process-identity.js"
+import { killProcessTree } from "./process.js"
 import type { SelectedSkill } from "./skills.js"
 import { publicTask, type Store } from "./store.js"
 import { approveBatch, approveTask, hostReviewApproval } from "./task-approvals.js"
 import { TaskRecovery, type TaskRecoveryResult } from "./task-recovery.js"
 
-import {
-  assertProviderModelKnown, closeWarmAcp, discoverProviderModels,
-  resolveModelSnapshot, resolveSelectedSkills, skillRootsForRequest,
-} from "./task-deps.js"
+import { assertProviderModelKnown, closeWarmAcp, resolveModelSnapshot, resolveSelectedSkills, skillRootsForRequest } from "./task-deps.js"
 import {
   activeProviderCounts,
-  chooseAutoProvider,
-  clamp,
+  buildDetailPage,
   CwdLockQueue,
   dependenciesSatisfied,
   globalMaxParallel,
   isTerminal,
   MAX_PROMPT_BYTES,
-  MAX_TASKS_PER_DELEGATE,
-  parseScopePaths,
   perProviderMaxParallel,
-  planDependencies,
+  prepareDelegateBatch,
   resolveBlockedTasks,
   serialSlotFree,
   taskSummary,
-  warnScopeOverlaps,
   type ApproveOptions,
   type DelegateRequest,
   type DelegateResult,
-  type LocalDelegateInput,
+  type DetailPageOptions,
+  type DetailPageResult,
   type LocalTask,
   type RequestContext,
   type TaskRuntime,
 } from "./task-scheduler.js"
 import { TaskExecutor, sweepProviderOrphanPids } from "./task-execution.js"
 import { applyWorktreePolicyForSend, validateCwd } from "./task-worktree.js"
-import { assertPlainText, formatError, isValidId, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
+import { assertPlainText, formatError, isValidId, nowIso, pathKey, truncateBytes } from "./util.js"
 
 export { buildAcpBaselineKey, taskSummary, validateCwd }
 export type { ApproveOptions, DelegateRequest, DelegateResult, RequestContext }
@@ -196,153 +184,12 @@ export class TaskManager {
 
   async delegate(request: DelegateRequest, context: RequestContext): Promise<DelegateResult> {
     this.store.assertWritable()
-    if (!Array.isArray(request.tasks) || request.tasks.length === 0) throw new Error("tasks 不能为空")
-    if (request.tasks.length > MAX_TASKS_PER_DELEGATE) throw new Error(`单次最多 ${MAX_TASKS_PER_DELEGATE} 个任务`)
-    const config = this.store.config
-    const allTasks = this.store.listTasks()
-    const runId = randomId("run")
-    const taskIds = request.tasks.map(() => randomId("task"))
-    const batchMode = normalizeExecutionMode(request.executionMode)
-    const instanceCounters = new Map<string, number>()
-    for (const existing of allTasks) {
-      if (existing.runId !== runId || typeof existing.instanceNumber !== "number") continue
-      instanceCounters.set(existing.providerId, Math.max(instanceCounters.get(existing.providerId) ?? 0, existing.instanceNumber))
-    }
-    const plan = planDependencies(request.tasks, taskIds, batchMode, allTasks)
-
-    interface Prepared {
-      task: TeamTask
-      skills: SelectedSkill[]
-      allowedRoots: string[]
-      worktreeRequested: boolean
-    }
-    const prepared: Prepared[] = []
-    const modelCache = new Map<string, Awaited<ReturnType<typeof discoverProviderModels>>>()
-
-    for (const [index, rawInput] of request.tasks.entries()) {
-      const input = rawInput as LocalDelegateInput
-      if (!input || typeof input !== "object") throw new Error(`tasks[${index}] 必须是对象`)
-      const rawPrompt = assertPlainText(input.prompt, `tasks[${index}].prompt`, MAX_PROMPT_BYTES).trim()
-      if (!rawPrompt) throw new Error(`tasks[${index}].prompt 不能为空`)
-      const mode: TaskMode = input.mode === "edit" ? "edit" : "read"
-      let provider: ProviderConfig | undefined
-      const requestedId = typeof input.providerId === "string" ? input.providerId.trim() : ""
-      const memberId = typeof input.memberId === "string" ? input.memberId.trim() : ""
-      let member: TeamMember | undefined
-      if (memberId) {
-        member = config.members?.[memberId]
-        if (!member) throw new Error(`未知成员: ${memberId}`)
-        if (requestedId && requestedId !== "auto" && requestedId !== member.providerId) {
-          throw new Error(`成员 ${memberId} 映射的 provider 与 providerId 不一致: ${requestedId}`)
-        }
-      }
-      const resolvedId = member ? member.providerId : requestedId
-      if (!resolvedId || resolvedId === "auto") {
-        if (config.selectionMode === "manual") throw new Error("selectionMode=manual 时必须显式指定 providerId")
-        const wantWsl = process.platform === "win32" && (input.cwd || context.cwd || process.cwd()).trim().startsWith("/")
-        provider = chooseAutoProvider(config.providers, allTasks, wantWsl) ?? undefined
-        if (!provider) throw new Error(wantWsl ? "没有已启用的 WSL CLI" : "没有已启用的 Windows/本机 CLI")
-      } else {
-        provider = config.providers[resolvedId]
-        if (!provider) throw new Error(`未知 providerId: ${resolvedId}`)
-        if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
-      }
-
-      const cwd = isWslCommand(provider.custom?.executable?.trim() || provider.executable)
-        ? await (await import("./wsl.js")).validateWslCwd(input.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])])
-        : await validateCwd(input.cwd || context.cwd || process.cwd(), context)
-      const requestedModel = typeof input.model === "string"
-        ? assertPlainText(input.model, `tasks[${index}].model`, 200).trim()
-        : ""
-      const model = requestedModel || provider.model
-      if (model && !provider.custom) {
-        await assertProviderModelKnown(provider, model, {
-          cacheFile: this.store.paths.modelsCache,
-          cache: modelCache,
-        })
-      }
-      const titleSource = (input.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
-      const title = assertPlainText(titleSource, `tasks[${index}].title`, 1000).trim().slice(0, 200)
-      const skillIds = Array.isArray(input.skillIds)
-        ? input.skillIds.filter((id): id is string => typeof id === "string").slice(0, 16)
-        : []
-      for (const id of skillIds) {
-        if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
-      }
-      const skillPaths = Array.isArray(input.skillPaths)
-        ? input.skillPaths.filter((item): item is string => typeof item === "string").slice(0, 16)
-        : []
-      const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
-      const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
-      const worktreeRequested = input.worktree !== false
-      const taskId = taskIds[index]
-      const scopePaths = parseScopePaths(input.scopePaths)
-      const modelSnapshot = model
-        ? await resolveModelSnapshot(provider, model, { contextWindow: input.contextWindow?.trim() })
-        : undefined
-      const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
-      instanceCounters.set(provider.id, instanceNumber)
-      const task: LocalTask = {
-        id: taskId,
-        runId,
-        sessionId: context.sessionId,
-        providerId: provider.id,
-        providerName: provider.name,
-        title,
-        prompt: rawPrompt,
-        mode,
-        model: model ?? "",
-        reasoningEffort: input.reasoningEffort?.trim() || provider.reasoningEffort,
-        contextWindow: input.contextWindow?.trim() || provider.contextWindow,
-        status: "queued",
-        createdAt: nowIso(),
-        cwd,
-        resumeMode: "none",
-        skillIds: skills.map((skill) => skill.id),
-        injectedSkills: [],
-        events: [
-          {
-            seq: 1,
-            at: nowIso(),
-            type: "status",
-            role: "system",
-            text: `任务已排队，provider=${provider.name}`,
-            data: {
-              mode,
-              cwd,
-              selectionMode: config.selectionMode,
-              settingsModel: provider.model || undefined,
-              requestedModel: requestedModel || undefined,
-              modelSnapshot: modelSnapshot ?? undefined,
-            },
-          },
-        ],
-        progress: { phase: "queued", label: "排队中" },
-        dependsOn: plan.dependencies[index],
-        order: index,
-        executionMode: plan.modes[index],
-        attempt: 1,
-        instanceNumber,
-        ownerPid: process.pid,
-        ownerStartTime: processStartTime(),
-        ...(modelSnapshot ? { modelSnapshot } : {}),
-        ...(scopePaths ? { scopePaths } : {}),
-        origin: input.origin === "chat" ? "chat" : "delegate",
-      }
-      if (member && featureEnabled("memberView")) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
-      prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
-    }
-
-    warnScopeOverlaps(this.store, prepared.map((item) => item.task), allTasks)
-    const runTitle = (request.title ?? "").trim() || (prepared.length === 1 ? prepared[0].task.title : `${prepared[0].task.title} 等 ${prepared.length} 个任务`)
-    const run: TeamRun = {
-      id: runId,
-      title: clamp(runTitle.slice(0, 200), 200),
-      createdAt: nowIso(),
-      taskIds: prepared.map((item) => item.task.id),
-      status: "running",
-      executionMode: batchMode,
-    }
+    const { run, prepared } = await prepareDelegateBatch({
+      store: this.store,
+      request,
+      context,
+      validateCwd,
+    })
     this.store.addRun(run)
     for (const item of prepared) {
       this.store.addTask(item.task)
@@ -604,79 +451,10 @@ export class TaskManager {
     return publicTask(task, Math.max(1, Math.min(eventLimit, 2000)))
   }
 
-  async detailPage(
-    taskId: string,
-    options: {
-      eventLimit?: number
-      eventOffset?: number
-      resultOffset?: number
-      resultLimit?: number
-      fullResult?: boolean
-    } = {},
-  ): Promise<{
-    task: TeamTask
-    truncation: {
-      resultTruncated: boolean
-      resultTotalBytes: number
-      resultReturnedBytes: number
-      resultOffset: number
-      hasMoreResult: boolean
-      eventsTotal: number
-      eventsReturned: number
-      eventOffset: number
-      hasMoreEvents: boolean
-    }
-  } | undefined> {
+  async detailPage(taskId: string, options: DetailPageOptions = {}): Promise<DetailPageResult | undefined> {
     const raw = await this.store.ensureTaskLogLoaded(taskId)
     if (!raw) return undefined
-    const eventLimit = Math.max(1, Math.min(options.eventLimit ?? 200, 2000))
-    const eventsTotal = raw.events.length
-    const eventOffset = options.eventOffset !== undefined
-      ? Math.max(0, Math.min(options.eventOffset, eventsTotal))
-      : Math.max(0, eventsTotal - eventLimit)
-    const events = raw.events.slice(eventOffset, eventOffset + eventLimit)
-    const hasMoreEvents = options.eventOffset !== undefined
-      ? eventOffset + events.length < eventsTotal
-      : eventOffset > 0
-
-    const fullStr = raw.result ?? ""
-    const resultTotalBytes = Buffer.byteLength(fullStr, "utf8")
-    const fullMode = options.fullResult === true
-    let resultOffset = fullMode ? 0 : Math.max(0, Math.min(options.resultOffset ?? 0, resultTotalBytes))
-    const resultLimit = fullMode
-      ? Math.max(resultTotalBytes, 512 * 1024)
-      : Math.max(1024, Math.min(options.resultLimit ?? 65536, 512 * 1024))
-    let slicedResult = fullStr
-    if (fullStr) {
-      const buf = Buffer.from(fullStr, "utf8")
-      while (resultOffset < buf.length && (buf[resultOffset] & 0xc0) === 0x80) resultOffset += 1
-      let resultEnd = Math.min(buf.length, resultOffset + resultLimit)
-      while (resultEnd > resultOffset && resultEnd < buf.length && (buf[resultEnd] & 0xc0) === 0x80) resultEnd -= 1
-      slicedResult = buf.subarray(resultOffset, resultEnd).toString("utf8")
-    }
-    const resultReturnedBytes = Buffer.byteLength(slicedResult, "utf8")
-    const hasMoreResult = resultOffset + resultReturnedBytes < resultTotalBytes
-    const resultTruncated = Boolean(raw.resultTruncated) || resultOffset > 0 || hasMoreResult
-    const projected: TeamTask = {
-      ...raw,
-      result: raw.result === undefined ? undefined : slicedResult,
-      ...(resultTruncated ? { resultTruncated: true } : { resultTruncated: undefined }),
-      events,
-    }
-    return {
-      task: projected,
-      truncation: {
-        resultTruncated,
-        resultTotalBytes,
-        resultReturnedBytes,
-        resultOffset,
-        hasMoreResult,
-        eventsTotal,
-        eventsReturned: events.length,
-        eventOffset,
-        hasMoreEvents,
-      },
-    }
+    return buildDetailPage(raw, options)
   }
 
   async wait(

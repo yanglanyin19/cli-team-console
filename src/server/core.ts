@@ -21,6 +21,22 @@ import { flushSnapshotCache } from "./snapshot-cache.js"
 
 const STARTUP_HEALTH_TTL_MS = 5 * 60_000
 
+/**
+ * Read-only tools that answer from the store snapshot / config and never need
+ * resolved workspace roots on the hot path. They must not block a request on a
+ * possibly-pending `roots/list` round-trip: we only kick off a background
+ * refresh and proceed with the (possibly empty) cached roots. Write tools and
+ * tools that validate paths/working directories (team_delegate, team_send,
+ * team_playbook_run, team_chat_resources, …) still await the refresh.
+ */
+const READ_ONLY_NO_ROOTS_TOOLS = new Set([
+  "team_snapshot",
+  "team_settings",
+  "team_config_get",
+  "team_playbook_list",
+  "team_skill_catalog",
+])
+
 export interface CoreInitOptions {
   standaloneMode: boolean
   serverVersion: string
@@ -151,7 +167,14 @@ export function createCore(options: CoreInitOptions): CoreApi {
   ): Promise<ToolCallResult> {
     await ensureReady()
     if (roots.isSupported && cachedWorkspaceRoots.length === 0) {
-      await refreshWorkspaceRoots()
+      if (READ_ONLY_NO_ROOTS_TOOLS.has(name)) {
+        // Fire-and-forget: a read-only query must never wait on a slow or
+        // pending `roots/list`. refreshWorkspaceRoots() dedupes in-flight work.
+        void refreshWorkspaceRoots()
+      } else {
+        // Write / path-validating tools need resolved roots before they run.
+        await refreshWorkspaceRoots()
+      }
     }
     return await callTool(name, args, toolContext({ _meta: meta }, signal), { store, tasks, health })
   }
@@ -315,7 +338,10 @@ export function createCore(options: CoreInitOptions): CoreApi {
     readAvatar: (fileName) => readAvatarFile(paths, fileName),
     setRootsSupported: (supported) => roots.setSupported(supported),
     onInitialized: () => {
-      if (roots.isSupported) void refreshWorkspaceRoots()
+      // Kick off the roots refresh in the background immediately on
+      // notifications/initialized; never block the handshake. The helper no-ops
+      // internally when the host did not advertise roots support.
+      void refreshWorkspaceRoots()
     },
     markInitializeServedAt: (at) => {
       timings.initializeServedMs = Number((at - options.timings.processStartAt).toFixed(2))

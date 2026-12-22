@@ -96,7 +96,13 @@ export function openCodeParse(line: string, state: ParseState): ParsedEvent[] {
 export function buildOpenCode(input: InvocationInput): Invocation {
   const manifest = providerManifest("opencode")
   const args = ["run", "--format", "json"]
-  if (input.provider.opencodeStandalone === true) args.push("--standalone")
+  if (input.opencodeServerUrl && input.provider.opencodeStandalone !== true) {
+    // OpenCode 2.6.4 `run --server <url>`: reuse a pooled `opencode serve`
+    // daemon instead of paying a cold `--standalone` bootstrap.
+    args.push("--server", input.opencodeServerUrl)
+  } else if (input.provider.opencodeStandalone === true) {
+    args.push("--standalone")
+  }
   const degradations: ParamDegradation[] = []
   let resolvedModel = input.model?.trim() ?? ""
   let thinkingEnabled = false

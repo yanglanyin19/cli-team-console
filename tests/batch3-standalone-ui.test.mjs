@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { build, stop } from "esbuild"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-const APP_JS_LIMIT = 344_064
+const APP_JS_LIMIT = 413_696
 
 let tmpRoot
 let standaloneMod

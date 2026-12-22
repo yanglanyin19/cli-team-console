@@ -613,7 +613,12 @@ test("crash fixture preserves partial output and console-only retry/takeover kee
   const waited = await waitForTaskTerminal(client, taskId)
   assert.equal(waited.status, "failed")
   const detail = await client.request("tools/call", { name: "team_task_detail", arguments: { taskId } })
-  assert.match(detail.structuredContent.task.error, /0xC000013A/)
+  if (process.platform === "win32") {
+    assert.match(detail.structuredContent.task.error, /0xC000013A/)
+  } else {
+    // POSIX 内核将退出码截断为 8 位（3221225786 & 0xff === 58）。
+    assert.equal(detail.structuredContent.task.exitCode, 58)
+  }
   assert.equal(detail.structuredContent.task.attempt, 1, "crash must not auto-retry")
   assert.equal(detail.structuredContent.task.events.some((event) => event.data?.kind === "startup_arg_retry"), false)
   assert.ok(detail.structuredContent.task.events.some((event) => event.text.includes("partial-crash-output")))

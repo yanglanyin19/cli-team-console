@@ -226,6 +226,14 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     description: "开启后对 OpenCode standalone 会话通过 OPENCODE_CONFIG_CONTENT 合并注入任务级上下文上限（已技术验证，不改用户 opencode.json）；关闭时只展示元数据并允许自填。",
     defaultEnabled: true,
   },
+  {
+    name: "opencodeDaemonPool",
+    env: "CLI_TEAM_OPENCODE_DAEMON_POOL",
+    label: "OpenCode 守护进程池",
+    description: "内部开关：开启后同一工作区的 OpenCode 派发优先复用本机 `opencode serve` 守护进程（--server），获取失败确定性回退普通 headless；默认关闭，不影响用户可见设置。",
+    defaultEnabled: false,
+    tier: "internal",
+  },
 ]
 
 export const USER_FACING_SWITCH_NAMES = [

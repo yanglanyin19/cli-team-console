@@ -89,3 +89,78 @@ test("qoder parseAuth sanitizes username/email/avatar and detects logged_in and 
   assert.equal(env.QODERCLI_RUNTIME_PACKAGING, undefined)
   assert.equal(env.PATH, "C:\\Windows")
 })
+
+test("commandArgv strips duplicated self executable for update commands without breaking standalone or single-arg commands", () => {
+  const mk = (id, executable, customExe) => ({
+    id,
+    name: id,
+    executable,
+    enabled: true,
+    model: "",
+    color: "#000000",
+    installUrl: "",
+    homepageUrl: "",
+    updateUrl: "",
+    commands: { version: ["--version"], auth: ["status"], update: [executable, "update"] },
+    ...(customExe ? { custom: { executable: customExe } } : {}),
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("qoder", "qodercli"), ["qodercli", "update"]), {
+    command: "qodercli",
+    args: ["update"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("qoder", "qodercli", "C:\\tools\\qodercli.exe"), ["qodercli", "update"]), {
+    command: "C:\\tools\\qodercli.exe",
+    args: ["update"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("claude", "claude"), ["claude", "update"]), {
+    command: "claude",
+    args: ["update"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("opencode", "opencode"), ["opencode", "upgrade"]), {
+    command: "opencode",
+    args: ["upgrade"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("agy", "agy"), ["agy", "update"]), {
+    command: "agy",
+    args: ["update"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("qoder", "qodercli"), ["npm", "view", "@qoder-ai/qodercli", "version"]), {
+    command: "npm",
+    args: ["view", "@qoder-ai/qodercli", "version"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("qoder", "qodercli"), ["status"]), {
+    command: "qodercli",
+    args: ["status"],
+  })
+  assert.deepEqual(healthMod.commandArgv(mk("qoder", "qodercli"), ["--version"]), {
+    command: "qodercli",
+    args: ["--version"],
+  })
+})
+
+test("checkAllUpdates calls team_provider_probe instead of deprecated team_provider_check_updates", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const appSource = await readFile(path.join(root, "src", "ui", "app.ts"), "utf8")
+  const match = appSource.match(/async checkAllUpdates\([\s\S]*?\n  \}/)
+  assert.ok(match, "checkAllUpdates method should exist in src/ui/app.ts")
+  assert.match(match[0], /"team_provider_probe"/)
+  assert.doesNotMatch(match[0], /"team_provider_check_updates"/)
+})
+
+test("buildNpmNoUserconfigRetryArgs retries once on illegal HTTP header errors without touching valid runs", () => {
+  const args = ["install", "-g", "@bytedance/doubao-cli@latest", "--registry=https://registry.npmjs.org/"]
+  const err = "npm error Bearer placeholder is not a legal HTTP header value"
+  assert.deepEqual(healthMod.buildNpmNoUserconfigRetryArgs("npm", args, err, "win32"), [
+    ...args,
+    "--userconfig=NUL",
+  ])
+  assert.deepEqual(healthMod.buildNpmNoUserconfigRetryArgs("C:\\Program Files\\nodejs\\npm.cmd", args, err, "linux"), [
+    ...args,
+    "--userconfig=/dev/null",
+  ])
+  // Must not loop once --userconfig is already present.
+  assert.equal(healthMod.buildNpmNoUserconfigRetryArgs("npm", [...args, "--userconfig=NUL"], err, "win32"), null)
+  // Must not trigger for unrelated commands or errors.
+  assert.equal(healthMod.buildNpmNoUserconfigRetryArgs("qodercli", ["update"], err, "win32"), null)
+  assert.equal(healthMod.buildNpmNoUserconfigRetryArgs("npm", args, "E404 Not Found", "win32"), null)
+})

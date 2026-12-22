@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -47,6 +47,12 @@ function shimText(scriptName) {
 
 async function makeShim(binDir, name, scriptBody) {
   await mkdir(binDir, { recursive: true })
+  if (process.platform !== "win32") {
+    const shimPath = path.join(binDir, name)
+    await writeFile(shimPath, `#!/usr/bin/env node\n${scriptBody}\n`, "utf8")
+    await chmod(shimPath, 0o755)
+    return
+  }
   const scriptPath = path.join(binDir, `${name}-cli.js`)
   await writeFile(scriptPath, scriptBody)
   await writeFile(path.join(binDir, `${name}.cmd`), shimText(`${name}-cli.js`))
@@ -817,7 +823,7 @@ test("executes npm install/update commands through the Windows shim resolver", a
   assert.match(job.lines.map(line => line.text).join("\n"), /\d+\.\d+\.\d+/)
 })
 
-test("executes extensionless node entry points from Windows shims", async t => {
+test("executes extensionless node entry points from Windows shims", { skip: process.platform !== "win32" && "Windows .cmd shim test" }, async t => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-extensionless-shim-"))
   const shimDir = path.join(temp, "shim")
   const binDir = path.join(shimDir, "node_modules", "pkg", "bin")

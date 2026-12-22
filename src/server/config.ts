@@ -224,7 +224,7 @@ function normalizeCustomProvider(raw: Record<string, unknown>, fallback?: Custom
   }
 }
 
-const THEME_PRESETS: ThemePreset[] = ["system", "dark", "light", "midnight", "forest", "sand", "sakura"]
+const THEME_PRESETS: ThemePreset[] = ["system", "dark", "light", "midnight", "forest", "sand", "sakura", "liquid-glass", "frosted-glass", "parchment", "prism"]
 
 function normalizeTheme(value: unknown): ThemePreset {
   return THEME_PRESETS.includes(value as ThemePreset) ? (value as ThemePreset) : "system"

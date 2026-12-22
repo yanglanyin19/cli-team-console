@@ -43,13 +43,45 @@ function effectiveExecutable(provider: ProviderConfig): string {
   return provider.custom?.executable?.trim() || provider.executable
 }
 
-function commandArgv(provider: ProviderConfig, argv: string[]): { command: string; args: string[] } | null {
+function normalizeCommandToken(value: string): string {
+  return path.win32.basename(value.trim()).replace(/\.(?:exe|cmd|bat|ps1)$/i, "").toLowerCase()
+}
+
+const ILLEGAL_HTTP_HEADER_RE = /is not a legal HTTP header value/i
+
+/**
+ * When a user's `.npmrc` contains an invalid/placeholder `_authToken` (e.g.
+ * non-ASCII text), Node's fetch rejects the header before reaching the registry.
+ * Return one-shot retry argv skipping userconfig (preserving global prefix and
+ * never reading/modifying credentials).
+ */
+export function buildNpmNoUserconfigRetryArgs(
+  command: string,
+  args: string[],
+  output: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] | null {
+  if (normalizeCommandToken(command) !== "npm") return null
+  if (!ILLEGAL_HTTP_HEADER_RE.test(output)) return null
+  if (args.some((arg) => arg === "--userconfig" || arg.startsWith("--userconfig="))) return null
+  return [...args, `--userconfig=${platform === "win32" ? "NUL" : "/dev/null"}`]
+}
+
+export function commandArgv(provider: ProviderConfig, argv: string[]): { command: string; args: string[] } | null {
   if (!argv.length) return null
   const first = argv[0]
   if (STANDALONE_COMMANDS.has(first) || first.includes("/") || first.includes("\\")) {
     return { command: first, args: argv.slice(1) }
   }
-  return { command: effectiveExecutable(provider), args: argv }
+  const effective = effectiveExecutable(provider)
+  const firstNorm = normalizeCommandToken(first)
+  if (
+    argv.length > 1 &&
+    (firstNorm === normalizeCommandToken(provider.executable) || firstNorm === normalizeCommandToken(effective))
+  ) {
+    return { command: effective, args: argv.slice(1) }
+  }
+  return { command: effective, args: argv }
 }
 
 /** Derive the npm package name from a `npm install -g <pkg>` style command. */
@@ -737,7 +769,13 @@ export class HealthService {
     }
     const resolved = await this.resolveArgv(argv.command, argv.args)
     if (resolved.note) return { status: "unsupported", detail: resolved.note }
-    const result = await runCommand(resolved.command, resolved.args, { timeoutMs: 30_000, maxOutputBytes: 256 * 1024, env: providerSpawnEnv(provider.id) })
+    let result = await runCommand(resolved.command, resolved.args, { timeoutMs: 30_000, maxOutputBytes: 256 * 1024, env: providerSpawnEnv(provider.id) })
+    if (result.code !== 0) {
+      const retryArgs = buildNpmNoUserconfigRetryArgs(resolved.command, resolved.args, `${result.stderr}\n${result.stdout}`)
+      if (retryArgs) {
+        result = await runCommand(resolved.command, retryArgs, { timeoutMs: 30_000, maxOutputBytes: 256 * 1024, env: providerSpawnEnv(provider.id) })
+      }
+    }
     const source = updateSourceLabel(argv)
     const channelMismatch =
       source === "npm registry" && (installChannel(provider) === "winget" || installChannel(provider) === "powershell")
@@ -896,12 +934,34 @@ export class HealthService {
         this.appendInstallLine(job, "system", `已使用 Python 解释器：${resolved.command} ${resolved.args.slice(0, 2).join(" ")}`)
       }
       this.appendInstallLine(job, "system", `开始${kind === "install" ? "安装" : "更新"}：${job.command}`)
-      const result = await runCommandStreaming(resolved.command, resolved.args, {
+      let recentOutput = ""
+      const captureLine = (stream: "stdout" | "stderr", line: string): void => {
+        if (recentOutput.length < 8192) recentOutput += `${line}\n`
+        this.appendInstallLine(job, stream, line)
+      }
+      let result = await runCommandStreaming(resolved.command, resolved.args, {
         timeoutMs: 10 * 60_000,
         maxOutputBytes: 2 * 1024 * 1024,
         env: providerSpawnEnv(providerId),
-        onLine: (stream, line) => this.appendInstallLine(job, stream, line),
+        onLine: captureLine,
       })
+      if (result.code !== 0 && !result.timedOut) {
+        const retryArgs = buildNpmNoUserconfigRetryArgs(resolved.command, resolved.args, recentOutput)
+        if (retryArgs) {
+          this.appendInstallLine(
+            job,
+            "system",
+            "检测到本机 npm 配置存在非法 HTTP 请求头（如占位符 _authToken），已自动跳过无效 userconfig 并重试一次；建议清理 ~/.npmrc 中对应占位行。",
+          )
+          job.command = [resolved.command, ...retryArgs].join(" ")
+          result = await runCommandStreaming(resolved.command, retryArgs, {
+            timeoutMs: 10 * 60_000,
+            maxOutputBytes: 2 * 1024 * 1024,
+            env: providerSpawnEnv(providerId),
+            onLine: (stream, line) => this.appendInstallLine(job, stream, line),
+          })
+        }
+      }
       job.exitCode = result.code
       if (result.error) job.error = result.error
       if (result.code !== 0 && !job.error) job.error = `命令退出码 ${result.code ?? "null"}`

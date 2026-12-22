@@ -15,6 +15,53 @@ import {
   providerAvatar,
 } from "./shared.js"
 
+/** 会话事件分类过滤（借鉴 Zed / GitHub PR 结构化事件过滤器）。 */
+export type EventFilter = "all" | "content" | "tool" | "approval" | "error" | "system"
+
+export const EVENT_FILTERS: ReadonlyArray<{ value: EventFilter; label: string }> = [
+  { value: "all", label: "全部" },
+  { value: "content", label: "正文" },
+  { value: "tool", label: "工具" },
+  { value: "approval", label: "审批" },
+  { value: "error", label: "错误" },
+  { value: "system", label: "系统" },
+]
+
+const APPROVAL_EVENT_KINDS: ReadonlySet<string> = new Set([
+  "acp_permission",
+  "permission_denied",
+  "acp_broad_deny",
+  "acp_rule_denied",
+  "approval",
+  "approval_requested",
+  "approval_resolved",
+])
+
+function isApprovalEvent(event: TaskEvent): boolean {
+  const data = event.data
+  if (!data) return false
+  if (typeof data.approvalDecision === "string" && data.approvalDecision) return true
+  return typeof data.kind === "string" && APPROVAL_EVENT_KINDS.has(data.kind)
+}
+
+/**
+ * 将单条事件归类到唯一的展示过滤类别，保证「正文/工具/审批/错误/系统」互斥、不重叠。
+ * 优先级：错误 > 审批 > 工具 > 正文 > 系统。
+ */
+export function classifyEventFilter(event: TaskEvent): Exclude<EventFilter, "all"> {
+  if (event.type === "error" || event.cliError) return "error"
+  if (isApprovalEvent(event)) return "approval"
+  if (event.type === "tool") return "tool"
+  if (event.type === "message" || event.type === "result") return "content"
+  return "system"
+}
+
+/** 纯辅助：事件是否命中指定分类过滤（供过滤栏即时切换与纯 Node 单测）。 */
+export function matchesEventFilter(event: TaskEvent, filter: EventFilter): boolean {
+  if (filter === "all") return true
+  return classifyEventFilter(event) === filter
+}
+
 function roleLabel(role: TaskEvent["role"]): string {
   if (role === "assistant") return "CLI"
   if (role === "user") return "用户"
@@ -631,7 +678,47 @@ export function renderTaskSession(
   scroller.setAttribute("aria-live", "polite")
   scroller.setAttribute("aria-label", `会话内容，共 ${task.events.length + 1} 条`)
 
+  // 紧凑分类过滤栏：纯原生 DOM 按钮，点击即时切换显示，不重建事件节点、不丢失滚动/展开状态。
+  const filterBar = el("div", "event-filter-bar")
+  filterBar.dataset.eventFilterBar = ""
+  filterBar.setAttribute("role", "toolbar")
+  filterBar.setAttribute("aria-label", "会话事件分类过滤")
+  const filterEmpty = el("p", "session-filter-empty", "当前分类下没有事件。")
+  filterEmpty.hidden = true
+  const filterButtons: HTMLButtonElement[] = []
+  const applyFilter = (next: EventFilter): void => {
+    let visible = 0
+    for (const btn of filterButtons) {
+      const on = btn.dataset.eventFilter === next
+      btn.classList.toggle("is-active", on)
+      btn.setAttribute("aria-pressed", on ? "true" : "false")
+    }
+    for (const node of Array.from(scroller.children)) {
+      const row = node as HTMLElement
+      const kind = row.dataset.eventFilter as Exclude<EventFilter, "all"> | undefined
+      if (!kind) continue
+      const show = next === "all" || kind === next
+      row.hidden = !show
+      if (show) visible += 1
+    }
+    filterEmpty.hidden = !(visible === 0 && task.events.length > 0)
+  }
+  for (const spec of EVENT_FILTERS) {
+    const btn = document.createElement("button")
+    btn.type = "button"
+    btn.className = "event-filter-btn"
+    btn.dataset.eventFilter = spec.value
+    btn.textContent = spec.label
+    const active = spec.value === "all"
+    btn.setAttribute("aria-pressed", active ? "true" : "false")
+    if (active) btn.classList.add("is-active")
+    btn.addEventListener("click", () => applyFilter(spec.value))
+    filterButtons.push(btn)
+    filterBar.appendChild(btn)
+  }
+
   const promptRow = el("article", "session-row session-row-user")
+  promptRow.dataset.eventFilter = "content"
   const promptHead = el("div", "session-row-head")
   const promptRole = el("span", "session-row-role")
   promptRole.textContent = "用户"
@@ -647,6 +734,7 @@ export function renderTaskSession(
     if (event.data?.internalNoise === true) {
       const row = el("article", "session-row session-row-raw session-row-noise")
       row.dataset.internalNoise = String(event.data.noiseGroup ?? "internal")
+      row.dataset.eventFilter = "system"
       const rowHead = el("div", "session-row-head")
       const type = el("span", "session-row-type")
       type.textContent = "内部状态"
@@ -661,6 +749,7 @@ export function renderTaskSession(
     }
     const row = document.createElement("article")
     row.className = eventClass(event)
+    row.dataset.eventFilter = classifyEventFilter(event)
     if (event.data?.kind === "unrestricted_enabled") {
       row.dataset.unrestricted = "true"
       row.style.borderLeft = "3px solid #e5484d"
@@ -690,7 +779,9 @@ export function renderTaskSession(
     empty.textContent = "CLI 还没有输出，等待第一条事件。"
     scroller.appendChild(empty)
   }
+  section.appendChild(filterBar)
   section.appendChild(scroller)
+  section.appendChild(filterEmpty)
 
   const scrollState = app.getSessionScroll(task.id)
   requestAnimationFrame(() => {

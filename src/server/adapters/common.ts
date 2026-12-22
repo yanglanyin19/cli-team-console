@@ -37,6 +37,8 @@ export interface InvocationInput {
   stripOptionalParams?: boolean
   /** OpenCode standalone 已通过 OPENCODE_CONFIG_CONTENT 注入任务级上下文，不记降级。 */
   opencodeContextInjected?: boolean
+  /** OpenCode daemon pool lease URL; when set (and not standalone), use `--server <url>`. */
+  opencodeServerUrl?: string
 }
 
 export interface Invocation {

@@ -159,6 +159,7 @@ test("every switch is declared with an env var, a default and a label", async (t
     "watchdogMultiSignalEnforce",
     "sessionProcessReuse",
     "opencodeContextInjection",
+    "opencodeDaemonPool",
   ])
   // The two Antigravity switches ship with fixed defaults: scoped headless is
   // on, ACP transport stays off until Phase 2.
@@ -174,6 +175,8 @@ test("every switch is declared with an env var, a default and a label", async (t
   // 0.21.0 new switches: hot-path optimizations default on, enforce/reuse default off.
   assert.equal(features.DEFAULT_FEATURE_FLAGS.watchdogMultiSignalEnforce, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.sessionProcessReuse, false)
+  // Internal OpenCode daemon pool ships off (rollback backstop for Phase 2B).
+  assert.equal(features.DEFAULT_FEATURE_FLAGS.opencodeDaemonPool, false)
   for (const name of ["snapshotDiskCache", "incrementalSnapshot", "eventDrivenRefresh", "uiStreamFrameCoalesce", "storeCrashFlush", "watchdogMultiSignalShadow", "opencodeContextInjection"]) {
     assert.equal(features.DEFAULT_FEATURE_FLAGS[name], true, name)
   }

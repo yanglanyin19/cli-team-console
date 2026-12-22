@@ -1,4 +1,5 @@
 import "./styles.css"
+import "./styles-features.css"
 import { App } from "./app.js"
 
 const root = document.getElementById("app")

@@ -1,7 +1,7 @@
 import { after, test } from "node:test"
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -10,9 +10,10 @@ import { build as esbuild, stop as stopEsbuild } from "esbuild"
 
 const execFileAsync = promisify(execFile)
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-const NODE_DIR = "C:\\Program Files\\nodejs"
-const PATH_SEP = process.platform === "win32" ? ";" : ":"
-process.env.PATH = `${NODE_DIR}${PATH_SEP}${process.env.PATH ?? ""}`
+if (process.platform === "win32") {
+  const NODE_DIR = "C:\\Program Files\\nodejs"
+  process.env.PATH = `${NODE_DIR};${process.env.PATH ?? ""}`
+}
 
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"])
 
@@ -115,6 +116,11 @@ function cleanupTest(t, baseDir, store, manager) {
 
 async function writeMockCli(dir) {
   const script = path.join(dir, "mock-cli.mjs")
+  if (process.platform !== "win32") {
+    await writeFile(script, `#!/usr/bin/env node\n${MOCK_SOURCE}`, "utf8")
+    await chmod(script, 0o755)
+    return { script, shim: script }
+  }
   await writeFile(script, MOCK_SOURCE, "utf8")
   const shim = path.join(dir, "mock-cli.cmd")
   await writeFile(shim, '@echo off\r\n"%~dp0mock-cli.mjs" %*\r\n', "utf8")

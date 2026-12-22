@@ -87,11 +87,13 @@ export async function buildUiHtml(): Promise<string> {
     readOptional(cssPath),
     readOptional(jsPath),
   ])
-  const nonceMeta = `<meta name="cli-team-nonce" content="${runtimeSessionNonce()}" />`
+  const nonce = runtimeSessionNonce()
+  const nonceMeta = `<meta name="cli-team-nonce" content="${nonce}" />`
   const styleTag = css ? `${nonceMeta}\n<style>\n${escapeInlineStyle(css)}\n</style>` : nonceMeta
   // MCP App 宿主沙箱默认 CSP（default-src 'none'; script-src 'unsafe-inline'）禁止 data:/blob: 模块加载，
-  // 必须将完整单文件脚本直接内联到 HTML <script> 中。
-  const scriptTag = js ? `<script>\n${escapeInlineScript(js)}\n</script>` : ""
+  // 必须将完整单文件脚本直接内联到 HTML <script> 中；同时注入全局 nonce，防止宿主清洗 <meta> 标签。
+  const nonceBootstrap = `globalThis.__CLI_TEAM_NONCE__=${JSON.stringify(nonce)};\n`
+  const scriptTag = js ? `<script>\n${nonceBootstrap}${escapeInlineScript(js)}\n</script>` : ""
 
   let output = html
   if (output.includes("/* APP_STYLE */")) {

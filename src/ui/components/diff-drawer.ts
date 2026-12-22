@@ -19,6 +19,137 @@ function unwrapStructured<T>(res: unknown): T {
   return sc
 }
 
+/** 统一 Diff 中单个文件的解析结果（供文件级折叠区块渲染与纯 Node 单测）。 */
+export interface DiffFileGroup {
+  /** 归一化后的文件路径（去掉 a/ b/ 前缀）。 */
+  path: string
+  /** 变更状态：added / deleted / modified / renamed / binary。 */
+  status: "added" | "deleted" | "modified" | "renamed" | "binary"
+  /** 新增行数（不含 `+++` 文件头）。 */
+  added: number
+  /** 删除行数（不含 `---` 文件头）。 */
+  deleted: number
+  /** 该文件在原始 Diff 中的 `diff --git` 头（无前缀输入时为文件/块首行）。 */
+  header: string
+  /** 属于该文件的全部原始行（含文件头与 hunk）。 */
+  lines: string[]
+}
+
+function stripPathPrefix(raw: string): string {
+  const noTab = raw.split("\t")[0].trim()
+  if (noTab === "/dev/null") return ""
+  return noTab.replace(/^[ab]\//, "").replace(/\\/g, "/")
+}
+
+function pathFromGitHeader(header: string): string {
+  const match = /^diff --git\s+(?:a\/)?(.+?)\s+(?:b\/)?(.+)$/.exec(header)
+  if (match) return stripPathPrefix(match[2])
+  return ""
+}
+
+/** 将统一 Diff 解析为按文件分组的数组；空输入返回空数组，绝不臆测内容。 */
+export function splitUnifiedDiffByFile(diffText: string): DiffFileGroup[] {
+  if (!diffText || !diffText.trim()) return []
+  const allLines = diffText.split(/\r?\n/)
+  const groups: DiffFileGroup[] = []
+  let current: DiffFileGroup | null = null
+  const start = (header: string): DiffFileGroup => {
+    const group: DiffFileGroup = { path: "", status: "modified", added: 0, deleted: 0, header, lines: [header] }
+    groups.push(group)
+    return group
+  }
+  for (const line of allLines) {
+    if (line.startsWith("diff --git ")) {
+      current = start(line)
+      continue
+    }
+    if (!current) {
+      if (line.trim() === "") continue
+      current = start(line)
+    } else {
+      current.lines.push(line)
+    }
+    if (line.startsWith("+++ ")) {
+      const path = stripPathPrefix(line.slice(4))
+      if (path) current.path = path
+    } else if (line.startsWith("--- ")) {
+      const path = stripPathPrefix(line.slice(4))
+      if (path && !current.path) current.path = path
+    } else if (line.startsWith("new file mode")) {
+      current.status = "added"
+    } else if (line.startsWith("deleted file mode")) {
+      current.status = "deleted"
+    } else if (line.startsWith("rename from ") || line.startsWith("rename to ")) {
+      current.status = "renamed"
+    } else if (line.startsWith("Binary files ")) {
+      current.status = "binary"
+    } else if (line.startsWith("+") && !line.startsWith("+++")) {
+      current.added += 1
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      current.deleted += 1
+    }
+  }
+  for (const group of groups) {
+    if (!group.path) group.path = pathFromGitHeader(group.header)
+  }
+  return groups
+}
+
+function normalizeDiffPath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^[ab]\//, "").trim()
+}
+
+const DIFF_STATUS_LABEL: Record<DiffFileGroup["status"], string> = {
+  added: "新增",
+  deleted: "删除",
+  modified: "修改",
+  renamed: "重命名",
+  binary: "二进制",
+}
+
+function renderDiffFileGroups(diffText: string, registry: Map<string, HTMLDetailsElement>): HTMLElement {
+  const wrap = el("div", "diff-file-groups")
+  const groups = splitUnifiedDiffByFile(diffText)
+  if (groups.length === 0) {
+    wrap.appendChild(el("p", "muted-note", "暂无文件内容差异。"))
+    return wrap
+  }
+  const autoOpen = groups.length <= 3
+  for (const group of groups) {
+    const details = document.createElement("details")
+    details.className = "diff-file-group"
+    details.open = autoOpen
+    const norm = normalizeDiffPath(group.path)
+    if (norm) details.dataset.diffFile = norm
+    if (norm) registry.set(norm, details)
+    const summary = document.createElement("summary")
+    summary.className = "diff-file-summary"
+    const status = el("span", `diff-file-status is-${group.status}`, DIFF_STATUS_LABEL[group.status])
+    const pathEl = el("span", "diff-file-path", group.path || "(未知文件)")
+    const stat = el("span", "diff-file-stats is-tabular")
+    const add = el("span", "diff-file-add", `+${group.added}`)
+    const del = el("span", "diff-file-del", `-${group.deleted}`)
+    stat.append(add, del)
+    const toggle = document.createElement("button")
+    toggle.type = "button"
+    toggle.className = "diff-file-toggle"
+    if (norm) toggle.dataset.diffFileToggle = norm
+    toggle.textContent = details.open ? "折叠" : "展开"
+    toggle.addEventListener("click", (event) => {
+      event.preventDefault()
+      details.open = !details.open
+      toggle.textContent = details.open ? "折叠" : "展开"
+    })
+    details.addEventListener("toggle", () => {
+      toggle.textContent = details.open ? "折叠" : "展开"
+    })
+    summary.append(status, pathEl, stat, toggle)
+    details.append(summary, renderDiffLines(group.lines.join("\n")))
+    wrap.appendChild(details)
+  }
+  return wrap
+}
+
 function renderDiffLines(diffText: string): HTMLElement {
   const pre = el("div", "diff-code")
   if (!diffText.trim()) {
@@ -83,13 +214,46 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
 
   const preflightBox = el("div", "diff-preflight")
   const fileBar = el("div", "diff-file-bar")
+  const conflictBar = el("div", "diff-conflict-nav")
+  conflictBar.dataset.diffConflictNav = ""
+  conflictBar.hidden = true
   const body = el("div", "diff-drawer-body")
   body.appendChild(el("p", "muted-note", "正在加载 Worktree Diff 与 merge-tree 冲突预检…"))
 
-  drawer.append(head, preflightBox, fileBar, body)
+  drawer.append(head, preflightBox, fileBar, conflictBar, body)
   backdrop.appendChild(drawer)
   document.body.appendChild(backdrop)
   drawer.focus()
+
+  // 冲突文件定位：preview.conflictFiles 生成的清单可一键展开并滚动到对应文件折叠区块。
+  let latestConflictFiles: string[] = []
+  const fileGroupEls = new Map<string, HTMLDetailsElement>()
+  const renderConflictNav = (): void => {
+    conflictBar.replaceChildren()
+    if (latestConflictFiles.length === 0) {
+      conflictBar.hidden = true
+      return
+    }
+    conflictBar.hidden = false
+    conflictBar.appendChild(el("span", "diff-conflict-label", `冲突文件（${latestConflictFiles.length}）：`))
+    for (const file of latestConflictFiles) {
+      const chip = document.createElement("button")
+      chip.type = "button"
+      chip.className = "diff-conflict-chip"
+      chip.dataset.conflictFile = file
+      chip.textContent = file
+      chip.title = "点击展开并定位该文件区块"
+      chip.addEventListener("click", () => {
+        const target = fileGroupEls.get(normalizeDiffPath(file))
+        if (!target) return
+        target.open = true
+        target.scrollIntoView({ block: "nearest", behavior: "smooth" })
+        const toggle = target.querySelector<HTMLButtonElement>(".diff-file-toggle")
+        if (toggle) toggle.textContent = "折叠"
+      })
+      conflictBar.appendChild(chip)
+    }
+  }
 
   let selectedFile = ""
   const loadReview = async (filePath?: string): Promise<void> => {
@@ -105,7 +269,9 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
       if (review.diffTruncated) {
         body.appendChild(el("p", "settings-status tone-warn", `Diff 较大（共 ${review.totalDiffBytes}B），已按上限截断，请点选下方单个文件查看完整变更。`))
       }
-      body.appendChild(renderDiffLines(review.diff))
+      fileGroupEls.clear()
+      body.appendChild(renderDiffFileGroups(review.diff, fileGroupEls))
+      renderConflictNav()
 
       if (!filePath) {
         fileBar.replaceChildren()
@@ -140,6 +306,8 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
 
   const loadPreflight = async (): Promise<void> => {
     preflightBox.replaceChildren(el("span", "muted-note", "merge-tree 冲突预检中…"))
+    latestConflictFiles = []
+    renderConflictNav()
     const liveTask = app.snapshot?.tasks.find((item) => item.id === task.id) ?? task
     const mergeState = liveTask.mergeState
     const featureOn = app.snapshot?.features?.mergeWorktreeReview === true
@@ -203,7 +371,11 @@ export async function openDiffDrawer(app: App, task: TeamTask, opener?: HTMLElem
       }
       if (preview.hasConflicts && preview.conflictFiles.length > 0) {
         preflightBox.appendChild(el("p", "settings-status tone-warn", `冲突文件：${preview.conflictFiles.join("、")}`))
+        latestConflictFiles = preview.conflictFiles.slice()
+      } else {
+        latestConflictFiles = []
       }
+      renderConflictNav()
 
       const actions = el("div", "diff-actions")
       const mergeBtn = document.createElement("button")

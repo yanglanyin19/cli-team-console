@@ -1,4 +1,5 @@
 import type {ChatSendKey,ProviderConfig,ProviderModels,TaskEvent,TeamSnapshot,TeamTask} from "../../shared/types.js"
+import type {TaskUsageSummary} from "../../shared/usage.js"
 import {CONTEXT_WINDOW_LABELS,resolveProviderCapabilities} from "../../shared/capabilities.js"
 import type {App} from "../app.js"
 import {el,icon} from "../dom.js"
@@ -45,6 +46,80 @@ export interface ChatHost {
 const EFF:Record<string,string>={none:"无",minimal:"最小",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最大"}
 const CTX:Record<string,string>=CONTEXT_WINDOW_LABELS
 function fmtTokens(n:number):string{const tiers:[number,string][]=[[1048576,"1M"],[524288,"512K"],[262144,"256K"],[204800,"200K"],[131072,"128K"],[65536,"64K"],[32768,"32K"]];for(const [v,t] of tiers){if(Math.abs(n-v)<=v*0.01)return t}return n>=1_000_000?`${Math.round(n/100_000)/10}M`:`${Math.round(n/1000)}K`}
+
+/**
+ * 上下文水位条三态契约（借鉴 Cline / Roo Code）：
+ * - 仅当 usage 上报了真实 used/contextMax，或用 modelSnapshot.contextMax + 真实 usage 计数
+ *   推导出用量与上限时，才显示进度条与百分比；
+ * - unreported / 无真实 contextMax / 无法确定 used 时一律隐藏进度条，绝不估算或伪造数字。
+ */
+export interface ContextBudgetInput {
+  status?: "verified" | "partial" | "unreported"
+  used?: number
+  contextMax?: number
+  cacheHitRate?: number | null
+  usage?: Pick<TaskUsageSummary, "status" | "input" | "cacheRead" | "cacheCreation" | "output" | "cacheHitRate">
+  modelSnapshot?: { contextMax?: number }
+}
+
+export interface ContextBudgetBarResult {
+  visible: boolean
+  status: "verified" | "partial" | "unreported"
+  used: number | null
+  contextMax: number | null
+  percent: number | null
+  tone: "normal" | "warn" | "danger" | "muted"
+  cacheHitRate: number | null
+  label: string
+}
+
+function _positive(value:unknown):number|undefined{return typeof value==="number"&&Number.isFinite(value)&&value>0?value:undefined}
+function _nonNegative(value:unknown):number|undefined{return typeof value==="number"&&Number.isFinite(value)&&value>=0?value:undefined}
+
+export function computeContextBudgetBar(input?:ContextBudgetInput):ContextBudgetBarResult{
+  const src=input??{}
+  const rawStatus=src.status??src.usage?.status
+  const status:"verified"|"partial"|"unreported"=rawStatus==="verified"?"verified":rawStatus==="partial"?"partial":"unreported"
+  let cacheHitRate:number|null=null
+  if(typeof src.cacheHitRate==="number"&&Number.isFinite(src.cacheHitRate))cacheHitRate=src.cacheHitRate
+  else if(typeof src.usage?.cacheHitRate==="number"&&Number.isFinite(src.usage.cacheHitRate))cacheHitRate=src.usage.cacheHitRate
+  const contextMax=_positive(src.contextMax)??_positive(src.modelSnapshot?.contextMax)??null
+  let used:number|null=_nonNegative(src.used)??null
+  if(used===null&&src.usage){
+    const parts=[src.usage.input,src.usage.cacheRead,src.usage.cacheCreation,src.usage.output].map(_nonNegative)
+    if(parts.some(p=>p!==undefined))used=parts.reduce<number>((sum,p)=>sum+(p??0),0)
+  }
+  if(status==="unreported"||contextMax===null||used===null||contextMax<=0){
+    const label=status==="unreported"?"上下文用量未上报":contextMax===null?"未提供上下文上限，不显示水位":"上下文用量未上报"
+    return {visible:false,status,used,contextMax,percent:null,tone:"muted",cacheHitRate,label}
+  }
+  const percent=Math.min(100,Math.max(0,Math.round((used/contextMax)*100)))
+  const tone:"normal"|"warn"|"danger"=percent>=95?"danger":percent>=80?"warn":"normal"
+  const hitText=cacheHitRate===null?"缓存命中 —":`缓存命中 ${Math.round(cacheHitRate*100)}%`
+  const statusText=status==="partial"?" · 实时":""
+  const label=`上下文 ${percent}% · ${fmtTokens(used)}/${fmtTokens(contextMax)} · ${hitText}${statusText}`
+  return {visible:true,status,used,contextMax,percent,tone,cacheHitRate,label}
+}
+
+/** 顶部紧凑上下文水位条 DOM；未上报/无真实上限时回退到 buildTokenHud 的「未上报」语义。 */
+export function buildContextBudgetBar(task:TeamTask):HTMLElement{
+  const budget=computeContextBudgetBar({status:task.usage?.status,usage:task.usage,modelSnapshot:task.modelSnapshot})
+  const wrap=el("div","ctx-budget");wrap.dataset.ctxBudget="";wrap.dataset.ctxState=budget.status
+  if(!budget.visible){
+    wrap.dataset.ctxTone="muted";wrap.appendChild(buildTokenHud(task));wrap.title=budget.label
+    return wrap
+  }
+  wrap.dataset.ctxTone=budget.tone
+  const bar=el("div","ctx-budget-bar");bar.setAttribute("role","progressbar")
+  bar.setAttribute("aria-valuemin","0");bar.setAttribute("aria-valuemax","100");bar.setAttribute("aria-valuenow",String(budget.percent));bar.setAttribute("aria-label","上下文水位")
+  const fill=el("div","ctx-budget-fill");fill.style.width=`${budget.percent}%`;bar.appendChild(fill)
+  const label=el("span","ctx-budget-label",budget.status==="partial"?"上下文水位（实时）":"上下文水位")
+  const pct=el("span","ctx-budget-pct",`${budget.percent}%`)
+  const hit=el("span","ctx-budget-hit",budget.cacheHitRate===null?"缓存命中 —":`缓存命中 ${Math.round(budget.cacheHitRate*100)}%`)
+  wrap.append(label,bar,pct,hit);wrap.title=budget.label
+  return wrap
+}
+
 type Opt={value:string;text:string;disabled?:boolean;title?:string}
 
 function fill(s:HTMLSelectElement,o:Opt[],cur:string){
@@ -717,7 +792,7 @@ export class ChatViewController {
     const label=warm?"ACP 热复用":t.resumeMode==="native"?"原生会话 · ID 续接":t.resumeMode==="context"?"非原生会话 · 摘要续接":"新会话"
     const badge=el("span","chat-badge",label);badge.dataset.resume=warm?"acp":t.resumeMode
     this.banner.append(badge,el("span","chat-banner-meta is-tabular",`${t.providerName||t.providerId} · ${t.mode==="edit"?"可写":"只读"} · ${t.model||"CLI 默认模型"}`))
-    this.banner.appendChild(buildTokenHud(t))
+    this.banner.appendChild(buildContextBudgetBar(t))
     this.banner.dataset.resume=warm?"acp":t.resumeMode
     this.diffBtn.hidden=!t.worktreePath
     if(hostOwned)this.banner.appendChild(buildHostIsolationBanner())

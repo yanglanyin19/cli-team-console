@@ -4,6 +4,25 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.24.0] - 2026-12-22
+
+### Added
+- **Unified Settings Center (Master-Detail)**: The settings page is rebuilt as a single page with section navigation (CLI & models / Appearance & themes / Execution & concurrency / Safety & approvals / Watchdog & runtime / Environment & diagnostics) plus cross-section instant search, replacing the old Common/Intermediate/Advanced tiers; the first screen focuses on installed and enabled CLIs.
+- **Four new material themes**: Added Liquid Glass, Frosted Glass, Parchment, and Prism. Body and secondary text (including `--text-3` / `--text-4`) all meet ≥ 4.5:1 contrast, and gracefully degrade to high-opacity solid surfaces under `prefers-reduced-motion` / `prefers-reduced-transparency` / `data-reduced-effects`.
+- **Command palette & redacted export**: Added a `Ctrl/Cmd+K` command palette (fuzzy switch views and all 11 themes, open settings sections, refresh, open the active task Diff, run Doctor) and one-click redacted session/run export (Markdown/JSON, entirely client-side Blob download, zero server calls, second-pass redaction and byte-cap truncation).
+- **Chat & task enhancements**: Event-category filtering, per-file collapsible Diff, and a context water-level bar; plus a standalone side-effect-free Git checkpoint reserve module `checkpoints.ts` (not yet wired into MCP tools or UI).
+
+### Performance & Storage
+- **Hard budgets +20%**: Source lines/bytes, `app.js`, `app.css`, `server.mjs`, server chunks, core chunk, and total dist are all raised by 20% (`1.15 × 1.2 = 1.38`), synced across `scripts/check.mjs` and `docs/agent/architecture.json`.
+- **Hotspot module split**: Added `store-audit.ts`, `store-codec.ts`, `src/server/tools/*`, `opencode-daemon.ts`, `worktree-pool.ts`, `checkpoints.ts`, and `src/shared/export-bundle.ts`, `command-palette.ts`, `styles-hub.css`, `styles-features.css`; the switch registry now totals 26 (new internal `opencodeDaemonPool`, default off).
+- **Cold start & hot paths**: Compact single-line task JSON (legacy pretty JSON still readable), a `tasks-index.json` index, revision-frozen snapshot fragment cache, the `opencodeDaemonPool` daemon pool, and a reserved `WorktreeWarmPool` warm worktree pool (`warm()` is not yet called automatically, deterministically falling back to `prepareExecutionWorktree`); the entrypoint keeps `setTimeout(..., 60)` before loading `core.js` to protect the cold `emptySnapshot <= 15ms` fast path.
+
+### Fixed
+- **Contradictory degraded-retry errors**: Fixed degraded-parameter retries still emitting a contradictory "will not auto-retry / CLI invoke failed" error event; the first error is now flushed via try/finally even when `waitForProcess` throws.
+- **`_appNonce` compatibility patch**: When the host strips `_meta`, `_appNonce` is retried per tool allowlist while keeping constant-time validation and fail-closed behavior; read-only / non-appOnlyWrite tools never receive it.
+- **Cross-platform test fixtures**: Fixed 9 cross-platform (Windows / Linux / macOS) test fixtures.
+- **Provider update flow fixes**: `health.ts` `commandArgv()` deduplicates a leading token matching `provider.executable` or the custom executable path (fixing self-updating CLIs like `qodercli qodercli update` treating the subcommand as a prompt); `checkAllUpdates()` now calls `team_provider_probe({ checkUpdate: true, allProviders: true })` instead of the deprecated/host-disabled `team_provider_check_updates`; added `buildNpmNoUserconfigRetryArgs()` to retry `npm` once without userconfig on `is not a legal HTTP header value` errors.
+
 ## [0.23.0] - 2026-12-21
 
 ### Security & Protocol Fixes

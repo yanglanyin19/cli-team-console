@@ -14,7 +14,18 @@ export const THEME_OPTIONS: ThemeOption[] = [
   { id: "forest", label: "森林绿", hint: "深绿底 + 琥珀强调" },
   { id: "sand", label: "沙丘", hint: "暖沙浅色" },
   { id: "sakura", label: "樱花", hint: "浅粉底 + 玫红强调" },
+  { id: "liquid-glass", label: "液态玻璃", hint: "通透冰青深空玻璃感" },
+  { id: "frosted-glass", label: "磨砂玻璃", hint: "克制哑光雾面深色" },
+  { id: "parchment", label: "羊皮纸", hint: "温润典籍暖米浅色" },
+  { id: "prism", label: "棱镜暗曜", hint: "极暗底色与细微棱镜边光" },
 ]
+
+/** 浅色基底主题：自定义 backgroundColor / surfaceColor 的 color-mix 方向据此判断。 */
+export const LIGHT_THEME_PRESETS: ThemePreset[] = ["light", "sand", "sakura", "parchment"]
+
+export function isLightTheme(preset: ThemePreset): boolean {
+  return LIGHT_THEME_PRESETS.includes(preset)
+}
 
 function luminance(hex: string): number {
   const value = hex.replace("#", "")
@@ -49,7 +60,7 @@ export function applyTheme(config: TeamConfig | null | undefined, hostTheme: "li
     for (const name of ["--accent", "--accent-strong", "--accent-ink", "--accent-soft", "--accent-line"]) root.style.removeProperty(name)
   }
   if (background) {
-    const raised = `color-mix(in srgb, ${background} 94%, ${resolved === "light" ? "#ffffff" : "#000000"})`
+    const raised = `color-mix(in srgb, ${background} 94%, ${isLightTheme(resolved) ? "#ffffff" : "#000000"})`
     root.style.setProperty("--bg", background)
     root.style.setProperty("--bg-raised", raised)
   } else {
@@ -58,8 +69,8 @@ export function applyTheme(config: TeamConfig | null | undefined, hostTheme: "li
   }
   if (surface) {
     root.style.setProperty("--surface", surface)
-    root.style.setProperty("--surface-2", `color-mix(in srgb, ${surface} 92%, ${resolved === "light" ? "#000000" : "#ffffff"})`)
-    root.style.setProperty("--surface-3", `color-mix(in srgb, ${surface} 82%, ${resolved === "light" ? "#000000" : "#ffffff"})`)
+    root.style.setProperty("--surface-2", `color-mix(in srgb, ${surface} 92%, ${isLightTheme(resolved) ? "#000000" : "#ffffff"})`)
+    root.style.setProperty("--surface-3", `color-mix(in srgb, ${surface} 82%, ${isLightTheme(resolved) ? "#000000" : "#ffffff"})`)
   } else {
     root.style.removeProperty("--surface")
     root.style.removeProperty("--surface-2")

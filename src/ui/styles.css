@@ -194,6 +194,148 @@
   --overlay: rgba(50, 25, 35, 0.42);
 }
 
+[data-theme="liquid-glass"] {
+  color-scheme: dark;
+  --bg: #0c1018;
+  --bg-raised: #10151f;
+  --surface: rgba(24, 32, 46, 0.56);
+  --surface-2: rgba(34, 46, 66, 0.62);
+  --surface-3: rgba(46, 60, 84, 0.66);
+  --line: rgba(190, 220, 255, 0.16);
+  --line-strong: rgba(215, 236, 255, 0.3);
+  --text: #f0f5fc;
+  --text-2: #bfd0e4;
+  --text-3: #9fb1c9;
+  --text-4: #7f92aa;
+  --accent: #67d4ff;
+  --accent-strong: #9fe6ff;
+  --accent-ink: #071923;
+  --accent-soft: rgba(103, 212, 255, 0.14);
+  --accent-line: rgba(103, 212, 255, 0.38);
+  --danger: #ff9a8a;
+  --danger-soft: rgba(255, 122, 106, 0.14);
+  --danger-line: rgba(255, 122, 106, 0.36);
+  --warn: #f2c879;
+  --warn-soft: rgba(242, 200, 121, 0.14);
+  --warn-line: rgba(242, 200, 121, 0.34);
+  --queued: #9db6d6;
+  --queued-soft: rgba(157, 182, 214, 0.12);
+  --queued-line: rgba(157, 182, 214, 0.32);
+  --shadow: 0 12px 34px rgba(0, 0, 0, 0.42);
+  --shadow-soft: 0 4px 14px rgba(0, 0, 0, 0.3);
+  --overlay: rgba(4, 8, 14, 0.62);
+}
+
+[data-theme="frosted-glass"] {
+  color-scheme: dark;
+  --bg: #12151a;
+  --bg-raised: #171b22;
+  --surface: rgba(30, 35, 42, 0.72);
+  --surface-2: rgba(38, 44, 53, 0.78);
+  --surface-3: rgba(46, 53, 64, 0.82);
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.17);
+  --text: #eceff4;
+  --text-2: #b4bcc8;
+  --text-3: #9aa3b0;
+  --text-4: #808a97;
+  --accent: #7cc4b5;
+  --accent-strong: #a3dccf;
+  --accent-ink: #0b1b18;
+  --accent-soft: rgba(124, 196, 181, 0.14);
+  --accent-line: rgba(124, 196, 181, 0.36);
+  --danger: #f0876f;
+  --danger-soft: rgba(240, 135, 111, 0.14);
+  --danger-line: rgba(240, 135, 111, 0.34);
+  --warn: #e6b978;
+  --warn-soft: rgba(230, 185, 120, 0.14);
+  --warn-line: rgba(230, 185, 120, 0.32);
+  --queued: #9fb0c8;
+  --queued-soft: rgba(159, 176, 200, 0.12);
+  --queued-line: rgba(159, 176, 200, 0.3);
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+  --shadow-soft: 0 3px 12px rgba(0, 0, 0, 0.3);
+  --overlay: rgba(6, 8, 12, 0.62);
+}
+
+[data-theme="parchment"] {
+  color-scheme: light;
+  --bg: #efe9dc;
+  --bg-raised: #f5f0e4;
+  --surface: #faf6ec;
+  --surface-2: #f0e9d8;
+  --surface-3: #e5dcc8;
+  --line: #d7ccb6;
+  --line-strong: #bfb095;
+  --text: #221d16;
+  --text-2: #52483a;
+  --text-3: #6c604e;
+  --text-4: #6f624f;
+  --accent: #276756;
+  --accent-strong: #8b5a2b;
+  --accent-ink: #faf6ec;
+  --accent-soft: rgba(39, 103, 86, 0.09);
+  --accent-line: rgba(39, 103, 86, 0.3);
+  --danger: #a33d2e;
+  --danger-soft: rgba(163, 61, 46, 0.09);
+  --danger-line: rgba(163, 61, 46, 0.28);
+  --warn: #8c5e16;
+  --warn-soft: rgba(140, 94, 22, 0.1);
+  --warn-line: rgba(140, 94, 22, 0.28);
+  --queued: #5f6f86;
+  --queued-soft: rgba(95, 111, 134, 0.09);
+  --queued-line: rgba(95, 111, 134, 0.28);
+  --shadow: 0 6px 20px rgba(68, 52, 28, 0.1);
+  --shadow-soft: 0 3px 10px rgba(68, 52, 28, 0.08);
+  --overlay: rgba(40, 32, 18, 0.42);
+}
+
+[data-theme="prism"] {
+  color-scheme: dark;
+  --bg: #090b10;
+  --bg-raised: #0e1118;
+  --surface: #121620;
+  --surface-2: #171c28;
+  --surface-3: #1e2535;
+  --line: rgba(164, 184, 218, 0.13);
+  --line-strong: rgba(190, 206, 232, 0.24);
+  --text: #eef2fa;
+  --text-2: #a9b6cd;
+  --text-3: #8b9ab4;
+  --text-4: #7888a4;
+  --accent: #7aa2ff;
+  --accent-strong: #5eead4;
+  --accent-ink: #07101e;
+  --accent-soft: rgba(122, 162, 255, 0.14);
+  --accent-line: rgba(122, 162, 255, 0.38);
+  --danger: #f08a7a;
+  --danger-soft: rgba(240, 138, 122, 0.14);
+  --danger-line: rgba(240, 138, 122, 0.34);
+  --warn: #e6bd77;
+  --warn-soft: rgba(230, 189, 119, 0.14);
+  --warn-line: rgba(230, 189, 119, 0.32);
+  --queued: #93a6c4;
+  --queued-soft: rgba(147, 166, 196, 0.12);
+  --queued-line: rgba(147, 166, 196, 0.3);
+  --shadow: 0 12px 34px rgba(0, 0, 0, 0.46);
+  --shadow-soft: 0 4px 14px rgba(0, 0, 0, 0.32);
+  --overlay: rgba(4, 6, 12, 0.66);
+  --prism-edge: linear-gradient(120deg, rgba(122, 162, 255, 0) 0%, #7aa2ff 32%, #5eead4 68%, rgba(94, 234, 212, 0) 100%);
+}
+
+/* 0.24.0 玻璃主题的固定背景氛围（纯 CSS、零外链、CSP 安全） */
+[data-theme="liquid-glass"] body {
+  background-image:
+    radial-gradient(58% 46% at 16% -8%, rgba(103, 212, 255, 0.12), rgba(103, 212, 255, 0) 60%),
+    radial-gradient(52% 44% at 92% 108%, rgba(72, 92, 184, 0.08), rgba(72, 92, 184, 0) 62%);
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+}
+
+[data-theme="frosted-glass"] body {
+  background-image: linear-gradient(180deg, #171b22 0%, #101318 100%);
+}
+
 *,
 *::before,
 *::after {
@@ -1556,6 +1698,22 @@ ol {
 
 select.input {
   padding-right: 4px;
+}
+
+/* Visually-hidden inputs that also carry `.input` must stay 1x1 and never
+   stretch to 100% width (which would push document scrollWidth past the
+   viewport inside the settings hub). `.input.sr-only` outranks `.input`. */
+.input.sr-only {
+  display: block;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  box-shadow: none;
 }
 
 .provider-model .btn {
@@ -5081,3 +5239,95 @@ select.input {
 .takeover-preview{padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);}
 .takeover-preview-meta{margin-bottom:4px;font-size:11px;color:var(--text-3);}
 .takeover-preview-text{max-height:180px;overflow:auto;margin:0 0 6px;padding:6px;border:1px solid var(--line);border-radius:4px;white-space:pre-wrap;font:11px/1.4 var(--font-mono,monospace);}
+
+/* 0.24.0 克制科幻玻璃主题：仅主容器启用 backdrop-filter；仅克制微过渡、零外链 */
+[data-theme="liquid-glass"] .topbar,
+[data-theme="liquid-glass"] .provider-card,
+[data-theme="liquid-glass"] .flow-node,
+[data-theme="liquid-glass"] .task-dialog,
+[data-theme="liquid-glass"] .diff-drawer {
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  backdrop-filter: blur(20px) saturate(165%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.28), var(--shadow);
+  transition: background 160ms ease, box-shadow 160ms ease;
+}
+[data-theme="liquid-glass"] .topbar,
+[data-theme="liquid-glass"] .diff-drawer {
+  background: rgba(16, 21, 31, 0.55);
+}
+
+[data-theme="frosted-glass"] .topbar,
+[data-theme="frosted-glass"] .provider-card,
+[data-theme="frosted-glass"] .flow-node,
+[data-theme="frosted-glass"] .task-dialog,
+[data-theme="frosted-glass"] .diff-drawer {
+  -webkit-backdrop-filter: blur(12px) saturate(112%);
+  backdrop-filter: blur(12px) saturate(112%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), var(--shadow-soft);
+  transition: background 160ms ease, box-shadow 160ms ease;
+}
+[data-theme="frosted-glass"] .topbar,
+[data-theme="frosted-glass"] .diff-drawer {
+  background: rgba(23, 27, 34, 0.72);
+}
+
+/* 无障碍 / 性能降级：减弱透明度或 data-reduced-effects 时回退为高不透明度纯色表面 */
+@media (prefers-reduced-transparency: reduce) {
+  :is([data-theme="liquid-glass"], [data-theme="frosted-glass"]) :is(.topbar, .provider-card, .flow-node, .task-dialog, .diff-drawer) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--bg-raised);
+  }
+  .confirm-dialog::backdrop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+:is([data-theme="liquid-glass"], [data-theme="frosted-glass"])[data-reduced-effects="true"] :is(.topbar, .provider-card, .flow-node, .task-dialog, .diff-drawer),
+[data-reduced-effects="true"] :is([data-theme="liquid-glass"], [data-theme="frosted-glass"]) :is(.topbar, .provider-card, .flow-node, .task-dialog, .diff-drawer) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--bg-raised);
+}
+[data-reduced-effects="true"] .confirm-dialog::backdrop {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* 减弱动效：关闭玻璃主容器新增的克制微过渡 */
+@media (prefers-reduced-motion: reduce) {
+  :is([data-theme="liquid-glass"], [data-theme="frosted-glass"]) :is(.topbar, .provider-card, .flow-node, .task-dialog, .diff-drawer) {
+    transition: none;
+  }
+}
+
+/* prism：极细 1px 棱镜渐变边，仅顶栏底边 / 主 CTA 描边 / 选中节点顶边 / 聚焦 */
+[data-theme="prism"] .topbar {
+  border-bottom-color: transparent;
+  background-image: linear-gradient(var(--bg-raised), var(--bg-raised)), var(--prism-edge);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+}
+[data-theme="prism"] .btn-primary {
+  border-color: transparent;
+  background-image: linear-gradient(var(--accent), var(--accent)), var(--prism-edge);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+}
+[data-theme="prism"] .btn-primary:hover:not(:disabled) {
+  background-image: linear-gradient(var(--accent-strong), var(--accent-strong)), var(--prism-edge);
+}
+[data-theme="prism"] .flow-node.is-selected::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 1px;
+  background: var(--prism-edge);
+  opacity: 0.8;
+  pointer-events: none;
+}
+[data-theme="prism"] :focus-visible {
+  outline-color: var(--accent-strong);
+}

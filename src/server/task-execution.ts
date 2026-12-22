@@ -5,6 +5,7 @@
  * per-task cleanup (worktree/orphan/resource).
  */
 import { unlink } from "node:fs/promises"
+import path from "node:path"
 import type { ParamDegradation } from "../shared/capabilities.js"
 import type { ProviderConfig, TeamTask } from "../shared/types.js"
 import { UsageAccumulator } from "../shared/usage.js"
@@ -37,6 +38,38 @@ import {
 import { prepareExecutionWorktree } from "./task-worktree.js"
 import { formatError, nowIso, truncateBytes } from "./util.js"
 import { isGitRepository } from "./worktree.js"
+import { OpenCodeDaemonPool } from "./opencode-daemon.js"
+import { WorktreeWarmPool } from "./worktree-pool.js"
+
+/**
+ * Module-level pooled `opencode serve` daemon manager (Phase 2B). Only consulted
+ * when the `opencodeDaemonPool` switch is on and the provider is a non-standalone
+ * OpenCode; acquisition failure deterministically falls back to normal headless.
+ * The pool registers its own process-exit safety kill; shutting it down here is
+ * an extra graceful-cleanup guard.
+ */
+const openCodeDaemonPool = new OpenCodeDaemonPool()
+process.once("exit", () => {
+  void openCodeDaemonPool.shutdown().catch(() => undefined)
+})
+
+/**
+ * Module-level warm worktree pool. Claimed slots live under the store's
+ * `worktrees/.warm` so they stay inside the store's validated worktree root.
+ * Warming is opt-in (`pool.warm()`); until a repo is warmed `claim()` returns
+ * null and execution falls back to the normal on-demand worktree path.
+ */
+let sharedWorktreeWarmPool: WorktreeWarmPool | null = null
+function worktreeWarmPoolFor(store: Store): WorktreeWarmPool {
+  if (!sharedWorktreeWarmPool) {
+    sharedWorktreeWarmPool = new WorktreeWarmPool({ baseDir: path.join(store.paths.worktrees, ".warm") })
+    process.once("exit", () => {
+      void sharedWorktreeWarmPool?.shutdown().catch(() => undefined)
+    })
+  }
+  return sharedWorktreeWarmPool
+}
+
 
 export interface TaskExecutionHost {
   store: Store
@@ -160,6 +193,9 @@ export class TaskExecutor {
     let agySettingsPath: string | undefined
     let agyUnrestricted = false
     let providerForSweep: ProviderConfig | undefined
+    /** OpenCode daemon pool lease (Phase 2B); released in the finally block. */
+    let opencodeServerUrl: string | undefined
+    let daemonLeaseCwd: string | undefined
     let childStartedAt = Date.now()
     let validateStartedAt = performance.now()
     let validateMs = 0
@@ -217,9 +253,10 @@ export class TaskExecutor {
       if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
       if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
       providerForSweep = provider
-      const adapter = await adapterFor(provider)
-      validateMs = performance.now() - validateStartedAt
-
+      const effectiveModel = task.model || provider.model
+      // 无数据依赖的 spawn 前准备并行启动：适配器解析、Git 仓库探测、技能解析、
+      // OpenCode 上下文 env 计算互不依赖，统一进入并发，减少串行等待。
+      const adapterPromise = adapterFor(provider)
       const needsWorktree = task.mode === "edit" && !task.worktreePath && !!runtime.worktreeRequested
       const gitRepoPromise = needsWorktree ? isGitRepository(task.cwd) : Promise.resolve(false)
       const skillsStartedAt = performance.now()
@@ -239,17 +276,53 @@ export class TaskExecutor {
         return selected
       })
       skillsPromise.catch(() => undefined)
+      const opencodeInjectedEnvPromise = buildOpenCodeContextEnv({
+        providerId: provider.id,
+        standalone: provider.opencodeStandalone === true,
+        enabled: featureEnabled("opencodeContextInjection"),
+        modelSnapshot: task.modelSnapshot,
+        existing: process.env.OPENCODE_CONFIG_CONTENT,
+      })
+      opencodeInjectedEnvPromise.catch(() => undefined)
+
+      const adapter = await adapterPromise
+      validateMs = performance.now() - validateStartedAt
 
       const worktreeStartedAt = performance.now()
-      const wt = await prepareExecutionWorktree({
-        store,
-        task,
-        runtime,
-        provider,
-        gitRepoPromise,
-        throwIfCancelled: () => this.throwIfCancelled(runtime),
-        throwIfStopping: () => this.throwIfStopping(runtime),
-      })
+      let wt: { effectiveCwd: string; worktreePath?: string }
+      const gitIsRepo = needsWorktree ? await gitRepoPromise : false
+      const warmClaim = needsWorktree && gitIsRepo
+        ? await worktreeWarmPoolFor(store).claim(task.cwd, `cli-team/${task.id}`).catch(() => null)
+        : null
+      if (warmClaim) {
+        // 预热槽命中：直接复用，跳过 `git worktree add` 冷启动。
+        runtime.effectiveCwd = warmClaim.worktreePath
+        await store.updateTask(
+          taskId,
+          (current) => {
+            current.worktreePath = warmClaim.worktreePath
+            current.branch = warmClaim.branch
+          },
+          true,
+        )
+        store.appendEvent(taskId, {
+          type: "status",
+          role: "system",
+          text: `已复用预热 worktree：${warmClaim.worktreePath}（分支 ${warmClaim.branch}，不会自动提交或合并）`,
+          data: { worktreePath: warmClaim.worktreePath, branch: warmClaim.branch, warmPool: true },
+        })
+        wt = { effectiveCwd: warmClaim.worktreePath, worktreePath: warmClaim.worktreePath }
+      } else {
+        wt = await prepareExecutionWorktree({
+          store,
+          task,
+          runtime,
+          provider,
+          gitRepoPromise: Promise.resolve(gitIsRepo),
+          throwIfCancelled: () => this.throwIfCancelled(runtime),
+          throwIfStopping: () => this.throwIfStopping(runtime),
+        })
+      }
       const effectiveCwd = wt.effectiveCwd
       const worktreePath = wt.worktreePath
       runtime.effectiveCwd = effectiveCwd
@@ -281,8 +354,10 @@ export class TaskExecutor {
       skillsMs = skillsResolveMs + (performance.now() - planStartedAt)
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
+      // 合并落盘：技能注入与模型快照一次 updateTask 写入（原两次串行）。
       await store.updateTask(taskId, (current) => {
         current.injectedSkills = plan.injectedIds
+        if (!task.model && effectiveModel) current.model = effectiveModel
       })
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
@@ -332,16 +407,9 @@ export class TaskExecutor {
         MAX_PROMPT_BYTES + 64 * 1024,
       )
 
-      const modelCheckStartedAt = performance.now()
-      const effectiveModel = task.model || provider.model
-      if (!task.model && effectiveModel) {
-        await store.updateTask(taskId, (current) => {
-          current.model = effectiveModel
-        })
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
-      }
-      modelCheckMs = performance.now() - modelCheckStartedAt
+      // effectiveModel 已在进入准备阶段时计算；model 已随 injectedSkills 合并落盘，
+      // 此处不再产生额外串行写盘。
+      modelCheckMs = 0
       if (task.providerId === "antigravity" && featureEnabled("antigravityAcpTransport")) {
         const acpOutcome = await tryRunAntigravityAcp({
           store,
@@ -405,14 +473,33 @@ export class TaskExecutor {
       }
       // 只有注入真正能落地（standalone + 开关开 + 上下文来源为 user + 能安全合并用户 env）
       // 才不记降级；否则保留 degradedParams，避免“选了上下文但没注入”却显示成已覆盖。
-      const opencodeInjectedEnv = await buildOpenCodeContextEnv({
-        providerId: provider.id,
-        standalone: provider.opencodeStandalone === true,
-        enabled: featureEnabled("opencodeContextInjection"),
-        modelSnapshot: task.modelSnapshot,
-        existing: process.env.OPENCODE_CONFIG_CONTENT,
-      })
+      // env 已在准备阶段并行计算，此处直接取用。
+      const opencodeInjectedEnv = await opencodeInjectedEnvPromise
       const opencodeContextInjected = Object.keys(opencodeInjectedEnv).length > 0
+      // OpenCode 守护进程池：命中则用 `--server <url>`，失败确定性回退普通 headless。
+      if (provider.id === "opencode" && featureEnabled("opencodeDaemonPool") && provider.opencodeStandalone !== true) {
+        try {
+          const lease = await openCodeDaemonPool.acquire(effectiveCwd)
+          if (lease && lease.url) {
+            opencodeServerUrl = lease.url
+            daemonLeaseCwd = effectiveCwd
+          } else if (lease?.fallbackReason) {
+            store.appendEvent(taskId, {
+              type: "status",
+              role: "system",
+              text: `OpenCode 守护进程不可用，回退普通 headless：${lease.fallbackReason}`,
+              data: { kind: "opencode_daemon_fallback", reason: lease.fallbackReason },
+            })
+          }
+        } catch (error) {
+          store.appendEvent(taskId, {
+            type: "status",
+            role: "system",
+            text: `OpenCode 守护进程获取失败，回退普通 headless：${formatError(error)}`,
+            data: { kind: "opencode_daemon_fallback" },
+          })
+        }
+      }
       const invocation = adapter.build({
         provider,
         prompt,
@@ -421,6 +508,7 @@ export class TaskExecutor {
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
         opencodeContextInjected,
+        ...(opencodeServerUrl ? { opencodeServerUrl } : {}),
         providerVersion: store.health[provider.id]?.version,
         resumeSessionId,
         preferContinue,
@@ -431,11 +519,13 @@ export class TaskExecutor {
       if (resumeMode !== "native" && followUp && !contextBlock) {
         resumeMode = invocation.resumeMode
       }
+      // 合并落盘：resumeMode + degradedParams + progress 一次 updateTask 写入。
       await store.updateTask(taskId, (current) => {
         current.resumeMode = resumeMode
         if (invocation.degradedParams?.length) {
           current.degradedParams = invocation.degradedParams
         }
+        current.progress = { phase: "working", label: "执行中" }
       })
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
@@ -449,12 +539,7 @@ export class TaskExecutor {
       }
 
       spawnStageStartedAt = performance.now()
-      const [spec] = await Promise.all([
-        resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd, opencodeInjectedEnv),
-        store.updateTask(taskId, (current) => {
-          current.progress = { phase: "working", label: "执行中" }
-        }),
-      ])
+      const spec = await resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd, opencodeInjectedEnv)
       this.throwIfCancelled(runtime)
       this.throwIfStopping(runtime)
       appendStartupEvent({
@@ -550,13 +635,20 @@ export class TaskExecutor {
             current.degradedParams = [...merged, ...strippedDegradations]
           })
         }
+        // 首轮被拒原因单独留痕（不带终态结论），保证用户仍能追到 CLI 原始报错。
+        appendStartupEvent({
+          type: "status",
+          role: "system",
+          text: `CLI 启动拒绝可选参数，准备单次降级重试：${firstOutcome.rejectionText ?? firstOutcome.failureText}`,
+          data: { kind: "startup_arg_rejected", reason: firstOutcome.rejectionText ?? firstOutcome.failureText },
+        })
         appendStartupEvent({
           type: "status",
           role: "system",
           text: "检测到无副作用启动参数被 CLI 拒绝，已剥离思考强度与上下文参数单次重试（未更换模型）",
           data: {
             kind: "startup_arg_retry",
-            reason: firstOutcome.failureText,
+            reason: firstOutcome.rejectionText ?? firstOutcome.failureText,
             ...(strippedDegradations.length ? { degraded: strippedDegradations } : {}),
           },
         })
@@ -568,6 +660,7 @@ export class TaskExecutor {
           reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
           contextWindow: task.contextWindow || provider.contextWindow,
           opencodeContextInjected,
+          ...(opencodeServerUrl ? { opencodeServerUrl } : {}),
           providerVersion: store.health[provider.id]?.version,
           stripOptionalParams: true,
           resumeSessionId,
@@ -612,6 +705,8 @@ export class TaskExecutor {
       const finishedChild = runtime.child
       runtime.child = undefined
       if (releaseLock) releaseLock()
+      // 释放 OpenCode 守护进程租约（无租约时为空操作）。
+      if (daemonLeaseCwd) openCodeDaemonPool.release(daemonLeaseCwd)
       if (agyUnrestricted) {
         store.appendEvent(taskId, {
           type: "status",

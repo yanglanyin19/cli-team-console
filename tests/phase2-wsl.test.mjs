@@ -245,7 +245,10 @@ test("discoverWslCommand accepts direct multi-segment paths and health does not 
 
 test("strict Windows/WSL isolation in auto-selection and tool dispatch", async () => {
   const schedulerSrc = await readFile(path.join(root, "src/server/task-scheduler.ts"), "utf8")
-  const toolsSrc = await readFile(path.join(root, "src/server/tools.ts"), "utf8")
+  const toolsSrc = [
+    await readFile(path.join(root, "src/server/tools.ts"), "utf8"),
+    await readFile(path.join(root, "src/server/tools/dispatch.ts"), "utf8"),
+  ].join("\n")
   assert.match(schedulerSrc, /chooseAutoProvider\(providers:\s*Record<string,\s*ProviderConfig>,\s*tasks:\s*TeamTask\[\],\s*wantWsl = false\)/)
   assert.match(toolsSrc, /Windows CLI（.*）与 WSL 已彻底隔离/)
 })

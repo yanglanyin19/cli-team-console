@@ -32,15 +32,15 @@ import {
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 test("evaluateServerChunks enforces total, warn, and core-*.js limits while ignoring app.js", () => {
-  assert.equal(SERVER_CHUNKS_TOTAL_LIMIT, 540_000)
-  assert.equal(SERVER_CHUNKS_WARN_LIMIT, 525_000)
-  assert.equal(SERVER_CORE_LIMIT, 170_000)
+  assert.equal(SERVER_CHUNKS_TOTAL_LIMIT, 648_000)
+  assert.equal(SERVER_CHUNKS_WARN_LIMIT, 630_000)
+  assert.equal(SERVER_CORE_LIMIT, 204_000)
 
   const ok = evaluateServerChunks({
     distSizes: {
       "server.mjs": 12_000,
-      "core-ABC123.js": 150_000,
-      "chunk-1.js": 340_000,
+      "core-ABC123.js": 180_000,
+      "chunk-1.js": 400_000,
       "app.js": 320_000,
       "app.css": 90_000,
       "assets/extra.js": 999_999,
@@ -48,30 +48,30 @@ test("evaluateServerChunks enforces total, warn, and core-*.js limits while igno
   })
   assert.deepEqual(ok.problems, [])
   assert.deepEqual(ok.warnings, [])
-  assert.equal(ok.totalBytes, 502_000)
-  assert.equal(ok.coreBytes, 150_000)
+  assert.equal(ok.totalBytes, 592_000)
+  assert.equal(ok.coreBytes, 180_000)
   assert.equal(ok.fileCount, 3)
 
   const warn = evaluateServerChunks({
     distSizes: {
       "server.mjs": 12_000,
-      "core-ABC123.js": 150_000,
-      "chunk-1.js": 365_000,
+      "core-ABC123.js": 180_000,
+      "chunk-1.js": 440_000,
     },
   })
   assert.deepEqual(warn.problems, [])
   assert.equal(warn.warnings.length, 1)
-  assert.match(warn.warnings[0], /warning threshold 525000B/)
+  assert.match(warn.warnings[0], /warning threshold 630000B/)
 
   const fail = evaluateServerChunks({
     distSizes: {
       "server.mjs": 12_000,
-      "core-ABC123.js": 170_001,
-      "chunk-1.js": 360_000,
+      "core-ABC123.js": 204_001,
+      "chunk-1.js": 432_000,
     },
   })
-  assert.ok(fail.problems.some((item) => item.includes("server chunks total 542001B exceed 540000B")))
-  assert.ok(fail.problems.some((item) => item.includes("server core chunk (core-ABC123.js) 170001B exceeds 170000B")))
+  assert.ok(fail.problems.some((item) => item.includes("server chunks total 648001B exceed 648000B")))
+  assert.ok(fail.problems.some((item) => item.includes("server core chunk (core-ABC123.js) 204001B exceeds 204000B")))
 
   // evaluateBudgets integrates server chunk cap
   const budgetFail = evaluateBudgets({
@@ -80,8 +80,8 @@ test("evaluateServerChunks enforces total, warn, and core-*.js limits while igno
     distTotal: 600_000,
     distSizes: {
       "server.mjs": 12_000,
-      "core-ABC123.js": 175_000,
-      "chunk-1.js": 360_000,
+      "core-ABC123.js": 205_000,
+      "chunk-1.js": 440_000,
       "app.js": 100,
       "app.css": 100,
       "app.html": 100,
@@ -194,7 +194,19 @@ test("evaluateAppOnlyWritePolicies enforces appOnlyWrite: true on synthetic fixt
   assert.ok(evaluateAppOnlyWritePolicies(missing).some((item) => item.includes("team_write_ok missing from TOOL_POLICIES")))
 
   const realTools = await readFile(path.join(root, "src/server/tools.ts"), "utf8")
-  assert.deepEqual(evaluateAppOnlyWritePolicies(realTools), [])
+  const realSchemas = await readFile(path.join(root, "src/server/tools/schemas.ts"), "utf8")
+  assert.deepEqual(evaluateAppOnlyWritePolicies(realTools, realSchemas), [])
+  // 负向断言：验证拆分布局下将真实 appOnly 写工具降级为 false 会被捕获。
+  const mutatedTools = realTools.replace(
+    /team_config_set:\s*\{([^}]*)\bappOnlyWrite:\s*true\b/,
+    "team_config_set: {$1appOnlyWrite: false",
+  )
+  assert.notEqual(mutatedTools, realTools, "real TOOL_POLICIES must contain team_config_set appOnlyWrite: true")
+  assert.ok(
+    evaluateAppOnlyWritePolicies(mutatedTools, realSchemas).some((item) =>
+      item.includes("team_config_set must not set appOnlyWrite: false"),
+    ),
+  )
 })
 
 test("version is consistent across package.json, package-lock.json, and plugin manifests", async () => {

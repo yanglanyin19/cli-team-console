@@ -213,7 +213,11 @@ test("team_task_detail detailPage paginates result and events with explicit trun
 
 test("resolveProviderEnv and assertRealpathInside enforce WSL model and symlink/junction boundaries", async (t) => {
   assert.deepEqual(worktreeMod.resolveProviderEnv({ executable: "qodercli" }), { host: "windows" })
-  assert.deepEqual(worktreeMod.resolveProviderEnv({ executable: "/usr/bin/qodercli" }, "Ubuntu-24.04"), { host: "wsl", distro: "Ubuntu-24.04" })
+  // 0.22.1 收窄：仅 win32 下将 "/" 前缀可执行路径推断为 WSL，POSIX 下保持本机默认。
+  assert.deepEqual(
+    worktreeMod.resolveProviderEnv({ executable: "/usr/bin/qodercli" }, "Ubuntu-24.04"),
+    process.platform === "win32" ? { host: "wsl", distro: "Ubuntu-24.04" } : { host: "windows" },
+  )
   assert.deepEqual(
     worktreeMod.resolveProviderEnv({ executable: "qodercli", env: { host: "wsl", distro: "Debian" } }),
     { host: "wsl", distro: "Debian" },

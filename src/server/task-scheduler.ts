@@ -6,10 +6,12 @@ import type {
   TaskExecutionMode,
   TaskMode,
   TaskStatus,
+  TeamMember,
+  TeamRun,
   TeamTask,
 } from "../shared/types.js"
 import { assertAcyclic, normalizeDependsOn, normalizeExecutionMode } from "../shared/task-dag.js"
-import { buildMemberBrief } from "../shared/team-members.js"
+import { buildMemberBrief, freezeMemberSnapshot } from "../shared/team-members.js"
 import { buildTeamContext } from "../shared/team-context.js"
 import type { AcpPermissionOption, AcpSessionInfo, AcpSessionRunner } from "./acp-runner.js"
 import type { ProcessWatchdog } from "./watchdog.js"
@@ -17,9 +19,17 @@ import type { ApprovalClassification } from "./approval-policy.js"
 import { detectScopeOverlaps } from "./concurrency-guard.js"
 import { featureEnabled } from "./features.js"
 import { isWslCommand } from "./process.js"
+import { processStartTime } from "./process-identity.js"
 import type { SelectedSkill } from "./skills.js"
+import {
+  assertProviderModelKnown,
+  discoverProviderModels,
+  resolveModelSnapshot,
+  resolveSelectedSkills,
+  skillRootsForRequest,
+} from "./task-deps.js"
 import { isTerminalStatus, type Store } from "./store.js"
-import { nowIso, pathKey, truncateBytes } from "./util.js"
+import { assertPlainText, isValidId, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 export interface RequestContext {
   cwd?: string
@@ -372,6 +382,173 @@ export function planDependencies(
   return { modes, dependencies }
 }
 
+/** delegate 单批任务的准备结果：只含纯数据，落盘动作仍由 TaskManager 负责。 */
+export interface PreparedDelegateTask {
+  task: LocalTask
+  skills: SelectedSkill[]
+  allowedRoots: string[]
+  worktreeRequested: boolean
+}
+
+export interface PreparedDelegateBatch {
+  run: TeamRun
+  prepared: PreparedDelegateTask[]
+}
+
+/**
+ * delegate 的参数校验与任务构建（不写盘、不调度）。
+ * `validateCwd` 由调用方注入，避免 task-scheduler 静态依赖 task-worktree（会造成循环导入）。
+ */
+export async function prepareDelegateBatch(input: {
+  store: Store
+  request: DelegateRequest
+  context: RequestContext
+  validateCwd: (cwd: string, context: RequestContext) => Promise<string>
+}): Promise<PreparedDelegateBatch> {
+  const { store, request, context, validateCwd } = input
+  if (!Array.isArray(request.tasks) || request.tasks.length === 0) throw new Error("tasks 不能为空")
+  if (request.tasks.length > MAX_TASKS_PER_DELEGATE) throw new Error(`单次最多 ${MAX_TASKS_PER_DELEGATE} 个任务`)
+  const config = store.config
+  const allTasks = store.listTasks()
+  const runId = randomId("run")
+  const taskIds = request.tasks.map(() => randomId("task"))
+  const batchMode = normalizeExecutionMode(request.executionMode)
+  const instanceCounters = new Map<string, number>()
+  for (const existing of allTasks) {
+    if (existing.runId !== runId || typeof existing.instanceNumber !== "number") continue
+    instanceCounters.set(existing.providerId, Math.max(instanceCounters.get(existing.providerId) ?? 0, existing.instanceNumber))
+  }
+  const plan = planDependencies(request.tasks, taskIds, batchMode, allTasks)
+  const prepared: PreparedDelegateTask[] = []
+  const modelCache = new Map<string, Awaited<ReturnType<typeof discoverProviderModels>>>()
+
+  for (const [index, rawInput] of request.tasks.entries()) {
+    const item = rawInput as LocalDelegateInput
+    if (!item || typeof item !== "object") throw new Error(`tasks[${index}] 必须是对象`)
+    const rawPrompt = assertPlainText(item.prompt, `tasks[${index}].prompt`, MAX_PROMPT_BYTES).trim()
+    if (!rawPrompt) throw new Error(`tasks[${index}].prompt 不能为空`)
+    const mode: TaskMode = item.mode === "edit" ? "edit" : "read"
+    let provider: ProviderConfig | undefined
+    const requestedId = typeof item.providerId === "string" ? item.providerId.trim() : ""
+    const memberId = typeof item.memberId === "string" ? item.memberId.trim() : ""
+    let member: TeamMember | undefined
+    if (memberId) {
+      member = config.members?.[memberId]
+      if (!member) throw new Error(`未知成员: ${memberId}`)
+      if (requestedId && requestedId !== "auto" && requestedId !== member.providerId) {
+        throw new Error(`成员 ${memberId} 映射的 provider 与 providerId 不一致: ${requestedId}`)
+      }
+    }
+    const resolvedId = member ? member.providerId : requestedId
+    if (!resolvedId || resolvedId === "auto") {
+      if (config.selectionMode === "manual") throw new Error("selectionMode=manual 时必须显式指定 providerId")
+      const wantWsl = process.platform === "win32" && (item.cwd || context.cwd || process.cwd()).trim().startsWith("/")
+      provider = chooseAutoProvider(config.providers, allTasks, wantWsl) ?? undefined
+      if (!provider) throw new Error(wantWsl ? "没有已启用的 WSL CLI" : "没有已启用的 Windows/本机 CLI")
+    } else {
+      provider = config.providers[resolvedId]
+      if (!provider) throw new Error(`未知 providerId: ${resolvedId}`)
+      if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
+    }
+
+    const cwd = isWslCommand(provider.custom?.executable?.trim() || provider.executable)
+      ? await (await import("./wsl.js")).validateWslCwd(item.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])])
+      : await validateCwd(item.cwd || context.cwd || process.cwd(), context)
+    const requestedModel = typeof item.model === "string"
+      ? assertPlainText(item.model, `tasks[${index}].model`, 200).trim()
+      : ""
+    const model = requestedModel || provider.model
+    if (model && !provider.custom) {
+      await assertProviderModelKnown(provider, model, {
+        cacheFile: store.paths.modelsCache,
+        cache: modelCache,
+      })
+    }
+    const titleSource = (item.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
+    const title = assertPlainText(titleSource, `tasks[${index}].title`, 1000).trim().slice(0, 200)
+    const skillIds = Array.isArray(item.skillIds)
+      ? item.skillIds.filter((id): id is string => typeof id === "string").slice(0, 16)
+      : []
+    for (const id of skillIds) {
+      if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
+    }
+    const skillPaths = Array.isArray(item.skillPaths)
+      ? item.skillPaths.filter((entry): entry is string => typeof entry === "string").slice(0, 16)
+      : []
+    const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
+    const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
+    const worktreeRequested = item.worktree !== false
+    const taskId = taskIds[index]
+    const scopePaths = parseScopePaths(item.scopePaths)
+    const modelSnapshot = model
+      ? await resolveModelSnapshot(provider, model, { contextWindow: item.contextWindow?.trim() })
+      : undefined
+    const instanceNumber = (instanceCounters.get(provider.id) ?? 0) + 1
+    instanceCounters.set(provider.id, instanceNumber)
+    const task: LocalTask = {
+      id: taskId,
+      runId,
+      sessionId: context.sessionId,
+      providerId: provider.id,
+      providerName: provider.name,
+      title,
+      prompt: rawPrompt,
+      mode,
+      model: model ?? "",
+      reasoningEffort: item.reasoningEffort?.trim() || provider.reasoningEffort,
+      contextWindow: item.contextWindow?.trim() || provider.contextWindow,
+      status: "queued",
+      createdAt: nowIso(),
+      cwd,
+      resumeMode: "none",
+      skillIds: skills.map((skill) => skill.id),
+      injectedSkills: [],
+      events: [
+        {
+          seq: 1,
+          at: nowIso(),
+          type: "status",
+          role: "system",
+          text: `任务已排队，provider=${provider.name}`,
+          data: {
+            mode,
+            cwd,
+            selectionMode: config.selectionMode,
+            settingsModel: provider.model || undefined,
+            requestedModel: requestedModel || undefined,
+            modelSnapshot: modelSnapshot ?? undefined,
+          },
+        },
+      ],
+      progress: { phase: "queued", label: "排队中" },
+      dependsOn: plan.dependencies[index],
+      order: index,
+      executionMode: plan.modes[index],
+      attempt: 1,
+      instanceNumber,
+      ownerPid: process.pid,
+      ownerStartTime: processStartTime(),
+      ...(modelSnapshot ? { modelSnapshot } : {}),
+      ...(scopePaths ? { scopePaths } : {}),
+      origin: item.origin === "chat" ? "chat" : "delegate",
+    }
+    if (member && featureEnabled("memberView")) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
+    prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
+  }
+
+  warnScopeOverlaps(store, prepared.map((item) => item.task), allTasks)
+  const runTitle = (request.title ?? "").trim() || (prepared.length === 1 ? prepared[0].task.title : `${prepared[0].task.title} 等 ${prepared.length} 个任务`)
+  const run: TeamRun = {
+    id: runId,
+    title: clamp(runTitle.slice(0, 200), 200),
+    createdAt: nowIso(),
+    taskIds: prepared.map((item) => item.task.id),
+    status: "running",
+    executionMode: batchMode,
+  }
+  return { run, prepared }
+}
+
 export class CwdLockQueue {
   private locks = new Map<string, Promise<void>>()
   private waiters = new Map<string, number>()
@@ -486,4 +663,85 @@ export function buildContextBlock(task: TeamTask): string {
   if (recent.length) pieces.push(`最近消息：\n${recent.join("\n")}`)
   pieces.push("</cli-team-context>")
   return truncateBytes(pieces.join("\n"), MAX_CONTEXT_CHARS)
+}
+
+/** `detailPage` 分页参数（与 tools 侧入参保持一致）。 */
+export interface DetailPageOptions {
+  eventLimit?: number
+  eventOffset?: number
+  resultOffset?: number
+  resultLimit?: number
+  fullResult?: boolean
+}
+
+export interface DetailPageTruncation {
+  resultTruncated: boolean
+  resultTotalBytes: number
+  resultReturnedBytes: number
+  resultOffset: number
+  hasMoreResult: boolean
+  eventsTotal: number
+  eventsReturned: number
+  eventOffset: number
+  hasMoreEvents: boolean
+}
+
+export interface DetailPageResult {
+  task: TeamTask
+  truncation: DetailPageTruncation
+}
+
+/**
+ * detailPage 的纯分页构建：按 UTF-8 边界安全切分结果，并回填截断元数据。
+ * 只读任务对象，不访问 Store，便于单测与复用。
+ */
+export function buildDetailPage(raw: TeamTask, options: DetailPageOptions = {}): DetailPageResult {
+  const eventLimit = Math.max(1, Math.min(options.eventLimit ?? 200, 2000))
+  const eventsTotal = raw.events.length
+  const eventOffset = options.eventOffset !== undefined
+    ? Math.max(0, Math.min(options.eventOffset, eventsTotal))
+    : Math.max(0, eventsTotal - eventLimit)
+  const events = raw.events.slice(eventOffset, eventOffset + eventLimit)
+  const hasMoreEvents = options.eventOffset !== undefined
+    ? eventOffset + events.length < eventsTotal
+    : eventOffset > 0
+
+  const fullStr = raw.result ?? ""
+  const resultTotalBytes = Buffer.byteLength(fullStr, "utf8")
+  const fullMode = options.fullResult === true
+  let resultOffset = fullMode ? 0 : Math.max(0, Math.min(options.resultOffset ?? 0, resultTotalBytes))
+  const resultLimit = fullMode
+    ? Math.max(resultTotalBytes, 512 * 1024)
+    : Math.max(1024, Math.min(options.resultLimit ?? 65536, 512 * 1024))
+  let slicedResult = fullStr
+  if (fullStr) {
+    const buf = Buffer.from(fullStr, "utf8")
+    while (resultOffset < buf.length && (buf[resultOffset] & 0xc0) === 0x80) resultOffset += 1
+    let resultEnd = Math.min(buf.length, resultOffset + resultLimit)
+    while (resultEnd > resultOffset && resultEnd < buf.length && (buf[resultEnd] & 0xc0) === 0x80) resultEnd -= 1
+    slicedResult = buf.subarray(resultOffset, resultEnd).toString("utf8")
+  }
+  const resultReturnedBytes = Buffer.byteLength(slicedResult, "utf8")
+  const hasMoreResult = resultOffset + resultReturnedBytes < resultTotalBytes
+  const resultTruncated = Boolean(raw.resultTruncated) || resultOffset > 0 || hasMoreResult
+  const projected: TeamTask = {
+    ...raw,
+    result: raw.result === undefined ? undefined : slicedResult,
+    ...(resultTruncated ? { resultTruncated: true } : { resultTruncated: undefined }),
+    events,
+  }
+  return {
+    task: projected,
+    truncation: {
+      resultTruncated,
+      resultTotalBytes,
+      resultReturnedBytes,
+      resultOffset,
+      hasMoreResult,
+      eventsTotal,
+      eventsReturned: events.length,
+      eventOffset,
+      hasMoreEvents,
+    },
+  }
 }
