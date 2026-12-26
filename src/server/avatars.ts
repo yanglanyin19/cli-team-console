@@ -19,7 +19,6 @@ import {
   validateAvatarUpload,
 } from "../shared/avatars.js"
 import type { ServerPaths } from "./paths.js"
-import { featureEnabled } from "./features.js"
 import type { Store } from "./store.js"
 import { ensureDir, isPathInside } from "./util.js"
 
@@ -131,7 +130,7 @@ async function removeStoredAvatars(dir: string, providerId: string, keep?: strin
  * disable it), so the snapshot flag and the upload guard can never disagree.
  */
 export function avatarCustomUploadEnabled(): boolean {
-  return featureEnabled("avatarCustomUpload")
+  return true
 }
 
 function assertUploadEnabled(): void {

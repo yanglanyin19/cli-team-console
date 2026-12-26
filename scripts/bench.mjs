@@ -16,7 +16,7 @@
  *   node scripts/bench.mjs [--quick] [--evict] [--tasks=N] [--max-dist-bytes=N] [iterations] [output.json]
  */
 import { spawn } from "node:child_process"
-import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -274,6 +274,20 @@ async function main() {
     }
 
     const bytes = await distBytes()
+    let entryParseBytes = bytes.sizes["server.mjs"] ?? 0
+    try {
+      const serverText = await readFile(path.join(dist, "server.mjs"), "utf8")
+      const seen = new Set(["server.mjs"])
+      for (const m of serverText.matchAll(/from\s*["']\.\/([^"']+\.m?js)["']/g)) {
+        const dep = m[1]
+        if (!seen.has(dep) && Number.isFinite(bytes.sizes[dep])) {
+          seen.add(dep)
+          entryParseBytes += bytes.sizes[dep]
+        }
+      }
+    } catch {
+      // keep server.mjs size only
+    }
     const summary = {
       _perf: true,
       quick: options.quick,
@@ -281,6 +295,8 @@ async function main() {
       taskCount,
       iterations,
       initializeMs: round(initialize.ms),
+      initializeP95Ms: round(initialize.ms),
+      entryParseBytes,
       firstSnapshotMs: round(firstSnapshotMs),
       warmSnapshotMedianMs: round(median(warm)),
       sinceRevisionMedianMs: round(median(since)),
@@ -294,7 +310,7 @@ async function main() {
     }
 
     console.log(`bench: tasks=${taskCount} quick=${options.quick} iterations=${iterations}`)
-    console.log(`  initialize          ${summary.initializeMs.toFixed(2)} ms`)
+    console.log(`  initialize          ${summary.initializeMs.toFixed(2)} ms (entryParse=${summary.entryParseBytes}B)`)
     console.log(`  first snapshot      ${summary.firstSnapshotMs.toFixed(2)} ms`)
     console.log(`  warm snapshot       ${summary.warmSnapshotMedianMs.toFixed(2)} ms (median)`)
     console.log(`  sinceRevision       ${summary.sinceRevisionMedianMs.toFixed(2)} ms (median)`)

@@ -15,7 +15,7 @@ import type {
   WslBridgeConfig,
 } from "../shared/types.js"
 import { defaultAvatarConfig, normalizeAvatarConfig } from "../shared/avatars.js"
-import { FEATURE_SWITCHES } from "../shared/features.js"
+import { FEATURE_SWITCHES, USER_FACING_SWITCH_NAMES } from "../shared/features.js"
 import { findMemberPrivilegeFields, normalizeTeamMember, normalizeTeamMembers } from "../shared/team-members.js"
 import { CORE_PROVIDER_IDS, OFFLINE_PROVIDER_IDS, PROVIDER_CATALOG, RESTORED_PROVIDER_IDS, providerCatalogEntry } from "../shared/providers.js"
 import { validateExtraAllowCommands } from "./antigravity-policy.js"
@@ -151,18 +151,28 @@ function optionalPositiveMs(value: unknown, fallback: number, min = 50, max = 24
 }
 
 export function normalizeWatchdogConfig(raw: unknown): WatchdogConfig {
-  if (!isRecord(raw)) return { mode: "notify", idleTimeoutMs: DEFAULT_WATCHDOG_IDLE_MS, autoKillAfterMs: 0, acpIdleTimeoutMs: DEFAULT_WATCHDOG_ACP_IDLE_MS }
+  if (!isRecord(raw)) {
+    return {
+      mode: "notify",
+      idleTimeoutMs: DEFAULT_WATCHDOG_IDLE_MS,
+      autoKillAfterMs: 0,
+      acpIdleTimeoutMs: DEFAULT_WATCHDOG_ACP_IDLE_MS,
+      multiSignalMode: "shadow",
+    }
+  }
   const idleTimeoutMs = optionalPositiveMs(raw.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
   const rawAuto = raw.autoKillAfterMs === undefined || Number(raw.autoKillAfterMs) <= 0
     ? 0
     : optionalPositiveMs(raw.autoKillAfterMs, 0)
   // 自动硬上限必须严格大于提示阈值，否则首次到达阈值即直接强杀、绕过通知。
   const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
+  const multiSignalMode = raw.multiSignalMode === "off" || raw.multiSignalMode === "enforce" ? raw.multiSignalMode : "shadow"
   return {
     mode: raw.mode === "auto" ? "auto" : "notify",
     idleTimeoutMs,
     autoKillAfterMs,
     acpIdleTimeoutMs: optionalPositiveMs(raw.acpIdleTimeoutMs, DEFAULT_WATCHDOG_ACP_IDLE_MS),
+    multiSignalMode,
   }
 }
 
@@ -444,15 +454,21 @@ export function normalizeConfig(raw: unknown): TeamConfig {
     },
     providers,
     members: normalizeTeamMembers(raw.members, providers).members,
+    ...(typeof raw.conductorProviderId === "string" && raw.conductorProviderId.trim()
+      ? { conductorProviderId: raw.conductorProviderId.trim().slice(0, 80) }
+      : {}),
     featureOverrides: normalizeFeatureOverrides(raw.featureOverrides),
   }
 }
 
-/** 只接受已知开关名的布尔覆盖；未知键直接丢弃，避免污染配置。 */
+const USER_OVERRIDE_KEYS = new Set<string>(USER_FACING_SWITCH_NAMES)
+
+/** 只接受用户级开关的布尔覆盖；未知键与内部 env-only 开关（如 opencodeDaemonPool）一律丢弃。 */
 function normalizeFeatureOverrides(raw: unknown): Record<string, boolean> {
   const out: Record<string, boolean> = {}
   if (!isRecord(raw)) return out
   for (const descriptor of FEATURE_SWITCHES) {
+    if (!USER_OVERRIDE_KEYS.has(descriptor.name)) continue
     const value = raw[descriptor.name]
     if (typeof value === "boolean") out[descriptor.name] = value
   }
@@ -512,6 +528,7 @@ const configPatchKeys = new Set([
   "featureOverrides",
   "providers",
   "members",
+  "conductorProviderId",
 ])
 
 /** Partial, validated update used by the app-only team_config_set tool. */
@@ -546,12 +563,20 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
     }
     next.maxParallelPerProvider = value
   }
+  if (patch.conductorProviderId !== undefined) {
+    if (typeof patch.conductorProviderId !== "string") throw new Error("conductorProviderId 必须是字符串")
+    const id = patch.conductorProviderId.trim().slice(0, 80)
+    if (id && !next.providers[id]) {
+      throw new Error(`conductorProviderId 指向未知 CLI：${id}`)
+    }
+    if (id) next.conductorProviderId = id
+    else delete next.conductorProviderId
+  }
   if (patch.featureOverrides !== undefined) {
     if (!isRecord(patch.featureOverrides)) throw new Error("featureOverrides 必须是对象")
-    const known = new Set(FEATURE_SWITCHES.map((entry) => entry.name))
     const merged: Record<string, boolean> = { ...(next.featureOverrides ?? {}) }
     for (const [key, value] of Object.entries(patch.featureOverrides)) {
-      if (!known.has(key as (typeof FEATURE_SWITCHES)[number]["name"])) throw new Error(`未知开关: ${key}`)
+      if (!USER_OVERRIDE_KEYS.has(key)) throw new Error(`不允许通过配置覆盖的开关: ${key}`)
       if (typeof value !== "boolean") throw new Error(`featureOverrides.${key} 必须是布尔值`)
       merged[key] = value
     }
@@ -578,6 +603,16 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
     if (patch.watchdog.mode !== undefined) {
       if (patch.watchdog.mode !== "notify" && patch.watchdog.mode !== "auto") throw new Error("watchdog.mode 只能是 notify 或 auto")
       merged.mode = patch.watchdog.mode
+    }
+    if (patch.watchdog.multiSignalMode !== undefined) {
+      if (
+        patch.watchdog.multiSignalMode !== "off" &&
+        patch.watchdog.multiSignalMode !== "shadow" &&
+        patch.watchdog.multiSignalMode !== "enforce"
+      ) {
+        throw new Error("watchdog.multiSignalMode 只能是 off、shadow 或 enforce")
+      }
+      merged.multiSignalMode = patch.watchdog.multiSignalMode
     }
     for (const key of ["idleTimeoutMs", "autoKillAfterMs", "acpIdleTimeoutMs"] as const) {
       const value = patch.watchdog[key]

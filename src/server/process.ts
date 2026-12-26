@@ -38,16 +38,22 @@ function windowsExtensions(): string[] {
 
 async function isFile(candidate: string): Promise<boolean> {
   try {
-    return (await stat(candidate)).isFile()
+    const info = await stat(candidate)
+    if (!info.isFile()) return false
+    if (process.platform !== "win32") await access(candidate, constants.X_OK)
+    return true
   } catch {
     // Windows App Execution Aliases (e.g. WindowsApps\winget.exe) are reparse
     // points that reject stat/realpath with EACCES. lstat can still see them.
-    try {
-      const info = await lstat(candidate)
-      return info.isFile() || info.isSymbolicLink()
-    } catch {
-      return false
+    if (process.platform === "win32") {
+      try {
+        const info = await lstat(candidate)
+        return info.isFile() || info.isSymbolicLink()
+      } catch {
+        return false
+      }
     }
+    return false
   }
 }
 
@@ -70,12 +76,15 @@ function pathCandidates(command: string): string[] {
 const WHICH_CACHE_TTL_MS = 60_000
 const whichCache = new Map<string, { value: string | null; at: number }>()
 const whichInflight = new Map<string, Promise<string | null>>()
+let whichCacheGeneration = 0
 let refreshPathInflight: Promise<boolean> | null = null
 
-/** Clear cached executable lookups (e.g. after PATH updates). */
+/** Clear cached executable lookups and parsed shims (e.g. after PATH updates). */
 export function clearWhichCache(): void {
+  whichCacheGeneration += 1
   whichCache.clear()
   whichInflight.clear()
+  clearShimCache()
 }
 
 /** Locate an executable without invoking a shell (with short in-process TTL cache). */
@@ -89,11 +98,14 @@ export async function which(command: string): Promise<string | null> {
   }
   const pending = whichInflight.get(cacheKey)
   if (pending) return pending
+  const generation = whichCacheGeneration
   let promise: Promise<string | null>
   promise = resolveWhichUncached(command, pathValue)
     .then((resolved) => {
-      if (whichCache.size > 512) whichCache.clear()
-      whichCache.set(cacheKey, { value: resolved, at: Date.now() })
+      if (generation === whichCacheGeneration) {
+        if (whichCache.size > 512) whichCache.clear()
+        whichCache.set(cacheKey, { value: resolved, at: Date.now() })
+      }
       return resolved
     })
     .finally(() => {

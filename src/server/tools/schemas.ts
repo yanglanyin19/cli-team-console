@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs"
 import path from "node:path"
-import { legacy020CompatEnabled } from "../features.js"
 import { distDir } from "../paths.js"
 import { UI_RESOURCE_URI } from "../ui.js"
 import { isRecord } from "../util.js"
@@ -725,6 +724,32 @@ export function toolDefinitions(): ToolDefinition[] {
       icons: entryIcons(),
       _meta: uiMeta("settings"),
     },
+    {
+      name: "team_conductor_meeting",
+      title: "发起团队会议",
+      description: "仅 UI 触发：借壳指定主控 CLI 拉起多 CLI 并行会诊或圆桌接力会议，下游与主控汇总自动注入脱敏上游只读摘要。",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["topic", "workerProviderIds"],
+        properties: {
+          topic: { type: "string", minLength: 1, maxLength: 4000, description: "会议议题" },
+          conductorProviderId: { type: "string", maxLength: 80, description: "主控借壳 CLI ID（缺省使用配置中的主控 CLI）" },
+          workerProviderIds: {
+            type: "array",
+            minItems: 1,
+            maxItems: 8,
+            items: { type: "string", maxLength: 80 },
+            description: "参会 CLI ID 列表",
+          },
+          mode: { type: "string", enum: ["parallel", "roundtable"], description: "会议模式：parallel 并行会诊 / roundtable 圆桌接力" },
+          cwd: { type: "string", maxLength: 1024, description: "会议工作目录（可选）" },
+          readOnly: { type: "boolean", description: "是否只读会诊（默认 true）" },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      _meta: appOnlyWriteMeta,
+    },
   ]
   // 控制台 UI 会在宿主剥离 _meta 时回退携带 _appNonce；对所有 appOnlyWrite 工具注入可选参数。
   for (const tool of tools) {
@@ -743,6 +768,5 @@ export function toolDefinitions(): ToolDefinition[] {
       },
     }
   }
-  // V30: the 0.21 watchdog decision tool is absent in 0.20-compatible rollback mode.
-  return legacy020CompatEnabled() ? tools.filter((tool) => tool.name !== "team_watchdog_decision") : tools
+  return tools
 }

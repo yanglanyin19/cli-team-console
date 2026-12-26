@@ -13,7 +13,6 @@ import { prewarmCommandCache } from "./process.js"
 import { Store } from "./store.js"
 import { TaskManager, type RequestContext } from "./tasks.js"
 import { callTool, resourcesListResult, resourcesReadResult, toolDefinitions, type ToolCallResult } from "./tools.js"
-import { featureEnabled } from "./features.js"
 import { readAvatarFile } from "./avatars.js"
 import { isRecord, nowIso } from "./util.js"
 import { flushMetrics, recordMetric } from "./metrics.js"
@@ -153,6 +152,7 @@ export function createCore(options: CoreInitOptions): CoreApi {
       cwd,
       additionalDirectories,
       sessionId,
+      standalone: standaloneMode,
       ...(sessionNonce ? { sessionNonce } : {}),
       workspaceRoots: workspaceRoots.length ? workspaceRoots : undefined,
     }
@@ -194,15 +194,13 @@ export function createCore(options: CoreInitOptions): CoreApi {
       process.stderr.write(`cli-team-console: store init failed: ${msg}\n`)
     }
     timings.storeInitMs = Number((performance.now() - storeInitStart).toFixed(2))
-    if (featureEnabled("storeCrashFlush")) {
-      process.once("exit", () => {
-        try {
-          store.flushAllSync()
-        } catch {
-          // exit hook must never throw
-        }
-      })
-    }
+    process.once("exit", () => {
+      try {
+        store.flushAllSync()
+      } catch {
+        // exit hook must never throw
+      }
+    })
     if (standaloneMode) {
       store.onRevision((revision) => {
         const broadcaster = options.getBroadcaster()

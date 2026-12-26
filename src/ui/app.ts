@@ -125,6 +125,9 @@ export class App implements ChatHost {
   settingsFocusFeatureSwitch: string | null = null
   /** Hub section key the command palette asked to scroll to (consumed by renderSettings). */
   settingsFocusSection: string | null = null
+  /** Active settings hub tab key kept per App instance (no module-level global). */
+  activeSettingsSection = "providers"
+  private readonly seenInstallJobStatus = new Map<string, string>()
   settingsOpenAgySnippet = false
   get isStandalone(): boolean {
     return this.bridge.isStandalone
@@ -150,7 +153,7 @@ export class App implements ChatHost {
       this.avatarSources.delete(providerId)
       return null
     }
-    if (this.snapshot?.features?.avatarCustomUpload === false) return null
+    if (this.snapshot?.config.providers[providerId]?.avatar?.source !== "custom" && !this.snapshot?.assets?.avatars?.[providerId]) return null
     if (this.bridge.isStandalone) {
       return `/avatars/${encodeURIComponent(avatar.customFile)}${avatar.contentHash ? `?v=${avatar.contentHash}` : ""}`
     }
@@ -501,7 +504,7 @@ export class App implements ChatHost {
       if (reason === "poll" && this.snapshot && !this.snapshot.cached) {
         args.sinceRevision = this.snapshot.revision
         if (this.snapshot.epoch) args.sinceEpoch = this.snapshot.epoch
-        if (this.features.incrementalSnapshot !== false) args.incremental = true
+        args.incremental = true
       }
       const result = await this.tool<unknown>("team_snapshot", args, "read")
       if (this.disposed) return false
@@ -555,8 +558,16 @@ export class App implements ChatHost {
       }
       const previous = this.snapshot
       if ((!previous || previous.cached || previous.delta !== undefined) && !this.viewSelectedByUser) {
-        if (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true) this.view = "chat"
+        if (snapshot.config.defaultView === "chat") this.view = "chat"
         else if (!previous || previous.cached) this.view = "flow"
+      }
+      for (const job of snapshot.installJobs) {
+        const prevStatus = this.seenInstallJobStatus.get(job.id)
+        this.seenInstallJobStatus.set(job.id, job.status)
+        if (prevStatus === "running" && job.status === "failed") {
+          const detail = job.error ? `：${job.error.slice(0, 120)}` : ""
+          this.notify(`${job.providerId} ${job.kind === "install" ? "安装" : "更新"}失败${detail}`, "error")
+        }
       }
       const fingerprint = this.taskFingerprint(snapshot)
       const changed = !previous || previous.revision !== snapshot.revision || fingerprint !== this.lastTaskFingerprint
@@ -569,7 +580,7 @@ export class App implements ChatHost {
       const defer = this.shouldDeferRender(reason)
       this.renderNotice()
       if (changed || forceRender) this.persistClientSnapshot(snapshot)
-      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
+      if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
         if (changed || forceRender) {
           this.scheduleChatPatch(snapshot)
           this.renderHeader()
@@ -652,8 +663,7 @@ export class App implements ChatHost {
   }
 
   private eventDrivenActive(): boolean {
-    return this.features.eventDrivenRefresh !== false &&
-      this.bridge.isStandalone &&
+    return this.bridge.isStandalone &&
       this.bridge.connectionState === "connected" &&
       this.bridge.eventStreamHealthy
   }
@@ -700,7 +710,6 @@ export class App implements ChatHost {
 
   private handleTeamChanged(): void {
     if (this.disposed || !this.initialized || document.hidden || this.bridge.sessionExpired) return
-    if (this.features.eventDrivenRefresh === false) return
     const now = Date.now()
     if (this.eventChangeFirstAt === 0) this.eventChangeFirstAt = now
     // 连续输出时每个事件都会重置 debounce；如果只按 60ms 重置，刷新会被无限
@@ -773,7 +782,7 @@ export class App implements ChatHost {
   }
 
   private scheduleChatPatch(snapshot: TeamSnapshot): void {
-    if (this.features.uiStreamFrameCoalesce === false || typeof window.requestAnimationFrame !== "function") {
+    if (typeof window.requestAnimationFrame !== "function") {
       this.chatController?.patch(snapshot)
       this.renderWatchdogStrip()
       return
@@ -799,7 +808,6 @@ export class App implements ChatHost {
       if (!raw) return
       const parsed: unknown = JSON.parse(raw)
       const snapshot = normalizeSnapshot(parsed)
-      if (snapshot.features?.snapshotDiskCache === false) return
       // 本地缓存可能是上一个进程/上一个工作区写下的：只作为“先画框架”的
       // 只读底稿，剥掉审批与看门狗提示，避免把旧按钮当实时态可点击。
       const safeTasks = snapshot.tasks.map((task) => {
@@ -1041,6 +1049,52 @@ export class App implements ChatHost {
       /* 降级：保留已有或空清单，由 chat.ts 展示温和提示 */
     } finally {
       this.chatResourcesLoading = false
+    }
+  }
+
+  async setConductorProvider(providerId: string): Promise<void> {
+    if (this.disposed || !providerId) return
+    try {
+      await this.tool("team_config_set", { patch: { conductorProviderId: providerId } }, "write")
+      const label = this.snapshot?.config.providers[providerId]?.name ?? providerId
+      this.notify(`已切换借壳主控 CLI：${label}`, "success")
+      await this.refreshNow(true)
+    } catch (error) {
+      this.notify(`切换主控 CLI 失败：${error instanceof Error ? error.message : String(error)}`, "error")
+    }
+  }
+
+  async startTeamMeeting(input: {
+    topic: string
+    conductorProviderId: string
+    workerProviderIds: string[]
+    mode: "parallel" | "roundtable"
+    cwd?: string
+  }): Promise<boolean> {
+    if (this.disposed) return false
+    try {
+      const result = await this.tool<{ tasks?: Array<{ id: string }> }>(
+        "team_conductor_meeting",
+        {
+          topic: input.topic,
+          conductorProviderId: input.conductorProviderId,
+          workerProviderIds: input.workerProviderIds,
+          mode: input.mode,
+          cwd: input.cwd,
+          readOnly: true,
+        },
+        "write",
+      )
+      const list = result.tasks ?? []
+      const count = list.length || input.workerProviderIds.length
+      this.notify(`团队会议已拉起（共 ${count} 个任务）`, "success")
+      const focusTask = list.at(-1)
+      if (focusTask?.id) this.activeChatTaskId = focusTask.id
+      await this.refreshNow(true)
+      return true
+    } catch (error) {
+      this.notify(`拉起团队会议失败：${error instanceof Error ? error.message : String(error)}`, "error")
+      return false
     }
   }
 
@@ -1817,7 +1871,7 @@ export class App implements ChatHost {
     this.renderNotice()
     this.renderWatchdogStrip()
     this.renderViewTabs()
-    if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (this.snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
+    if (this.view === "chat" && !this.settingsOpen && this.snapshot && this.chatController && this.chatController.root.isConnected) {
       this.chatController.patch(this.snapshot)
       this.renderFullTaskDialog()
       return
@@ -1864,7 +1918,7 @@ export class App implements ChatHost {
    */
   private restoreFlowFocus(): void {
     if (this.disposed || !this.flowFocusTaskId) return
-    if (!this.features.flowCanvas || this.settingsOpen || this.fullTaskId) return
+    if (this.settingsOpen || this.fullTaskId) return
     const active = document.activeElement
     if (active instanceof HTMLElement && this.mainEl.contains(active)) return
     const target = this.mainEl.querySelector<HTMLElement>(
@@ -2380,7 +2434,7 @@ export class App implements ChatHost {
         if (this.snapshot && sameEpoch && snapshot.revision < this.snapshot.revision) return
         const previous = this.snapshot
         if ((!previous || previous.cached || previous.delta !== undefined) && !this.viewSelectedByUser) {
-          if (snapshot.config.defaultView === "chat" || snapshot.features?.sessionT3Layout === true) this.view = "chat"
+          if (snapshot.config.defaultView === "chat") this.view = "chat"
           else if (!previous || previous.cached) this.view = "flow"
         }
         const fingerprint = this.taskFingerprint(snapshot)
@@ -2393,7 +2447,7 @@ export class App implements ChatHost {
         this.initialized = true
         for (const listener of this.snapshotListeners) listener(snapshot)
         if (changed) this.persistClientSnapshot(snapshot)
-        if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected && this.chatController.root.dataset.layout === (snapshot.features?.sessionT3Layout === true ? "t3" : "adaptive")) {
+        if (this.view === "chat" && !this.settingsOpen && this.chatController && this.chatController.root.isConnected) {
           if (changed) {
             this.scheduleChatPatch(snapshot)
             this.renderHeader()

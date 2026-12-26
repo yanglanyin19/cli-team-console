@@ -17,6 +17,7 @@ import type { Store } from "./store.js"
 import {
   buildContextBlock,
   buildMemberBlocks,
+  buildUpstreamContextBlocks,
   CwdLockQueue,
   environmentBlock,
   hasConcurrentSameProvider,
@@ -279,7 +280,7 @@ export class TaskExecutor {
       const opencodeInjectedEnvPromise = buildOpenCodeContextEnv({
         providerId: provider.id,
         standalone: provider.opencodeStandalone === true,
-        enabled: featureEnabled("opencodeContextInjection"),
+        enabled: true,
         modelSnapshot: task.modelSnapshot,
         existing: process.env.OPENCODE_CONFIG_CONTENT,
       })
@@ -402,8 +403,10 @@ export class TaskExecutor {
       const userPrompt = runtime.followUpPrompt ?? task.prompt
       const env = environmentBlock(task, effectiveCwd, worktreePath, task.branch)
       const memberBlocks = buildMemberBlocks(store, task)
+      const hasReadonlyContext = memberBlocks.some((block) => block.includes("<team-readonly-context"))
+      const upstreamBlocks = hasReadonlyContext ? [] : buildUpstreamContextBlocks(store, task)
       const prompt = truncateBytes(
-        [contextBlock, this.host.consumeContext(task.id), ...memberBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
+        [contextBlock, this.host.consumeContext(task.id), ...memberBlocks, ...upstreamBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
         MAX_PROMPT_BYTES + 64 * 1024,
       )
 
@@ -476,29 +479,15 @@ export class TaskExecutor {
       // env 已在准备阶段并行计算，此处直接取用。
       const opencodeInjectedEnv = await opencodeInjectedEnvPromise
       const opencodeContextInjected = Object.keys(opencodeInjectedEnv).length > 0
-      // OpenCode 守护进程池：命中则用 `--server <url>`，失败确定性回退普通 headless。
+      // OpenCode 守护进程池（v0.25.0 已解绑生产 acquire）：OpenCode 2.6.6 serve 的随机密码认证
+      // 与端口 TOCTOU 重构排期 v0.26，此处即便 env 显式开启也仅记录说明并确定性走 headless。
       if (provider.id === "opencode" && featureEnabled("opencodeDaemonPool") && provider.opencodeStandalone !== true) {
-        try {
-          const lease = await openCodeDaemonPool.acquire(effectiveCwd)
-          if (lease && lease.url) {
-            opencodeServerUrl = lease.url
-            daemonLeaseCwd = effectiveCwd
-          } else if (lease?.fallbackReason) {
-            store.appendEvent(taskId, {
-              type: "status",
-              role: "system",
-              text: `OpenCode 守护进程不可用，回退普通 headless：${lease.fallbackReason}`,
-              data: { kind: "opencode_daemon_fallback", reason: lease.fallbackReason },
-            })
-          }
-        } catch (error) {
-          store.appendEvent(taskId, {
-            type: "status",
-            role: "system",
-            text: `OpenCode 守护进程获取失败，回退普通 headless：${formatError(error)}`,
-            data: { kind: "opencode_daemon_fallback" },
-          })
-        }
+        store.appendEvent(taskId, {
+          type: "status",
+          role: "system",
+          text: "OpenCode 守护进程池在 v0.25.0 已解绑（认证模型与 TOCTOU 重构排期 v0.26），继续使用普通 headless",
+          data: { kind: "opencode_daemon_disabled_v025" },
+        })
       }
       const invocation = adapter.build({
         provider,

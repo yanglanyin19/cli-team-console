@@ -665,7 +665,7 @@ test("watchdog MCP flow: silent interval prompts (no auto-kill), signal log reco
   const delegated = await client.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "silent worker", tasks: [{ providerId: "staller", title: "silent", prompt: "hello", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: data, additionalDirectories: [] } },
   })
   assert.equal(delegated.isError, undefined, JSON.stringify(delegated))
   const taskId = delegated.structuredContent.tasks[0].id
@@ -747,7 +747,7 @@ test("snapshot disk cache fast path + incremental delta over MCP", { timeout: 60
   const d1 = await client1.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "one", tasks: [{ providerId: "okcli", title: "one", prompt: "hi", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: data, additionalDirectories: [] } },
   })
   assert.equal(d1.isError, undefined, JSON.stringify(d1))
   const task1 = d1.structuredContent.tasks[0].id
@@ -780,7 +780,7 @@ test("snapshot disk cache fast path + incremental delta over MCP", { timeout: 60
   const d2 = await client2.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "two", tasks: [{ providerId: "okcli", title: "two", prompt: "hi", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: data, additionalDirectories: [] } },
   })
   assert.equal(d2.isError, undefined, JSON.stringify(d2))
   const task2 = d2.structuredContent.tasks[0].id
@@ -851,7 +851,7 @@ test("Store.onRevision notifies subscribers (event-driven refresh source)", asyn
 })
 
 
-test("feature rollback: CLI_TEAM_SNAPSHOT_DISK_CACHE=0 and CLI_TEAM_INCREMENTAL_SNAPSHOT=0 fall back to full paths", { timeout: 60000 }, async (t) => {
+test("snapshot disk cache stays permanently enabled in v0.25.0 even with legacy env=0", { timeout: 60000 }, async (t) => {
   const data = await mkdtemp(path.join(tempRoot, "rollback-"))
   const scripts = path.join(tempRoot, "rollback-scripts")
   await mkdir(scripts, { recursive: true })
@@ -864,7 +864,7 @@ test("feature rollback: CLI_TEAM_SNAPSHOT_DISK_CACHE=0 and CLI_TEAM_INCREMENTAL_
   const d1 = await c1.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "rb1", tasks: [{ providerId: "okcli", title: "rb1", prompt: "hi", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: data, additionalDirectories: [] } },
   })
   const task1 = d1.structuredContent.tasks[0].id
   await c1.request("tools/call", { name: "team_wait", arguments: { taskIds: [task1], timeoutMs: 15000 } }, 20000)
@@ -876,13 +876,13 @@ test("feature rollback: CLI_TEAM_SNAPSHOT_DISK_CACHE=0 and CLI_TEAM_INCREMENTAL_
   t.after(async () => { await closeClient(c2) })
   await initClient(c2)
   const first = (await c2.request("tools/call", { name: "team_snapshot", arguments: {} })).structuredContent
-  assert.equal(first.cached, undefined, "cache switch off must bypass the disk cache fast path")
+  assert.equal(first.cached, true, "snapshotDiskCache is permanently on in v0.25.0")
   assert.ok(first.tasks.some((task) => task.id === task1))
   const baseRevision = first.revision
   const d2 = await c2.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "rb2", tasks: [{ providerId: "okcli", title: "rb2", prompt: "hi", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: data, additionalDirectories: [] } },
   })
   const task2 = d2.structuredContent.tasks[0].id
   const second = (await c2.request("tools/call", {

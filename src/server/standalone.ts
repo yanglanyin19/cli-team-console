@@ -23,6 +23,10 @@ export interface StandaloneOptions {
   idleTimeoutMs?: number
   /** Idle sweep cadence; overridable so tests can drive expiry deterministically. */
   idleSweepIntervalMs?: number
+  /** Server version surfaced by /api/health. */
+  version?: string
+  /** Readiness probe callback for /api/health (503 until core store is loaded). */
+  isReady?: () => boolean
   readAvatar?: (fileName: string) => Promise<{ mime: string; bytes: Buffer; headers: Record<string, string> }>
 }
 
@@ -72,6 +76,7 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
   const assetsRoot = path.join(distDir, "assets")
   const idle = options.idleTimeoutMs ?? 30 * 60_000
   const sweepMs = options.idleSweepIntervalMs ?? 60_000
+  const startedAtMs = Date.now()
   let token = randomBytes(32).toString("hex")
   let session = ""
   let lastActivity = Date.now()
@@ -101,6 +106,25 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
     if (request.method === "OPTIONS") return deny(response)
     response.setHeader("x-content-type-options", "nosniff")
     const url = new URL(request.url ?? "/", `http://127.0.0.1:${port}`)
+
+    if (url.pathname === "/api/health") {
+      if (request.method !== "GET" && request.method !== "HEAD") return deny(response, 405)
+      // Intentionally do NOT refresh `lastActivity`: health probes must not pin
+      // the 30-minute idle session open, and `sessionActive` is never exposed.
+      const ready = options.isReady ? options.isReady() : true
+      const status = ready ? 200 : 503
+      const body = JSON.stringify({
+        ok: ready,
+        ready,
+        mode: "standalone",
+        version: options.version ?? "0.25.0",
+        uptimeMs: Math.max(0, Date.now() - startedAtMs),
+        host: `127.0.0.1:${port}`,
+      })
+      response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" })
+      response.end(request.method === "HEAD" ? undefined : body)
+      return
+    }
 
     if (url.pathname === "/rpc") {
       if (request.method !== "POST") return deny(response, 405)

@@ -1,6 +1,5 @@
 import { resolveContextDegradation, resolveEffortDegradation, type ParamDegradation } from "../../shared/capabilities.js"
 import { providerManifest } from "../../shared/provider-manifest.js"
-import { featureEnabled } from "../features.js"
 import { isRecord } from "../util.js"
 import {
   MAX_PARSED_TEXT,
@@ -106,7 +105,7 @@ export function buildOpenCode(input: InvocationInput): Invocation {
   const degradations: ParamDegradation[] = []
   let resolvedModel = input.model?.trim() ?? ""
   let thinkingEnabled = false
-  if (featureEnabled("capabilityNegotiation") && !input.stripOptionalParams && input.reasoningEffort) {
+  if (!input.stripOptionalParams && input.reasoningEffort) {
     const effort = resolveEffortDegradation("opencode", input.reasoningEffort, input.providerVersion)
     if (effort.degraded) degradations.push(effort.degraded)
     if (effort.effective) {
@@ -134,7 +133,6 @@ export function buildOpenCode(input: InvocationInput): Invocation {
   if (manifest?.prompt.positionalDelimiter !== false) args.push("--")
   args.push(input.prompt)
   if (
-    featureEnabled("capabilityNegotiation") &&
     !input.stripOptionalParams &&
     input.contextWindow &&
     !input.opencodeContextInjected

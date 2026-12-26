@@ -44,6 +44,7 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   team_task_detail: { ...READ_POLICY, owner: "task" },
   team_wait: { ...READ_POLICY, owner: "wait" },
   team_delegate: WRITE_POLICY,
+  team_conductor_meeting: { mutating: true, appOnlyWrite: true, owner: "batch" },
   team_send: { ...WRITE_POLICY, owner: "task" },
   team_watchdog_decision: { mutating: true, appOnlyWrite: true, owner: "task" },
   team_task_retry: { mutating: true, appOnlyWrite: true, owner: "task" },

@@ -323,16 +323,12 @@ test("F12: TaskManager.shutdown closes each active ACP runner only once", async 
 
 // ---- D1/D3/P1: features & bench -------------------------------------------
 
-test("D1/D3/D2: watchdog multi-signal mode resolver and user-facing switch subset", () => {
+test("D1/D3/D2: watchdog multi-signal config and user-facing switch subset", () => {
   assert.equal(mods.features.DEFAULT_FEATURE_FLAGS.mergeWorktreeReview, false)
   assert.ok(mods.features.USER_FACING_SWITCH_NAMES.length <= 5)
   assert.ok(mods.features.USER_FACING_SWITCH_NAMES.includes("mergeWorktreeReview"))
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ modeEnv: "off", shadow: true, enforce: true }), "off")
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ modeEnv: "shadow", shadow: false, enforce: false }), "shadow")
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ modeEnv: "enforce", shadow: false, enforce: false }), "enforce")
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ shadow: true, enforce: false }), "shadow")
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ shadow: true, enforce: true }), "enforce")
-  assert.equal(mods.features.resolveWatchdogMultiSignalMode({ shadow: false, enforce: false }), "off")
+  assert.equal(mods.features.FEATURE_SWITCHES.length, 6)
+  assert.equal(mods.features.featureSwitch("opencodeDaemonPool").tier, "internal")
 
   assert.equal(mods.bench.parseArgs(["--evict"]).evict, true)
   assert.equal(mods.bench.parseArgs(["--tasks=250"]).tasks, 250)

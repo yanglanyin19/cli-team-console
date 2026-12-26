@@ -134,65 +134,24 @@ test("every switch is declared with an env var, a default and a label", async (t
 
   const names = features.FEATURE_SWITCHES.map((entry) => entry.name)
   assert.deepEqual(names, [
-    "avatarCustomUpload",
-    "adapterStructuredErrors",
-    "flowDataSource",
-    "flowCanvas",
-    "memberView",
-    "antigravityScopedHeadless",
     "antigravityAcpTransport",
     "doubaoAcpTransport",
-    "healthProbeCache",
-    "storeIdleSkipScan",
-    "eventFrameCoalesce",
-    "capabilityNegotiation",
     "taskWatchdog",
     "wslCliBridge",
-    "sessionT3Layout",
     "mergeWorktreeReview",
-    "snapshotDiskCache",
-    "incrementalSnapshot",
-    "eventDrivenRefresh",
-    "uiStreamFrameCoalesce",
-    "storeCrashFlush",
-    "watchdogMultiSignalShadow",
-    "watchdogMultiSignalEnforce",
-    "sessionProcessReuse",
-    "opencodeContextInjection",
     "opencodeDaemonPool",
   ])
-  // The two Antigravity switches ship with fixed defaults: scoped headless is
-  // on, ACP transport stays off until Phase 2.
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityScopedHeadless, true)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityAcpTransport, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.doubaoAcpTransport, false)
-  // The WSL bridge ships off until its own acceptance passes.
   assert.equal(features.DEFAULT_FEATURE_FLAGS.wslCliBridge, false)
-  // The three-column workbench ships off until its own acceptance passes.
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.sessionT3Layout, false)
-  // Worktree review/merge loop ships off until Phase B verification passes.
   assert.equal(features.DEFAULT_FEATURE_FLAGS.mergeWorktreeReview, false)
-  // 0.21.0 new switches: hot-path optimizations default on, enforce/reuse default off.
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.watchdogMultiSignalEnforce, false)
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.sessionProcessReuse, false)
-  // Internal OpenCode daemon pool ships off (rollback backstop for Phase 2B).
+  assert.equal(features.DEFAULT_FEATURE_FLAGS.taskWatchdog, true)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.opencodeDaemonPool, false)
-  for (const name of ["snapshotDiskCache", "incrementalSnapshot", "eventDrivenRefresh", "uiStreamFrameCoalesce", "storeCrashFlush", "watchdogMultiSignalShadow", "opencodeContextInjection"]) {
-    assert.equal(features.DEFAULT_FEATURE_FLAGS[name], true, name)
-  }
-  // Converged hot-path runtime flags default to enabled with env override backstops.
-  for (const name of ["healthProbeCache", "storeIdleSkipScan", "eventFrameCoalesce", "capabilityNegotiation", "taskWatchdog"]) {
-    assert.equal(features.DEFAULT_FEATURE_FLAGS[name], true, name)
-  }
+  assert.equal(features.featureSwitch("opencodeDaemonPool").tier, "internal")
   for (const entry of features.FEATURE_SWITCHES) {
     assert.match(entry.env, /^CLI_TEAM_[A-Z_]+$/)
     assert.ok(entry.label.length > 0 && entry.description.length > 0)
   }
-  // flow.canvas is a real switch since P2-1: on by default, still independent
-  // from flow.dataSource (turning it off only drops the interactive canvas).
-  const canvas = features.featureSwitch("flowCanvas")
-  assert.equal(canvas.reserved, undefined)
-  assert.equal(canvas.defaultEnabled, true)
 
   // Only an explicit off value disables a switch.
   assert.equal(features.switchEnabled(undefined), true)
@@ -203,19 +162,16 @@ test("every switch is declared with an env var, a default and a label", async (t
 
   // An unknown or missing flag never flips a switch silently.
   const defaults = features.normalizeFeatureFlags(undefined)
-  assert.equal(defaults.memberView, true)
-  assert.equal(defaults.flowCanvas, true)
-  assert.equal(defaults.flowDataSource, true)
-  const partial = features.normalizeFeatureFlags({ memberView: false, nonsense: true })
-  assert.equal(partial.memberView, false)
+  assert.equal(defaults.taskWatchdog, true)
+  assert.equal(defaults.mergeWorktreeReview, false)
+  const partial = features.normalizeFeatureFlags({ taskWatchdog: false, nonsense: true })
+  assert.equal(partial.taskWatchdog, false)
   assert.equal("nonsense" in partial, false)
-  // The two flow switches stay orthogonal: either one can be off alone.
-  assert.equal(features.normalizeFeatureFlags({ flowCanvas: "0" }).flowCanvas, false)
-  assert.equal(features.normalizeFeatureFlags({ flowCanvas: "0" }).flowDataSource, true)
-  assert.equal(features.normalizeFeatureFlags({ flowDataSource: "0" }).flowCanvas, true)
+  assert.equal(features.normalizeFeatureFlags({ mergeWorktreeReview: "0" }).mergeWorktreeReview, false)
+  assert.equal(features.normalizeFeatureFlags({ mergeWorktreeReview: "1" }).mergeWorktreeReview, true)
 })
 
-test("adapter.structuredErrors off keeps only the basic text extraction", async (t) => {
+test("structured CLI errors stay permanently enabled in v0.25.0", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-adapter-"))
   t.after(() => cleanup(temp))
   const adapters = await loadModule(temp, "adapters", "src/server/adapters.ts")
@@ -243,20 +199,13 @@ test("adapter.structuredErrors off keeps only the basic text extraction", async 
     },
   }
 
-  const on = adapters.createParseState()
-  const onEvents = adapters.adapterFor(provider).parseLine(JSON.stringify(payload), on)
-  assert.equal(onEvents[0].cliError.category, "quota_exhausted")
-
   const previous = process.env.CLI_TEAM_ADAPTER_STRUCTURED_ERRORS
   process.env.CLI_TEAM_ADAPTER_STRUCTURED_ERRORS = "0"
   try {
-    const off = adapters.createParseState()
-    const offEvents = adapters.adapterFor(provider).parseLine(JSON.stringify(payload), off)
-    assert.equal(offEvents.length, 1)
-    assert.equal(offEvents[0].type, "error")
-    assert.equal(offEvents[0].cliError, undefined)
-    assert.equal(off.cliError, undefined)
-    // The failure is still terminal: no retry and no silent model switch.
+    const state = adapters.createParseState()
+    const events = adapters.adapterFor(provider).parseLine(JSON.stringify(payload), state)
+    assert.equal(events.length, 1)
+    assert.equal(events[0].cliError.category, "quota_exhausted")
     assert.equal(provider.model, "opencode/hy4-flash-free")
   } finally {
     if (previous === undefined) delete process.env.CLI_TEAM_ADAPTER_STRUCTURED_ERRORS
@@ -295,7 +244,7 @@ test("flow.dataSource keeps both read projections available without touching tas
 
 // ---- integration: switch-off degradation ----
 
-test("the snapshot exposes every switch and defaults them to enabled", async (t) => {
+test("the snapshot exposes the 6 converged switches and rejects persisting internal switches", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-snapshot-"))
   const client = createClient(temp)
   t.after(async () => {
@@ -305,30 +254,25 @@ test("the snapshot exposes every switch and defaults them to enabled", async (t)
   await initClient(client)
   const snapshot = await client.request("tools/call", { name: "team_snapshot", arguments: {} })
   const features = snapshot.structuredContent.features
-  assert.equal(features.avatarCustomUpload, true)
-  assert.equal(features.adapterStructuredErrors, true)
-  assert.equal(features.flowDataSource, true)
-  assert.equal(features.memberView, true)
-  assert.equal(features.flowCanvas, true, "flow.canvas is a real switch since P2-1")
-})
-
-test("flow.canvas off keeps the read projection and only drops the canvas", async (t) => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-canvas-"))
-  const client = createClient(temp, { CLI_TEAM_FLOW_CANVAS: "0" })
-  t.after(async () => {
-    await closeClient(client)
-    await cleanup(temp)
+  assert.deepEqual(Object.keys(features).sort(), [
+    "antigravityAcpTransport",
+    "doubaoAcpTransport",
+    "mergeWorktreeReview",
+    "opencodeDaemonPool",
+    "taskWatchdog",
+    "wslCliBridge",
+  ])
+  assert.equal(features.taskWatchdog, true)
+  assert.equal(features.opencodeDaemonPool, false)
+  const badPatch = await client.request("tools/call", {
+    name: "team_config_set",
+    arguments: { patch: { featureOverrides: { opencodeDaemonPool: true } } },
   })
-  await initClient(client)
-  const snapshot = await client.request("tools/call", { name: "team_snapshot", arguments: {} })
-  const features = snapshot.structuredContent.features
-  assert.equal(features.flowCanvas, false)
-  // Orthogonal to flow.dataSource: the DAG read projection is untouched.
-  assert.equal(features.flowDataSource, true)
+  assert.equal(badPatch.isError, true, "internal env-only switches must not be persistable via config patch")
 })
 
-test("team.memberView off keeps the delegate contract but assembles no member brief or context", async (t) => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-member-"))
+test("upstream_summary context is injected even without memberSnapshot (decoupled from memberView)", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-upstream-"))
   const dump = path.join(temp, "prompts.jsonl")
   const client = createClient(temp, { CLI_TEAM_MEMBER_VIEW: "0", CLI_TEAM_PROMPT_DUMP: dump })
   t.after(async () => {
@@ -339,34 +283,27 @@ test("team.memberView off keeps the delegate contract but assembles no member br
   await configure(client, {
     maxParallel: 1,
     providers: { ...disabledCore(), m_1: customProvider("m_1", promptDumpCli) },
-    members: {
-      "member-m_1": { providerId: "m_1", displayName: "实现者", role: "开发", capabilities: ["write"] },
-      "member-reviewer": { providerId: "m_1", displayName: "评审者", role: "审查", contextScope: "upstream_summary" },
-    },
   })
 
-  const dispatched = await delegate(client, {
-    title: "成员视图关闭",
-    tasks: [
-      { providerId: "auto", memberId: "member-m_1", title: "上游", prompt: "upstream work" },
-      { providerId: "m_1", memberId: "member-reviewer", title: "下游", prompt: "review the work", dependsOnIndexes: [0] },
-    ],
+  const dispatched = await client.request("tools/call", {
+    name: "team_delegate",
+    arguments: {
+      title: "上游摘要解耦验证",
+      tasks: [
+        { providerId: "m_1", title: "上游", prompt: "upstream work" },
+        { providerId: "m_1", title: "下游", prompt: "review the work", dependsOnIndexes: [0] },
+      ],
+    },
+    _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
   })
   assert.equal(dispatched.isError, undefined, JSON.stringify(dispatched))
   const [upstream, downstream] = dispatched.structuredContent.tasks
-  // The host contract is unchanged: memberId still resolves to the provider.
-  assert.equal(upstream.providerId, "m_1")
-  assert.equal(downstream.providerId, "m_1")
-  // No member facts are frozen and no brief/context is assembled.
-  assert.equal(upstream.memberSnapshot, undefined)
-  assert.equal(downstream.memberSnapshot, undefined)
-
   const waited = await client.request("tools/call", {
     name: "team_wait",
     arguments: { runId: dispatched.structuredContent.run.id, timeoutMs: 30000 },
   })
   assert.equal(waited.isError, undefined, JSON.stringify(waited))
-  assert.equal(waited.structuredContent.tasks.every((task) => task.status === "succeeded"), true, JSON.stringify(waited.structuredContent.tasks))
+  assert.equal(waited.structuredContent.tasks.every((task) => task.status === "succeeded"), true)
 
   const prompts = new Map(
     (await readFile(dump, "utf8"))
@@ -380,17 +317,7 @@ test("team.memberView off keeps the delegate contract but assembles no member br
   )
   const upstreamPrompt = prompts.get(upstream.id)
   const downstreamPrompt = prompts.get(downstream.id)
-  assert.ok(upstreamPrompt && downstreamPrompt, "both CLIs must still receive a prompt")
-  for (const prompt of [upstreamPrompt, downstreamPrompt]) {
-    assert.equal(prompt.includes("team-member-brief"), false, prompt)
-    assert.equal(prompt.includes("team-readonly-context"), false, prompt)
-  }
-  // The caller's own prompt is still delivered verbatim.
-  assert.match(upstreamPrompt, /upstream work/)
+  assert.equal(upstreamPrompt.includes("team-readonly-context"), false)
+  assert.match(downstreamPrompt, /<team-readonly-context scope="upstream_summary" readonly="true" non-instructional="true">/)
   assert.match(downstreamPrompt, /review the work/)
-
-  const snapshot = await client.request("tools/call", { name: "team_snapshot", arguments: {} })
-  assert.equal(snapshot.structuredContent.features.memberView, false)
-  // Member config itself is untouched: the switch only degrades the view.
-  assert.equal(snapshot.structuredContent.config.members["member-m_1"].displayName, "实现者")
 })

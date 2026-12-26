@@ -16,7 +16,7 @@
  * later phases. It has no side effects beyond the (opt-in) idle reaper and the
  * process-exit safety hook.
  */
-import { spawn, type ChildProcess } from "node:child_process"
+import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import http from "node:http"
 import net from "node:net"
 import { pathKey } from "./util.js"
@@ -85,10 +85,31 @@ function clamp(value: number | undefined, fallback: number, min: number, max: nu
   return Math.max(min, Math.min(raw, max))
 }
 
-function delay(ms: number): Promise<void> {
+/**
+ * Ref'd delay that wakes early when `child` exits or errors. Keeping the timer
+ * ref'd prevents event-loop drain during mock child exit(1) + ECONNREFUSED.
+ */
+function delay(ms: number, child?: ChildProcess): Promise<void> {
+  if (child && (child.exitCode !== null || child.signalCode !== null)) {
+    return Promise.resolve()
+  }
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
+    let settled = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (child) {
+        child.removeListener("exit", finish)
+        child.removeListener("error", finish)
+      }
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    if (child) {
+      child.once("exit", finish)
+      child.once("error", finish)
+    }
   })
 }
 
@@ -153,6 +174,9 @@ const defaultSpawn: OpenCodeDaemonSpawnFn = (executable, args, context) =>
 
 /** Kill a child and its descendants (async). */
 function killChildTree(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve()
+  }
   const pid = child.pid
   if (!pid) {
     try {
@@ -227,7 +251,11 @@ function killChildTreeSync(child: ChildProcess): void {
   }
   if (process.platform === "win32") {
     try {
-      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 2000,
+      })
     } catch {
       try {
         child.kill("SIGKILL")
@@ -342,7 +370,14 @@ export class OpenCodeDaemonPool {
       if (healthy && !this.closed && !existing.exited && this.slots.get(key) === existing) {
         return { slot: existing, reused: true }
       }
-      // Stale or dead warm slot: drop it before spawning a replacement.
+      // Never kill a busy daemon on a transient health-probe timeout; fall back
+      // to headless instead and leave the in-flight lease untouched.
+      if (existing.inUse > 0) {
+        return {
+          fallbackReason: "opencode daemon 忙碌中且探针无响应，避免误杀在跑任务，回退普通 headless",
+        }
+      }
+      // Stale or dead idle warm slot: drop it before spawning a replacement.
       await this.disposeSlot(existing)
     }
     const pending = this.startingSlots.get(key)
@@ -380,7 +415,7 @@ export class OpenCodeDaemonPool {
       port,
       url: `http://127.0.0.1:${port}`,
       child,
-      exited: false,
+      exited: child.exitCode !== null || child.signalCode !== null,
       inUse: 0,
       lastUsedAt: Date.now(),
       idleTimer: null,
@@ -402,7 +437,9 @@ export class OpenCodeDaemonPool {
 
     const healthy = await this.waitHealthy(slot)
     if (!healthy) {
-      await killChildTree(child)
+      if (!slot.exited && child.exitCode === null && child.signalCode === null) {
+        await killChildTree(child)
+      }
       return {
         fallbackReason: slot.exited ? "opencode daemon 启动后立即退出" : "opencode daemon 健康探针超时",
       }
@@ -418,11 +455,11 @@ export class OpenCodeDaemonPool {
   private async waitHealthy(slot: DaemonSlot): Promise<boolean> {
     const deadline = Date.now() + this.startupTimeoutMs
     while (Date.now() < deadline) {
-      if (slot.exited || this.closed) return false
+      if (slot.exited || slot.child.exitCode !== null || slot.child.signalCode !== null || this.closed) return false
       const remaining = deadline - Date.now()
       if (await probeHealth(slot.port, Math.min(500, Math.max(50, remaining)))) return true
-      if (slot.exited || this.closed) return false
-      await delay(Math.min(HEALTH_POLL_INTERVAL_MS, Math.max(10, deadline - Date.now())))
+      if (slot.exited || slot.child.exitCode !== null || slot.child.signalCode !== null || this.closed) return false
+      await delay(Math.min(HEALTH_POLL_INTERVAL_MS, Math.max(10, deadline - Date.now())), slot.child)
     }
     return false
   }

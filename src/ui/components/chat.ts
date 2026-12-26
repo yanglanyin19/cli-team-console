@@ -9,6 +9,7 @@ import {planStreamUpdate} from "../stream-diff.js"
 import {buildHostIsolationBanner,buildReceiptBar,buildTokenHud,cliErrorNote,isHostOwnedInStandalone,isRateLimitTask,providerAvatar} from "./shared.js"
 import {buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData} from "./task-session.js"
 import {detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView} from "../slash.js"
+import {createConductorBar,type ConductorBarController} from "./conductor-bar.js"
 
 export interface ChatSkillItem { id:string; name:string; description:string; source:string; originLabel?:string; providerId?:string }
 export interface ChatMcpItem { name:string; transport:string; source:string; snippet:string }
@@ -28,6 +29,8 @@ export interface ChatHost {
   loadProviderModels(providerId?:string,options?:{force?:boolean}):Promise<void>
   loadChatResources?(providerId?:string):Promise<void>
   startChatTurn?(input:{providerId:string;cwd:string;mode:"read"|"edit";model?:string;reasoningEffort?:string;contextWindow?:string;skillIds:string[];prompt:string}):Promise<void>
+  setConductorProvider?(providerId:string):Promise<void>
+  startTeamMeeting?(input:{topic:string;conductorProviderId:string;workerProviderIds:string[];mode:"parallel"|"roundtable";cwd?:string}):Promise<boolean>
   sendChatTurn?(taskId:string,prompt:string,overrides?:{model?:string;reasoningEffort?:string;contextWindow?:string;skillIds?:string[];mode?:"read"|"edit"}):Promise<void>
   closeChatSession?(taskId:string):Promise<void>
   confirmCancelTask(task:TeamTask,opener?:HTMLButtonElement):Promise<boolean>
@@ -285,22 +288,18 @@ export class ChatViewController {
   streamRows:HTMLElement[]=[]
   streamSigs:string[]=[]
   streamEmpty:HTMLElement|null=null
-  rail:HTMLElement|null=null
-  inspector:HTMLElement|null=null
-  railKey=""
-  inspectorKey=""
   bannerKey=""
   approvalKey=""
   resourcesSig=""
   resourcesRequestedFor=""
+  private conductorBar?:ConductorBarController
 
   constructor(app:ChatHost,snapshot:TeamSnapshot,container:HTMLElement){
     this.app=app;this.snap=snapshot
     this.selectedTaskId=typeof app.activeChatTaskId==="string"?app.activeChatTaskId:null
     this.root=el("section","chat-view")
-    this.root.dataset.layout=snapshot.features?.sessionT3Layout?"t3":"adaptive"
+    this.root.dataset.layout="adaptive"
     this.build()
-    if(this.root.dataset.layout==="t3")this.buildT3()
     container.appendChild(this.root)
     this.patch(snapshot)
   }
@@ -313,7 +312,7 @@ export class ChatViewController {
     else if(incoming===null)this.selectedTaskId=null
     if(this.selectedTaskId&&!snapshot.tasks.some(t=>t.id===this.selectedTaskId))this.selectedTaskId=null
     this.syncSelected();this.syncSessions();this.syncCli();this.syncCwd();this.syncParams()
-    this.syncResources();this.syncBanner();this.syncApprovals();this.syncStream();this.syncComposer();this.syncT3()
+    this.conductorBar?.sync(this.snap,this.cwd);this.syncResources();this.syncBanner();this.syncApprovals();this.syncStream();this.syncComposer()
   }
 
   private task():TeamTask|undefined{return this.selectedTaskId?this.snap.tasks.find(t=>t.id===this.selectedTaskId):undefined}
@@ -376,6 +375,8 @@ export class ChatViewController {
     this.moreBtn=el("button","btn btn-quiet btn-small");this.moreBtn.type="button";this.moreBtn.dataset.chatMoreToggle="";this.moreBtn.textContent="更多选项"
     this.moreBtn.addEventListener("click",()=>{this.moreOpen=!this.moreOpen;this.morePanel.hidden=!this.moreOpen;this.moreBtn.classList.toggle("is-active",this.moreOpen)})
     cg.append(this.diffBtn,this.moreBtn);bar.appendChild(cg)
+    this.conductorBar=createConductorBar(this.app)
+    this.root.appendChild(this.conductorBar.root)
     this.root.appendChild(bar)
 
     // 单套自适应参数条：只显示当前生效 chips（模型/上下文/模式），其余折进「更多选项」。
@@ -405,7 +406,7 @@ export class ChatViewController {
     this.morePanel=el("div","chat-more-panel");this.morePanel.hidden=true
     const delWrap=el("label","chat-delegate-toggle")
     this.delegateToggle=document.createElement("input");this.delegateToggle.type="checkbox";this.delegateToggle.dataset.chatShowDelegates=""
-    this.delegateToggle.addEventListener("change",()=>{this.showDelegateTasks=this.delegateToggle.checked;this.syncSessions();this.syncT3()})
+    this.delegateToggle.addEventListener("change",()=>{this.showDelegateTasks=this.delegateToggle.checked;this.syncSessions()})
     delWrap.append(this.delegateToggle,document.createTextNode("会话列表含 MCP 任务"))
     const params=el("div","chat-params")
     this.effortSelect=el("select","input input-compact");this.effortSelect.setAttribute("aria-label","思考强度")
@@ -844,55 +845,6 @@ export class ChatViewController {
       if(!this.streamEmpty){this.streamEmpty=el("p","chat-empty","等待 CLI 响应…");this.stream.appendChild(this.streamEmpty);changed=true}
     }else if(this.streamEmpty){this.streamEmpty.remove();this.streamEmpty=null;changed=true}
     if(changed&&atBottom)requestAnimationFrame(()=>{this.stream.scrollTop=this.stream.scrollHeight})
-  }
-
-  // t3 三栏工作台：左会话栏 / 中对话 / 右检查器。只读展示，不复制审批动作。
-  private buildT3():void{
-    const center=el("div","chat-center")
-    center.append(...Array.from(this.root.childNodes))
-    const rail=el("aside","chat-rail");rail.setAttribute("aria-label","会话列表")
-    const insp=el("aside","chat-inspector");insp.setAttribute("aria-label","工具事件与审批")
-    this.root.append(rail,center,insp)
-    this.rail=rail;this.inspector=insp
-  }
-
-  private syncT3():void{
-    if(!this.rail||!this.inspector)return
-    const ts=this.visibleSessions()
-    const rk=`${this.showDelegateTasks}|${this.selectedTaskId??""}|${ts.map(t=>`${t.id}:${t.status}:${t.title}`).join("|")}`
-    if(rk!==this.railKey){this.railKey=rk;this.renderRail(ts)}
-    const t=this.task()
-    const tools=t?t.events.filter(e=>e.type==="tool").slice(-20):[]
-    const approvals=t?.pendingApprovals?.length??(t?.approval?1:0)
-    const files=t?.modifiedFiles??[]
-    const ik=`${t?.id??""}|${tools.length}|${tools.at(-1)?.seq??0}|${approvals}|${files.length}`
-    if(ik!==this.inspectorKey){this.inspectorKey=ik;this.renderInspector(t,tools,approvals,files)}
-  }
-
-  private renderRail(ts:TeamTask[]):void{
-    if(!this.rail)return
-    const head=el("div","chat-rail-head");head.textContent="会话"
-    const list=el("div","chat-rail-list")
-    for(const t of ts){
-      const b=el("button","chat-rail-item");b.type="button";b.dataset.railTask=t.id
-      if(t.id===this.selectedTaskId)b.classList.add("is-active")
-      b.append(el("span","chat-rail-title",t.title.length>18?t.title.slice(0,17)+"…":t.title),el("span","chat-rail-meta",`${t.providerName||t.providerId} · ${t.status}`))
-      b.addEventListener("click",()=>this.switchChatSession(t.id))
-      list.appendChild(b)
-    }
-    if(ts.length===0)list.appendChild(el("p","chat-rail-empty","暂无会话"))
-    this.rail.replaceChildren(head,list)
-  }
-
-  private renderInspector(t:TeamTask|undefined,tools:TaskEvent[],approvals:number,files:string[]):void{
-    if(!this.inspector)return
-    const disc=el("p","chat-insp-disclaimer","工具事件与变更记录（非文件级 Diff）");disc.dataset.inspectorDisclaimer=""
-    const kids:HTMLElement[]=[disc]
-    const sec=(title:string,body:HTMLElement[])=>{const s=el("section","chat-insp-section");s.append(el("h3","chat-insp-title",title),...body);kids.push(s)}
-    sec("审批",[el("p","chat-insp-note",approvals>0?`${approvals} 项待审批，请在对话区处理`:"当前没有待审批项")])
-    sec("工具事件",tools.length?tools.map(e=>{const r=el("div","chat-insp-tool");r.textContent=evText(e).slice(0,160);return r}):[el("p","chat-insp-note","暂无工具事件")])
-    sec("变更文件",files.length?files.slice(0,50).map(f=>{const r=el("div","chat-insp-file");r.textContent=f;return r}):[el("p","chat-insp-note","当前会话没有变更文件")])
-    this.inspector.replaceChildren(...kids)
   }
 
   private row(task:TeamTask,text:string,tone:"user"|"assistant",roleText:string,at:string):HTMLElement{

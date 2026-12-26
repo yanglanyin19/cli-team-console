@@ -331,6 +331,8 @@ export interface WatchdogConfig {
   autoKillAfterMs?: number
   /** ACP 热会话空闲提示/回收阈值（默认 300000ms）。 */
   acpIdleTimeoutMs?: number
+  /** 多信号判活模式（off / shadow / enforce，默认 shadow）。 */
+  multiSignalMode?: "off" | "shadow" | "enforce"
 }
 
 export interface WatchdogLivenessSignals {
@@ -409,6 +411,8 @@ export interface TeamConfig {
   providers: Record<string, ProviderConfig>
   /** Read-only member projections keyed by memberId; never a scheduler or permission layer. */
   members: Record<string, TeamMember>
+  /** 借壳主控 CLI（Conductor Shell）providerId，用于统一编排与主持团队会议。 */
+  conductorProviderId?: string
   /**
    * 用户持久化的运行开关覆盖（键为 FeatureSwitchName）。缺省时全部使用默认值；
    * 环境变量仍然优先于这里的覆盖，便于测试与临时回退。
@@ -743,61 +747,23 @@ export interface ServerIdentity {
 }
 
 /**
- * Orthogonal runtime switches. Every switch defaults to enabled; disabling one
- * only degrades a read/assembly path and never opens a second write path.
+ * Orthogonal runtime switches (v0.25.0).
+ *
+ * Converged to 5 user-facing switches + 1 internal env-only switch
+ * (`opencodeDaemonPool`, decoupled from production acquire in v0.25.0).
  */
 export interface FeatureFlags {
-  /** Custom avatar upload/display. */
-  avatarCustomUpload: boolean
-  /** Structured CLI error parsing (falls back to plain text extraction). */
-  adapterStructuredErrors: boolean
-  /** DAG flow read projection (falls back to the legacy status projection). */
-  flowDataSource: boolean
-  /** Zoomable/pannable flow canvas (falls back to the static lane view). */
-  flowCanvas: boolean
-  /** Team member view + member brief/context assembly. */
-  memberView: boolean
-  /** Antigravity 受控 headless：关闭后不生成会话级 --settings（仍保留 --mode/--effort/--add-dir）。 */
-  antigravityScopedHeadless: boolean
-  /** Antigravity ACP 通道：灰度预留，关闭时任务走 headless。 */
+  /** Antigravity ACP 通道：关闭时任务走 headless。 */
   antigravityAcpTransport: boolean
-  /** 豆包 ACP 通道（`doubao acp serve`）：灰度预留，关闭时任务走 headless。 */
+  /** 豆包 ACP 通道（`doubao acp serve`）：关闭时任务走 headless。 */
   doubaoAcpTransport: boolean
-  /** Health probe memory cache, source labels and failure backoff. */
-  healthProbeCache: boolean
-  /** Single-writer idle refresh skips the full tasks-directory scan. */
-  storeIdleSkipScan: boolean
-  /** Coalesce high-frequency CLI/ACP output into 24ms frames. */
-  eventFrameCoalesce: boolean
-  /** Extended capability negotiation/degradation for new CLI params. */
-  capabilityNegotiation: boolean
   /** Headless process watchdog and user-triggered recovery tools. */
   taskWatchdog: boolean
   /** Probe and run CLIs that live inside a WSL distro. */
   wslCliBridge: boolean
-  /** Three-column chat workbench (rail / conversation / inspector). */
-  sessionT3Layout: boolean
   /** Worktree visual diff review and safe local merge loop. */
   mergeWorktreeReview: boolean
-  /** 首屏磁盘快照缓存：先返回上次快照，后台刷新探活/模型。 */
-  snapshotDiskCache: boolean
-  /** team_snapshot 增量任务增量与前端合并（失败自动全量对账）。 */
-  incrementalSnapshot: boolean
-  /** 事件驱动刷新（standalone SSE）；关闭回退 1s/4s 轮询。 */
-  eventDrivenRefresh: boolean
-  /** UI 流式更新按 rAF 合帧；关闭逐条渲染。 */
-  uiStreamFrameCoalesce: boolean
-  /** 写盘 debounce + 原子写 + 崩溃时同步 flush。 */
-  storeCrashFlush: boolean
-  /** 看门狗多信号判活影子模式（只记录，不改变判定）。 */
-  watchdogMultiSignalShadow: boolean
-  /** 看门狗多信号判活强制执行（默认关，灰度验证后再开）。 */
-  watchdogMultiSignalEnforce: boolean
-  /** 会话/进程复用灰度开关（默认关；仅同任务同模型基线允许复用）。 */
-  sessionProcessReuse: boolean
-  /** OpenCode standalone 会话上下文注入（已技术验证；关闭回退只展示+自填）。 */
-  opencodeContextInjection: boolean
-  /** 内部开关：OpenCode 派发复用 `opencode serve` 守护进程池（关闭回退普通 headless）。 */
+  /** 内部 env-only 开关：OpenCode 守护进程池（v0.25.0 已解绑生产 acquire）。 */
   opencodeDaemonPool: boolean
 }
 

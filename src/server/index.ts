@@ -24,7 +24,12 @@ const AVATAR_RESOURCE_PREFIX = "ui://cli-team-console/avatar/"
 const CAT_ASSET_RESOURCE_PREFIX = "cli-team://asset/cat/"
 
 const MODULE_EVAL_AT = performance.now()
-const standaloneMode = process.argv.includes("--mode=standalone")
+const modeArg = process.argv.find((arg) => arg.startsWith("--mode="))
+if (modeArg && modeArg !== "--mode=mcp" && modeArg !== "--mode=standalone") {
+  process.stderr.write(`cli-team-console: invalid ${modeArg}; expected --mode=mcp or --mode=standalone\n`)
+  process.exit(1)
+}
+const standaloneMode = modeArg === "--mode=standalone"
 const inFlightRequests = new Map<string, AbortController>()
 const responseSinks = new Map<string | number, (message: Record<string, unknown>) => void>()
 let broadcaster: ((message: Record<string, unknown>) => void) | null = null
@@ -41,7 +46,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.24.0"
+  return "0.25.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -184,14 +189,7 @@ function readEntryConfig(): Record<string, unknown> | null {
   }
 }
 
-function snapshotCacheEnabled(cfg?: Record<string, unknown> | null): boolean {
-  const raw = (process.env.CLI_TEAM_SNAPSHOT_DISK_CACHE ?? "").trim().toLowerCase()
-  if (raw === "0" || raw === "false" || raw === "off") return false
-  if (raw === "1" || raw === "true" || raw === "on") return true
-  const config = cfg === undefined ? readEntryConfig() : cfg
-  if (config && isRecord(config.featureOverrides) && config.featureOverrides.snapshotDiskCache === false) {
-    return false
-  }
+function snapshotCacheEnabled(_cfg?: Record<string, unknown> | null): boolean {
   return true
 }
 
@@ -570,6 +568,8 @@ async function main(): Promise<void> {
       distDir: pluginRootDist(),
       hostInfo,
       hostContext,
+      version: getServerVersion(),
+      isReady: () => Boolean(core?.isStoreReady()),
       readAvatar: async (fileName) => {
         const api = await loadCore()
         return await api.readAvatar(fileName)
@@ -592,6 +592,8 @@ async function main(): Promise<void> {
       },
     })
     broadcaster = handle.broadcast
+    // Kick off lazy core load immediately in standalone mode so /api/health transitions 503 -> 200.
+    void loadCore().catch(() => undefined)
     process.stderr.write(`cli-team-console standalone: ${handle.url}\n`)
     process.on("SIGINT", () => void shutdown("SIGINT"))
     process.on("SIGTERM", () => void shutdown("SIGTERM"))

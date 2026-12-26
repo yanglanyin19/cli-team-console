@@ -3,7 +3,6 @@ import type { UsageSample, UsageSampleKind } from "../../shared/usage.js"
 import { isUsageVerifiedProvider } from "../../shared/usage.js"
 import { describeCliError, parseCliInvocationError } from "../../shared/cli-error.js"
 import type { ParamDegradation } from "../../shared/capabilities.js"
-import { featureEnabled } from "../features.js"
 import { isRecord, oneLine, truncateBytes } from "../util.js"
 
 export { truncateBytes } from "../util.js"
@@ -306,7 +305,7 @@ export function handleCommonResult(value: Record<string, unknown>, state: ParseS
     // credentials. Unstructured payloads keep the legacy text extraction.
     // With `adapter.structuredErrors` off only the basic text extraction runs;
     // the failure is still terminal (no retry, no silent model switch).
-    const cliError = featureEnabled("adapterStructuredErrors") ? parseCliInvocationError(value) : undefined
+    const cliError = parseCliInvocationError(value)
     const errorsArrayText = Array.isArray(value.errors) ? value.errors.map(text).filter(Boolean).join("; ") : ""
     const message =
       (cliError ? describeCliError(cliError) : "") ||

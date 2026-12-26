@@ -606,7 +606,7 @@ test("crash fixture preserves partial output and console-only retry/takeover kee
   const delegated = await client.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "Phase 1B crash", tasks: [{ providerId: "doubao", title: "crash", prompt: "hello", mode: "read", model: "kept-model" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
   })
   assert.equal(delegated.isError, undefined, JSON.stringify(delegated))
   const taskId = delegated.structuredContent.tasks[0].id
@@ -659,7 +659,7 @@ test("0xC000013A mixed with startup-arg errors never retries in either stderr or
     const delegated = await client.request("tools/call", {
       name: "team_delegate",
       arguments: { title: `mixed ${providerId}`, tasks: [{ providerId, title: providerId, prompt: "hello", mode: "read", reasoningEffort: "high" }] },
-      _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+      _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
     })
     assert.equal(delegated.isError, undefined, JSON.stringify(delegated))
     const taskId = delegated.structuredContent.tasks[0].id
@@ -685,7 +685,7 @@ test("stalled child is killed and unterminated partial output is retained", asyn
   const delegated = await client.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "Phase 1B stall", tasks: [{ providerId: "staller", title: "stall", prompt: "hello", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
   })
   const taskId = delegated.structuredContent.tasks[0].id
   const waited = await waitForTaskTerminal(client, taskId)
@@ -715,7 +715,7 @@ test("coalesced frames flush before the terminal event on the watchdog timeout p
   const delegated = await client.request("tools/call", {
     name: "team_delegate",
     arguments: { title: "Coalesced stall", tasks: [{ providerId: "staller", title: "stall", prompt: "hello", mode: "read" }] },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
   })
   const taskId = delegated.structuredContent.tasks[0].id
   await waitForTaskTerminal(client, taskId)

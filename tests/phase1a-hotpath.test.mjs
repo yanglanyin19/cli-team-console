@@ -189,9 +189,7 @@ describe("Health concurrent probe", () => {
     assert.ok(cached.cachedAt)
   })
 
-  test("host probes report source host when the probe cache is disabled", async (t) => {
-    process.env.CLI_TEAM_HEALTH_PROBE_CACHE = "0"
-    t.after(() => { delete process.env.CLI_TEAM_HEALTH_PROBE_CACHE })
+  test("host probes report source live when probe cache is permanently enabled", async (t) => {
     const data = path.join(tmpRoot, "health-host-source")
     const store = new storeModule.Store(pathsFor(data))
     await store.init()
@@ -216,7 +214,7 @@ describe("Health concurrent probe", () => {
     const service = new healthModule.HealthService(store)
     const health = await service.probeProvider("fake", { force: true, fresh: true })
     assert.equal(health.installed, true)
-    assert.equal(health.source, "host")
+    assert.equal(health.source, "live")
   })
 
   test("forced/fresh probe failures throw instead of returning the stale cache", async (t) => {

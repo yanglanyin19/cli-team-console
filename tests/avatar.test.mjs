@@ -318,7 +318,7 @@ test("server: default animals stay intact and no vendor logo is configured", asy
     assert.equal(provider.avatar.customFile, undefined, `${id} must not reference a custom file`)
   }
   assert.deepEqual(await avatarFiles(temp), [], "no avatar file may exist before an upload")
-  assert.equal(snapshot.structuredContent.features.avatarCustomUpload, true)
+  assert.equal(snapshot.structuredContent.features.avatarCustomUpload, undefined, "avatarCustomUpload is permanently on and removed from switch registry")
 })
 
 test("server: uploads a valid avatar, renames it and serves it with security headers", async (t) => {
@@ -542,7 +542,7 @@ test("server: an unknown built-in animal is refused", async (t) => {
   assert.match(JSON.stringify(result), /未知内置动物形象/)
 })
 
-test("server: the custom upload switch hides and refuses custom avatars", async (t) => {
+test("server: custom avatar upload stays permanently enabled in v0.25.0", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-avatar-switch-"))
   const client = createClient(temp, { CLI_TEAM_AVATAR_CUSTOM_UPLOAD: "0" })
   t.after(async () => {
@@ -552,11 +552,11 @@ test("server: the custom upload switch hides and refuses custom avatars", async 
   await initClient(client)
 
   const snapshot = await call(client, "team_snapshot", {})
-  assert.equal(snapshot.structuredContent.features.avatarCustomUpload, false)
+  assert.equal("avatarCustomUpload" in snapshot.structuredContent.features, false)
 
   const uploaded = await call(client, "team_avatar_upload", { providerId: "claude", dataBase64: PNG_BASE64, fileName: "a.png", mime: "image/png" })
-  assert.equal(uploaded.isError, true, JSON.stringify(uploaded))
-  assert.deepEqual(await avatarFiles(temp), [], "the switch must refuse the upload without writing")
+  assert.equal(uploaded.isError, undefined, JSON.stringify(uploaded))
+  assert.equal((await avatarFiles(temp)).length, 1)
 
   // Built-in animals stay fully usable.
   const selected = await call(client, "team_avatar_select", { providerId: "claude", builtinId: "codex" })

@@ -485,7 +485,7 @@ describe("D6 emptySnapshot cold-start fast path", () => {
     }
   })
 
-  test("emptySnapshot is skipped for sinceRevision/sinceEpoch and when snapshotDiskCache is disabled", { timeout: 30_000 }, async () => {
+  test("emptySnapshot is skipped for sinceRevision/sinceEpoch", { timeout: 30_000 }, async () => {
     const sinceDir = await mkdtemp(path.join(tmpRoot, "empty-since-"))
     const sinceServer = startServer(sinceDir)
     try {
@@ -496,19 +496,6 @@ describe("D6 emptySnapshot cold-start fast path", () => {
     } finally {
       await sinceServer.close()
       await rm(sinceDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined)
-    }
-
-    const disabledDir = await mkdtemp(path.join(tmpRoot, "empty-disabled-"))
-    const disabledServer = startServer(disabledDir, { CLI_TEAM_SNAPSHOT_DISK_CACHE: "0" })
-    try {
-      await handshake(disabledServer)
-      const result = await snapshot(disabledServer)
-      const structured = result?.structuredContent ?? {}
-      assert.notEqual(structured.loading, true)
-      assert.notEqual(structured.cached, true)
-    } finally {
-      await disabledServer.close()
-      await rm(disabledDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined)
     }
   })
 })
@@ -768,7 +755,7 @@ describe("dispatch stage metrics and store guard", () => {
       const delegated = await server.request("tools/call", {
         name: "team_delegate",
         arguments: { title: "dispatch", tasks: [{ providerId: "okcli", title: "t", prompt: "hi", mode: "read" }] },
-        _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+        _meta: { "com.qoder/request-context-v1": { cwd: dataDir, additionalDirectories: [] } },
       })
       if (delegated.isError) throw new Error(JSON.stringify(delegated))
       const taskId = delegated.structuredContent.tasks[0].id

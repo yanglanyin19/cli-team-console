@@ -391,47 +391,24 @@ test("V24: single-arg and total-argv bounds cover Windows, POSIX and WSL (wsl.ts
   assert.ok(wslLines <= 250, `src/server/wsl.ts physical lines ${wslLines} exceed 250`)
 })
 
-// ---- V30 -------------------------------------------------------------------
+// ---- v0.25.0: legacy020 rollback removed; watchdog defaults to notify-only ----
 
-test("V30: all nine 0.21 switches off restores 0.20-compatible behavior gates", async () => {
-  const { LEGACY_020_ROLLBACK_SWITCHES, legacy020Compat } = mods.features
-  assert.equal(LEGACY_020_ROLLBACK_SWITCHES.length, 9)
-  assert.equal(legacy020Compat({}), false)
-  assert.equal(legacy020Compat(Object.fromEntries(LEGACY_020_ROLLBACK_SWITCHES.map((name) => [name, false]))), true)
-  assert.equal(
-    legacy020Compat(Object.fromEntries(LEGACY_020_ROLLBACK_SWITCHES.map((name) => [name, name === "snapshotDiskCache"]))),
-    false,
-  )
-
-  const envNames = LEGACY_020_ROLLBACK_SWITCHES.map((name) => mods.features.featureSwitch(name).env)
-  const saved = Object.fromEntries(envNames.map((name) => [name, process.env[name]]))
-  try {
-    for (const name of envNames) process.env[name] = "0"
-    assert.equal(mods.serverFeatures.legacy020CompatEnabled(), true)
-    // Notify-only watchdog (0.21) reverts to the 0.20 auto-kill default.
-    assert.equal(mods.watchdog.resolveWatchdogSettings(undefined).mode, "auto")
-    assert.equal(mods.watchdog.createProcessWatchdog({ pid: 0 }, { idleTimeoutMs: 1000 }).noticePending(), false)
-    // The new 0.21 watchdog decision tool disappears from the catalog.
-    const rolledBackTools = mods.tools.toolDefinitions()
-    assert.equal(rolledBackTools.some((tool) => tool.name === "team_watchdog_decision"), false)
-
-    for (const name of envNames) process.env[name] = "1"
-    assert.equal(mods.serverFeatures.legacy020CompatEnabled(), false)
-    assert.equal(mods.watchdog.resolveWatchdogSettings(undefined).mode, "notify")
-    assert.equal(mods.tools.toolDefinitions().some((tool) => tool.name === "team_watchdog_decision"), true)
-  } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
-    }
-  }
+test("v0.25.0: watchdog defaults to notify-only and supports explicit multiSignalMode", async () => {
+  assert.equal("LEGACY_020_ROLLBACK_SWITCHES" in mods.features, false)
+  assert.equal("legacy020CompatEnabled" in mods.serverFeatures, false)
+  assert.equal(mods.watchdog.resolveWatchdogSettings(undefined).mode, "notify")
+  assert.equal(mods.watchdog.resolveWatchdogSettings(undefined).multiSignalMode, "shadow")
+  assert.equal(mods.watchdog.resolveWatchdogSettings({ multiSignalMode: "off" }).multiSignalMode, "off")
+  assert.equal(mods.watchdog.resolveWatchdogSettings({ multiSignalMode: "enforce" }).multiSignalMode, "enforce")
+  assert.equal(mods.tools.toolDefinitions().some((tool) => tool.name === "team_watchdog_decision"), true)
+  assert.equal(mods.tools.toolDefinitions().some((tool) => tool.name === "team_conductor_meeting"), true)
 })
 
 // ---- V32 / V33 -------------------------------------------------------------
 
 test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP paths stay aligned", async () => {
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
-  assert.equal(pkg.version, "0.24.0")
+  assert.equal(pkg.version, "0.25.0")
   const claudePlugin = JSON.parse(await readFile(path.join(root, "claude-code-plugin/.claude-plugin/plugin.json"), "utf8"))
   assert.equal(claudePlugin.version, pkg.version)
   const qoderPlugin = JSON.parse(await readFile(path.join(root, ".qoder-plugin/plugin.json"), "utf8"))
@@ -443,7 +420,7 @@ test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP pa
   assert.equal(acpSource.includes("0.19.5"), false, "stale hard-coded ACP client version must be gone")
   assert.match(acpSource, /package\.json/)
   assert.match(acpSource, /bundledPackageVersion\(\)/)
-  assert.match(acpSource, /return "0\.24\.0"/)
+  assert.match(acpSource, /return "0\.25\.0"/)
 
   const mcpConfig = JSON.parse(await readFile(path.join(root, ".antigravity-plugin/mcp_config.json"), "utf8"))
   const server = mcpConfig.mcpServers["cli-team-console"]

@@ -4,7 +4,7 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.24.0`.
+Current version: `0.25.0`.
 
 ## Core Features
 
@@ -12,7 +12,8 @@ Current version: `0.24.0`.
 - **Adaptive Streaming Chat**: One adaptive layout with active-value chips (model/context/mode), first-time edit confirmation, a `/` slash palette (console built-ins, pass-through CLI commands, skill attach), and auto-collapsed system/tool logs.
 - **Worktree Diff Review & Safe Local Merge**: Inspect read-only file-level Unified Diffs and conflict preflight (`merge-tree`) for edit worktrees; when opted in, supports guarded local `--no-ff` merge with backup refs, 24h revert undo, and confirmed worktree cleanup.
 - **Strict Windows & WSL Isolation**: Enable and scan CLIs inside a WSL distro directly from Settings. Windows and WSL tools are grouped separately across Settings and Chat, with automatic working-directory pairing and cross-environment guards.
-- **Unified Settings Center & Diagnostics**: A single Master-Detail settings hub (section-anchored sidebar nav + cross-section instant search) with `team_doctor` strict PII/credential redaction, updates, avatars, concurrency limits, custom CLIs, and OpenCode verifiable billing/context tiers.
+- **Conductor Shell & 1-Click Team Meetings**: The Chat header includes a Conductor Bar to pick a Conductor CLI and launch parallel or roundtable multi-CLI meetings; downstream workers and the synthesis task automatically receive redacted, escaped, budgeted read-only upstream summaries (decoupled from member views).
+- **Unified Settings Center & Diagnostics**: A single Master-Detail settings hub (full ARIA `tablist/tab/tabpanel` single-panel switching + arrow-key navigation + cross-section instant search) with switches converged to 5 user-facing options (plus 1 internal env-only flag); includes `team_doctor` strict PII/credential redaction, preflighted updates, avatars, concurrency limits, custom CLIs, and OpenCode verifiable billing/context tiers.
 - **Command Palette & Redacted Export**: A `Ctrl/Cmd+K` command palette fuzzy-switches views and themes (including four new material themes: liquid glass, frosted glass, parchment, prism), refreshes, opens settings sections and Diff; Chat/Task views add event-category filtering, per-file collapsible Diff, and a context water-level bar; one-click redacted session export (Markdown/JSON, generated entirely client-side).
 - **Notify-only Watchdog**: On idle thresholds it records signal snapshots and prompts Continue / Extend / Terminate (thresholds configurable, auto hard cap off by default) while preserving logs and scene; multi-signal liveness starts in shadow mode.
 - **Relay Preview & Plain-Language Receipt**: Taking over a task with another CLI supports a read-only preview of the relayed context (redacted, escaped, truncated, and digest-bound to prevent tampering), paired with a collapsible receipt bar and session-isolation notice.
@@ -31,7 +32,7 @@ Requirement: **Node.js `>= 22`**.
 | **Claude Code** | Run `npm run build`, then `claude --plugin-dir ./claude-code-plugin` |
 | **Codex CLI** | Run `npm run build`, then merge `codex-plugin/config.toml.example` into `~/.codex/config.toml` |
 | **Any MCP Client** | Start `node <REPO_ROOT>/dist/server.mjs` over stdio with `CLI_TEAM_PLUGIN_ROOT=<REPO_ROOT>` |
-| **Standalone Browser** | Run `node dist/server.mjs --mode=standalone` and open the printed localhost URL |
+| **Standalone Browser** | Run `npm start` (or `node dist/server.mjs --mode=standalone`) and open the printed localhost URL |
 
 ## Quick Start
 

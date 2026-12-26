@@ -4,6 +4,25 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.25.0] - 2026-12-26
+
+### Added
+- **Conductor Shell & 1-Click Team Meetings (`conductor.ts` / `conductor-bar.ts` / `team_conductor_meeting`)**: Added a Conductor Bar in Chat with persisted `conductorProviderId` to launch parallel or roundtable multi-CLI meetings. Total MCP tools are now 41, with `team_conductor_meeting` marked `appOnlyWrite: true` (17 total, requiring runtime `sessionNonce`), strict boolean `readOnly`, max 8 workers, recursion guard, and Windows/WSL isolation.
+- **Real Upstream Summary Injection**: Added `buildUpstreamContextBlocks()` in `task-scheduler.ts` (decoupled from `memberView`) so roundtable workers (depending on all prior workers) and the Conductor synthesis task receive redacted, angle-escaped, budgeted `<team-readonly-context scope="upstream_summary">` blocks.
+- **Standalone Readiness Endpoint & `npm start`**: Added `npm start` and `/api/health` (`GET`/`HEAD`, `200`/`503` based on core store readiness, returning `version`/`uptimeMs`/`mode`, never exposing `sessionActive`, and intentionally not refreshing idle session timeout).
+
+### Fixed & Hardened
+- **PTY Misdetection & `standaloneMode` Split**: Kept explicit `--mode=standalone` and rejected invalid `--mode=*` flags (no `process.stdin.isTTY` guessing); injected `standalone` directly via `RequestContext`/`core.ts` and removed `argv` fallback in `tools/shared.ts`; refused implicit plugin-root fallback in `resolveDelegateContext`.
+- **OpenCode Daemon Pool Stopgap & Decoupling**: Kept ref'd `delay()` in `opencode-daemon.ts` with early exit/error wakeup; guarded busy slots (`inUse > 0`) in `ensureSlot()` so probe timeouts fall back instead of killing active tasks; switched Windows exit cleanup to `spawnSync` (2s timeout); decoupled production `acquire()` in v0.25.0 pending v0.26 OpenCode 2.6.6 auth/TOCTOU rework.
+- **Store Composite Signature**: Upgraded `storeIdleSkipScan` to require both matching directory `mtimeMs` and identical sorted `.json` filename set, pruning externally deleted task entries on refresh.
+- **Updater Preflight Hardening**: Added POSIX `X_OK` check, `whichCache` generation counter, and synced `clearShimCache()` in `process.ts`; failed fast with guidance for WSL updates, reused `buildSpawnSpec` with one PATH-refresh retry on non-WSL updates, cleared probe backoff only on `succeeded`, and stopped caching failed `null` in `pythonPromise`.
+- **Settings Single-Panel Tabs, ARIA & Theme Perf**: Switched Settings to single-panel rendering with full ARIA APG `tablist/tab/tabpanel` (arrow/Home/End keys, `data-focus-key`, search-vs-tab coordination, cached search text); removed global `activeHubSection` and dead code; removed `background-attachment: fixed`, deleted dead T3 CSS, and added `.settings-hub-nav` to all three reduced-transparency/effects/motion fallback blocks.
+- **Conductor Bar UX & A11y**: Read `snapshot.standaloneMode`, preserve topic/drawer on error, guard Enter against IME composition, defensively guard `sync()` and prune disabled workers, add `aria-pressed`/`role="status"`/`aria-controls`, focus the synthesis task after launch, and toast async install/update failures.
+
+### Flag Convergence & Gates
+- **26+1 → 6 switches**: Removed `legacy020CompatEnabled()` (`schemas.ts` and `watchdog.ts`), moved multi-signal mode to `WatchdogConfig.multiSignalMode` (`off | shadow | enforce`), folded 16 ON switches and 1 OFF (`sessionProcessReuse`), removed `sessionT3Layout` and dead env `CLI_TEAM_WATCHDOG_MULTI_SIGNAL`, and deleted the emptied Expert Overrides fold. Only 5 user-facing switches plus 1 internal env-only `opencodeDaemonPool` remain.
+- **Gate Enhancements**: Added an `app.css` 90% warning threshold and optional `--release` / `CLI_TEAM_RELEASE_CHECK=1` clean-tree check in `scripts/check.mjs`, plus `entryParseBytes` and `initializeP95Ms` in `scripts/bench.mjs`.
+
 ## [0.24.0] - 2026-12-22
 
 ### Added

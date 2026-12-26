@@ -110,7 +110,7 @@ function delegate(client, args) {
   return client.request("tools/call", {
     name: "team_delegate",
     arguments: args,
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: os.tmpdir(), additionalDirectories: [] } },
   })
 }
 

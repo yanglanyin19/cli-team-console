@@ -27,9 +27,10 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 14. `team_send` 支持单轮覆写 `model`、`reasoningEffort`、`contextWindow`、`skillIds` 与 `mode`。这些字段只作用于当前追加轮；未提供的字段沿用任务或设置页默认值。`model` 必须来自 `team_provider_models`，`skillIds` 必须来自可见技能目录，`mode` 只能为 `read` 或 `edit`，不得借单轮覆写绕过权限、审批或 scope 边界。
 15. 若 CLI 未安装或未登录，可先调用 `team_doctor` 汇总脱敏环境健康与认证诊断，并给出官方安装/登录入口。`team_provider_install`、`team_provider_update`、`team_provider_add`、`team_provider_remove`、`team_config_set` 均为 `appOnly` UI 写工具（需运行期 `sessionNonce`），**模型侧不得直接调用**，请提示用户前往控制台设置页点击操作；安装/更新进度可通过 `team_snapshot.installJobs` 读取。不要读取凭证文件。
 16. **Playbooks 与 Worktree 审查**：需要多 CLI 并行评审、方案对比或「规划→实现→审查」流水线时，可调用 `team_playbook_list` 与 `team_playbook_run`。写任务完成后，可调用 `team_review_changes` 与 `team_merge_preview` 做只读 Diff 与冲突预检；真实本地合并（`team_merge_apply`）与撤销（`team_merge_undo`）仅限用户在控制台 UI 抽屉触发，禁止由模型侧擅自代执行。
-17. **看门狗只提示不自动杀与接盘预览**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision`、`team_task_retry`、`team_task_takeover`、`team_approve`、`team_approve_batch` 均为 `appOnly` UI 写工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。需要只读预览换人接盘上下文与摘要时，可调用 `team_task_detail({ taskId, takeoverPreview: true })`（无需 `sessionNonce`，只读模式可用）；确认接盘需带 `contextDigest` 在 UI 触发以防 TOCTOU。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
-18. 更新检测优先调用 `team_provider_probe({ checkUpdate: true })`（`team_provider_check_updates` 为已弃用兼容只读入口）；离线或查询失败时说明降级状态，不阻断任务。
-19. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
+17. **借壳主控与团队会议（0.25.0）**：`team_conductor_meeting` 为 `appOnlyWrite` 写工具（需运行期 `sessionNonce`），仅限用户在控制台对话页顶部「借壳主控指挥栏」触发，模型侧不得直接调用。支持 `parallel`（并行会诊）与 `roundtable`（圆桌接力），下游与主控汇总自动注入脱敏、转义、预算化的只读 `<team-readonly-context scope="upstream_summary">` 上游摘要（最多 8 个参会 CLI，禁止递归拉会与混合 Windows/WSL）。
+18. **看门狗只提示不自动杀与接盘预览**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision`、`team_task_retry`、`team_task_takeover`、`team_approve`、`team_approve_batch` 均为 `appOnly` UI 写工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。需要只读预览换人接盘上下文与摘要时，可调用 `team_task_detail({ taskId, takeoverPreview: true })`（无需 `sessionNonce`，只读模式可用）；确认接盘需带 `contextDigest` 在 UI 触发以防 TOCTOU。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
+19. 更新检测优先调用 `team_provider_probe({ checkUpdate: true })`（`team_provider_check_updates` 为已弃用兼容只读入口）；离线或查询失败时说明降级状态，不阻断任务。
+20. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
 
 ## 宿主主导的多轮讨论与总结协议
 

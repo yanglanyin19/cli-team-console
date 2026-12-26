@@ -104,7 +104,7 @@ export async function runHeadlessProcess(input: {
       task.id,
       unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
     )
-  }, featureEnabled("eventFrameCoalesce"))
+  }, true)
   const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => eventSink.push(event)
   /**
    * 判断某条 error 事件是否属于“可能被剥离可选参数重试”的启动参数拒绝。
@@ -206,7 +206,7 @@ export async function runHeadlessProcess(input: {
   const opencodeContextEnv = input.opencodeContextEnv ?? (await import("./models.js")).buildOpenCodeContextEnv({
     providerId: task.providerId,
     standalone: store.config.providers.opencode?.opencodeStandalone === true,
-    enabled: featureEnabled("opencodeContextInjection"),
+    enabled: true,
     modelSnapshot: task.modelSnapshot,
     existing: process.env.OPENCODE_CONFIG_CONTENT,
   })
@@ -237,6 +237,7 @@ export async function runHeadlessProcess(input: {
         mode: watchdogSettings.mode,
         idleTimeoutMs: watchdogSettings.idleTimeoutMs,
         autoKillAfterMs: watchdogSettings.autoKillAfterMs,
+        multiSignalMode: watchdogSettings.multiSignalMode,
         isPaused: () => runtime.pendingApprovals.length > 0,
         files: () => ({
           logFile: path.join(store.paths.logs, `${task.id}.jsonl`),

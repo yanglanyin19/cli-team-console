@@ -117,7 +117,7 @@ export function taskStatusSummary(task: TeamTask): string {
 }
 
 export function isStandaloneContext(context?: RequestContext): boolean {
-  return Boolean((context as { standalone?: boolean } | undefined)?.standalone ?? process.argv.includes("--mode=standalone"))
+  return context?.standalone === true
 }
 
 export function workspaceRootsFromContext(context?: RequestContext): string[] {
@@ -146,6 +146,11 @@ export function resolveDelegateContext(context: RequestContext, tasks: ReadonlyA
     .filter((item): item is string => !!item?.trim() && !isPluginRootPath(item))
   if (hostRoots.length > 0) return context
   const taskCwd = tasks.find((t) => t.cwd?.trim())?.cwd?.trim()
-  const fallbackCwd = taskCwd || process.cwd()
-  return { ...context, cwd: fallbackCwd, additionalDirectories: [], workspaceRoots: [] }
+  if (taskCwd) {
+    return { ...context, cwd: taskCwd, additionalDirectories: [], workspaceRoots: [] }
+  }
+  if (isPluginRootPath(process.cwd())) {
+    throw new Error("未提供有效工作目录，且当前进程目录为插件根目录，已拒绝回退；请显式指定项目目录 cwd")
+  }
+  return { ...context, cwd: process.cwd(), additionalDirectories: [], workspaceRoots: [] }
 }

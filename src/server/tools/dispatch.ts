@@ -8,12 +8,13 @@ import type {
   TeamTask,
 } from "../../shared/types.js"
 import { buildSnapshotAssets } from "../assets.js"
-import { avatarCustomUploadEnabled, buildSnapshotAvatarsWithPocket } from "../avatars.js"
+import { buildSnapshotAvatarsWithPocket } from "../avatars.js"
 import { computeApprovalBatchDigest } from "../approval-policy.js"
 import { collectPendingSeed } from "../task-approvals.js"
-import { featureEnabled, featureFlags } from "../features.js"
+import { buildTeamMeetingPlan } from "../conductor.js"
+import { featureFlags } from "../features.js"
 import { recordMetric } from "../metrics.js"
-import { clearSnapshotCache, saveSnapshotCache } from "../snapshot-cache.js"
+import { saveSnapshotCache } from "../snapshot-cache.js"
 import { serverIdentity } from "../process-identity.js"
 import { skillCatalogEntries } from "../skills.js"
 import { buildTakeoverRelay, validateTakeoverTarget } from "../task-recovery.js"
@@ -79,7 +80,6 @@ async function buildSnapshot(
     ? allRecentTasks
     : allRecentTasks.filter((task) => isSameSessionTask(task, currentSessionId))
   const incremental = deltaOptions?.incremental === true &&
-    featureEnabled("incrementalSnapshot") &&
     typeof deltaOptions?.sinceRevision === "number" &&
     deltaOptions.sinceRevision > 0 &&
     deltaOptions.sinceRevision < deps.store.revision
@@ -151,7 +151,7 @@ async function buildSnapshot(
       ...snapshotAssets,
       avatars: snapshotAvatars,
     },
-    features: { ...featureFlags(), avatarCustomUpload: avatarCustomUploadEnabled() },
+    features: featureFlags(),
     // Always present: process identity is a read-only diagnostic and is not
     // gated by any feature switch.
     serverIdentity: serverIdentity(),
@@ -177,12 +177,8 @@ async function buildSnapshot(
         _perf: perf,
       }
     : { ...snapshot, _perf: perf }
-  if (featureEnabled("snapshotDiskCache") && !incremental) {
+  if (!incremental) {
     saveSnapshotCache(deps.store.paths, result)
-  } else if (!featureEnabled("snapshotDiskCache")) {
-    // 开关关闭时必须清掉磁盘旧快照：否则下次启动快路径仍会回放旧缓存，
-    // 表现为“关掉首屏缓存却仍看到旧数据”。
-    clearSnapshotCache(deps.store.paths)
   }
   recordMetric(deps.store.paths, "snapshot", {
     refreshMs: perf.refreshMs,
@@ -517,6 +513,32 @@ async function handleTeamWait(
   })
 }
 
+function assertWindowsWslIsolation(
+  cfg: ToolDependencies["store"]["config"],
+  tasks: ReadonlyArray<{ providerId?: string; memberId?: string; cwd?: string }>,
+  contextCwd?: string,
+): void {
+  if (process.platform !== "win32") return
+  for (const item of tasks) {
+    const pid = item.memberId ? cfg.members?.[item.memberId]?.providerId : item.providerId
+    if (!pid || pid === "auto") continue
+    const p = cfg.providers[pid]
+    if (!p) continue
+    const exec = p.custom?.executable?.trim() || p.executable
+    const isWslCli = exec.startsWith("/")
+    const rawCwd = (item.cwd ?? contextCwd ?? "").trim()
+    if (!isWslCli && rawCwd.startsWith("/")) {
+      throw new Error(`Windows CLI（${p.name}）与 WSL 已彻底隔离，不接受 Linux 路径 ${rawCwd}；请改用 WSL CLI 或传入 Windows 目录`)
+    }
+    if (isWslCli && rawCwd && !rawCwd.startsWith("/")) {
+      throw new Error(`WSL CLI（${p.name}）与 Windows 已彻底隔离，不接受 Windows 路径 ${rawCwd}；请改用 Windows CLI 或传入 WSL 发行版路径`)
+    }
+    if (isWslCli && rawCwd.startsWith("/mnt/")) {
+      throw new Error(`WSL CLI（${p.name}）拒绝使用 /mnt 跨文件系统路径 ${rawCwd}；请传入发行版本地路径`)
+    }
+  }
+}
+
 async function handleTeamDelegate(
   args: Record<string, unknown>,
   context: RequestContext,
@@ -528,19 +550,7 @@ async function handleTeamDelegate(
   const requestTitle = args.title === undefined ? undefined : assertPlainText(args.title, "title", 1000)
   const executionMode = optionalExecutionMode(args.executionMode, "executionMode")
   const tasks = args.tasks.map(parseDelegateTask)
-  if (process.platform === "win32") {
-    const cfg = deps.store.config
-    for (const item of tasks) {
-      const pid = item.memberId ? cfg.members?.[item.memberId]?.providerId : item.providerId
-      if (!pid || pid === "auto") continue
-      const p = cfg.providers[pid]
-      const exec = p ? (p.custom?.executable?.trim() || p.executable) : ""
-      const rawCwd = (item.cwd ?? context.cwd ?? "").trim()
-      if (p && !exec.startsWith("/") && rawCwd.startsWith("/")) {
-        throw new Error(`Windows CLI（${p.name}）与 WSL 已彻底隔离，不接受 Linux 路径 ${rawCwd}；请改用 WSL CLI 或传入 Windows 目录`)
-      }
-    }
-  }
+  assertWindowsWslIsolation(deps.store.config, tasks, context.cwd)
   const delegateContext = resolveDelegateContext(context, tasks)
   const result = await deps.tasks.delegate(
     { title: requestTitle, executionMode, tasks: tasks as DelegateInput["tasks"] },
@@ -551,6 +561,74 @@ async function handleTeamDelegate(
     run: result.run,
     tasks: structuredTasks,
   })
+}
+
+async function handleTeamMeetingStart(
+  args: Record<string, unknown>,
+  context: RequestContext,
+  deps: ToolDependencies,
+): Promise<ToolCallResult> {
+  const name = "team_conductor_meeting"
+  if (process.env.CLI_TEAM_TASK_ID) {
+    throw new Error("禁止在子任务进程内递归拉起团队会议")
+  }
+  assertKeys(args, ["topic", "conductorProviderId", "workerProviderIds", "mode", "cwd", "readOnly"], name)
+  const topic = assertPlainText(args.topic, "topic", 4000)
+  const workerProviderIds = stringArray(args.workerProviderIds, "workerProviderIds", 8)
+  if (workerProviderIds.length === 0) throw new Error("workerProviderIds 至少需要 1 个参会 CLI")
+  const conductorProviderId = optionalString(args.conductorProviderId, "conductorProviderId", 80)
+  if (args.mode !== undefined && args.mode !== "parallel" && args.mode !== "roundtable") {
+    throw new Error("mode 只能是 parallel 或 roundtable")
+  }
+  const mode = args.mode
+  const cwd = asPath(args.cwd, "cwd")
+  if (args.readOnly !== undefined && typeof args.readOnly !== "boolean") {
+    throw new Error("readOnly 必须是布尔值")
+  }
+  const readOnly = args.readOnly === undefined ? true : args.readOnly
+  const plan = buildTeamMeetingPlan(
+    deps.store.config,
+    {
+      topic,
+      conductorProviderId,
+      workerProviderIds,
+      mode,
+      cwd,
+      readOnly,
+    },
+    deps.store.health,
+  )
+  assertWindowsWslIsolation(deps.store.config, plan.delegateInput.tasks, context.cwd)
+  // 禁止无意识混合宿主与 WSL CLI：若同一批任务包含 Windows 与 WSL CLI 则 fail-closed 拒绝。
+  if (process.platform === "win32") {
+    let hasWin = false
+    let hasWsl = false
+    for (const item of plan.delegateInput.tasks) {
+      const p = deps.store.config.providers[item.providerId]
+      const exec = p ? (p.custom?.executable?.trim() || p.executable) : ""
+      if (exec.startsWith("/")) hasWsl = true
+      else hasWin = true
+    }
+    if (hasWin && hasWsl) {
+      throw new Error("同一场团队会议禁止混合 Windows 与 WSL CLI，请分开拉起")
+    }
+  }
+  const delegateContext = resolveDelegateContext(context, plan.delegateInput.tasks)
+  const result = await deps.tasks.delegate(plan.delegateInput, delegateContext)
+  const structuredTasks = result.tasks.map((task) => taskSummary(task))
+  return ok(
+    `已拉起团队会议（${plan.mode === "roundtable" ? "圆桌接力" : "并行会诊"}，主控壳：${plan.conductorProviderId}，共 ${structuredTasks.length} 个任务）`,
+    {
+      meeting: {
+        title: plan.title,
+        mode: plan.mode,
+        conductorProviderId: plan.conductorProviderId,
+        workerProviderIds: plan.workerProviderIds,
+      },
+      run: result.run,
+      tasks: structuredTasks,
+    },
+  )
 }
 
 async function handleTeamSend(
@@ -709,6 +787,8 @@ export async function dispatchTool(
       return await handleTeamWait(args, context, deps)
     case "team_delegate":
       return await handleTeamDelegate(args, context, deps)
+    case "team_conductor_meeting":
+      return await handleTeamMeetingStart(args, context, deps)
     case "team_send":
       return await handleTeamSend(args, context, deps)
     case "team_watchdog_decision":

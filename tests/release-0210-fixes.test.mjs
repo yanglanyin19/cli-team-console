@@ -255,6 +255,7 @@ test("watchdog enforce+shadow defers without a 1ms busy re-arm loop", async (t) 
       listChildren: async () => [],
       isPaused: () => false,
       shadowMultiSignal: true,
+      multiSignalMode: "enforce",
       cpuUsageMs: () => (cpu += 15),
       onSignal: (_s, meta) => { if (meta.decision === "defer") defers += 1 },
       onNotice: () => {},

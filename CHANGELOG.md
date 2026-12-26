@@ -4,6 +4,25 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.25.0] - 2026-12-26
+
+### 新增
+- **借壳主控与一键团队会议（`conductor.ts` / `conductor-bar.ts` / `team_conductor_meeting`）**：对话页顶部新增指挥栏，支持持久化 `conductorProviderId` 并发起「并行会诊 / 圆桌接力」多 CLI 会议；工具数更新为 41 个，其中 `team_conductor_meeting` 纳入 `appOnlyWrite` 写策略（17 个，需运行期 `sessionNonce`），严格校验 `readOnly` 布尔值、最多 8 个参会 CLI、禁递归拉会与 Windows/WSL 双向隔离。
+- **真实上游摘要注入（修复空壳接力）**：`task-scheduler.ts` 新增解耦 `memberView` 的 `buildUpstreamContextBlocks()`，按 `dependsOn` 自动向圆桌下游与主控汇总注入脱敏/转义/预算化的只读 `<team-readonly-context scope="upstream_summary">` 摘要；`roundtable` 第 N 个 worker 依赖全部前序 worker。
+- **Standalone 就绪探针与 `npm start`**：新增 `npm start` 与 `/api/health`（`GET`/`HEAD`，区分就绪态返回 `200`/`503`，含 `version`/`uptimeMs`/`mode`，不暴露 `sessionActive` 且有意不刷新空闲超时）。
+
+### 修复与硬化
+- **消除 PTY 误判与 `standaloneMode` 分裂**：保持显式 `--mode=standalone` 并拒绝非法 `--mode=*` 参数（不再用 `process.stdin.isTTY` 猜测）；`RequestContext` 与 `core.ts` 统一注入 `standalone` 布尔值，移除 `tools/shared.ts` 的 `argv` 兜底；禁止 `resolveDelegateContext` 在无宿主根时静默回退插件根目录。
+- **OpenCode 守护进程池止血与解绑**：`opencode-daemon.ts` 保留 `ref`'d `delay()` 并在子进程已退出/触发 `exit`/`error` 时即时唤醒；`ensureSlot()` 在 `inUse > 0` 探针超时时返回 `fallbackReason` 避免误杀在跑任务；Windows 退出强杀改 `spawnSync`（2s 超时）；v0.25.0 在 `task-execution.ts` 解绑生产 `acquire()`（OpenCode 2.6.6 认证与端口 TOCTOU 重构排期 v0.26）。
+- **Store 复合签名防漏扫**：`storeIdleSkipScan` 升级为目录 `mtimeMs` + 排序 `.json` 文件名集合复合签名，并在外部删除文件时同步移除条目，修复 FAT32/9p 等粗粒度文件系统同秒漏扫缺陷。
+- **更新预检硬化**：`process.ts` 在 POSIX 补 `access(X_OK)`、`whichCache` 加 generation 并在清理时同步调用 `clearShimCache()`；`health.ts` 对 WSL 更新提前 fail-fast 并提示手动更新，非 WSL 更新复用 `buildSpawnSpec` 并在首次 miss 时刷新 PATH 重试一次，仅在命令成功时清除退避缓存；`pythonPromise` 失败不再永久缓存 `null`。
+- **设置中心单面板、完整 ARIA 与主题性能优化**：设置页改为单面板切换与完整 ARIA APG `tablist/tab/tabpanel`（含方向键/Home/End、`data-focus-key`、搜索态清空单一选中与 `focusSection` 联动、缓存搜索文本）；移除全局 `activeHubSection` 与死代码；`styles.css` 移除 `background-attachment: fixed`、清理 T3 死样式，并将 `.settings-hub-nav` 纳入三处无障碍/性能降级块（`reduced-transparency` / `data-reduced-effects` / `reduced-motion`）。
+- **Conductor Bar 体验与无障碍修复**：徽标改为读取 `snapshot.standaloneMode`、发起失败保留议题与抽屉、Enter 补 IME `isComposing` 守卫、`sync()` 异常防护并自动清理禁用成员、补全 `aria-pressed`/`role="status"`/`aria-controls`；拉起后优先聚焦主控汇总任务；异步安装/更新失败补发 toast。
+
+### 旗标收敛与门禁升级
+- **26+1 → 6 个开关**：拆除 `legacy020CompatEnabled()`（`schemas.ts` 与 `watchdog.ts`），将多信号判活迁至显式 `WatchdogConfig.multiSignalMode`（`off | shadow | enforce`），固化 16 项默认开启能力与 1 项默认关闭（`sessionProcessReuse`），物理删除 `sessionT3Layout` 与死 env `CLI_TEAM_WATCHDOG_MULTI_SIGNAL`，移除空置的「专家覆盖」面板；保留 5 个用户开关 + 1 个内部 env-only `opencodeDaemonPool`（配置补丁拒绝持久化内部开关）。
+- **门禁增强**：`scripts/check.mjs` 新增 `app.css` 90% 警告线与可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 洁净树校验；`scripts/bench.mjs` 新增 `entryParseBytes` 与 `initializeP95Ms`。
+
 ## [0.24.0] - 2026-12-22
 
 ### 新增

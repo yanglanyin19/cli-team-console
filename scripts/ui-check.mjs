@@ -485,27 +485,12 @@ try {
   })
   await evaluateApp(`document.querySelector('.settings-back')?.click()`)
 
-  // ---- 正交回退开关的 UI 降级 ----
-  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark&switches=memberView:0`, 1200, 900)
-  await waitFor(`!!document.querySelector('.flow-root')`)
-  await evaluateApp(`document.querySelector('.settings-btn').click()`)
-  await waitFor(`document.body.textContent.includes('团队设置')`)
-  await evaluateApp(`document.querySelector('[data-settings-nav="safety"]')?.click()`)
-  report.cases.push({
-    name: "switch-member-view-off-provider-fallback",
-    ok: await evaluateApp(`(() => {
-      const note=document.querySelector('.members-section [data-member-view="off"]');
-      return !!note && note.textContent.includes('回退为 Provider 基础视图') && !document.querySelector('.member-grid');
-    })()`),
-  })
-  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark&switches=flowDataSource:0`, 1200, 900)
+  // ---- v0.25.0: 已固化默认开启的成员视图 / DAG 投影 / 画布均恒常生效 ----
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
   await waitFor(`!!document.querySelector('.flow-root')`)
   report.cases.push({
-    name: "switch-flow-data-source-off-legacy-projection",
-    ok: await evaluateApp(`(() => {
-      const note=document.querySelector('[data-flow-projection="legacy_status"]');
-      return !!note && note.textContent.includes('旧的状态排序') && document.querySelectorAll('.flow-node').length >= 6;
-    })()`),
+    name: "flow-dag-permanently-enabled",
+    ok: await evaluateApp(`!document.querySelector('[data-flow-projection="legacy_status"]') && document.querySelectorAll('.flow-node').length >= 6`),
     noOverflow: await noOverflow(),
   })
 
@@ -622,18 +607,12 @@ try {
     })()`),
   })
 
-  // ---- flow / settings 验证收口 ----
-  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark&switches=flowCanvas:0`, 1200, 900)
-  await waitFor(`!!document.querySelector('.flow-root') && document.querySelectorAll('.flow-node').length === 6`)
+  // ---- flow / settings 验证收口（画布在 v0.25.0 固化常开） ----
+  await navigate(`${preview.url}/?theme=dark&view=flow&preset=dark`, 1200, 900)
+  await waitFor(`!!document.querySelector('.flow-canvas[data-canvas-ready="true"]') && document.querySelectorAll('.flow-node').length === 6`)
   report.cases.push({
-    name: "switch-flow-canvas-off-static-lanes",
-    ok: await evaluateApp(`(() => {
-      return !document.querySelector('.flow-canvas')
-        && document.querySelectorAll('.flow-lane').length >= 1
-        && !!document.querySelector('.flow-grid')
-        && document.querySelectorAll('.flow-node').length === 6
-        && !document.querySelector('[data-flow-projection="legacy_status"]');
-    })()`),
+    name: "flow-canvas-permanently-enabled",
+    ok: await evaluateApp(`!!document.querySelector('.flow-canvas') && document.querySelectorAll('.flow-node').length === 6 && !document.querySelector('[data-flow-projection="legacy_status"]')`),
     noOverflow: await noOverflow(),
   })
 
@@ -1030,27 +1009,27 @@ try {
     })()`),
   })
 
-  // ---- 0.18.0 三栏工作台（t3）强断言验收 ----
-  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark&switches=sessionT3Layout:1`, 1280, 900)
-  await waitFor(`!!document.querySelector('.chat-view[data-layout="t3"] .chat-center')`, 8000)
+  // ---- v0.25.0 自适应对话工作台 + Conductor Bar 强断言验收 ----
+  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark`, 1280, 900)
+  await waitFor(`!!document.querySelector('.chat-view[data-layout="adaptive"]') && !!document.querySelector('[data-conductor-bar]')`, 8000)
   report.cases.push({
-    name: "chat-t3-three-column-workbench",
+    name: "chat-adaptive-and-conductor-bar",
     noOverflow: await noOverflow(),
     ok: await evaluateApp(`(() => {
-      const view=document.querySelector('.chat-view[data-layout="t3"]');
-      if(!view) return false;
-      const rail=view.querySelector('.chat-rail');
-      const center=view.querySelector('.chat-center');
-      const insp=view.querySelector('.chat-inspector');
-      if(!rail||!center||!insp) return false;
-      const inside=!!center.querySelector('.chat-toolbar') && !!center.querySelector('.chat-stream') && !!center.querySelector('textarea[data-chat-input]');
-      const titles=[...insp.querySelectorAll('.chat-insp-title')].map(n=>n.textContent);
-      const disc=insp.querySelector('[data-inspector-disclaimer]')?.textContent??'';
-      const railOk=rail.querySelectorAll('.chat-rail-item').length>0 || !!rail.querySelector('.chat-rail-empty');
-      return inside && railOk && titles.includes('审批') && titles.includes('工具事件') && titles.includes('变更文件') && disc.includes('非文件级 Diff');
+      const bar = document.querySelector('[data-conductor-bar]');
+      const toggle = bar?.querySelector('.conductor-meeting-btn');
+      const drawer = bar?.querySelector('.conductor-meeting-drawer');
+      if (!bar || !toggle || !drawer) return false;
+      const ariaCtrl = toggle.getAttribute('aria-controls');
+      if (!ariaCtrl || drawer.id !== ariaCtrl) return false;
+      if (toggle.getAttribute('aria-expanded') !== 'false' || !drawer.hidden) return false;
+      toggle.click();
+      const opened = toggle.getAttribute('aria-expanded') === 'true' && !drawer.hidden;
+      toggle.click();
+      return opened && toggle.getAttribute('aria-expanded') === 'false' && drawer.hidden;
     })()`),
   })
-  await evaluateApp(`document.querySelector('.chat-rail-item[data-rail-task="task_demo_1"]')?.click()`)
+  await evaluateApp(`(() => { const d = document.querySelector('[data-chat-show-delegates]'); if (d && !d.checked) { d.checked = true; d.dispatchEvent(new Event('change', { bubbles: true })); } const s = document.querySelector('#chat-session'); if (s) { s.value = 'task_demo_1'; s.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
   await waitFor(`document.querySelectorAll('.chat-stream details.chat-capsule[data-event-type="tool"]').length >= 1`, 8000)
   report.cases.push({
     name: "chat-tool-event-collapsible-capsule",
@@ -1115,7 +1094,7 @@ try {
     snapshot.revision = (snapshot.revision || 0) + 1;
     send({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[],structuredContent:Object.assign({},snapshot,{view:'预览'})}});
   })()`)
-  await evaluateApp(`document.querySelector('.chat-rail-item[data-rail-task="task_demo_5"]')?.click()`)
+  await evaluateApp(`(() => { const s = document.querySelector('#chat-session'); if (s) { s.value = 'task_demo_5'; s.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
   await waitFor(`!!document.querySelector('[data-task-recovery]')`, 8000)
   await evaluateApp(`document.querySelector('[data-task-retry]')?.click()`)
   await waitFor(`document.querySelector('[data-task-retry]')?.disabled === false`, 8000)
@@ -1146,17 +1125,12 @@ try {
     name: "settings-wsl-source-pill",
     ok: await evaluateApp(`document.querySelector('.provider-card[data-provider-id="codex"] [data-wsl-source="Ubuntu-24.04"]')?.textContent?.includes('WSL · Ubuntu-24.04') === true`),
   })
-  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark&switches=sessionT3Layout:1`, 360, 760)
-  await waitFor(`!!document.querySelector('.chat-view[data-layout="t3"]')`, 8000)
+  await navigate(`${preview.url}/?theme=dark&view=chat&preset=dark`, 360, 760)
+  await waitFor(`!!document.querySelector('.chat-view[data-layout="adaptive"]')`, 8000)
   report.cases.push({
-    name: "chat-t3-narrow-collapses-rail-and-inspector",
+    name: "chat-narrow-360-no-overflow",
     noOverflow: await noOverflow(),
-    ok: await evaluateApp(`(() => {
-      const view=document.querySelector('.chat-view[data-layout="t3"]');
-      const rail=view?.querySelector('.chat-rail');
-      const insp=view?.querySelector('.chat-inspector');
-      return !!view && !!rail && !!insp && getComputedStyle(rail).display==='none' && getComputedStyle(insp).display==='none';
-    })()`),
+    ok: await evaluateApp(`!!document.querySelector('.chat-view[data-layout="adaptive"]') && !!document.querySelector('[data-conductor-bar]')`),
   })
   // ---- Custom avatar: MCP resource channel with tool-call fallback ----
   const avatarSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff00ff"/></svg>'
@@ -1357,8 +1331,28 @@ try {
   report.cases.push({
     name: "settings-max-5-user-switches",
     ok: await evaluateApp(`(() => {
-      const user = [...document.querySelectorAll('input[data-feature-switch]')].filter((el) => !el.closest('[data-expert-overrides]'));
-      return user.length >= 1 && user.length <= 5;
+      const expert = document.querySelector('[data-expert-overrides]');
+      const all = [...document.querySelectorAll('input[data-feature-switch]')];
+      return !expert && all.length >= 1 && all.length <= 5;
+    })()`),
+  })
+  report.cases.push({
+    name: "settings-single-panel-aria-tabs-and-keyboard",
+    ok: await evaluateApp(`(() => {
+      const nav = document.querySelector('.settings-hub-nav');
+      if (!nav || nav.getAttribute('role') !== 'tablist') return false;
+      const tabs = [...nav.querySelectorAll('[role="tab"]')];
+      const panels = [...document.querySelectorAll('[role="tabpanel"]')];
+      if (tabs.length !== 6 || panels.length !== 6) return false;
+      const visible = panels.filter((p) => !p.hidden);
+      if (visible.length !== 1) return false;
+      const active = tabs.find((t) => t.getAttribute('aria-selected') === 'true');
+      if (!active || active.getAttribute('aria-controls') !== visible[0].id) return false;
+      active.focus();
+      active.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      const nextVisible = panels.filter((p) => !p.hidden);
+      const nextActive = tabs.find((t) => t.getAttribute('aria-selected') === 'true');
+      return nextVisible.length === 1 && !!nextActive && nextActive !== active && nextActive.getAttribute('aria-controls') === nextVisible[0].id;
     })()`),
   })
 
@@ -1537,6 +1531,20 @@ try {
     const shot = await send("Page.captureScreenshot", { format: "png" }, sessionId)
     await writeFile(path.join(artifacts, `theme-${themeId}.png`), Buffer.from(shot.data, "base64"))
   }
+  await evaluateApp(`(() => { const sel = document.querySelector('#setting-theme'); if (sel) { sel.value = 'liquid-glass'; sel.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
+  await waitFor(`document.documentElement.dataset.theme === 'liquid-glass'`, 8000)
+  report.cases.push({
+    name: "liquid-glass-nav-reduced-effects-degradation",
+    ok: await evaluateApp(`(() => {
+      const nav = document.querySelector('.settings-hub-nav');
+      if (!nav) return false;
+      const withGlass = getComputedStyle(nav).backdropFilter || getComputedStyle(nav).webkitBackdropFilter || '';
+      document.documentElement.dataset.reducedEffects = 'true';
+      const degraded = getComputedStyle(nav).backdropFilter || getComputedStyle(nav).webkitBackdropFilter || '';
+      delete document.documentElement.dataset.reducedEffects;
+      return withGlass.includes('blur') && (degraded === 'none' || degraded === '');
+    })()`),
+  })
   await evaluateApp(`(() => { const sel = document.querySelector('#setting-theme'); if (sel) { sel.value = 'dark'; sel.dispatchEvent(new Event('change', { bubbles: true })); } })()`)
   await waitFor(`document.documentElement.dataset.theme === 'dark'`, 8000)
 

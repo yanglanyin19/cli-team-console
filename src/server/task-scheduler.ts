@@ -17,7 +17,6 @@ import type { AcpPermissionOption, AcpSessionInfo, AcpSessionRunner } from "./ac
 import type { ProcessWatchdog } from "./watchdog.js"
 import type { ApprovalClassification } from "./approval-policy.js"
 import { detectScopeOverlaps } from "./concurrency-guard.js"
-import { featureEnabled } from "./features.js"
 import { isWslCommand } from "./process.js"
 import { processStartTime } from "./process-identity.js"
 import type { SelectedSkill } from "./skills.js"
@@ -39,6 +38,8 @@ export interface RequestContext {
   sessionId?: string
   /** 运行期由控制台 UI 注入并回传的防混淆代理 Nonce。 */
   sessionNonce?: string
+  /** 统一传输模式事实源：由 core.ts toolContext 显式注入，不再各自探测 process.argv。 */
+  standalone?: boolean
   /** MCP notifications/cancelled 传入的中断信号。 */
   signal?: AbortSignal
 }
@@ -532,7 +533,7 @@ export async function prepareDelegateBatch(input: {
       ...(scopePaths ? { scopePaths } : {}),
       origin: item.origin === "chat" ? "chat" : "delegate",
     }
-    if (member && featureEnabled("memberView")) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
+    if (member) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
     prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
   }
 
@@ -629,11 +630,28 @@ export function hasConcurrentSameProvider(store: Store, active: ReadonlySet<stri
 }
 
 /**
+ * Read-only upstream summary block decoupled from `memberView`: whenever a task
+ * declares `dependsOn` (e.g. `team_conductor_meeting` roundtable/synthesis or
+ * plain DAG chains without member snapshots), downstream CLIs receive redacted,
+ * angle-escaped, budgeted non-instructional summaries of their upstream tasks.
+ */
+export function buildUpstreamContextBlocks(store: Store, task: TeamTask): string[] {
+  if (!task.dependsOn?.length) return []
+  const context = buildTeamContext({
+    scope: "upstream_summary",
+    tasks: store.listTasks(),
+    currentTaskId: task.id,
+    sessionId: task.sessionId,
+    upstreamTaskIds: task.dependsOn,
+  })
+  return context.text ? [context.text] : []
+}
+
+/**
  * Read-only member blocks: a recommendation brief plus the whitelisted,
  * redacted, budgeted collaboration context.
  */
 export function buildMemberBlocks(store: Store, task: TeamTask): string[] {
-  if (!featureEnabled("memberView")) return []
   const snapshot = task.memberSnapshot
   if (!snapshot) return []
   const blocks = [buildMemberBrief(snapshot)]

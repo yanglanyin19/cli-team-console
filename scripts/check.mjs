@@ -27,6 +27,7 @@ const SERVER_CHUNKS_WARN_LIMIT = 630_000
 const SERVER_CORE_LIMIT = 204_000
 const APP_JS_LIMIT = 404 * 1024
 const APP_CSS_LIMIT = 114 * 1024
+const APP_CSS_WARN_LIMIT = Math.floor(APP_CSS_LIMIT * 0.9)
 const DIST_TOTAL_LIMIT = 1_152_000
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
@@ -345,13 +346,15 @@ function evaluateFreshness({ buildVersion, packageVersion, builtAt, maxSrcMtimeM
  * Build provenance: build.json must identify the commit it was built from and
  * whether the worktree had uncommitted changes.
  */
-function evaluateBuildProvenance({ commit, dirty }) {
+function evaluateBuildProvenance({ commit, dirty, requireClean = false }) {
   const problems = []
   if (typeof commit !== "string" || commit.trim().length === 0) {
     problems.push(`dist/build.json commit must be a non-empty string: ${String(commit)}`)
   }
   if (typeof dirty !== "boolean") {
     problems.push(`dist/build.json dirty must be boolean: ${String(dirty)}`)
+  } else if (requireClean && dirty !== false) {
+    problems.push("dist/build.json dirty must be false for release builds (commit changes before releasing)")
   }
   return problems
 }
@@ -683,8 +686,12 @@ async function main() {
   }
   const dist = await distStats()
   const serverChunks = evaluateServerChunks({ distSizes: dist.sizes })
+  const cssBytes = dist.sizes?.["app.css"]
   const warnings = [
     ...serverChunks.warnings,
+    ...(Number.isFinite(cssBytes) && cssBytes > APP_CSS_WARN_LIMIT
+      ? [`dist/app.css ${cssBytes}B exceeds 90% warning threshold ${APP_CSS_WARN_LIMIT}B (limit ${APP_CSS_LIMIT}B)`]
+      : []),
     ...evaluateFileLineWarnings({ fileLines }),
   ]
   for (const warning of warnings) console.warn(`warn: ${warning}`)
@@ -714,7 +721,8 @@ async function main() {
         builtAt: buildInfo.builtAt,
         maxSrcMtimeMs: src.maxMtimeMs,
       }))
-      failures.push(...evaluateBuildProvenance({ commit: buildInfo.commit, dirty: buildInfo.dirty }))
+      const requireClean = process.argv.includes("--release") || process.env.CLI_TEAM_RELEASE_CHECK === "1"
+      failures.push(...evaluateBuildProvenance({ commit: buildInfo.commit, dirty: buildInfo.dirty, requireClean }))
     } catch {
       failures.push("dist/build.json is not valid JSON")
     }
@@ -742,6 +750,7 @@ export {
   DIST_REQUIRED,
   DIST_TOTAL_LIMIT,
   APP_CSS_LIMIT,
+  APP_CSS_WARN_LIMIT,
   APP_JS_LIMIT,
   FILE_LINE_LIMITS,
   FILE_LINE_WARNINGS,

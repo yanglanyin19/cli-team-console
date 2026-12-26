@@ -207,9 +207,9 @@ test("P0-4: persistRelaySnapshot writes mode 0o600 & TOCTOU digest mismatch is r
   await store.flushAll()
 })
 
-test("P0-3/D4: frozen tool count (40), appOnlyWrite markers, READ_POLICY visibility & deprecated labels", async () => {
+test("P0-3/D4: tool count (41), appOnlyWrite markers (17), READ_POLICY visibility & deprecated labels", async () => {
   const defs = toolsMod.toolDefinitions()
-  assert.equal(defs.length, 40, "tool count must remain frozen at 40")
+  assert.equal(defs.length, 41, "tool count must be 41 with team_conductor_meeting")
 
   // team_provider_models and team_provider_check_updates are READ_POLICY and NOT hidden behind appOnlyMeta
   const modelsDef = defs.find((d) => d.name === "team_provider_models")
@@ -228,7 +228,8 @@ test("P0-3/D4: frozen tool count (40), appOnlyWrite markers, READ_POLICY visibil
 
   // Every appOnly write tool explicitly declares _meta.appOnlyWrite: true AND TOOL_POLICIES has appOnlyWrite: true
   const appOnlyWriters = defs.filter((d) => d._meta?.ui?.visibility?.includes("app") && d.annotations?.readOnlyHint === false)
-  assert.equal(appOnlyWriters.length, 16)
+  assert.equal(appOnlyWriters.length, 17)
+  assert.ok(appOnlyWriters.some((d) => d.name === "team_conductor_meeting"))
   for (const def of appOnlyWriters) {
     assert.equal(def._meta?.appOnlyWrite, true, `${def.name} missing _meta.appOnlyWrite: true`)
   }

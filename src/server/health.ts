@@ -375,7 +375,16 @@ export class HealthService {
    */
   resolvePython(): Promise<PythonResolution | null> {
     if (!this.pythonPromise) {
-      this.pythonPromise = this.detectPython().catch(() => null)
+      const pending = this.detectPython()
+        .then((resolved) => {
+          if (!resolved && this.pythonPromise === pending) this.pythonPromise = null
+          return resolved
+        })
+        .catch(() => {
+          if (this.pythonPromise === pending) this.pythonPromise = null
+          return null
+        })
+      this.pythonPromise = pending
     }
     return this.pythonPromise
   }
@@ -473,7 +482,7 @@ export class HealthService {
       await existing.catch(() => undefined)
     }
     const backoff = this.probeFailures.get(providerId)
-    if (featureEnabled("healthProbeCache") && !options.force && !options.fresh && backoff && backoff.until > Date.now()) {
+    if (!options.force && !options.fresh && backoff && backoff.until > Date.now()) {
       const cached = this.store.health[providerId]
       if (cached) return { ...cached, source: "stale-cache" as const, cachedAt: cached.checkedAt }
     }
@@ -481,9 +490,7 @@ export class HealthService {
     if (!options.force && !options.fresh && Date.now() - last < 15_000) {
       const cached = this.store.health[providerId]
       if (cached) {
-        return featureEnabled("healthProbeCache")
-          ? { ...cached, source: "cache" as const, cachedAt: cached.checkedAt }
-          : cached
+        return { ...cached, source: "cache" as const, cachedAt: cached.checkedAt }
       }
     }
     let promise: Promise<ProviderHealth>
@@ -498,7 +505,7 @@ export class HealthService {
         const until = Date.now() + Math.min(30_000 * 2 ** (count - 1), 5 * 60_000)
         this.probeFailures.set(providerId, { count, until })
         const cached = this.store.health[providerId]
-        if (featureEnabled("healthProbeCache") && !options.force && !options.fresh && cached) {
+        if (!options.force && !options.fresh && cached) {
           return { ...cached, source: "stale-cache" as const, cachedAt: cached.checkedAt }
         }
         throw error
@@ -688,7 +695,7 @@ export class HealthService {
           },
           capabilities,
           checkedAt,
-          source: featureEnabled("healthProbeCache") ? "live" : "host",
+          source: "live",
         }
         this.lastProbe.set(providerId, Date.now())
         return this.store.updateHealth(providerId, health)
@@ -711,7 +718,7 @@ export class HealthService {
         },
         capabilities,
         checkedAt,
-        source: featureEnabled("healthProbeCache") ? "live" : "host",
+        source: "live",
       }
       this.lastProbe.set(providerId, Date.now())
       return this.store.updateHealth(providerId, health)
@@ -750,7 +757,7 @@ export class HealthService {
       update,
       capabilities,
       checkedAt,
-      source: featureEnabled("healthProbeCache") ? "live" : "host",
+      source: "live",
     }
     this.lastProbe.set(providerId, Date.now())
     return this.store.updateHealth(providerId, health)
@@ -933,6 +940,46 @@ export class HealthService {
         job.command = [resolved.command, ...resolved.args].join(" ")
         this.appendInstallLine(job, "system", `已使用 Python 解释器：${resolved.command} ${resolved.args.slice(0, 2).join(" ")}`)
       }
+      if (isWslCommand(resolved.command)) {
+        const msg = `当前暂不支持在插件内自动${kind === "install" ? "安装" : "更新"} WSL 发行版内 CLI（${resolved.command}）。请在对应 WSL 终端中手动执行更新命令，配置未被修改。`
+        this.appendInstallLine(job, "system", msg)
+        job.status = "failed"
+        job.error = msg
+        job.finishedAt = nowIso()
+        return
+      }
+      // Pre-flight spawn-spec check for updates (and non-self install commands)
+      // to fail fast with actionable guidance instead of cryptic ENOENT/EACCES.
+      const providerExec = this.store.config.providers[providerId]?.executable ?? ""
+      const isSelfInstall = kind === "install" && providerExec && path.basename(resolved.command).toLowerCase() === path.basename(providerExec).toLowerCase()
+      if (!isSelfInstall) {
+        const { buildSpawnSpec } = await import("./process.js")
+        let preflightErr: unknown = null
+        try {
+          await buildSpawnSpec(resolved.command, resolved.args)
+        } catch (err) {
+          preflightErr = err
+        }
+        if (preflightErr) {
+          await refreshWindowsPath().catch(() => false)
+          clearWhichCache()
+          preflightErr = null
+          try {
+            await buildSpawnSpec(resolved.command, resolved.args)
+          } catch (err) {
+            preflightErr = err
+          }
+        }
+        if (preflightErr) {
+          const detail = formatError(preflightErr)
+          const msg = `更新/安装预检失败：无法执行「${resolved.command}」（${detail}）。请先确认包管理器或 CLI 已正确安装并加入 PATH，配置未被修改。`
+          this.appendInstallLine(job, "system", msg)
+          job.status = "failed"
+          job.error = msg
+          job.finishedAt = nowIso()
+          return
+        }
+      }
       this.appendInstallLine(job, "system", `开始${kind === "install" ? "安装" : "更新"}：${job.command}`)
       let recentOutput = ""
       const captureLine = (stream: "stdout" | "stderr", line: string): void => {
@@ -970,12 +1017,15 @@ export class HealthService {
       if (job.error) this.appendInstallLine(job, "system", `失败：${job.error}`)
       else this.appendInstallLine(job, "system", `${kind === "install" ? "安装" : "更新"}命令执行完成`)
       job.finishedAt = nowIso()
-      // Installers commonly append to the persisted user PATH; merge it into
-      // this process and force a fresh probe (bypassing any in-flight probe or
-      // 15s cache) so the UI immediately shows the new binary/version.
-      await refreshWindowsPath().catch(() => false)
-      const health = await this.probeProvider(providerId, { force: true, fresh: true, checkUpdate: false }).catch(() => undefined)
-      if (health) job.health = health
+      // Only clear probe backoff and re-probe after a succeeded command; failed
+      // updates keep existing failure backoff intact instead of hammering probes.
+      if (job.status === "succeeded") {
+        this.probeFailures.delete(providerId)
+        await refreshWindowsPath().catch(() => false)
+        clearWhichCache()
+        const health = await this.probeProvider(providerId, { force: true, fresh: true, checkUpdate: false }).catch(() => undefined)
+        if (health) job.health = health
+      }
     } catch (error) {
       job.status = "failed"
       job.error = formatError(error)

@@ -52,7 +52,7 @@ const HUB_SEARCH_ALIAS: Record<string, string> = {
   appearance: "appearance theme color 外观 主题 配色 强调色 背景色 表面色 动效 透明",
   execution: "execution concurrency scheduler parallel routing 调度 并发 路由 工作模式 视图",
   safety: "safety approval worktree trust 安全 审批 合并 信任 目录 成员 权限",
-  runtime: "runtime watchdog 看门狗 运行 开关 阈值 静默 多信号 专家覆盖",
+  runtime: "runtime watchdog 看门狗 运行 开关 阈值 静默 多信号",
   environment: "environment wsl doctor 环境 诊断 桥接 扫描 windows linux",
 }
 interface ThemeSwatch { bg: string; surface: string; line: string; accent: string; ink: string }
@@ -65,7 +65,6 @@ const THEME_SWATCH: Record<string, ThemeSwatch> = {
   parchment: { bg: "#efe4c9", surface: "#f7efdb", line: "#ddcda6", accent: "#8a6d3b", ink: "#332a1b" }, prism: { bg: "#12101c", surface: "#1d1930", line: "#2f2a46", accent: "#b07cff", ink: "#efe9ff" },
 }
 function themeSwatch(id: string): ThemeSwatch { return THEME_SWATCH[id] ?? THEME_SWATCH.dark }
-let cleanupSettingsScroll: (() => void) | null = null
 const hubDirtySections = new Set<string>()
 try { if (typeof document !== "undefined" && window.localStorage.getItem("cli-team-reduced-effects") === "true") document.documentElement.dataset.reducedEffects = "true" } catch { /* storage may be blocked in sandboxed webviews */ }
 
@@ -503,13 +502,6 @@ function avatarEditor(app: App, provider: ProviderConfig): HTMLElement {
     library.appendChild(option)
   }
   section.appendChild(library)
-
-  if (app.snapshot?.features?.avatarCustomUpload === false) {
-    const disabled = el("p", "settings-note")
-    disabled.textContent = "自定义头像上传已关闭（avatar.customUpload），统一显示内置动物形象。"
-    section.append(disabled, status)
-    return section
-  }
 
   const actions = el("div", "asset-actions")
   const input = document.createElement("input")
@@ -1957,18 +1949,17 @@ function buildWatchdogSection(app: App, snapshot: TeamSnapshot): HTMLElement {
   secondsField("acpIdleTimeoutMs", "ACP 热会话空闲（秒）", watchdog.acpIdleTimeoutMs ?? 300_000, false)
   section.appendChild(row)
 
-  // 多信号判活模式（off / shadow / enforce），底层写入两个灰度开关。
+  // 多信号判活模式（off / shadow / enforce），直接持久化到 WatchdogConfig.multiSignalMode。
   const multiField = el("div", "field")
   const multiLabel = el("label", "field-label", "多信号判活模式")
   const multiSelect = document.createElement("select")
   multiSelect.className = "input input-compact"
   multiSelect.dataset.watchdogMultiSignal = ""
   multiSelect.append(new Option("关闭（仅单信号）", "off"), new Option("影子（只记录）", "shadow"), new Option("强制执行", "enforce"))
-  const featFlags = app.features as unknown as Record<string, boolean>
-  multiSelect.value = featFlags.watchdogMultiSignalEnforce === true ? "enforce" : featFlags.watchdogMultiSignalShadow !== false ? "shadow" : "off"
+  multiSelect.value = watchdog.multiSignalMode === "off" || watchdog.multiSignalMode === "enforce" ? watchdog.multiSignalMode : "shadow"
   multiSelect.addEventListener("change", () => {
-    const mode = multiSelect.value
-    app.queueConfigPatch({ featureOverrides: { watchdogMultiSignalShadow: mode !== "off", watchdogMultiSignalEnforce: mode === "enforce" } }, "多信号判活模式已保存")
+    const mode = multiSelect.value === "off" || multiSelect.value === "enforce" ? multiSelect.value : "shadow"
+    app.queueConfigPatch({ watchdog: { multiSignalMode: mode } }, "多信号判活模式已保存")
   })
   multiField.append(multiLabel, multiSelect)
   section.appendChild(multiField)
@@ -2722,16 +2713,6 @@ function buildMembers(app: App, snapshot: TeamSnapshot): HTMLElement {
       "users",
     ),
   )
-  if (!app.features.memberView) {
-    // Switch off: fall back to the plain provider view. Member facts stay in
-    // the config but are neither shown nor assembled into dispatched prompts.
-    const off = el("p", "settings-status tone-warn")
-    off.dataset.memberView = "off"
-    off.textContent = "团队成员视图已关闭（team.memberView）：这里回退为 Provider 基础视图，任务派发不再装配成员 brief 与协作上下文。"
-    section.appendChild(off)
-    details.appendChild(section)
-    return details
-  }
   if (activeMembers.length === 0) {
     const empty = el("p", "muted-note")
     empty.textContent = "当前没有已安装并启用的成员。"
@@ -2898,36 +2879,6 @@ function buildApprovalSafety(app: App): HTMLElement {
   if (overrides["mergeWorktreeReview"] === undefined && current !== false) { mergeBox.disabled = true; mergeItem.classList.add("is-overridden") }
   section.appendChild(mergeItem)
   return section
-}
-
-/** Runtime panel footer: expert overrides fold holding every non-user-facing switch. */
-function buildExpertOverrides(app: App): HTMLElement {
-  const details = el("details", "settings-fold expert-overrides")
-  details.dataset.expertOverrides = ""
-  const userNames = new Set<string>((UI_USER_SWITCHES as ReadonlyArray<{ name: string }>).map((d) => d.name))
-  const features = app.features as unknown as Record<string, boolean>
-  // 多信号两项由运行分区的「多信号判活模式」下拉统一管理，专家区不再重复。
-  const multiSignal = new Set<string>(["watchdogMultiSignalShadow", "watchdogMultiSignalEnforce"])
-  const keys = Object.keys(features).filter((key) => !userNames.has(key) && !multiSignal.has(key))
-  const summary = document.createElement("summary")
-  summary.className = "settings-fold-summary"
-  summary.textContent = `专家覆盖（其余运行开关 ${keys.length}）`
-  details.append(summary, el("p", "settings-note", "进阶运行开关，默认值适合绝大多数用法；除非明确需要请保持默认，环境变量仍然优先。"))
-  const grid = el("div", "settings-switch-grid")
-  for (const name of keys) {
-    const item = el("label", "settings-switch")
-    const box = document.createElement("input")
-    box.type = "checkbox"
-    box.checked = features[name] !== false
-    box.dataset.featureSwitch = name
-    box.addEventListener("change", () => app.queueConfigPatch({ featureOverrides: { [name]: box.checked } }, `已${box.checked ? "开启" : "关闭"} ${name}`))
-    const text = el("span", "settings-switch-text")
-    text.append(el("strong", "", name), el("span", "settings-switch-desc", "进阶开关（默认即可）"))
-    item.append(box, text)
-    grid.appendChild(item)
-  }
-  details.appendChild(grid)
-  return details
 }
 
 export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
@@ -3107,7 +3058,6 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const trustSec = buildTrust(app, snapshot)
   const approvalSec = buildApprovalSafety(app)
   const watchdogSec = buildWatchdogSection(app, snapshot)
-  const expertSec = buildExpertOverrides(app)
 
   const doctorSec = el("section", "settings-section")
   doctorSec.dataset.doctorSection = ""
@@ -3174,51 +3124,103 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   }
   for (const sec of [providers, appearanceSec, concurrencySec, approvalSec, watchdogSec, wslSec]) attachSectionPill(sec)
 
-  // ── Master-Detail 骨架：左侧锚点导航 + 右侧单页分区 ─────────────
+  // ── Master-Detail 骨架：左侧 tablist 导航 + 右侧单面板切换 ──────
   const hub = el("div", "settings-hub")
   const nav = el("nav", "settings-hub-nav")
+  nav.setAttribute("role", "tablist")
+  nav.setAttribute("aria-orientation", "vertical")
   nav.setAttribute("aria-label", "设置分区导航")
   const content = el("div", "settings-hub-content")
-  const panels: Array<{ key: string; node: HTMLElement }> = []
+  const panels: Array<{ key: string; node: HTMLElement; searchText: string }> = []
   const panelByKey = new Map<string, HTMLElement>()
   const navByKey = new Map<string, HTMLButtonElement>()
   const navDotByKey = new Map<string, HTMLElement>()
-  const setActiveNav = (key: string): void => {
-    for (const [k, item] of navByKey) item.classList.toggle("is-active", k === key)
+  const clearNavSelection = (): void => {
+    for (const [k, item] of navByKey) {
+      item.classList.remove("is-active")
+      item.setAttribute("aria-selected", "false")
+      item.tabIndex = k === app.activeSettingsSection ? 0 : -1
+    }
+  }
+  const showPanel = (key: string): void => {
+    const resolved = panelByKey.has(key) ? key : HUB_SECTIONS[0].key
+    app.activeSettingsSection = resolved
+    for (const [k, item] of navByKey) {
+      const active = k === resolved
+      item.classList.toggle("is-active", active)
+      item.setAttribute("aria-selected", String(active))
+      item.tabIndex = active ? 0 : -1
+    }
+    if (!searchInput.value.trim()) {
+      for (const p of panels) p.node.hidden = p.key !== resolved
+    }
   }
   const addPanel = (key: string, sections: HTMLElement[]): void => {
     const panel = el("section", "settings-hub-panel")
+    panel.id = `settings-panel-${key}`
+    panel.setAttribute("role", "tabpanel")
+    panel.setAttribute("aria-labelledby", `settings-tab-${key}`)
     panel.dataset.settingsPanel = key
-    panel.dataset.searchAlias = HUB_SEARCH_ALIAS[key] ?? key
+    const alias = HUB_SEARCH_ALIAS[key] ?? key
+    panel.dataset.searchAlias = alias
     for (const sec of sections) panel.appendChild(sec)
     content.appendChild(panel)
     panelByKey.set(key, panel)
-    panels.push({ key, node: panel })
+    panels.push({ key, node: panel, searchText: `${panel.textContent ?? ""} ${alias}`.toLowerCase() })
+  }
+  const clearSearchAndShow = (key: string): void => {
+    if (searchInput.value.trim()) {
+      searchInput.value = ""
+      app.settingsSearch = ""
+      restoreExpansion()
+      settingsEmpty.hidden = true
+      for (const sec of HUB_SECTIONS) setNavDim(sec.key, false)
+    }
+    showPanel(key)
+    container.scrollTop = 0
   }
   for (const s of HUB_SECTIONS) {
     const item = document.createElement("button")
     item.type = "button"
+    item.id = `settings-tab-${s.key}`
     item.className = "settings-hub-nav-item"
+    item.setAttribute("role", "tab")
+    item.setAttribute("aria-controls", `settings-panel-${s.key}`)
+    item.setAttribute("aria-selected", "false")
+    item.tabIndex = -1
     item.dataset.settingsNav = s.key
+    item.dataset.focusKey = `settings-tab-${s.key}`
     const mark = el("span", "settings-hub-nav-icon")
     mark.appendChild(icon(s.icon, 14))
     const label = el("span", "settings-hub-nav-label", s.label)
     const dot = el("span", "settings-hub-dot")
     dot.hidden = !hubDirtySections.has(s.key)
     item.append(mark, label, dot)
-    item.addEventListener("click", () => {
-      setActiveNav(s.key)
-      panelByKey.get(s.key)?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" })
-    })
+    item.addEventListener("click", () => clearSearchAndShow(s.key))
     nav.appendChild(item)
     navByKey.set(s.key, item)
     navDotByKey.set(s.key, dot)
   }
+  nav.addEventListener("keydown", (event) => {
+    const keys = HUB_SECTIONS.map((s) => s.key)
+    const currentKey = (event.target instanceof HTMLElement ? event.target.dataset.settingsNav : "") || app.activeSettingsSection
+    const idx = Math.max(0, keys.indexOf(currentKey))
+    let nextIdx = -1
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") nextIdx = (idx + 1) % keys.length
+    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") nextIdx = (idx - 1 + keys.length) % keys.length
+    else if (event.key === "Home") nextIdx = 0
+    else if (event.key === "End") nextIdx = keys.length - 1
+    if (nextIdx < 0) return
+    event.preventDefault()
+    const nextKey = keys[nextIdx]
+    clearSearchAndShow(nextKey)
+    navByKey.get(nextKey)?.focus()
+  })
   addPanel("providers", [providers, customSec])
   addPanel("appearance", [appearanceSec])
   addPanel("execution", [concurrencySec])
   addPanel("safety", [approvalSec, trustSec, membersSec])
-  addPanel("runtime", [watchdogSec, expertSec])
+  addPanel("runtime", [watchdogSec])
   addPanel("environment", [wslSec, doctorSec])
   hub.append(nav, content)
   view.appendChild(hub)
@@ -3253,9 +3255,9 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     const q = searchInput.value.trim().toLowerCase()
     if (!q) {
       settingsEmpty.hidden = true
-      for (const p of panels) p.node.hidden = false
       for (const s of HUB_SECTIONS) setNavDim(s.key, false)
       restoreExpansion()
+      showPanel(app.activeSettingsSection)
       return
     }
     if (!prevOpenDetails) {
@@ -3263,9 +3265,10 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
       view.querySelectorAll("details").forEach((d) => { if ((d as HTMLDetailsElement).open) prevOpenDetails!.add(d as HTMLDetailsElement) })
       prevExpandedProviders = new Set(app.expandedProviders)
     }
+    clearNavSelection()
     let shown = 0
     for (const p of panels) {
-      const hit = `${p.node.textContent ?? ""} ${p.node.dataset.searchAlias ?? ""}`.toLowerCase().includes(q)
+      const hit = p.searchText.includes(q)
       p.node.hidden = !hit; setNavDim(p.key, !hit)
       if (hit) { shown += 1; expandMatches(p.node, q) }
     }
@@ -3284,26 +3287,11 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   }
   content.addEventListener("input", (event) => markDirty(event.target))
   content.addEventListener("change", (event) => markDirty(event.target))
-  // ── 滚动高亮（滚动容器是 mainEl）：先移除旧监听避免累积 ─────────
-  const onScroll = (): void => {
-    if (!nav.isConnected || searchInput.value.trim()) return
-    const cTop = container.getBoundingClientRect().top + 10
-    let bestKey = ""; let bestDist = Infinity
-    for (const s of HUB_SECTIONS) {
-      const node = panelByKey.get(s.key); if (!node) continue
-      const rect = node.getBoundingClientRect()
-      if (rect.bottom < cTop + 12) continue
-      const dist = Math.abs(rect.top - cTop)
-      if (dist < bestDist) { bestDist = dist; bestKey = s.key }
-    }
-    if (bestKey) setActiveNav(bestKey)
+  if (app.settingsSearch.trim()) {
+    applyFilter()
+  } else {
+    showPanel(app.activeSettingsSection)
   }
-  container.addEventListener("scroll", onScroll, { passive: true })
-  cleanupSettingsScroll = () => container.removeEventListener("scroll", onScroll)
-
-  if (app.settingsSearch.trim()) applyFilter()
-  setActiveNav(HUB_SECTIONS[0].key)
-  requestAnimationFrame(onScroll)
 
   const foot = el("p", "settings-footnote")
   foot.textContent =
@@ -3312,11 +3300,16 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
 
   container.appendChild(view)
 
+  const revealTargetPanel = (target: HTMLElement | null): void => {
+    const owner = target?.closest<HTMLElement>("[data-settings-panel]")?.dataset.settingsPanel
+    if (owner) clearSearchAndShow(owner)
+  }
   const focusSwitch = app.settingsFocusFeatureSwitch
   if (focusSwitch) {
     app.settingsFocusFeatureSwitch = null
     requestAnimationFrame(() => {
       const target = view.querySelector<HTMLElement>(`[data-feature-switch="${CSS.escape(focusSwitch)}"]`)
+      revealTargetPanel(target)
       target?.closest("details")?.setAttribute("open", "")
       target?.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" })
       target?.focus({ preventScroll: true })
@@ -3327,6 +3320,7 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
     app.settingsFocusProviderId = null
     requestAnimationFrame(() => {
       const target = view.querySelector<HTMLElement>(`.provider-card[data-provider-id="${CSS.escape(focusId)}"]`)
+      revealTargetPanel(target)
       target?.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" })
       target?.focus({ preventScroll: true })
     })
@@ -3334,8 +3328,6 @@ export function renderSettings(app: App, snapshot: TeamSnapshot, container: HTML
   const focusSection = app.settingsFocusSection
   if (focusSection) {
     app.settingsFocusSection = null
-    requestAnimationFrame(() => {
-      navByKey.get(focusSection)?.click()
-    })
+    clearSearchAndShow(focusSection)
   }
 }

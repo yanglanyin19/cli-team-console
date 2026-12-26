@@ -38,33 +38,13 @@ import { asArray, asNumber, asString, isRecord } from "./dom.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import type { TaskUsageSummary } from "../shared/usage.js"
 
-/** Browser-side default flags (keeps internal pipeline switch prose out of app.js). */
+/** Browser-side default flags (v0.25.0: 5 user-facing + 1 internal env-only). */
 export const DEFAULT_UI_FEATURES: FeatureFlags = {
-  avatarCustomUpload: true,
-  adapterStructuredErrors: true,
-  flowDataSource: true,
-  flowCanvas: true,
-  memberView: true,
-  antigravityScopedHeadless: true,
   antigravityAcpTransport: false,
   doubaoAcpTransport: false,
-  healthProbeCache: true,
-  storeIdleSkipScan: true,
-  eventFrameCoalesce: true,
-  capabilityNegotiation: true,
   taskWatchdog: true,
   wslCliBridge: false,
-  sessionT3Layout: false,
   mergeWorktreeReview: false,
-  snapshotDiskCache: true,
-  incrementalSnapshot: true,
-  eventDrivenRefresh: true,
-  uiStreamFrameCoalesce: true,
-  storeCrashFlush: true,
-  watchdogMultiSignalShadow: true,
-  watchdogMultiSignalEnforce: false,
-  sessionProcessReuse: false,
-  opencodeContextInjection: true,
   opencodeDaemonPool: false,
 }
 

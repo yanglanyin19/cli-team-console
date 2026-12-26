@@ -85,7 +85,7 @@ test("UI HTML injects inline __CLI_TEAM_NONCE__ alongside meta tag and tools dec
 
   const defs = toolsMod.toolDefinitions()
   const appOnlyWriters = defs.filter((def) => def._meta?.appOnlyWrite === true)
-  assert.equal(appOnlyWriters.length, 16)
+  assert.equal(appOnlyWriters.length, 17)
   for (const def of appOnlyWriters) {
     assert.equal(def.inputSchema?.properties?._appNonce?.type, "string", `${def.name} missing _appNonce schema`)
   }

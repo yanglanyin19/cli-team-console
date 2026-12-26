@@ -46,7 +46,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.24.0"
+  return "0.25.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =

@@ -1,6 +1,6 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.24.0）
+# 架构说明（0.25.0）
 
 ## 目标
 
@@ -14,7 +14,7 @@
 ### shared
 
 - `types.ts`: Server/UI 共用的配置、任务、事件、审批、安装任务、Worktree Diff/Merge、主题、成员与头像契约；包含 `ChatSendKey`、`WslBridgeConfig`、`CliInvocationError` 与 `FeatureFlags`。
-- `src/shared/features.ts`：26 个正交回退开关的单一注册表 `FEATURE_SWITCHES`（含 `USER_FACING_SWITCH_NAMES` 5 个设置页用户可见开关：`mergeWorktreeReview`、`wslCliBridge`、`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；`sessionT3Layout` 标记为 `deprecated: true, tier: "legacy"` 兼容保留；0.24.0 新增内部开关 `opencodeDaemonPool`，`tier: "internal"`，默认关闭、不对用户暴露），提供 `resolveWatchdogMultiSignalMode()`（`off|shadow|enforce`）、`switchEnabled()`、`normalizeFeatureFlags()`、`DEFAULT_FEATURE_FLAGS`。
+- `src/shared/features.ts`：0.25.0 收敛为 6 个正交开关的单一注册表 `FEATURE_SWITCHES`（5 个设置页用户可见开关：`mergeWorktreeReview`、`wslCliBridge`、`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；1 个内部 env-only 开关 `opencodeDaemonPool`，默认关闭、拒绝持久化进配置且 v0.25.0 已解绑生产 `acquire`），其余 20 个已稳定/历史开关已固化进常驻路径或迁至显式 `WatchdogConfig.multiSignalMode`（`off|shadow|enforce`），死 env `CLI_TEAM_WATCHDOG_MULTI_SIGNAL` 已移除。
 - `src/shared/receipt-copy.ts`：0.23.0 新增纯函数人话字典，导出 `buildReceiptCopy()`（返回 `{ headline, touchesOriginalDir, nextAction, badges }`）与仅进折叠详情的 `buildReceiptDetailLines()`，避免第一层 UI 暴露原始枚举/技术键。
 - `src/shared/capabilities.ts`：各内置 CLI 思考强度与上下文窗口单一数据源，含 `CONTEXT_WINDOW_LABELS`（`400K`/`1M` 展示映射）。0.22.0 起把 provider 专属启动参数降级正则内联于此，断开对 `provider-manifest.ts` 的依赖，避免 5.3KB 纯数据被打入浏览器 `app.js`。
 - `src/shared/provider-manifest.ts`：内置 CLI 调用/解析策略的纯数据清单（resume/continue 策略、位置提示符 `--` 分隔、宿主环境变量剔除、usage 上报元数据、0.23.0 新增 `capabilityVerified: "captured" | "documented" | "unverified"` 与可选 `fixtureAnchor`、`effectiveUsageStatus()`）与 `assertArgvBounds()`；0.22.0 起仅服务端使用，不进入浏览器包。
@@ -42,7 +42,8 @@
 - `src/server/features.ts`：按环境变量读取正交开关，`team_snapshot.features` 暴露有效值。
 - `src/server/antigravity-policy.ts`：0.22.0 兼容 re-export（`export * from ../shared/antigravity-policy.js`）；规范实现已迁至 `src/shared/antigravity-policy.ts`，使 UI 不再依赖 server 层。
 - `src/server/acp-runner.ts`：通用 ACP v1 NDJSON 客户端（支持 `antigravity` `acp --stdio` 与 `doubao` `acp serve` 两类 Profile，永不自动绕过权限），维护 generation 与单会话热复用状态机，失败时确定性回退 headless。
-- `src/server/tools.ts`：冻结 40 个 MCP 工具定义、参数校验、`team_snapshot` 条件响应（默认仅返回同会话任务正文与 `crossSessionSlots` 轻量占槽计数，`includeCrossSession: true` 标记外会话任务 `hostIsolated: true`）、`team_watchdog_decision`、`team_task_detail` 分页及只读 `takeoverPreview`、`team_task_takeover`（校验 `contextDigest` 防 TOCTOU）、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`；16 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true` 并由运行期 `sessionNonce` + `assertTaskOwner` 强校验（Standalone 拒管宿主带 `sessionId` 任务）。
+- `src/server/conductor.ts`：0.25.0 新增的借壳主控与多 CLI 团队会议纯编排层（无内置 LLM 推理），结合 `PROVIDER_CATALOG` 与 `health.installed` 排序，显式无效 conductor/worker 一律 fail-closed，`roundtable` 模式第 N 个 worker 依赖全部前序 worker `[0..N-1]`，最多 8 个参会 CLI。
+- `src/server/tools.ts`：41 个 MCP 工具定义、参数校验、`team_snapshot` 条件响应（默认仅返回同会话任务正文与 `crossSessionSlots` 轻量占槽计数，`includeCrossSession: true` 标记外会话任务 `hostIsolated: true`）、`team_conductor_meeting`（方案 X：`appOnlyWrite: true`, `owner: "batch"`，严禁递归拉会/非布尔 `readOnly`/混合 Windows+WSL）、`team_watchdog_decision`、`team_task_detail` 分页及只读 `takeoverPreview`、`team_task_takeover`（校验 `contextDigest` 防 TOCTOU）、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`；17 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true` 并由运行期 `sessionNonce` + `assertTaskOwner` 强校验（Standalone 拒管宿主带 `sessionId` 任务）。
 - `src/server/tasks.ts`：薄编排门面（`<= 800` 行硬预算，0.22.0 解耦目标），将调度（`task-scheduler.ts`）、执行细节（`task-execution.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
 - `src/server/worktree-merge.ts`：按需加载的 Worktree Unified Diff 审查、`git merge-tree --write-tree` 零副作用预检、5 分钟一次性 `confirmToken`、`--no-ff` 安全合并、备份引用 `refs/cli-team-backup/<taskId>`、先写 `<data>/audit/merges.jsonl` 审计、24 小时 `git revert -m 1` 撤销与二次确认清理。
 - `src/server/runtime-auth.ts`：运行期每进程 256-bit `sessionNonce` 生成、UI HTML `<meta name="cli-team-nonce">` 注入追踪与恒定时间校验。
@@ -75,7 +76,7 @@
 - `src/server/store-audit.ts`：0.24.0 抽出的审计日志模块，`approvals.jsonl` / `merges.jsonl` 4MB 串行写前轮转（保留 `.1.jsonl`）、256KB 尾读与 fail-closed，从 `store.ts` 拆分以控制热点文件体积。
 - `src/server/store-codec.ts`：0.24.0 抽出的任务序列化编解码模块，单行紧凑 JSON 写出、旧美化 JSON 兼容读，承接 `store.ts` 的读写细节。
 - `src/server/tools/`（`schemas.ts` / `dispatch.ts` / `review.ts` / `admin.ts` / `shared.ts`）：0.24.0 按职责拆分的 MCP 工具层，`tools.ts` 保留 `toolDefinitions`/`TOOL_POLICIES`/`callTool` 门面并由 `check.mjs` 校验定义/策略/分派三者一致。
-- `src/server/opencode-daemon.ts`：0.24.0 新增 OpenCode 守护进程池 `opencodeDaemonPool`（内部开关默认关闭），以 `run --server <url>` 复用服务；租约失败确定性回退 headless。
+- `src/server/opencode-daemon.ts`：OpenCode 守护进程池（`opencodeDaemonPool` 内部 env-only 开关，默认关闭）；0.25.0 已修复 `delay()` 已退出子进程唤醒、`ensureSlot()` 忙碌时防误杀与 Windows `spawnSync` 清理，并在 `task-execution.ts` 解绑生产 `acquire()`（OpenCode 2.6.6 认证与 TOCTOU 重构排期 v0.26）。
 - `src/server/worktree-pool.ts`：0.24.0 新增预留的 `WorktreeWarmPool` 工作树预热池（尚未自动调用 `warm()` 预热，`claim` 恒定/失败回退标准 `prepareExecutionWorktree`）。
 - `src/server/checkpoints.ts`：0.24.0 新增预留独立模块，提供无副作用 Git 检查点原语 `createGitCheckpoint` / `diffGitCheckpoints` / `restoreGitCheckpoint`（`git stash create` 不入 stash 栈，拒绝 `-` 开头标签，主工作区恢复 fail-closed，十六进制 OID 校验；尚未接入 MCP 工具或 UI）。
 
@@ -84,7 +85,8 @@
 - `src/ui/bridge.ts`：MCP Apps postMessage JSON-RPC 桥接。
 - `src/ui/app.ts`：单页应用状态、「流程 · 对话 · 设置」主导航、localStorage 首屏快照缓存、增量 delta 合并与全量对账回退、standalone SSE 事件驱动刷新（断线自动回退 `sinceRevision` 1s/4s 轮询）、rAF 流式合帧、跨会话看门狗顶部条刷新、`eventLimit=20`、任务详情懒加载、审批动作与主题应用。0.24.0 新增：`Ctrl/Cmd+K` 命令面板接线（`bindCommandPaletteShortcut`，模糊切换视图/11 套主题/设置分区/刷新/Diff/Doctor）、纯客户端脱敏复盘导出（`buildSessionExportBundle` + Blob 下载）、`requestIdleCallback` 空闲快照缓存写入、启动恢复 `data-reduced-effects` 偏好，以及品牌图标统一通过 `isLightTheme` 判定。
 - `src/ui/components/flow.ts`：主控节点、任务卡、Provider 状态条、DAG/旧状态读投影与可缩放平移画布；数字指标使用 `is-tabular`，运行指示保持静态；批量审批走 `confirmAction`（`danger: true`）。
-- `src/ui/components/chat.ts`：单套自适应布局（保留 `session.t3Layout` 切换）、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护；只读模式下禁用发送/停止/新建/审批等写操作并显示常驻提示；Chat 头部状态芯片展示轻量纯文本 Token HUD（缓存读(命中)/输入(新/写)/输出 + `cacheHitRate`，三态 `verified`/`partial`/`unreported`，未上报绝不显示估算值）。
+- `src/ui/components/conductor-bar.ts`：0.25.0 新增的借壳主控与一键团队会议指挥栏，动态读取 `snapshot.standaloneMode`，发起失败保留议题与抽屉，Enter 补 IME 守卫，`sync()` 异常防护并自动剔除禁用成员，补齐完整 ARIA。
+- `src/ui/components/chat.ts`：单套自适应布局（0.25.0 已移除废弃的 T3 三栏工作台与死样式）、顶部集成 `Conductor Bar`、生效参数 chips（模型/上下文合并+分组、更多选项）、首次切 `edit` 三档确认（仅本次/本会话/始终）、独立对话 Tab 增量控制、置顶审批条与轮询焦点保护；只读模式下禁用发送/停止/新建/审批等写操作并显示常驻提示；Chat 头部状态芯片展示轻量纯文本 Token HUD（缓存读(命中)/输入(新/写)/输出 + `cacheHitRate`，三态 `verified`/`partial`/`unreported`，未上报绝不显示估算值）。
 - `src/ui/components/task-session.ts`：紧凑会话窗口、完整会话弹窗、内联审批、看门狗提示条（继续等待 / 延长 / 终止二次确认，不承诺 checkpoint/resume）、滚动保持与权限告警；ACP 规则拒绝告警可深链到设置页的只读规则片段。
 - `src/ui/components/shared.ts`：共享状态胶囊、头像回退、阶段轨道与通用 UI 原语；状态胶囊不使用脉冲动画。
 - `src/ui/components/settings.ts`：0.24.0 统一设置中心（Master-Detail）——左侧 6 分区锚点导航（CLI 与模型 / 外观与主题 / 调度与并发 / 安全与审批 / 看门狗与运行 / 环境与诊断）+ 跨分区即时搜索（命中自动展开折叠卡片）、分区改动小红点与滚动高亮；含删除调试行与重复发送快捷键、合并头像入口、OpenCode `--standalone`/可核验计费与上下文档位、Qoder `400K`/`1M` 标签、看门狗阈值与运行开关入口（持久化 `TeamConfig.featureOverrides`，env 优先）、危险操作二次确认（`confirmAction`）与 Doctor 环境诊断卡；外观分区含 11 套主题（含 4 套新材质）与动效/透明降级开关。
@@ -200,40 +202,21 @@
 
 ## 正交回退开关
 
-25 个开关在 `src/shared/features.ts` 单点声明，服务端每次调用读取环境变量与 `TeamConfig.featureOverrides`（环境变量优先），`team_snapshot.features` 暴露给 UI。关闭任一开关只降级其读或装配路径，不打开第二条写路径。已收敛 `health.probeCache`、`store.idleSkipScan`、`event.frameCoalesce`、`capability.negotiation` 与 `task.watchdog` 为默认开启，移除 `startup.snapshotPrebuild`；0.21.0 新增 9 个热路径与安全开关（默认关键性能/影子日志开关开启，强制执行/跨任务复用保持默认关闭）；高风险或灰度开关 `merge.worktreeReview`、`doubao.acpTransport`、`antigravity.acpTransport`、`wsl.cliBridge`、`session.t3Layout`、`watchdogMultiSignalEnforce` 与 `sessionProcessReuse` 默认关闭。
+0.25.0 起开关收敛为 6 项（在 `src/shared/features.ts` 单点声明）：5 项设置页用户开关（读取环境变量与 `TeamConfig.featureOverrides`，环境变量优先）+ 1 项内部 env-only 开关 `opencodeDaemonPool`（忽略持久化配置覆盖，v0.25.0 已解绑生产 `acquire`）。多信号判活模式改为显式配置 `WatchdogConfig.multiSignalMode`（`off|shadow|enforce`，默认 `shadow`）；其余 20 个已稳定/历史开关已固化或移除。
 
 | 开关名 | 快照字段 | 环境变量 | 说明 / 默认值 |
 | --- | --- | --- | --- |
-| `adapter.structuredErrors` | `adapterStructuredErrors` | `CLI_TEAM_ADAPTER_STRUCTURED_ERRORS` | 默认开启；关闭退回基础错误文本，零重试且禁静默换模型 |
-| `flow.dataSource` | `flowDataSource` | `CLI_TEAM_FLOW_DATA_SOURCE` | 默认开启；关闭切回旧状态读投影 |
-| `flow.canvas` | `flowCanvas` | `CLI_TEAM_FLOW_CANVAS` | 默认开启；关闭退回静态分层泳道 |
-| `team.memberView` | `memberView` | `CLI_TEAM_MEMBER_VIEW` | 默认开启；关闭回退基础视图且不装配 brief |
-| `avatar.customUpload` | `avatarCustomUpload` | `CLI_TEAM_AVATAR_CUSTOM_UPLOAD` | 默认开启；关闭拒绝自定义头像上传并回退内置形象 |
-| `antigravity.scopedHeadless` | `antigravityScopedHeadless` | `CLI_TEAM_AGY_SCOPED_HEADLESS` | 默认开启；关闭不生成会话级 `--settings` |
-| `antigravity.acpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；开启使用 Antigravity ACP，失败确定性回退 headless |
-| `doubao.acpTransport` | `doubaoAcpTransport` | `CLI_TEAM_DOUBAO_ACP_TRANSPORT` | 默认关闭；开启使用 `doubao acp serve` 热复用，失败回退 headless |
-| `health.probeCache` | `healthProbeCache` | `CLI_TEAM_HEALTH_PROBE_CACHE` | 默认开启；关闭回退无退避旧探测路径 |
-| `store.idleSkipScan` | `storeIdleSkipScan` | `CLI_TEAM_STORE_IDLE_SKIP_SCAN` | 默认开启；单写者目录未变跳过盘扫，只读实例仍全扫 |
-| `event.frameCoalesce` | `eventFrameCoalesce` | `CLI_TEAM_EVENT_FRAME_COALESCE` | 默认开启；高频 `message`/`raw` 24ms 合帧，终态/审批即时落盘 |
-| `capability.negotiation` | `capabilityNegotiation` | `CLI_TEAM_CAPABILITY_NEGOTIATION` | 默认开启；记录 `degradedParams`，关闭保持旧路径 |
-| `task.watchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用提示与恢复动作 |
-| `wsl.cliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启探测并执行 WSL 本地路径 CLI（禁 `/mnt`） |
-| `session.t3Layout` | `sessionT3Layout` | `CLI_TEAM_WORKBENCH_LAYOUT` | 默认关闭；开启对话三栏工作台 |
-| `merge.worktreeReview` | `mergeWorktreeReview` | `CLI_TEAM_MERGE_WORKTREE_REVIEW` | 默认关闭；仅开放只读 Diff 审查，开启后允许 UI 安全 `--no-ff` 合并与 24h 撤销 |
-| `snapshotDiskCache` | `snapshotDiskCache` | `CLI_TEAM_SNAPSHOT_DISK_CACHE` | 默认开启；首屏先返回磁盘快照缓存并后台刷新，关闭时清除旧缓存 |
-| `incrementalSnapshot` | `incrementalSnapshot` | `CLI_TEAM_INCREMENTAL_SNAPSHOT` | 默认开启；轮询只传变更任务增量并由前端合并，失配自动全量对账 |
-| `eventDrivenRefresh` | `eventDrivenRefresh` | `CLI_TEAM_EVENT_DRIVEN_REFRESH` | 默认开启；standalone 下通过 SSE 推送 revision 变更，断开回退轮询 |
-| `uiStreamFrameCoalesce` | `uiStreamFrameCoalesce` | `CLI_TEAM_UI_FRAME_COALESCE` | 默认开启；UI 同帧内多次补丁按 rAF 合并渲染 |
-| `storeCrashFlush` | `storeCrashFlush` | `CLI_TEAM_STORE_CRASH_FLUSH` | 默认开启；写盘 debounce + 原子写并在退出时同步 flush 缓冲 |
-| `watchdogMultiSignalShadow` | `watchdogMultiSignalShadow` | `CLI_TEAM_WATCHDOG_MULTI_SIGNAL_SHADOW` | 默认开启；记录多信号判活快照至日志，仅观测不改变行为 |
-| `watchdogMultiSignalEnforce` | `watchdogMultiSignalEnforce` | `CLI_TEAM_WATCHDOG_MULTI_SIGNAL_ENFORCE` | 默认关闭；开启后自动模式/硬上限在影子判活为真时推迟终止、无活跃迹象时才终止 |
-| `sessionProcessReuse` | `sessionProcessReuse` | `CLI_TEAM_SESSION_PROCESS_REUSE` | 默认关闭；允许同基线 ACP 热会话跨轮次复用，禁止跨任务/跨模型 |
-| `opencodeContextInjection` | `opencodeContextInjection` | `CLI_TEAM_OPENCODE_CONTEXT_INJECTION` | 默认开启；OpenCode standalone 下通过 `OPENCODE_CONFIG_CONTENT` 注入用户上下文覆盖 |
+| `antigravityAcpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；开启使用 Antigravity ACP，失败确定性回退 headless |
+| `doubaoAcpTransport` | `doubaoAcpTransport` | `CLI_TEAM_DOUBAO_ACP_TRANSPORT` | 默认关闭；开启使用 `doubao acp serve` 热复用，失败回退 headless |
+| `taskWatchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用提示与恢复动作 |
+| `wslCliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启探测并执行 WSL 本地路径 CLI（禁 `/mnt`） |
+| `mergeWorktreeReview` | `mergeWorktreeReview` | `CLI_TEAM_MERGE_WORKTREE_REVIEW` | 默认关闭；仅开放只读 Diff 审查，开启后允许 UI 安全 `--no-ff` 合并与 24h 撤销 |
+| `opencodeDaemonPool` | `opencodeDaemonPool` | `CLI_TEAM_OPENCODE_DAEMON_POOL` | 内部 env-only，默认关闭；v0.25.0 已解绑生产 `acquire` |
 
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB` 与总 `dist <= 1,152,000 B`（0.24.0 相对 0.23.0 整体上调 +20%），并对 `store.ts`（基线 1,364 行）/`tools.ts`（基线 2,045 行）输出非致命增长告警，同时校验单一 `SKILL.md` 源一致性、版本一致性与 16 个 appOnly 写工具显式 `appOnlyWrite: true`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 17 个 appOnly 写工具显式 `appOnlyWrite: true`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。
@@ -329,7 +312,7 @@ UI mock 验证不等于真实宿主面板验证；涉及真实 Qoder、Antigravi
 
 ## standalone 双模与传输桥
 
-- **入口**：`src/server/index.ts` 识别 `--mode=standalone`（缺省 `mcp`）；standalone 分支不注册 stdio 传输，只启动 `src/server/standalone.ts` 的回环 HTTP 服务。
+- **入口**：`src/server/index.ts` 仅显式识别 `--mode=standalone` 与 `--mode=mcp`（缺省 `mcp`，非法 `--mode=*` 报错退出，不用 `stdin.isTTY` 猜测）；`npm start` 等价 `node dist/server.mjs --mode=standalone`；`core.ts` 在 `RequestContext` 中统一注入 `standalone` 布尔值，消除双事实源分裂。`/api/health` 支持 `GET`/`HEAD`，按 core 就绪态返回 `200`/`503`（含 `version`/`uptimeMs`/`mode`，不暴露 `sessionActive`，有意不刷新空闲超时）。
 - **响应路由**：`writeMessage` 按请求 id 查 `responseSinks`，命中则回写给对应 HTTP 请求；无 id 的通知在 standalone 下经 SSE 广播，MCP 模式仍写 stdout。
 - **客户端**：`src/ui/bridge.ts` 的 `HostBridge` 在顶层窗口带 `#token=` 或 `<meta name="cli-team-standalone" content="1">` 时切换为 HTTP 传输（`fetch /rpc` + `EventSource /events`），首次换取 `HttpOnly` 会话 Cookie 后剥离 URL `#token=`，刷新页面仍可续用会话。
 - **V17 空闲保活（0.22.0）**：仅真实任务输出事件（SSE 广播）或用户主动 `/rpc` 刷新 `lastActivity`，纯 SSE 连接/心跳不再无限保活；会话超时清空前向客户端推送 `ui/notifications/session-expired`。UI 收到该事件（或 401/403 明确过期响应）后立即停止 SSE 重连与轮询，并弹出“会话已过期，请从终端重新打开控制台链接”的引导框。

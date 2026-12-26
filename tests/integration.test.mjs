@@ -149,7 +149,7 @@ test("delegates a task to a custom CLI and records a normalized session", async 
       title: "Fixture run",
       tasks: [{ providerId: "fake", title: "Fixture task", prompt: "hello fixture", mode: "read", skillIds: ["implement-feature"] }],
     },
-    _meta: { "com.qoder/request-context-v1": { cwd: root, additionalDirectories: [] } },
+    _meta: { "com.qoder/request-context-v1": { cwd: temp, additionalDirectories: [] } },
   })
   assert.equal(delegated.isError, undefined, JSON.stringify(delegated))
   const taskId = delegated.structuredContent.tasks[0].id

@@ -151,7 +151,7 @@ export async function buildAntigravitySession(input: {
     rawProfile === "strict" || rawProfile === "scoped" || rawProfile === "unrestricted" ? rawProfile : "scoped"
   const policy = provider.permissionPolicy ?? { profile: "scoped" }
   const sandboxAvailable = store.health["antigravity"]?.capabilities?.sandbox?.available ?? "probe"
-  const scopedHeadless = featureEnabled("antigravityScopedHeadless")
+  const scopedHeadless = true
   const globalRules = await readGlobalAntigravityRules()
   const decision = resolveUnrestricted({
     profile,
@@ -318,7 +318,7 @@ async function tryRunAcpWithProfile(
       mode: task.mode,
       worktreePath: task.worktreePath,
       cwd: effectiveCwd,
-      scopedHeadlessEnabled: featureEnabled("antigravityScopedHeadless"),
+      scopedHeadlessEnabled: true,
     })
     if (profile === "unrestricted" && !decision.allowed) {
       const code = decision.reasonCode ?? "unrestricted_not_confirmed"
@@ -343,7 +343,7 @@ async function tryRunAcpWithProfile(
       task.id,
       unrestricted ? { ...event, data: { ...event.data, unrestricted: true } } : event,
     )
-  }, featureEnabled("eventFrameCoalesce"))
+  }, true)
   const appendTaskEvent = (event: Parameters<Store["appendEvent"]>[1]): void => eventSink.push(event)
 
   let runner: AcpSessionRunner | null = null
@@ -354,7 +354,7 @@ async function tryRunAcpWithProfile(
 
   const existing = runtime.warmAcp
   const sameTask = existing?.taskId === undefined || existing.taskId === task.id
-  const reuseAllowed = sameTask || featureEnabled("sessionProcessReuse")
+  const reuseAllowed = sameTask
   if (existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey && reuseAllowed) {
     runner = existing.runner
     sessionId = existing.sessionId
@@ -445,7 +445,7 @@ async function tryRunAcpWithProfile(
         error,
         phase: startupPhase,
         mode: task.mode,
-        scopedHeadlessEnabled: featureEnabled("antigravityScopedHeadless"),
+        scopedHeadlessEnabled: true,
         unrestricted,
       })
       if (!fallbackDecision.allowed) {

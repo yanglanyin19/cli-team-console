@@ -1,12 +1,12 @@
 /**
- * Server-side reader for the orthogonal runtime switches.
+ * Server-side reader for the orthogonal runtime switches (v0.25.0).
  *
  * Switches are read from the environment on every call so a test (or a host
- * that re-exports the process env) always observes the current value. Disabling
- * a switch only degrades a read or assembly path; it never opens a second
- * write path.
+ * that re-exports the process env) always observes the current value. Internal
+ * (`tier === "internal"`) switches are env-only and ignore persisted config
+ * overrides.
  */
-import { FEATURE_SWITCHES, LEGACY_020_ROLLBACK_SWITCHES, featureSwitch, switchEnabled, type FeatureSwitchName } from "../shared/features.js"
+import { FEATURE_SWITCHES, featureSwitch, switchEnabled, type FeatureSwitchName } from "../shared/features.js"
 import type { FeatureFlags } from "../shared/types.js"
 
 let runtimeWslEnabled = false
@@ -20,7 +20,7 @@ export function setWslRuntimeConfig(wsl?: { enabled?: boolean; distro?: string }
   runtimeWslDistro = typeof wsl?.distro === "string" ? wsl.distro.trim() : ""
 }
 
-/** Apply TeamConfig.featureOverrides so settings-page switches take effect at runtime. */
+/** Apply TeamConfig.featureOverrides so settings-page user switches take effect at runtime. */
 export function setFeatureRuntimeOverrides(overrides?: Record<string, boolean>): void {
   runtimeFeatureOverrides = { ...(overrides ?? {}) }
 }
@@ -35,16 +35,12 @@ export function featureEnabled(name: FeatureSwitchName): boolean {
   if (name === "wslCliBridge" && (raw === undefined || raw.trim() === "")) {
     return runtimeWslEnabled
   }
-  // 环境变量显式设置时优先；否则用用户持久化的覆盖；最后回落到默认值。
   if (raw !== undefined && raw.trim() !== "") return switchEnabled(raw, descriptor.defaultEnabled)
+  // Internal switches are strictly env-only and cannot be persisted via config.
+  if (descriptor.tier === "internal") return descriptor.defaultEnabled
   const override = runtimeFeatureOverrides[name]
   if (typeof override === "boolean") return override
   return descriptor.defaultEnabled
-}
-
-/** V30: true only when all nine 0.21 switches are explicitly disabled. */
-export function legacy020CompatEnabled(): boolean {
-  return LEGACY_020_ROLLBACK_SWITCHES.every((name) => !featureEnabled(name))
 }
 
 export function featureFlags(): FeatureFlags {

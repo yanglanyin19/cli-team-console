@@ -361,8 +361,7 @@ function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefine
   chips.appendChild(attempt)
 
   // Frozen member facts of the dispatch: later member edits never rewrite them.
-  // With `team.memberView` off the UI falls back to the plain provider view.
-  if (task.memberSnapshot && app.features.memberView) {
+  if (task.memberSnapshot) {
     const member = el("span", "flow-chip is-member")
     member.textContent = `成员 ${task.memberSnapshot.displayName} · ${task.memberSnapshot.role}`
     member.title = `memberId: ${task.memberSnapshot.memberId} · contextScope: ${task.memberSnapshot.contextScope}`
@@ -974,7 +973,7 @@ function nodeSignature(app: App, task: TeamTask, provider: ProviderConfig | unde
     task.dependsOn.join(","),
     (task.blockedByUpstream ?? []).join(","),
     task.memberSnapshot?.memberId ?? "",
-    app.features.memberView ? "member" : "provider",
+    "member",
     executionBadge(snapshotForNode(app), task)?.text ?? "",
     taskSignal(task),
     latestCliError(task)?.rawSummary ?? "",
@@ -1492,14 +1491,8 @@ export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElem
   // Order comes from run.taskIds / order / dependsOn — never from task status.
   // With `flow.dataSource` off the read path falls back to the legacy status
   // projection; the stored task facts and the single write path are untouched.
-  const useDag = app.features.flowDataSource
-  // 3b rendering switch, orthogonal to the read projection above: turning it
-  // off only drops the interactive canvas back to the static lane view.
-  const useCanvas = app.features.flowCanvas === true
-  if (!useCanvas && app.flowCanvas) {
-    app.flowCanvas = null
-    app.flowCanvasInteracting = false
-  }
+  const useDag = true
+  const useCanvas = true
   const projection = selectFlowProjection(scope.latestRunTasks, run?.taskIds, useDag)
   const byId = new Map(scope.latestRunTasks.map((task) => [task.id, task]))
   const runTasks = projection.order

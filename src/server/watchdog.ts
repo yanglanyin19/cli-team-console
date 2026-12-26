@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises"
 import { spawn, type ChildProcess } from "node:child_process"
 import type { WatchdogConfig, WatchdogLivenessSignals, WatchdogMode, WatchdogSignalSnapshot } from "../shared/types.js"
 import { isLinuxProcStatDead } from "./concurrency-guard.js"
-import { featureEnabled, legacy020CompatEnabled } from "./features.js"
+import { featureEnabled } from "./features.js"
 import { cleanupWslTask } from "./process.js"
 
 export interface ProcessOutcome {
@@ -29,6 +29,7 @@ export interface WatchdogSettings {
   idleTimeoutMs: number
   autoKillAfterMs: number
   acpIdleTimeoutMs: number
+  multiSignalMode: "off" | "shadow" | "enforce"
 }
 
 export interface WatchdogSignalFiles {
@@ -66,8 +67,10 @@ export interface WatchdogOptions {
   listChildren?: (pid: number) => Promise<number[]>
   /** CPU 采样（毫秒），默认取宿主进程增量；测试可注入。 */
   cpuUsageMs?: () => number
-  /** 是否采样多信号影子判活（默认读取 feature switch）。 */
+  /** 是否采样多信号影子判活（优先于 multiSignalMode）。 */
   shadowMultiSignal?: boolean
+  /** 显式多信号判活模式（off / shadow / enforce，默认 shadow）。 */
+  multiSignalMode?: "off" | "shadow" | "enforce"
 }
 
 export interface ProcessWatchdog {
@@ -119,7 +122,8 @@ export function clampWatchdogSettings(input: WatchdogSettings): WatchdogSettings
     ? Math.trunc(input.autoKillAfterMs)
     : 0
   const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
-  return { mode: input.mode === "auto" ? "auto" : "notify", idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs }
+  const multiSignalMode = input.multiSignalMode === "off" || input.multiSignalMode === "enforce" ? input.multiSignalMode : "shadow"
+  return { mode: input.mode === "auto" ? "auto" : "notify", idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs, multiSignalMode }
 }
 
 /** 旧版环境变量兼容：CLI_TEAM_WATCHDOG_IDLE_MS（未设置时 120s，最小 1000ms）。 */
@@ -133,8 +137,10 @@ export function watchdogIdleTimeoutMs(): number {
  * notify-only + 120s 提示阈值 + 自动硬上限关闭 + ACP 5 分钟 idle。
  */
 export function resolveWatchdogSettings(config?: WatchdogConfig, env: NodeJS.ProcessEnv = process.env): WatchdogSettings {
-  // V30: all nine 0.21 switches off restores the 0.20 auto-kill watchdog default.
-  const baseMode: WatchdogMode = legacy020CompatEnabled() ? "auto" : config?.mode === "auto" ? "auto" : "notify"
+  const baseMode: WatchdogMode = config?.mode === "auto" ? "auto" : "notify"
+  const baseMultiSignalMode = config?.multiSignalMode === "off" || config?.multiSignalMode === "enforce"
+    ? config.multiSignalMode
+    : "shadow"
   const baseIdle = clampTimeout(config?.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS, MIN_WATCHDOG_IDLE_MS)
   const configAuto = typeof config?.autoKillAfterMs === "number" && config.autoKillAfterMs > 0
     ? Math.trunc(config.autoKillAfterMs)
@@ -156,7 +162,7 @@ export function resolveWatchdogSettings(config?: WatchdogConfig, env: NodeJS.Pro
     ? clampTimeout(envAcp, DEFAULT_ACP_IDLE_MS, MIN_ACP_IDLE_MS)
     : baseAcp
   const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
-  return { mode, idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs }
+  return { mode, idleTimeoutMs, autoKillAfterMs, acpIdleTimeoutMs, multiSignalMode: baseMultiSignalMode }
 }
 
 export function windowsTaskkillArgs(pid: number): string[] {
@@ -278,7 +284,10 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
   const clock = options.clock ?? realClock
   const platform = options.platform ?? process.platform
   const idleTimeoutMs = positiveIntOr(options.idleTimeoutMs ?? watchdogIdleTimeoutMs(), DEFAULT_WATCHDOG_IDLE_MS)
-  const mode: WatchdogMode = options.mode ?? (legacy020CompatEnabled() ? "auto" : "notify")
+  const mode: WatchdogMode = options.mode ?? "notify"
+  const multiSignalMode = options.multiSignalMode === "off" || options.multiSignalMode === "enforce"
+    ? options.multiSignalMode
+    : "shadow"
   const rawAutoKill = options.autoKillAfterMs !== undefined && options.autoKillAfterMs > 0
     ? Math.trunc(options.autoKillAfterMs)
     : 0
@@ -318,7 +327,7 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
     await options.onSignal?.(snapshot, meta)
   }
 
-  const shadowEnabled = options.shadowMultiSignal ?? featureEnabled("watchdogMultiSignalShadow")
+  const shadowEnabled = options.shadowMultiSignal ?? multiSignalMode !== "off"
 
   function processCpuMs(): number {
     const usage = process.cpuUsage()
@@ -523,7 +532,7 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
           const hardCapReached = autoKillAfterMs > 0 && idleMs >= autoKillAfterMs
           const autoKill = mode === "auto" || hardCapReached
           if (autoKill) {
-            const enforce = featureEnabled("watchdogMultiSignalEnforce")
+            const enforce = multiSignalMode === "enforce"
             if (enforce && snapshot.signals.shadowActive) {
               await emitSignal(snapshot, { ...metaBase, decision: "defer" })
               // 多信号影子判活为真：进程仍在工作，推迟到下一个完整空闲窗口再判。

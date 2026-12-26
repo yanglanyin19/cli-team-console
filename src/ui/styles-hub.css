@@ -328,3 +328,20 @@ html[data-reduced-effects="true"] .theme-card-preview,
 html[data-reduced-effects="true"] .settings-hub-nav {
   backdrop-filter: none !important;
 }
+
+/* ── 借壳主控指挥栏与一键团队会议（Conductor Bar） ── */
+.conductor-bar{display:flex;flex-direction:column;gap:8px;padding:8px 12px;margin-bottom:8px;border:1px solid var(--line);border-radius:10px;background:var(--surface);}
+.conductor-bar-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;}
+.conductor-badge{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-line);color:var(--accent);}
+.conductor-field{display:inline-flex;align-items:center;gap:6px;}
+.conductor-field-label{font-size:12px;color:var(--text-3);white-space:nowrap;}
+.conductor-select{min-width:140px;}
+.conductor-status{font-size:12px;color:var(--text-3);margin-right:auto;}
+.conductor-status.is-ready{color:var(--accent);}
+.conductor-meeting-drawer{display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--line);}
+.conductor-meeting-drawer[hidden]{display:none;}
+.conductor-workers{display:flex;flex-wrap:wrap;align-items:center;gap:6px;}
+.conductor-worker-chip{padding:3px 10px;border-radius:999px;border:1px solid var(--line-strong);background:var(--surface-2);color:var(--text-2);font-size:12px;cursor:pointer;}
+.conductor-worker-chip.is-selected{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent);font-weight:600;}
+.conductor-mode-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.conductor-topic-input{flex:1 1 240px;min-width:180px;}

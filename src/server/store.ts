@@ -11,7 +11,7 @@ import type {
 import type { TaskUsageSummary } from "../shared/usage.js"
 import { applyConfigPatch, backupConfigFile, migrateConfigMembers, normalizeConfig } from "./config.js"
 import { isPidAlive } from "./concurrency-guard.js"
-import { featureEnabled, setFeatureRuntimeOverrides, setWslRuntimeConfig } from "./features.js"
+import { setFeatureRuntimeOverrides, setWslRuntimeConfig } from "./features.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
 import {
@@ -177,8 +177,9 @@ export class Store {
   private taskReloadCount = 0
   private refreshInFlight: Promise<void> | null = null
   private lastRefreshAt = 0
-  /** Cheap external-change detector for the single-writer fast path. */
+  /** Cheap external-change detector for the single-writer fast path (mtime + .json filename set). */
   private tasksDirStamp = 0
+  private tasksDirEntries = new Set<string>()
   private taskScanCount = 0
   /** 每个任务最后一次变更时的 revision，用于增量快照。 */
   private taskRevisions = new Map<string, number>()
@@ -432,6 +433,7 @@ export class Store {
       this.readOnlyMode ? Promise.resolve() : this.cleanupStaleAgySettings(),
     ])
     this.tasksDirStamp = tasksDirStamp
+    this.tasksDirEntries = await this.readTasksDirEntrySet()
     // 只读实例绝不回收任务，避免误杀另一进程正在执行的任务。
     if (!this.readOnlyMode) {
       await this.recoverInterruptedTasks()
@@ -691,6 +693,20 @@ export class Store {
     return this.refreshInFlight
   }
 
+  private async readTasksDirEntrySet(): Promise<Set<string>> {
+    try {
+      const entries = await readdir(this.paths.tasks)
+      const set = new Set<string>()
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index]
+        if (entry.endsWith(".json")) set.add(entry)
+      }
+      return set
+    } catch {
+      return new Set<string>()
+    }
+  }
+
   private async doRefreshFromDisk(): Promise<void> {
     let changed = false
     const changedTaskIds = new Set<string>()
@@ -699,10 +715,14 @@ export class Store {
     // rewrite changes their mtime without touching the data/tasks directory
     // mtime. Refresh them before any early return so the idle fast path can
     // never mask an external config/runs edit.
-    const [configStamp, runsStamp, tasksStamp] = await Promise.all([
+    const canIdleSkip = !this.readOnlyMode && this.holdsWriterLock
+    const [configStamp, runsStamp, tasksStamp, prefetchedEntries] = await Promise.all([
       mtimeOf(this.paths.config),
       mtimeOf(this.paths.runs),
       mtimeOf(this.paths.tasks),
+      canIdleSkip
+        ? readdir(this.paths.tasks).catch(() => [] as string[])
+        : Promise.resolve<string[] | null>(null),
     ])
     if (configStamp > this.configStamp) {
       const { value: rawConfig, stamp: readStamp } = await readJsonFileWithStamp<unknown>(this.paths.config)
@@ -726,31 +746,71 @@ export class Store {
       }
     }
 
-    // Single-writer idle fast path: skip the per-file scan only when the tasks
-    // directory mtime is unchanged since the last refresh. Local task writes
-    // rename into that directory (mtime bump) and config/runs were refreshed
-    // above, so an own write is never the sole reason to skip. Read-only
-    // instances never take this shortcut.
-    if (featureEnabled("storeIdleSkipScan") && !this.readOnlyMode && this.holdsWriterLock) {
-      const idle = tasksStamp === this.tasksDirStamp
-      this.tasksDirStamp = tasksStamp
-      if (idle) {
+    // Single-writer idle fast path: require BOTH unchanged directory mtime AND
+    // identical `.json` filename set (coarse filesystems like FAT32/9p
+    // can coalesce create/delete into the same mtime tick). Read-only instances
+    // never take this shortcut.
+    let entries: string[] = []
+    let entriesRead = false
+    if (canIdleSkip && prefetchedEntries !== null) {
+      entries = prefetchedEntries
+      entriesRead = true
+      let sameEntries = false
+      if (tasksStamp === this.tasksDirStamp) {
+        let jsonCount = 0
+        sameEntries = true
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index]
+          if (!entry.endsWith(".json")) continue
+          jsonCount += 1
+          if (!this.tasksDirEntries.has(entry)) {
+            sameEntries = false
+            break
+          }
+        }
+        if (sameEntries && jsonCount !== this.tasksDirEntries.size) {
+          sameEntries = false
+        }
+      }
+      if (sameEntries) {
         if (changed) {
           this.listCache = null
           this.incrementRevision()
         }
         return
       }
+      this.tasksDirStamp = tasksStamp
+      const nextSet = new Set<string>()
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index]
+        if (entry.endsWith(".json")) nextSet.add(entry)
+      }
+      this.tasksDirEntries = nextSet
     }
     this.taskScanCount += 1
 
-    let entries: string[] = []
-    try {
-      entries = await readdir(this.paths.tasks)
-    } catch {
-      entries = []
+    if (!entriesRead) {
+      try {
+        entries = await readdir(this.paths.tasks)
+      } catch {
+        entries = []
+      }
     }
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
+    const liveEntrySet = new Set(jsonEntries)
+    // Remove tasks whose backing JSON disappeared externally (e.g. same-second delete).
+    for (const entry of [...this.taskStamps.keys()]) {
+      if (liveEntrySet.has(entry)) continue
+      this.taskStamps.delete(entry)
+      const id = entry.slice(0, -".json".length)
+      if (!this.inflightPersistIds.has(id) && !this.persistTimers.has(id) && !this.dirtyTaskIds.has(id)) {
+        if (this.tasks.delete(id) || this.evictedIds.delete(id)) {
+          this.frozenFragments.delete(id)
+          changedTaskIds.add(id)
+          changed = true
+        }
+      }
+    }
     const changedFiles: Array<{ entry: string; file: string; stamp: number }> = []
     const STAT_BATCH = 24
     for (let index = 0; index < jsonEntries.length; index += STAT_BATCH) {
@@ -1014,6 +1074,8 @@ export class Store {
     try {
       await next
       this.taskStamps.set(`${id}.json`, await mtimeOf(file))
+      this.tasksDirStamp = await mtimeOf(this.paths.tasks)
+      this.tasksDirEntries = await this.readTasksDirEntrySet()
       if (!this.persistTimers.has(id)) this.dirtyTaskIds.delete(id)
     } finally {
       if (this.persistQueues.get(id) === next) {
