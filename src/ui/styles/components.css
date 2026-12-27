@@ -85,27 +85,24 @@ dialog.confirm-dialog::backdrop { background: var(--overlay); }
 .cmdk-empty { padding: 22px 12px; text-align: center; color: var(--text-3); font-size: var(--fs-sm); }
 
 /* Avatars. */
-.avatar-popover { position: absolute; z-index: 70; width: 248px; max-height: 320px; overflow-y: auto; padding: 8px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow); }
+.avatar-popover { position: absolute; z-index: 70; width: 248px; max-height: 320px; overflow-y: auto; padding: 8px; border: 1px solid var(--line-strong); border-radius: var(--r-md); background: var(--mat-card-bg); box-shadow: var(--mat-shadow); }
+[data-material]:not([data-material="solid"]) .avatar-popover { backdrop-filter: var(--mat-blur); }
 .avatar-library { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 6px; }
 .avatar-choice { display: grid; place-items: center; aspect-ratio: 1; padding: 4px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
 .avatar-choice:hover { border-color: var(--line-strong); }
 .avatar-choice.is-active, .avatar-choice[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
 .avatar-choice img { width: 100%; height: 100%; object-fit: contain; }
-.provider-avatar-editor { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
 /* Flow board + DAG canvas. */
 .flow-root, .flow-board { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.flow-head, .flow-head-tools, .flow-legend, .flow-providers, .flow-provider-list, .flow-run, .flow-node-head, .flow-node-identity, .flow-node-meta, .flow-node-footer, .flow-node-actions, .flow-lane-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.flow-head, .flow-node-head, .flow-node-footer, .flow-lane-head { justify-content: space-between; }
-.flow-legend-item, .flow-chip, .flow-provider { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text-3); font-size: 11px; }
-.flow-legend-dot, .flow-exec-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone, var(--accent)); }
+.flow-head, .flow-head-tools, .flow-run, .flow-node-head, .flow-node-identity, .flow-node-meta, .flow-node-footer, .flow-node-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.flow-head, .flow-node-head, .flow-node-footer { justify-content: space-between; }
+.flow-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--text-3); font-size: 11px; }
+.flow-exec-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tone, var(--accent)); }
 .flow-exec-mode { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-xs); color: var(--text-2); }
 .flow-exec-mode[data-exec-mode="idle"] .flow-exec-dot { background: var(--queued); }
 .flow-exec-mode[data-exec-mode="serial"] .flow-exec-dot { background: var(--warn); }
-.flow-provider-text, .flow-footnote, .flow-projection-note, .flow-canvas-hint, .flow-instance-tag, .flow-node-meta { color: var(--text-3); font-size: 11px; }
-.flow-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; align-items: start; }
-.flow-grid.is-single { grid-template-columns: minmax(0, 680px); }
-.flow-lane { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.flow-node-meta { color: var(--text-3); font-size: 11px; }
 
 .flow-node { position: relative; display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); color: var(--text); }
 .flow-node:hover { border-color: var(--line-strong); }
@@ -113,7 +110,6 @@ dialog.confirm-dialog::backdrop { background: var(--overlay); }
 .flow-node-identity strong { font-size: var(--fs-md); }
 .flow-node-avatar { width: 24px; height: 24px; border-radius: var(--r-xs); border: 1px solid var(--line); background: var(--surface-2); object-fit: contain; flex: 0 0 auto; }
 .flow-node-title { font-size: var(--fs-sm); font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
-.flow-node-event { padding: 5px 7px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--bg); color: var(--text-2); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .flow-progress { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-3); }
 .flow-progress strong { min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); }
 .flow-progress-track { flex: 1 1 auto; height: 5px; border-radius: var(--r-xs); background: var(--surface-3); overflow: hidden; }
@@ -148,9 +144,9 @@ dialog.confirm-dialog::backdrop { background: var(--overlay); }
 /* Toasts + scrollbars. */
 .toast-stack { position: fixed; right: 14px; bottom: 32px; z-index: 300; width: min(360px, calc(100vw - 28px)); display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
 .toast { pointer-events: auto; display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: var(--r-sm); background: var(--surface); color: var(--text-2); font-size: var(--fs-sm); box-shadow: var(--shadow-soft); }
-.toast-success, .toast.is-success { border-color: var(--success-line); }
-.toast-warn, .toast.is-warn { border-color: var(--warn-line); }
-.toast-error, .toast.is-error { border-color: var(--danger-line); }
+.toast-success { border-color: var(--success-line); }
+.toast-warn { border-color: var(--warn-line); }
+.toast-error { border-color: var(--danger-line); }
 .toast-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .toast-close { margin-left: auto; border: 0; background: transparent; color: var(--text-3); padding: 0 2px; line-height: 1; }
 .empty-state { padding: 28px 16px; text-align: center; border: 1px dashed var(--line-strong); border-radius: var(--r-md); background: var(--surface); color: var(--text-2); }
@@ -160,12 +156,22 @@ dialog.confirm-dialog::backdrop { background: var(--overlay); }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: var(--r-xs); border: 2px solid transparent; background-clip: padding-box; }
 
+/* Always-solid surfaces: toasts, dialogs, slash panels, banners, dividers, CLI chips. */
+.toast, dialog, .task-dialog, .cmdk-panel, .chat-slash-panel,
+.checkpoint-banner, .turn-divider, .team-chips, .chat-active-chips,
+.conductor-worker-chip {
+  backdrop-filter: none !important;
+}
+.checkpoint-banner, .team-chips, .turn-divider { background: var(--surface); color: var(--text); }
+:is(.topbar, .chat-composer, .flow-drawer, .avatar-popover) :is(.topbar, .chat-composer, .flow-drawer, .avatar-popover) {
+  backdrop-filter: none !important;
+}
+
 @keyframes spin { to { transform: rotate(360deg); } }
 .is-spinning { animation: spin 0.9s linear infinite; }
 
 @media (max-width: 759px) {
   .task-dialog-backdrop, .session-expired-backdrop { padding: 8px; }
   .task-dialog { max-height: 92dvh; }
-  .flow-grid, .flow-grid.is-single { grid-template-columns: minmax(0, 1fr); }
   .cmdk-overlay { padding: 8vh 10px 10px; }
 }

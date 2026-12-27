@@ -10,7 +10,7 @@
   padding: 0 max(12px, env(safe-area-inset-right, 0px)) 0 14px;
   padding-right: max(12px, var(--window-controls-safe-right, 12px));
   border-bottom: 1px solid var(--line);
-  background: var(--surface);
+  background: var(--mat-header-bg);
   user-select: none;
   app-region: drag;
 }
@@ -25,13 +25,8 @@
 
 .connection-pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-3); font-size: var(--fs-xs); white-space: nowrap; }
 .connection-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
-.connection-pill[data-state="connected"] .connection-dot, .connection-pill.is-ok .connection-dot, .connection-pill.is-online .connection-dot { background: var(--success); }
+.connection-pill[data-state="connected"] .connection-dot { background: var(--success); }
 .connection-pill[data-state="disconnected"] .connection-dot { background: var(--danger); }
-
-.workbench, .workbench-body, .app-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); }
-.app-sidebar, .sidebar { width: var(--rail-w); min-width: 0; background: var(--surface); border-right: 1px solid var(--line); overflow-y: auto; overflow-x: hidden; padding: 10px 8px; z-index: 30; }
-.app-body > .app-sidebar, .app-body > .sidebar, .workbench > .sidebar, .workspace-body > .sidebar { width: auto; }
-.drawer-backdrop, .sidebar-backdrop { display: none; }
 
 .controlbar { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-height: 38px; padding: 5px 16px; border-bottom: 1px solid var(--line); }
 .stat { gap: 5px; padding: 2px 7px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); font-size: var(--fs-xs); color: var(--text-3); }
@@ -51,16 +46,14 @@
 
 .main-view { flex: 1 1 auto; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 16px 16px; scrollbar-gutter: stable; }
 .main-view:focus { outline: none; }
-.main-view > .chat-view, .chat-view, .chat-page { width: 100%; max-width: var(--content-w); margin-inline: auto; }
+.chat-view { width: 100%; max-width: var(--content-w); margin-inline: auto; }
 .settings-view { width: 100%; max-width: 960px; margin-inline: auto; }
-.main-view.is-wide, .main-view[data-wide="true"] { padding-inline: 12px; }
 
 .statusbar { flex: 0 0 24px; height: 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; border-top: 1px solid var(--line); background: var(--surface); color: var(--text-3); font-size: 11px; white-space: nowrap; }
 .statusbar-text { overflow: hidden; text-overflow: ellipsis; }
 
 .sync-notice, .watchdog-strip, .host-isolation-bar { margin: 6px 16px 0; padding: 6px 10px; border: 1px solid var(--warn-line); border-radius: var(--r-md); background: var(--warn-soft); font-size: var(--fs-sm); }
 .state-panel { max-width: 520px; margin: 48px auto; padding: 20px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); text-align: center; }
-.state-hint { color: var(--text-3); font-size: var(--fs-sm); margin-top: 6px; }
 .state-actions, .empty-actions { display: flex; justify-content: center; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
 .loading-track { height: 4px; margin-top: 14px; border-radius: var(--r-xs); background: var(--accent-soft); }
 .fatal-mark { color: var(--danger); font-weight: 700; margin-bottom: 8px; }
@@ -71,19 +64,25 @@
   .controlbar { padding: 4px 10px; }
   .stat { padding: 1px 5px; }
   .main-view { padding: 8px 8px 12px; scrollbar-gutter: auto; }
-  .workbench, .workbench-body, .app-body { grid-template-columns: minmax(0, 1fr); }
-  .app-sidebar, .sidebar {
-    position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: min(280px, 84vw);
-    transform: translateX(-105%); transition: transform 0.16s ease; box-shadow: var(--shadow); visibility: hidden;
-  }
-  .app-sidebar.is-open, .sidebar.is-open, .app-sidebar[data-open="true"], .sidebar[data-open="true"],
-  .app-shell.is-drawer-open .app-sidebar, .app-shell.is-drawer-open .sidebar { transform: translateX(0); visibility: visible; }
-  .is-drawer-open .drawer-backdrop, .drawer-backdrop.is-open {
-    display: block; position: fixed; inset: var(--topbar-h) 0 0; z-index: 25; background: var(--overlay);
-  }
 }
+
+/* Optical glass quota: only topbar / floating composer / expanded flow drawer / active popover. */
+[data-material]:not([data-material="solid"]) .topbar { backdrop-filter: var(--mat-blur); }
+.stage-body{position:relative;flex:1;min-height:0;min-width:0;display:flex;overflow:hidden}
+.flow-drawer{position:absolute;top:50%;right:0;transform:translateY(-50%);z-index:46;display:flex;width:36px;border:1px solid var(--line-strong);border-right:0;border-radius:var(--r-md) 0 0 var(--r-md);background:var(--surface);box-shadow:inset 2px 0 0 var(--accent);overflow:hidden}
+.flow-drawer[data-open="true"]{top:0;bottom:0;transform:none;width:320px;border:0;border-left:1px solid var(--line);border-radius:0;background:var(--surface);box-shadow:var(--mat-shadow)}
+.flow-drawer[data-open="true"] .flow-drawer-rail{display:none}
+[data-material]:not([data-material="solid"]) .flow-drawer[data-open="true"]{background:var(--mat-card-bg);backdrop-filter:var(--mat-blur)}
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
 }
 html[data-reduced-effects="true"] *, html[data-reduced-effects="true"] *::before { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+.flow-drawer-rail{flex:0 0 36px;padding:10px 4px;gap:4px;border:0;background:none;flex-direction:column}
+.flow-drawer-rail-label{font-size:11px;line-height:1.15}
+.flow-drawer-badge{padding:0 3px;font-size:10px}
+.flow-drawer-head{display:flex;align-items:center;justify-content:space-between;padding:4px 4px 8px;border-bottom:1px solid var(--line);margin-bottom:6px}
+.flow-drawer-body{flex:1;min-width:0;overflow:auto;padding:8px}
+.optical-degrade-banner{position:fixed;bottom:32px;z-index:280}
+@keyframes pulse-dot{50%{opacity:.35}}
+[data-pulse="running"] .connection-dot{animation:pulse-dot 1.2s infinite}

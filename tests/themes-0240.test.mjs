@@ -1,10 +1,12 @@
 /**
- * 0.26.0 Phase 5: 3 solid themes (graphite / paper / mist) + system,
- * legacy 8-theme + dark/light migration, WCAG 4.5:1 contrast, and zero
- * backdrop-filter / glow residue.
+ * 0.27.0 four-palette x four-material orthogonal optical contract:
+ * 4 palettes (obsidian / warm / crystal / alabaster), 4 materials
+ * (obsidian-prism / liquid-glass / frosted-glass / solid), WCAG 4.5:1 text
+ * contrast (SPEC-FIX-04), luminance threshold > 0.18, zero data:image /
+ * Web Storage residue, and optical backdrop-filter scoped to quota nodes.
  */
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { after, before, test } from "node:test"
@@ -13,20 +15,27 @@ import { build, stop } from "esbuild"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
+const PALETTES = ["obsidian", "warm", "crystal", "alabaster"]
+const LIGHT_PALETTES = ["crystal", "alabaster"]
+const MATERIALS = ["obsidian-prism", "liquid-glass", "frosted-glass", "solid"]
+const OPTICAL_MATERIALS = ["obsidian-prism", "liquid-glass", "frosted-glass"]
 const SOLID_THEMES = ["graphite", "paper", "mist"]
 const LIGHT_THEMES = ["paper", "mist"]
 const ALL_THEMES = ["system", ...SOLID_THEMES]
 
-const REQUIRED_TOKENS = [
-  "--bg", "--surface", "--surface-2", "--surface-3",
-  "--line", "--line-strong",
-  "--text", "--text-2", "--text-3", "--text-4",
-  "--accent", "--accent-strong", "--accent-ink", "--accent-soft", "--accent-line",
-  "--danger", "--danger-soft", "--danger-line",
-  "--warn", "--warn-soft", "--warn-line",
-  "--queued", "--queued-soft", "--queued-line",
-  "--shadow", "--shadow-soft", "--overlay",
+const PALETTE_TOKENS = [
+  "--bg-rail", "--bg-canvas", "--surface-rgb", "--surface-raised-rgb",
+  "--ink-1", "--ink-2", "--ink-3",
+  "--hairline", "--hairline-strong", "--specular",
+  "--overlay", "--shadow-deep", "--ok", "--warn", "--danger",
 ]
+
+const MATERIAL_TOKENS = [
+  "--mat-blur", "--mat-card-bg", "--mat-composer-bg", "--mat-header-bg", "--mat-shadow",
+]
+
+// layout.css optical quota comment: only topbar / floating composer / expanded flow drawer / active popover.
+const ALLOWED_OPTICAL_TARGETS = [".topbar", ".chat-composer", ".flow-drawer", ".avatar-popover"]
 
 // ---- color utilities (WCAG 2.x) -------------------------------------------
 
@@ -40,6 +49,14 @@ function parseColor(input) {
   const hex = text.replace("#", "")
   const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex
   return { rgb: [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16)), a: 1 }
+}
+
+function parseTriplet(input) {
+  return String(input).split(",").map((part) => Number.parseFloat(part.trim()))
+}
+
+function rgbLabel(rgb) {
+  return `rgb(${rgb.map((n) => Math.round(n)).join(", ")})`
 }
 
 function compositeOver(color, baseRgb) {
@@ -65,16 +82,25 @@ function contrast(a, b) {
 
 // ---- source parsing --------------------------------------------------------
 
-function themeBlock(css, name) {
-  const match = css.match(new RegExp(`\\[data-theme="${name}"\\]\\s*\\{([\\s\\S]*?)\\}`))
+function blockBySelector(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const match = css.match(new RegExp(`${escaped}\\s*\\{([\\s\\S]*?)\\}`))
   return match ? match[1] : null
+}
+
+function paletteBlock(css, name) {
+  return blockBySelector(css, `[data-palette="${name}"]`)
+}
+
+function materialBlock(css, name) {
+  return blockBySelector(css, `[data-material="${name}"]`)
 }
 
 function parseTokens(block) {
   const tokens = {}
   const re = /(--[a-z0-9-]+)\s*:\s*([^;]+);/gi
   let match
-  while ((match = re.exec(block))) tokens[match[1]] = match[2].trim()
+  while ((match = re.exec(block || ""))) tokens[match[1]] = match[2].trim()
   return tokens
 }
 
@@ -88,11 +114,67 @@ function sorted(list) {
   return [...list].sort()
 }
 
+function paletteSurfaces(tokens) {
+  const canvas = parseColor(tokens["--bg-canvas"]).rgb
+  const rail = parseColor(tokens["--bg-rail"]).rgb
+  return {
+    "bg-canvas (--bg)": canvas,
+    "bg-rail (--bg-raised)": rail,
+    "surface (--surface card)": parseTriplet(tokens["--surface-rgb"]),
+    "surface-raised (--surface-2 card)": parseTriplet(tokens["--surface-raised-rgb"]),
+  }
+}
+
+function stripCssComments(css) {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "")
+}
+
+function leafRules(css, fileName) {
+  const clean = stripCssComments(css)
+  const rules = []
+  const re = /([^{}]+)\{([^{}]*)\}/g
+  let match
+  while ((match = re.exec(clean))) {
+    const rawSelector = match[1]
+    const selector = rawSelector.trim()
+    if (!selector || selector.startsWith("@")) continue
+    const offset = match.index + (rawSelector.length - rawSelector.trimStart().length)
+    const line = clean.slice(0, offset).split("\n").length
+    const declarations = match[2]
+      .split(";")
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const idx = part.indexOf(":")
+        return idx < 0 ? null : [part.slice(0, idx).trim().toLowerCase(), part.slice(idx + 1).trim()]
+      })
+      .filter(Boolean)
+    rules.push({ selector, body: match[2], declarations, fileName, line })
+  }
+  return rules
+}
+
+function isOpticalScopedBranch(branch) {
+  const text = branch.trim()
+  const guard = text.match(/^\[data-material\]:not\(\[data-material="solid"\]\)\s+(.+)$/) ||
+    text.match(/^\[data-material="(?:obsidian-prism|liquid-glass|frosted-glass)"\]\s+(.+)$/)
+  if (!guard) return false
+  const target = guard[1].trim()
+  if (target.includes("*")) return false
+  return ALLOWED_OPTICAL_TARGETS.some(
+    (cls) => target === cls || target.startsWith(`${cls}.`) || target.startsWith(`${cls}[`),
+  )
+}
+
 // ---- lifecycle -------------------------------------------------------------
 
 let tmpRoot
 let themeMod
 let cssText
+let styleFiles = {}
+let allRules = []
+let themeSrc = ""
+let opticalGuardSrc = ""
 
 before(async () => {
   tmpRoot = await mkdtemp(path.join(os.tmpdir(), "themes-0240-"))
@@ -107,6 +189,14 @@ before(async () => {
   })
   themeMod = await import(pathToFileURL(outfile).href)
   cssText = await readFile(path.join(root, "src/ui/styles/tokens.css"), "utf8")
+  const stylesDir = path.join(root, "src/ui/styles")
+  const names = (await readdir(stylesDir)).filter((name) => name.endsWith(".css")).sort()
+  for (const name of names) {
+    styleFiles[name] = await readFile(path.join(stylesDir, name), "utf8")
+  }
+  allRules = Object.entries(styleFiles).flatMap(([name, css]) => leafRules(css, name))
+  themeSrc = await readFile(path.join(root, "src/ui/theme.ts"), "utf8")
+  opticalGuardSrc = await readFile(path.join(root, "src/ui/optical-guard.ts"), "utf8")
 })
 
 after(async () => {
@@ -116,72 +206,159 @@ after(async () => {
 
 // ---- tests -----------------------------------------------------------------
 
-test("tokens.css defines a complete token block for each solid theme", () => {
-  for (const name of SOLID_THEMES) {
-    const block = themeBlock(cssText, name)
-    assert.ok(block, `missing [data-theme="${name}"] block`)
-    assert.match(block, /color-scheme\s*:\s*(light|dark)/, `${name} must declare color-scheme`)
+test("tokens.css defines complete tokens for all 4 palettes, 4 materials and semantic bridges", () => {
+  for (const name of PALETTES) {
+    const block = paletteBlock(cssText, name)
+    assert.ok(block, `missing [data-palette="${name}"] block`)
+    const expectedScheme = LIGHT_PALETTES.includes(name) ? "light" : "dark"
+    assert.match(block, new RegExp(`color-scheme\\s*:\\s*${expectedScheme}`), `${name} color-scheme`)
     const tokens = parseTokens(block)
-    for (const token of REQUIRED_TOKENS) {
+    for (const token of PALETTE_TOKENS) {
       assert.ok(tokens[token], `${name} is missing ${token}`)
     }
   }
+
+  const rootTokens = parseTokens(cssText.match(/(?:^|\n):root\s*\{([\s\S]*?)\}/)?.[1] || "")
+  for (const token of ["--bg", "--surface", "--surface-2", "--surface-3", "--text", "--text-2", "--text-3", "--text-4", "--accent", "--accent-ink", "--glass-blur", "--prism-intensity"]) {
+    assert.ok(rootTokens[token], `:root bridge is missing ${token}`)
+  }
+
+  for (const name of MATERIALS) {
+    const block = materialBlock(cssText, name)
+    assert.ok(block, `missing [data-material="${name}"] block`)
+    const tokens = parseTokens(block)
+    for (const token of MATERIAL_TOKENS) {
+      assert.ok(tokens[token], `material ${name} is missing ${token}`)
+    }
+  }
+  assert.match(materialBlock(cssText, "solid"), /--mat-blur\s*:\s*none/)
+  assert.ok(OPTICAL_MATERIALS.every((name) => !/^\s*none\s*$/.test(parseTokens(materialBlock(cssText, name))["--mat-blur"])))
 })
 
-test("solid themes meet WCAG 4.5:1 for text / text-2 / accent-ink", () => {
-  for (const name of SOLID_THEMES) {
-    const tokens = parseTokens(themeBlock(cssText, name))
-    const bg = parseColor(tokens["--bg"])
-    const surface = compositeOver(parseColor(tokens["--surface"]), bg.rgb)
-    const text = parseColor(tokens["--text"]).rgb
-    const text2 = parseColor(tokens["--text-2"]).rgb
-    const accent = parseColor(tokens["--accent"]).rgb
-    const accentInk = parseColor(tokens["--accent-ink"]).rgb
+test("SPEC-FIX-04: all 4 palettes ink-1/2/3 meet WCAG 4.5:1 on backgrounds and card surfaces", () => {
+  const violations = []
+  for (const name of PALETTES) {
+    const tokens = parseTokens(paletteBlock(cssText, name))
+    const surfaces = paletteSurfaces(tokens)
+    for (const [inkToken, role] of [["--ink-1", "primary"], ["--ink-2", "secondary"], ["--ink-3", "tertiary"]]) {
+      const ink = parseColor(tokens[inkToken]).rgb
+      for (const [surfaceLabel, surfaceRgb] of Object.entries(surfaces)) {
+        const ratio = contrast(ink, surfaceRgb)
+        if (ratio < 4.5) {
+          violations.push(
+            `${name} ${role} ${inkToken} (${tokens[inkToken]}) on ${surfaceLabel} ${rgbLabel(surfaceRgb)} = ${ratio.toFixed(2)}:1 (< 4.5:1)`,
+          )
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `SPEC-FIX-04 contrast violations (${violations.length}):\n  ${violations.join("\n  ")}`)
+})
 
-    const textRatio = contrast(text, surface)
-    const text2Ratio = contrast(text2, surface)
-    const inkRatio = contrast(accentInk, accent)
+test("SPEC-FIX-04: crystal and alabaster --ink-3 explicitly meet WCAG 4.5:1 on backgrounds and cards", () => {
+  const violations = []
+  for (const name of ["crystal", "alabaster"]) {
+    const tokens = parseTokens(paletteBlock(cssText, name))
+    const ink = parseColor(tokens["--ink-3"]).rgb
+    for (const [surfaceLabel, surfaceRgb] of Object.entries(paletteSurfaces(tokens))) {
+      const ratio = contrast(ink, surfaceRgb)
+      if (ratio < 4.5) {
+        violations.push(`${name} --ink-3 (${tokens["--ink-3"]}) on ${surfaceLabel} ${rgbLabel(surfaceRgb)} = ${ratio.toFixed(2)}:1 (< 4.5:1)`)
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `SPEC-FIX-04 --ink-3 violations:\n  ${violations.join("\n  ")}`)
+})
 
-    assert.ok(textRatio >= 4.5, `${name} --text contrast ${textRatio.toFixed(2)} < 4.5`)
-    assert.ok(text2Ratio >= 4.5, `${name} --text-2 contrast ${text2Ratio.toFixed(2)} < 4.5`)
-    assert.ok(inkRatio >= 4.5, `${name} --accent-ink contrast ${inkRatio.toFixed(2)} < 4.5`)
+test("accent preset --accent / --accent-ink pairs in tokens.css meet WCAG 4.5:1", () => {
+  for (const option of themeMod.ACCENT_PRESETS) {
+    const block = cssText.match(new RegExp(`\\[data-accent="${option.id}"\\][^\\{]*\\{([\\s\\S]*?)\\}`))?.[1] || ""
+    const tokens = parseTokens(block)
+    const accent = tokens["--accent"] || option.accent
+    const ink = tokens["--accent-ink"] || rootTokensAccentInk(cssText)
+    const ratio = contrast(parseColor(ink).rgb, parseColor(accent).rgb)
+    assert.ok(ratio >= 4.5, `accent ${option.id} --accent-ink on --accent ratio ${ratio.toFixed(2)} < 4.5`)
   }
 })
 
-test("solid themes meet WCAG 4.5:1 for --text-3 / --text-4 secondary text", () => {
-  for (const name of SOLID_THEMES) {
-    const tokens = parseTokens(themeBlock(cssText, name))
-    const bg = parseColor(tokens["--bg"])
-    const surface = compositeOver(parseColor(tokens["--surface"]), bg.rgb)
-    const text3 = parseColor(tokens["--text-3"]).rgb
-    const text4 = parseColor(tokens["--text-4"]).rgb
+function rootTokensAccentInk(css) {
+  return parseTokens(css.match(/(?:^|\n):root\s*\{([\s\S]*?)\}/)?.[1] || "")["--accent-ink"]
+}
 
-    const text3Ratio = contrast(text3, surface)
-    const text4Ratio = contrast(text4, surface)
+test("theme.ts uses luminance > 0.18 (not 0.45) and writes data-material / data-palette / data-accent / data-theme", async () => {
+  assert.match(themeSrc, /luminance\(accent\)\s*>\s*0\.18\b/, "expected luminance(accent) > 0.18 threshold")
+  assert.doesNotMatch(themeSrc, /luminance\(accent\)\s*>\s*0\.45\b/, "0.45 threshold must be removed")
+  for (const prop of ["material", "palette", "accent", "theme"]) {
+    assert.match(themeSrc, new RegExp(`dataset\\.${prop}\\s*=`), `theme.ts must write dataset.${prop}`)
+  }
 
-    assert.ok(text3Ratio >= 4.5, `${name} --text-3 contrast ${text3Ratio.toFixed(2)} < 4.5`)
-    assert.ok(text4Ratio >= 4.5, `${name} --text-4 contrast ${text4Ratio.toFixed(2)} < 4.5`)
+  // Runtime check with a minimal document stub (no browser / host required).
+  const props = new Map()
+  const removed = []
+  const rootEl = {
+    dataset: {},
+    style: {
+      setProperty(key, value) { props.set(key, value) },
+      removeProperty(key) { props.delete(key); removed.push(key) },
+    },
+    colorScheme: "",
+  }
+  const prevDocument = globalThis.document
+  globalThis.document = { documentElement: rootEl }
+  try {
+    const config = themeModConfig({ palette: "crystal", material: "liquid-glass", accentPreset: "custom", customAccentHex: "#777777" })
+    themeMod.applyTheme(config, null, false)
+    assert.equal(rootEl.dataset.material, "liquid-glass")
+    assert.equal(rootEl.dataset.palette, "crystal")
+    assert.equal(rootEl.dataset.accent, "custom")
+    assert.equal(rootEl.dataset.theme, "mist")
+    assert.equal(rootEl.style.colorScheme, "light")
+    assert.equal(props.get("--glass-blur"), "24px")
+    assert.equal(props.get("--prism-intensity"), "0.85")
+    assert.ok(themeMod.luminance("#777777") > 0.18 && themeMod.luminance("#777777") < 0.45)
+    assert.equal(props.get("--accent-ink"), "#101512", "luminance between 0.18 and 0.45 must use dark ink")
+
+    themeMod.applyTheme(themeModConfig({ palette: "obsidian", material: "solid", accentPreset: "custom", customAccentHex: "#757575" }), null, false)
+    assert.equal(rootEl.dataset.material, "solid")
+    assert.equal(rootEl.dataset.palette, "obsidian")
+    assert.equal(rootEl.dataset.theme, "graphite")
+    assert.ok(themeMod.luminance("#757575") <= 0.18)
+    assert.equal(props.get("--accent-ink"), "#ffffff", "luminance <= 0.18 must use white ink")
+  } finally {
+    if (prevDocument === undefined) delete globalThis.document
+    else globalThis.document = prevDocument
   }
 })
 
-test("app.ts brand icon decisions use isLightTheme in both renderHeader and applyTheme", async () => {
-  const appSrc = await readFile(path.join(root, "src/ui/app.ts"), "utf8")
-  assert.match(appSrc, /private renderHeader\(\): void \{[\s\S]*isLightTheme/)
-  assert.match(appSrc, /private applyTheme\(\): void \{[\s\S]*isLightTheme/)
-  assert.equal(/dataset\.theme\s*===\s*["']light["']/.test(appSrc), false)
-})
+function themeModConfig(appearance) {
+  return { appearance: { catAssets: {}, theme: "system", accentColor: "", backgroundColor: "", surfaceColor: "", customAccentHex: "", glassBlur: 24, prismIntensity: 0.85, accentPreset: "cobalt", ...appearance } }
+}
 
-test("isLightTheme covers exactly the two light solid presets", () => {
+test("PALETTE_OPTIONS / MATERIAL_OPTIONS / LIGHT_PALETTES and isLightTheme cover 4x4 matrix", () => {
+  assert.deepEqual(themeMod.PALETTE_OPTIONS.map((option) => option.id), PALETTES)
+  assert.deepEqual(themeMod.MATERIAL_OPTIONS.map((option) => option.id), MATERIALS)
+  assert.deepEqual(themeMod.LIGHT_PALETTES, LIGHT_PALETTES)
   assert.deepEqual(sorted(themeMod.LIGHT_THEME_PRESETS), sorted(LIGHT_THEMES))
-  for (const preset of LIGHT_THEMES) {
-    assert.equal(themeMod.isLightTheme(preset), true, `${preset} should be a light theme`)
+
+  for (const preset of [...PALETTES, ...SOLID_THEMES]) {
+    const expected = LIGHT_PALETTES.includes(preset) || LIGHT_THEMES.includes(preset)
+    assert.equal(themeMod.isLightTheme(preset), expected, `isLightTheme(${preset})`)
   }
-  for (const preset of ALL_THEMES.filter((preset) => !LIGHT_THEMES.includes(preset))) {
-    assert.equal(themeMod.isLightTheme(preset), false, `${preset} should not be a light theme`)
+  for (const preset of ["system", "liquid-glass", "frosted-glass", "prism", "unknown"]) {
+    assert.equal(themeMod.isLightTheme(preset), false, `isLightTheme(${preset}) should be false`)
   }
+
+  // Palette is canonical; legacy theme fallback still maps graphite/paper/mist.
+  for (const [theme, palette] of [["graphite", "obsidian"], ["paper", "alabaster"], ["mist", "crystal"]]) {
+    assert.equal(themeMod.resolvePalette({ appearance: { theme } }, "dark", false), palette, `resolvePalette legacy ${theme}`)
+  }
+  assert.equal(themeMod.resolvePalette({ appearance: { theme: "graphite", palette: "alabaster" } }, "dark", false), "alabaster")
+  assert.equal(themeMod.resolveMaterial({ appearance: { theme: "graphite", material: "frosted-glass" } }), "frosted-glass")
+  assert.equal(themeMod.resolveMaterial({ appearance: { theme: "liquid-glass" } }), "liquid-glass")
+  assert.equal(themeMod.resolveMaterial({ appearance: { material: "obsidian-prism" } }, "solid"), "solid")
 })
 
-test("THEME_PRESETS and THEME_OPTIONS stay in sync and migrate legacy themes", async () => {
+test("THEME_PRESETS and THEME_OPTIONS stay in sync and migrate legacy themes without graphite flattening", async () => {
   const configSrc = await readFile(path.join(root, "src/server/config.ts"), "utf8")
   const configIds = extractPresetList(configSrc, /const THEME_PRESETS:\s*ThemePreset\[\]\s*=\s*\[([^\]]*)\]/)
   const optionIds = themeMod.THEME_OPTIONS.map((option) => option.id)
@@ -192,14 +369,73 @@ test("THEME_PRESETS and THEME_OPTIONS stay in sync and migrate legacy themes", a
   for (const legacyLight of ["light", "sand", "sakura", "parchment"]) {
     assert.equal(themeMod.migrateThemePreset(legacyLight), "paper", legacyLight)
   }
-  for (const legacyDark of ["dark", "midnight", "forest", "liquid-glass", "frosted-glass", "prism"]) {
+  for (const legacyDark of ["dark", "midnight", "forest"]) {
     assert.equal(themeMod.migrateThemePreset(legacyDark), "graphite", legacyDark)
+  }
+  for (const materialTheme of ["liquid-glass", "frosted-glass", "prism", "obsidian-prism", "solid"]) {
+    assert.notEqual(themeMod.migrateThemePreset(materialTheme), "graphite", `${materialTheme} must not migrate to graphite`)
+    assert.equal(themeMod.migrateThemePreset(materialTheme), "system", `${materialTheme} theme migration`)
   }
   assert.equal(themeMod.migrateThemePreset("unknown-theme"), "system")
 })
 
-test("0.26.0 themes ship zero backdrop-filter and include forced-colors / high-contrast hooks", () => {
-  assert.equal(/backdrop-filter/i.test(cssText), false, "solid themes must not use backdrop-filter")
+test("app.ts brand icon decisions use isLightTheme on dataset.theme", async () => {
+  const appSrc = await readFile(path.join(root, "src/ui/app.ts"), "utf8")
+  const matches = appSrc.match(/isLightTheme\(theme\)/g) || []
+  assert.ok(matches.length >= 2, "expected isLightTheme(theme) in header/status render and applyTheme")
+  assert.match(appSrc, /dataset\.theme/, "brand icon must read dataset.theme")
+  assert.equal(/dataset\.theme\s*===\s*["']light["']/.test(appSrc), false)
+})
+
+test("styles/ contain zero data:image and theme.ts / optical-guard.ts contain zero Web Storage", () => {
+  for (const [name, css] of Object.entries(styleFiles)) {
+    assert.equal(/data:image/i.test(css), false, `${name} must not embed data:image`)
+  }
+  assert.equal(/\blocalStorage\b/.test(themeSrc), false, "theme.ts must not reference localStorage")
+  assert.equal(/\bsessionStorage\b/.test(themeSrc), false, "theme.ts must not reference sessionStorage")
+  assert.equal(/\blocalStorage\b/.test(opticalGuardSrc), false, "optical-guard.ts must not reference localStorage")
+  assert.equal(/\bsessionStorage\b/.test(opticalGuardSrc), false, "optical-guard.ts must not reference sessionStorage")
+})
+
+test("[data-material=\"solid\"] disables backdrop-filter and optical blur is scoped to allowed nodes", () => {
+  // Explicit solid override on root and descendants.
+  const solidOverrideRules = allRules.filter(
+    (rule) => rule.selector.includes('[data-material="solid"]') &&
+      rule.declarations.some(([prop, val]) => prop === "backdrop-filter" && /^none\s*(!important)?$/i.test(val)) &&
+      rule.declarations.some(([prop, val]) => prop === "-webkit-backdrop-filter" && /^none\s*(!important)?$/i.test(val)),
+  )
+  assert.ok(solidOverrideRules.length >= 1, '[data-material="solid"] must explicitly set backdrop-filter: none !important and -webkit-backdrop-filter: none !important')
+  assert.ok(
+    solidOverrideRules.some((rule) => rule.selector.includes('[data-material="solid"] *') || rule.selector.includes('[data-material="solid"],')),
+    "[data-material=\"solid\"] override must cover descendant nodes",
+  )
+
+  // Every active (non-none) backdrop-filter must be optically gated and target only quota nodes.
+  const violations = []
+  const seenTargets = new Set()
+  for (const rule of allRules) {
+    for (const [prop, value] of rule.declarations) {
+      if (prop !== "backdrop-filter" && prop !== "-webkit-backdrop-filter") continue
+      const normalizedValue = value.replace(/!important/gi, "").trim()
+      if (normalizedValue === "none") continue
+      for (const branch of rule.selector.split(",")) {
+        if (!isOpticalScopedBranch(branch)) {
+          violations.push(`${rule.fileName}:${rule.line} selector "${branch.trim()}" applies { ${prop}: ${value} } without optical [data-material] scope on quota nodes`)
+        } else {
+          for (const cls of ALLOWED_OPTICAL_TARGETS) {
+            if (branch.includes(cls)) seenTargets.add(cls)
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `unscoped backdrop-filter violations:\n  ${violations.join("\n  ")}`)
+  for (const requiredTarget of [".topbar", ".chat-composer", ".avatar-popover"]) {
+    assert.ok(seenTargets.has(requiredTarget), `expected optical backdrop-filter rule for ${requiredTarget}`)
+  }
+
+  // Accessibility hooks retained in 0.27.0.
   assert.match(cssText, /@media\s*\(forced-colors:\s*active\)/, "missing forced-colors support")
+  assert.match(cssText, /@media\s*\(prefers-reduced-transparency:\s*reduce\)/, "missing reduced-transparency fallback")
   assert.match(cssText, /\[data-contrast="high"\]/, "missing high-contrast override")
 })

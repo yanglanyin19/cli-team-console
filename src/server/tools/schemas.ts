@@ -163,10 +163,11 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_send",
       title: "追加",
-      description: "向终态任务追加指令续会话。",
+      description: "向终态任务追加指令续会话，可选 providerId 原地切换 CLI。",
       inputSchema: obj({
         taskId: S,
         prompt: S,
+        providerId: { type: "string" },
         model: S,
         reasoningEffort: S,
         contextWindow: S,
@@ -459,11 +460,25 @@ export function toolDefinitions(): ToolDefinition[] {
     {
       name: "team_conductor_meeting",
       title: "会议",
-      description: "仅 UI：多 CLI 会诊/圆桌会议。",
+      description: "多 CLI 会诊/圆桌；支持单成员临时参数覆写，上游失败默认缺席继续。",
       inputSchema: obj({
         topic: { ...str(4000), minLength: 1 },
         conductorProviderId: str(80),
-        workerProviderIds: { type: "array", minItems: 1, maxItems: 8, items: str(80) },
+        workerProviderIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 8,
+          items: {
+            anyOf: [
+              str(80),
+              obj({ providerId: str(80), model: str(200), reasoningEffort: str(80), contextWindow: str(40) }, ["providerId"]),
+            ],
+          },
+        },
+        workerOverrides: {
+          type: "object",
+          additionalProperties: obj({ model: str(200), reasoningEffort: str(80), contextWindow: str(40) }),
+        },
         mode: { type: "string", enum: ["parallel", "roundtable"] },
         cwd: str(1024),
         readOnly: B,

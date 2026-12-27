@@ -11,8 +11,8 @@ import type {
   TeamTask,
 } from "../shared/types.js"
 import { assertAcyclic, normalizeDependsOn, normalizeExecutionMode } from "../shared/task-dag.js"
-import { buildMemberBrief, freezeMemberSnapshot } from "../shared/team-members.js"
-import { buildTeamContext } from "../shared/team-context.js"
+import { buildMemberBrief, escapeDataAngles, freezeMemberSnapshot } from "../shared/team-members.js"
+import { buildTeamContext, redactSensitiveText, resolveContextBudgetTier, type ContextTaskFact } from "../shared/team-context.js"
 import type { AcpPermissionOption, AcpSessionInfo, AcpSessionRunner } from "./acp-runner.js"
 import type { ProcessWatchdog } from "./watchdog.js"
 import type { ApprovalClassification } from "./approval-policy.js"
@@ -43,15 +43,27 @@ export interface RequestContext {
   signal?: AbortSignal
 }
 
+export type UpstreamFailurePolicy = "skip_continue" | "block_downstream"
+export const DEFAULT_UPSTREAM_FAILURE_POLICY: UpstreamFailurePolicy = "skip_continue"
+
+export function upstreamFailurePolicyFor(task?: TeamTask, explicit?: UpstreamFailurePolicy): UpstreamFailurePolicy {
+  if (explicit === "skip_continue" || explicit === "block_downstream") return explicit
+  const local = (task as LocalTask | undefined)?.upstreamFailurePolicy
+  if (local === "skip_continue" || local === "block_downstream") return local
+  return process.env.CLI_TEAM_UPSTREAM_FAILURE_POLICY === "block" ? "block_downstream" : DEFAULT_UPSTREAM_FAILURE_POLICY
+}
+
 export type LocalDelegateInput = DelegateTaskInput & {
   reasoningEffort?: string
   contextWindow?: string
   origin?: "delegate" | "chat"
+  upstreamFailurePolicy?: UpstreamFailurePolicy
 }
 
 export type LocalTask = TeamTask & {
   origin?: "delegate" | "chat"
   acpWarmActive?: boolean
+  upstreamFailurePolicy?: UpstreamFailurePolicy
 }
 
 export interface DelegateRequest {
@@ -138,6 +150,10 @@ export function isTerminal(status: TaskStatus): boolean {
   return isTerminalStatus(status)
 }
 
+export function assertSkillIds(ids: readonly string[]): void {
+  for (const id of ids) if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
+}
+
 export function parseScopePaths(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined
   const result: string[] = []
@@ -155,43 +171,19 @@ export function parseScopePaths(raw: unknown): string[] | undefined {
 }
 
 export function taskSummary(task: TeamTask): Record<string, unknown> {
-  return {
-    id: task.id,
-    runId: task.runId,
-    sessionId: task.sessionId,
-    providerId: task.providerId,
-    providerName: task.providerName,
-    title: task.title,
-    mode: task.mode,
-    model: task.model,
-    reasoningEffort: task.reasoningEffort,
-    contextWindow: task.contextWindow,
-    status: task.status,
-    createdAt: task.createdAt,
-    startedAt: task.startedAt,
-    finishedAt: task.finishedAt,
-    cwd: task.cwd,
-    providerSessionId: task.providerSessionId,
-    resumeMode: task.resumeMode,
-    skillIds: task.skillIds,
-    injectedSkills: task.injectedSkills,
-    approval: task.approval,
-    progress: task.progress,
-    result: task.result ? truncateBytes(task.result, 6000) : undefined,
-    error: task.error ? truncateBytes(task.error, 4000) : undefined,
-    exitCode: task.exitCode,
-    dependsOn: task.dependsOn,
-    order: task.order,
-    executionMode: task.executionMode,
-    attempt: task.attempt,
-    blockedByUpstream: task.blockedByUpstream,
-    permissionDenials: task.permissionDenials,
-    memberSnapshot: task.memberSnapshot,
-    origin: task.origin,
-    acpWarmActive: task.acpWarmActive,
-    eventCount: task.events.length,
-    lastSeq: task.events.at(-1)?.seq ?? 0,
+  const out: Record<string, unknown> = {}
+  for (const k of "id,runId,sessionId,providerId,providerName,title,mode,model,reasoningEffort,contextWindow,status,createdAt,startedAt,finishedAt,cwd,providerSessionId,threadId,checkpointDue,resumeMode,skillIds,injectedSkills,approval,progress,result,error,exitCode,dependsOn,order,executionMode,attempt,blockedByUpstream,permissionDenials,memberSnapshot,origin,acpWarmActive".split(",")) {
+    out[k] = (task as unknown as Record<string, unknown>)[k]
   }
+  out.result = task.result ? truncateBytes(task.result, 6000) : undefined
+  out.error = task.error ? truncateBytes(task.error, 4000) : undefined
+  out.eventCount = task.events.length
+  out.lastSeq = task.events.at(-1)?.seq ?? 0
+  return out
+}
+
+export function filterStrings(value: unknown, max = 16): string[] {
+  return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string").slice(0, max) : []
 }
 
 export function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[]): ProviderConfig | null {
@@ -269,9 +261,19 @@ export function blockingUpstream(store: Store, task: TeamTask): string[] {
   return blocked
 }
 
-export function dependenciesSatisfied(store: Store, task: TeamTask): boolean {
+export function dependenciesSatisfied(
+  store: Store,
+  task: TeamTask,
+  policy: UpstreamFailurePolicy = upstreamFailurePolicyFor(task),
+): boolean {
   for (const id of normalizeDependsOn(task.dependsOn)) {
-    if (store.getTask(id)?.status !== "succeeded") return false
+    const upstream = store.getTask(id)
+    if (policy === "skip_continue") {
+      // Terminal non-success (failed/cancelled/interrupted) or vanished upstream counts as resolved-absent.
+      if (upstream && !isTerminal(upstream.status)) return false
+    } else if (upstream?.status !== "succeeded") {
+      return false
+    }
   }
   return true
 }
@@ -303,23 +305,88 @@ function blockTask(store: Store, task: TeamTask, upstreamIds: string[]): void {
       },
       true,
     )
-    .catch(() => undefined)
+    .catch(() => {})
   store.recomputeRunStatus(task.runId)
 }
 
-/** Cascade upstream failures into blocked_by_upstream until the graph is stable. */
-export function resolveBlockedTasks(store: Store): void {
+const skipNoticeEmitted = new WeakSet<TeamTask>()
+
+/**
+ * Resolve upstream terminal failures according to policy:
+ * - `skip_continue` (default): never cascade-block; downstream runs once all upstreams are
+ *   terminal, and upstream context explicitly records absent members and failure reasons.
+ *   The failed upstream task itself stays `failed` so UI manual takeover/retry stays available.
+ * - `block_downstream`: legacy `blocked_by_upstream` cascade (also `CLI_TEAM_UPSTREAM_FAILURE_POLICY=block`).
+ */
+export function resolveBlockedTasks(
+  store: Store,
+  policy?: UpstreamFailurePolicy,
+): void {
   let changed = true
   while (changed) {
     changed = false
     for (const task of store.listTasks()) {
       if (task.status !== "queued") continue
+      const effectivePolicy = policy ?? upstreamFailurePolicyFor(task)
+      if (effectivePolicy === "skip_continue") {
+        const absent = normalizeDependsOn(task.dependsOn).filter((id) => {
+          const u = store.getTask(id)
+          return !u || (isTerminal(u.status) && u.status !== "succeeded")
+        })
+        if (absent.length && !skipNoticeEmitted.has(task)) {
+          skipNoticeEmitted.add(task)
+          store.appendEvent(task.id, ev("status", "system", `上游成员未成功或缺席（${absent.join(", ")}），按策略跳过缺席成员继续；可在控制台对失败上游手动接盘`, {
+            kind: "upstream_skip_continue",
+            upstreamIds: absent,
+            manualTakeoverAvailable: true,
+          }))
+        }
+        continue
+      }
       const blocked = blockingUpstream(store, task)
       if (!blocked.length) continue
       blockTask(store, task, blocked)
       changed = true
     }
   }
+}
+
+/** Critical-path scores: transitive dependent count and downstream chain depth (longest edge count). */
+export function computeCriticalPathScores(tasks: readonly TeamTask[]): Map<string, { descendants: number; depth: number }> {
+  const children = new Map<string, string[]>()
+  for (const task of tasks) {
+    for (const dep of normalizeDependsOn(task.dependsOn)) {
+      const list = children.get(dep) ?? []
+      list.push(task.id)
+      children.set(dep, list)
+    }
+  }
+  const memo = new Map<string, { ids: Set<string>; depth: number }>()
+  const visiting = new Set<string>()
+  const visit = (id: string): { ids: Set<string>; depth: number } => {
+    const cached = memo.get(id)
+    if (cached) return cached
+    if (visiting.has(id)) return { ids: new Set<string>(), depth: 0 }
+    visiting.add(id)
+    const ids = new Set<string>()
+    let maxChildDepth = 0
+    for (const child of children.get(id) ?? []) {
+      ids.add(child)
+      const sub = visit(child)
+      for (const descendant of sub.ids) ids.add(descendant)
+      if (sub.ids.size > 0 || (children.get(child)?.length ?? 0) === 0) maxChildDepth = Math.max(maxChildDepth, sub.depth + 1)
+    }
+    visiting.delete(id)
+    const result = { ids, depth: ids.size ? Math.max(1, maxChildDepth) : 0 }
+    memo.set(id, result)
+    return result
+  }
+  const scores = new Map<string, { descendants: number; depth: number }>()
+  for (const task of tasks) {
+    const score = visit(task.id)
+    scores.set(task.id, { descendants: score.ids.size, depth: score.depth })
+  }
+  return scores
 }
 
 /**
@@ -451,15 +518,9 @@ export async function prepareDelegateBatch(input: {
     }
     const titleSource = (item.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
     const title = assertPlainText(titleSource, `tasks[${index}].title`, 1000).trim().slice(0, 200)
-    const skillIds = Array.isArray(item.skillIds)
-      ? item.skillIds.filter((id): id is string => typeof id === "string").slice(0, 16)
-      : []
-    for (const id of skillIds) {
-      if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
-    }
-    const skillPaths = Array.isArray(item.skillPaths)
-      ? item.skillPaths.filter((entry): entry is string => typeof entry === "string").slice(0, 16)
-      : []
+    const skillIds = filterStrings(item.skillIds)
+    assertSkillIds(skillIds)
+    const skillPaths = filterStrings(item.skillPaths)
     const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
     const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
     const taskId = taskIds[index]
@@ -473,6 +534,7 @@ export async function prepareDelegateBatch(input: {
       id: taskId,
       runId,
       sessionId: context.sessionId,
+      threadId: taskId,
       providerId: provider.id,
       providerName: provider.name,
       title,
@@ -515,6 +577,7 @@ export async function prepareDelegateBatch(input: {
       ...(modelSnapshot ? { modelSnapshot } : {}),
       ...(scopePaths ? { scopePaths } : {}),
       origin: item.origin === "chat" ? "chat" : "delegate",
+      ...(item.upstreamFailurePolicy ? { upstreamFailurePolicy: item.upstreamFailurePolicy } : {}),
     }
     if (member) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
     prepared.push({ task, skills, allowedRoots: roots })
@@ -585,15 +648,80 @@ export function hasConcurrentSameProvider(store: Store, active: ReadonlySet<stri
  * angle-escaped, budgeted non-instructional summaries of their upstream tasks.
  */
 export function buildUpstreamContextBlocks(store: Store, task: TeamTask): string[] {
-  if (!task.dependsOn?.length) return []
-  const context = buildTeamContext({
-    scope: "upstream_summary",
-    tasks: store.listTasks(),
-    currentTaskId: task.id,
-    sessionId: task.sessionId,
-    upstreamTaskIds: task.dependsOn,
-  })
-  return context.text ? [context.text] : []
+  const directDeps = normalizeDependsOn(task.dependsOn)
+  if (!directDeps.length) return []
+  const allTasks = store.listTasks()
+  const byId = new Map(allTasks.map((item) => [item.id, item]))
+  const hopById = new Map<string, number>()
+  let frontier = directDeps
+  let hop = 1
+  while (frontier.length && hop <= 64) {
+    const next: string[] = []
+    for (const id of frontier) {
+      if (id === task.id || hopById.has(id)) continue
+      hopById.set(id, hop)
+      const upstream = byId.get(id)
+      if (upstream) next.push(...normalizeDependsOn(upstream.dependsOn))
+    }
+    frontier = next
+    hop += 1
+  }
+
+  // Explicit member-absence facts for non-succeeded terminal or missing upstreams:
+  // projectTaskFact then renders failure reason in `摘要` inside the read-only block.
+  const facts = new Map<string, ContextTaskFact>()
+  const toFact = (item: TeamTask): ContextTaskFact => {
+    if (item.status === "succeeded" || !isTerminal(item.status)) return item
+    const reason = (item.error || item.result || `上游终态为 ${item.status}，未产出可用结论`).trim()
+    return {
+      id: item.id,
+      providerId: item.providerId,
+      providerName: item.providerName,
+      title: `【成员缺席】${item.title}（该成员本轮缺席，失败原因见摘要；UI 保留手动接盘/重试入口）`,
+      status: item.status,
+      result: `成员缺席与失败原因：${reason}`,
+      dependsOn: item.dependsOn,
+    }
+  }
+  for (const item of allTasks) facts.set(item.id, toFact(item))
+  for (const id of hopById.keys()) {
+    if (facts.has(id)) continue
+    facts.set(id, {
+      id,
+      providerId: "unknown",
+      providerName: "缺席上游",
+      title: `【成员缺席】上游任务 ${id} 不存在或已被清理（本轮缺席，已跳过继续）`,
+      status: "interrupted",
+      result: "成员缺席与失败原因：上游任务记录缺失，按缺席策略跳过继续",
+      dependsOn: [],
+    })
+  }
+
+  const tier = resolveContextBudgetTier(task.contextWindow, false)
+  const nearIds: string[] = []
+  const earlierIds: string[] = []
+  for (const id of hopById.keys()) {
+    if ((hopById.get(id) ?? 99) <= 2) nearIds.push(id)
+    else earlierIds.push(id)
+  }
+  const nearBudget = nearIds.length ? (earlierIds.length ? 0.6 : 1) : 0
+  const earlierBudget = earlierIds.length ? (nearIds.length ? 0.4 : 1) : 0
+  const groupBlock = (ids: string[], share: number): string | null => {
+    if (!ids.length || share <= 0) return null
+    const idSet = new Set(ids)
+    const context = buildTeamContext({
+      scope: "upstream_summary",
+      tasks: [...facts.values()].filter((fact) => idSet.has(fact.id)),
+      currentTaskId: task.id,
+      sessionId: task.sessionId,
+      upstreamTaskIds: ids,
+      maxChars: Math.max(256, Math.floor(tier.maxChars * share)),
+      maxTokens: Math.max(80, Math.floor(tier.maxTokens * share)),
+      maxTurns: 16,
+    })
+    return context.text || null
+  }
+  return [groupBlock(nearIds, nearBudget), groupBlock(earlierIds, earlierBudget)].filter((block): block is string => !!block)
 }
 
 /**
@@ -616,17 +744,18 @@ export function buildMemberBlocks(store: Store, task: TeamTask): string[] {
 }
 
 export function buildContextBlock(task: TeamTask): string {
+  const safe = (value: string, limit: number): string => escapeDataAngles(redactSensitiveText(clamp(value, limit)).text)
   const pieces: string[] = [
     "<cli-team-context>",
     "原生会话恢复不可用，本回合使用上下文续接。以下内容来自同一逻辑会话的历史记录。",
-    `原始任务：${clamp(task.prompt, 4000)}`,
+    `原始任务：${safe(task.prompt, 4000)}`,
   ]
-  if (task.result) pieces.push(`上次结果：${clamp(task.result, 6000)}`)
+  if (task.result) pieces.push(`上次结果：${safe(task.result, 6000)}`)
   const sourceEvents = task.events.filter((event) => event.type === "message" || event.type === "result")
   if (sourceEvents.at(-1)?.role === "user") sourceEvents.pop()
   const recent = sourceEvents
-    .slice(-6)
-    .map((event) => `${event.role ?? "assistant"}: ${clamp(event.text, 2000)}`)
+    .slice(-16)
+    .map((event) => `${event.role ?? "assistant"}: ${safe(event.text, 2000)}`)
   if (recent.length) pieces.push(`最近消息：\n${recent.join("\n")}`)
   pieces.push("</cli-team-context>")
   return truncateBytes(pieces.join("\n"), MAX_CONTEXT_CHARS)

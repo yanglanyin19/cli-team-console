@@ -26,9 +26,9 @@ const SERVER_CHUNKS_TOTAL_LIMIT = 648_000
 const SERVER_CHUNKS_WARN_LIMIT = 630_000
 const SERVER_CORE_LIMIT = 204_000
 const APP_JS_LIMIT = 230 * 1024
-const APP_CSS_LIMIT = 60 * 1024
-const APP_CSS_WARN_LIMIT = Math.floor(APP_CSS_LIMIT * 0.9)
-const DIST_TOTAL_LIMIT = 737_280
+const APP_CSS_LIMIT = 53_248
+const APP_CSS_WARN_LIMIT = Math.floor(53_248 * 0.9)
+const DIST_TOTAL_LIMIT = 696_320
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
 const FILE_LINE_LIMITS = {
@@ -37,11 +37,14 @@ const FILE_LINE_LIMITS = {
 }
 // Layer-2 core single-file budget (Stage 3 four-layer gate): each core module
 // must stay small so the runtime layer can grow without re-bloating the core.
+const CORE_FILE_LINE_LIMIT = 500
 const CORE_FILE_LINE_LIMITS = {
   "src/server/core/config-store.ts": 500,
   "src/server/core/session-store.ts": 500,
   "src/server/core/dir-watcher.ts": 500,
   "src/server/core/event-bus.ts": 500,
+  "src/server/core/task-persistence.ts": 500,
+  "src/server/core/index.ts": 500,
 }
 // Four-layer import matrix (Stage 3): the one legitimate shared -> providers
 // edge is the catalog aggregation barrel, which re-exports the provider schema
@@ -51,8 +54,8 @@ const SHARED_PROVIDER_EDGE_ALLOWLIST = {
   "src/shared/providers.ts": ["../providers/schema.js", "../providers/qoder/index.js"],
 }
 const FILE_LINE_WARNINGS = {
-  "src/server/store.ts": 1_364,
-  "src/server/tools.ts": 2_045,
+  "src/server/store.ts": 450,
+  "src/server/tools.ts": 350,
 }
 const SKILL_PARITY_PAIRS = [
   ["skills/cli-team/SKILL.md", "claude-code-plugin/skills/cli-team/SKILL.md"],
@@ -235,13 +238,18 @@ function evaluateAppOnlyWritePolicies(toolsSource, schemasSource) {
   const problems = []
   const defSource = typeof schemasSource === "string" && schemasSource.length > 0 ? schemasSource : toolsSource
   const definitionStart = defSource.indexOf("export function toolDefinitions()")
-  if (definitionStart < 0) return problems
+  if (definitionStart < 0) {
+    return ["toolDefinitions() marker not found (appOnlyWrite policy gate fail-closed)"]
+  }
   let definitionEnd = defSource.indexOf("\nfunction fail(", definitionStart)
   if (definitionEnd < 0) definitionEnd = defSource.length
   const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
+  if (policyStart < 0) {
+    return ["const TOOL_POLICIES marker not found (appOnlyWrite policy gate fail-closed)"]
+  }
   const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
-  if (policyStart < 0 || policyEnd < 0) {
-    return problems
+  if (policyEnd < 0) {
+    return ["function assertTaskOwner marker not found after TOOL_POLICIES (appOnlyWrite policy gate fail-closed)"]
   }
   const policyConstMatch = /const\s+APP_ONLY_WRITE_POLICY[^=]*=\s*\{([^}]*)\}/.exec(toolsSource)
   const policyConstValid = Boolean(policyConstMatch && /\bappOnlyWrite\s*:\s*true\b/.test(policyConstMatch[1]))
@@ -572,14 +580,22 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
     }
   }
 
-  // Layer-2 core single-file line budget.
-  for (const [file, limit] of Object.entries(CORE_FILE_LINE_LIMITS)) {
+  // Layer-2 core single-file line budget: dynamically cover every core *.ts
+  // file so new core modules cannot slip past a hardcoded list.
+  const coreFiles = Object.keys(files || {})
+    .filter((file) => file.startsWith("src/server/core/") && file.endsWith(".ts"))
+    .sort()
+  if (coreFiles.length === 0) {
+    problems.push("src/server/core/ has no .ts source files (core line budget gate fail-closed)")
+  }
+  for (const file of coreFiles) {
     const coreSource = files?.[file]
     if (typeof coreSource !== "string") {
       problems.push(`missing source for core file ${file}`)
       continue
     }
     const coreLines = (coreSource.replace(/\r\n/g, "\n").match(/\n/g) || []).length
+    const limit = CORE_FILE_LINE_LIMITS[file] ?? CORE_FILE_LINE_LIMIT
     if (coreLines > limit) {
       problems.push(`${file} physical lines ${coreLines} exceed ${limit}`)
     }
@@ -708,6 +724,21 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
   return problems
 }
 
+/**
+ * CSS static scan: src/ui/**\/*.css and dist/app.css must not embed
+ * `data:image` payloads (case-insensitive).
+ */
+function evaluateCssNoDataImage(cssSources) {
+  const problems = []
+  for (const [name, source] of Object.entries(cssSources || {})) {
+    if (typeof source !== "string") continue
+    if (/data:image/i.test(source)) {
+      problems.push(`${name} must not contain data:image`)
+    }
+  }
+  return problems
+}
+
 async function main() {
   const manifest = JSON.parse(await readFile(path.join(root, ".qoder-plugin/plugin.json"), "utf8"))
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
@@ -798,6 +829,15 @@ async function main() {
     files: sourceFiles,
     uiTransitionAllowlist: UI_SERVER_TRANSITION_ALLOWLIST,
   }))
+
+  const cssSources = {}
+  for (const [relative, source] of Object.entries(sourceFiles)) {
+    if (relative.startsWith("src/ui/") && relative.endsWith(".css")) cssSources[relative] = source
+  }
+  try {
+    cssSources["dist/app.css"] = await readFile(path.join(root, "dist/app.css"), "utf8")
+  } catch {}
+  failures.push(...evaluateCssNoDataImage(cssSources))
   if (await exists("dist/build.json")) {
     try {
       const buildInfo = JSON.parse(await readFile(path.join(root, "dist/build.json"), "utf8"))
@@ -855,6 +895,7 @@ export {
   evaluateBudgets,
   evaluateBuildProvenance,
   evaluateChunkGraph,
+  evaluateCssNoDataImage,
   evaluateFileLineWarnings,
   evaluateFreshness,
   evaluateServerChunks,

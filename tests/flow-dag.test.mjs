@@ -401,10 +401,11 @@ test("a cyclic dependency graph is rejected and nothing is persisted", async (t)
   assert.deepEqual(state.tasks, [])
 })
 
-test("an upstream failure blocks the downstream task instead of running it", async (t) => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-dag-blocked-"))
+test("an upstream failure defaults to skip_continue: downstream runs with absence explanation while upstream stays failed", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-dag-skip-continue-"))
   const record = path.join(temp, "flow-record.txt")
-  const client = createClient(temp, { CLI_TEAM_FLOW_RECORD: record })
+  // Ensure env-level block override is not inherited into the default policy check.
+  const client = createClient(temp, { CLI_TEAM_FLOW_RECORD: record, CLI_TEAM_UPSTREAM_FAILURE_POLICY: "" })
   t.after(async () => {
     await closeClient(client)
     await cleanup(temp)
@@ -416,10 +417,10 @@ test("an upstream failure blocks the downstream task instead of running it", asy
   })
 
   const delegated = await delegate(client, {
-    title: "上游失败",
+    title: "上游失败默认缺席继续",
     tasks: [
       { providerId: "b_fail", title: "上游", prompt: "will fail" },
-      { providerId: "b_ok", title: "下游", prompt: "must not run", dependsOnIndexes: [0] },
+      { providerId: "b_ok", title: "下游", prompt: "continue with absent upstream", dependsOnIndexes: [0] },
     ],
   })
   assert.equal(delegated.isError, undefined, JSON.stringify(delegated))
@@ -429,20 +430,49 @@ test("an upstream failure blocks the downstream task instead of running it", asy
   const waited = await waitForRun(client, delegated.structuredContent.run.id)
   assert.equal(waited.timedOut, false, JSON.stringify(waited))
   const byId = new Map(waited.tasks.map((task) => [task.id, task]))
-  assert.equal(byId.get(upstream.id).status, "failed", JSON.stringify(byId.get(upstream.id)))
-  const blocked = byId.get(downstream.id)
-  assert.equal(blocked.status, "blocked_by_upstream", JSON.stringify(blocked))
-  assert.deepEqual(blocked.blockedByUpstream, [upstream.id])
+  const upstreamAfter = byId.get(upstream.id)
+  assert.equal(upstreamAfter.status, "failed", JSON.stringify(upstreamAfter))
 
-  // The blocked task was never started.
+  const continued = byId.get(downstream.id)
+  assert.equal(continued.status, "succeeded", JSON.stringify(continued))
+  assert.equal(continued.blockedByUpstream?.length ?? 0, 0, "skip_continue downstream is not marked blocked_by_upstream")
+
+  // Downstream must carry an explicit absence notice for manual takeover and receive upstream context blocks.
+  const skipEvent = (continued.events ?? []).find((item) => item.data?.kind === "upstream_skip_continue")
+  assert.ok(skipEvent, `missing upstream_skip_continue event: ${JSON.stringify(continued.events)}`)
+  assert.deepEqual(skipEvent.data.upstreamIds, [upstream.id])
+  assert.equal(skipEvent.data.manualTakeoverAvailable, true)
+  assert.match(skipEvent.text, /上游成员未成功或缺席/)
+  assert.match(continued.result ?? "", /team-readonly-context/, `upstream summary context must reach downstream prompt: ${continued.result}`)
+
+  // Downstream actually started only after the failing upstream finished.
   const entries = readRecord(record)
-  assert.equal(entries.some((item) => item.taskId === downstream.id), false, JSON.stringify(entries))
+  const upStart = entries.find((item) => item.taskId === upstream.id && item.kind === "start")
+  const upEnd = entries.find((item) => item.taskId === upstream.id && item.kind === "end")
+  const downStart = entries.find((item) => item.taskId === downstream.id && item.kind === "start")
+  const downEnd = entries.find((item) => item.taskId === downstream.id && item.kind === "end")
+  assert.ok(upStart && upEnd && downStart && downEnd, `expected lifecycle records for both tasks: ${JSON.stringify(entries)}`)
+  assert.ok(downStart.at >= upEnd.at, `downstream start (${downStart.at}) must not precede upstream failure end (${upEnd.at})`)
+  assert.ok(upStart.at <= upEnd.at)
 
-  const state = await snapshot(client)
-  const run = state.runs.find((item) => item.id === delegated.structuredContent.run.id)
-  assert.equal(run.status, "failed", JSON.stringify(run))
+  // Task facts are already terminal at team_wait return; run.status is recomputed right after
+  // updateTask's flush in task-headless.ts and must converge within a bounded window (no run deadlock).
+  const convergeStart = Date.now()
+  let state
+  let run
+  while (Date.now() - convergeStart < 3_000) {
+    state = await snapshot(client)
+    run = state.runs.find((item) => item.id === delegated.structuredContent.run.id)
+    if (run && run.status !== "running") break
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  const convergeMs = Date.now() - convergeStart
+  // Run still reflects the failed upstream fact (for manual takeover), while downstream completed.
+  assert.notEqual(run?.status, "running", `run.status must converge after tasks reached terminal state (lag=${convergeMs}ms)`)
+  assert.equal(run?.status, "failed", JSON.stringify(run))
+  console.log(`[flow-dag] skip_continue tasks terminal immediately; run.status converged to failed in ${convergeMs}ms`)
   assert.equal(state.flowDiagnostics.differences.every((item) => !!item.explanation), true)
-  assert.ok(state.flowDiagnostics.differences.some((item) => item.kind === "blocked" && item.taskId === downstream.id))
+  assert.equal(state.flowDiagnostics.differences.some((item) => item.kind === "blocked" && item.taskId === downstream.id), false)
 })
 
 test("a legacy delegate call stays standalone and a new task can depend on an existing one", async (t) => {

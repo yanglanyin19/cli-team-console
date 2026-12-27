@@ -46,7 +46,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.26.0"
+  return "0.27.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =
@@ -307,23 +307,13 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
   const update = params.update
   const kind = asNonEmptyString(update.sessionUpdate) ?? "unknown"
 
-  if (kind === "agent_message_chunk") {
+  if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
     const chunk = extractUpdateChunkText(update)
     if (!chunk) return { events: [] }
-    return {
-      assistantDelta: chunk,
-      events: [ev("message", "assistant", truncateBytes(chunk, MAX_ACP_TEXT_BYTES))],
-    }
-  }
-
-  if (kind === "agent_thought_chunk") {
-    const chunk = extractUpdateChunkText(update)
-    if (!chunk) return { events: [] }
-    return {
-      events: [
-        ev("message", "assistant", truncateBytes(chunk, MAX_ACP_TEXT_BYTES), { thought: true }),
-      ],
-    }
+    const text = truncateBytes(chunk, MAX_ACP_TEXT_BYTES)
+    return kind === "agent_message_chunk"
+      ? { assistantDelta: chunk, events: [ev("message", "assistant", text)] }
+      : { events: [ev("message", "assistant", text, { thought: true })] }
   }
 
   if (kind === "tool_call" || kind === "tool_call_update") {
@@ -458,6 +448,7 @@ export class AcpSessionRunner extends EventEmitter {
   private handshake: AcpHandshake | null = null
   private sessId: string | undefined
   private closed = false
+  private exited = false
   private iTimer: NodeJS.Timeout | null = null
   private errTail = ""
   private gen = 0
@@ -493,14 +484,27 @@ export class AcpSessionRunner extends EventEmitter {
     return this.staleN
   }
 
-  /** True while the child process is spawned and still running. */
+  /** True while the child process is spawned and still running (memory + exit events only). */
   isAlive(): boolean {
     return (
       !this.closed &&
+      !this.exited &&
       this.child !== null &&
       this.child.exitCode === null &&
       this.child.signalCode === null
     )
+  }
+
+  /** Child process PID when a child handle exists. */
+  pid(): number | undefined {
+    return this.child?.pid
+  }
+
+  /** Best-effort process-tree kill without the graceful-close dance. */
+  async killTree(graceMs = 800): Promise<void> {
+    const child = this.child
+    if (!child || this.exited || child.exitCode !== null || child.signalCode !== null) return
+    await killProcessTree(child, graceMs).then(() => {}, () => {})
   }
 
   /** Open a new turn generation; late frames from earlier turns become stale. */
@@ -521,11 +525,15 @@ export class AcpSessionRunner extends EventEmitter {
     return this.gen
   }
 
-  private bumpIdle(): void {
+  private clearIT(): void {
     if (this.iTimer) {
       clearTimeout(this.iTimer)
       this.iTimer = null
     }
+  }
+
+  private bumpIdle(): void {
+    this.clearIT()
     if (this.closed) return
     const ms = this.opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
     if (ms <= 0) return
@@ -552,23 +560,28 @@ export class AcpSessionRunner extends EventEmitter {
     stdin.write(`${JSON.stringify(frame)}\n`, "utf8")
   }
 
-  private sReq(method: string, params: Record<string, unknown>, timeoutOverrideMs?: number): Promise<unknown> {
+  private sReq(method: string, params: Record<string, unknown>, timeoutOverrideMs?: number, isPrompt = false): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("ACP 会话已关闭"))
     const id = ++this.msgId
     const key = String(id)
     const timeoutMs = timeoutOverrideMs ?? this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+    if (isPrompt) this.pendKeys.add(key)
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const done = (ok: boolean, val: unknown): void => {
         this.pending.delete(key)
-        reject(new Error(`ACP 请求超时（${method}）`))
+        this.pendKeys.delete(key)
+        clearTimeout(timer)
+        if (ok) resolve(val)
+        else reject(val)
+      }
+      const timer = setTimeout(() => {
+        done(false, new Error(isPrompt ? `ACP ${method} 超时` : `ACP 请求超时（${method}）`))
       }, timeoutMs)
-      this.pending.set(key, { resolve, reject, timer })
+      this.pending.set(key, { resolve: (v) => done(true, v), reject: (e) => done(false, e), timer })
       try {
         this.wFrame({ jsonrpc: "2.0", id, method, params })
       } catch (error) {
-        clearTimeout(timer)
-        this.pending.delete(key)
-        reject(error instanceof Error ? error : new Error(formatError(error)))
+        done(false, error instanceof Error ? error : new Error(formatError(error)))
       }
     })
   }
@@ -700,7 +713,7 @@ export class AcpSessionRunner extends EventEmitter {
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
-    child.stdin?.on("error", () => undefined)
+    child.stdin?.on("error", () => {})
     child.stdout?.setEncoding("utf8")
     child.stderr?.setEncoding("utf8")
     child.stdout?.on("data", (chunk: string) => {
@@ -711,15 +724,14 @@ export class AcpSessionRunner extends EventEmitter {
       this.emit("stderr", chunk)
     })
     child.on("error", (error) => {
+      this.exited = true
       this.rejAll(`ACP 进程启动失败: ${formatError(error)}`)
       this.emit("exit", { code: null, signal: null, error: formatError(error) })
     })
     child.on("close", (code, signal) => {
+      this.exited = true
       for (const line of this.splitter.flush()) this.hLine(line)
-      if (this.iTimer) {
-        clearTimeout(this.iTimer)
-        this.iTimer = null
-      }
+      this.clearIT()
       this.rejAll(`ACP 进程已退出（code=${code ?? "null"}）`)
       this.emit("exit", { code, signal })
     })
@@ -773,22 +785,13 @@ export class AcpSessionRunner extends EventEmitter {
       asNonEmptyString(rec.sessionId) ?? asNonEmptyString(rec.session_id) ?? fallbackSessionId
     if (!sessionId) throw new Error("ACP 会话响应未返回有效 sessionId")
 
+    const idList = (arr: unknown, pick: (o: Record<string, unknown>) => string | undefined): string[] | undefined =>
+      Array.isArray(arr) ? arr.filter(isRecord).map(pick).filter((x): x is string => !!x) : undefined
     const modes = isRecord(rec.modes) ? rec.modes : undefined
     const currentModeId = asNonEmptyString(modes?.currentModeId)
-    const availableModeIds = Array.isArray(modes?.availableModes)
-      ? modes.availableModes.filter(isRecord).flatMap((m) => {
-          const id = asNonEmptyString(m.id)
-          return id ? [id] : []
-        })
-      : undefined
-
+    const availableModeIds = idList(modes?.availableModes, (m) => asNonEmptyString(m.id))
     const models = isRecord(rec.models) ? rec.models : undefined
-    const availableModelIds = Array.isArray(models?.availableModels)
-      ? models.availableModels.filter(isRecord).flatMap((m) => {
-          const id = asNonEmptyString(m.modelId) ?? asNonEmptyString(m.id)
-          return id ? [id] : []
-        })
-      : undefined
+    const availableModelIds = idList(models?.availableModels, (m) => asNonEmptyString(m.modelId) ?? asNonEmptyString(m.id))
 
     const configOptions = Array.isArray(rec.configOptions)
       ? rec.configOptions.filter(isRecord).flatMap((opt) => {
@@ -877,6 +880,8 @@ export class AcpSessionRunner extends EventEmitter {
     const applied: string[] = []
     const warnings: string[] = []
     const sessionId = session.sessionId
+    const setOpt = (configId: string, value: string): Promise<unknown> =>
+      this.sReq("session/set_config_option", { sessionId, configId, value }, 5_000)
 
     // 1. 会话模式（read -> plan；edit -> accept-edits）
     const targetModeId =
@@ -913,15 +918,7 @@ export class AcpSessionRunner extends EventEmitter {
           )
           if (modelOpt) {
             try {
-              await this.sReq(
-                "session/set_config_option",
-                {
-                  sessionId,
-                  configId: modelOpt.id,
-                  value: targetModel,
-                },
-                5_000,
-              )
+              await setOpt(modelOpt.id, targetModel)
               applied.push(`model=${targetModel}`)
             } catch (cfgErr) {
               warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(cfgErr)}`)
@@ -952,15 +949,7 @@ export class AcpSessionRunner extends EventEmitter {
         )
       } else {
         try {
-          await this.sReq(
-            "session/set_config_option",
-            {
-              sessionId,
-              configId: effortOpt.id,
-              value: resolved.effective,
-            },
-            5_000,
-          )
+          await setOpt(effortOpt.id, resolved.effective)
           applied.push(`effort=${resolved.effective}`)
         } catch (error) {
           warnings.push(`ACP 推理强度设置（${resolved.effective}）未生效：${formatError(error)}`)
@@ -973,41 +962,7 @@ export class AcpSessionRunner extends EventEmitter {
 
   /** Run one `session/prompt` turn; prompt turns can run much longer than control RPCs. */
   async prompt(sessionId: string, text: string, promptTimeoutMs = 30 * 60_000): Promise<AcpPromptResult> {
-    if (this.closed) throw new Error("ACP 会话已关闭")
-    const id = ++this.msgId
-    const key = String(id)
-    this.pendKeys.add(key)
-    const result = await new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(key)
-        this.pendKeys.delete(key)
-        reject(new Error("ACP session/prompt 超时"))
-      }, promptTimeoutMs)
-      this.pending.set(key, {
-        resolve: (value) => {
-          this.pendKeys.delete(key)
-          resolve(value)
-        },
-        reject: (reason) => {
-          this.pendKeys.delete(key)
-          reject(reason)
-        },
-        timer,
-      })
-      try {
-        this.wFrame({
-          jsonrpc: "2.0",
-          id,
-          method: "session/prompt",
-          params: { sessionId, prompt: [{ type: "text", text }] },
-        })
-      } catch (error) {
-        clearTimeout(timer)
-        this.pending.delete(key)
-        this.pendKeys.delete(key)
-        reject(error instanceof Error ? error : new Error(formatError(error)))
-      }
-    })
+    const result = await this.sReq("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, promptTimeoutMs, true)
     if (!isRecord(result)) return { stopReason: "end_turn" }
     return {
       stopReason: asNonEmptyString(result.stopReason) ?? "end_turn",
@@ -1049,10 +1004,7 @@ export class AcpSessionRunner extends EventEmitter {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
-    if (this.iTimer) {
-      clearTimeout(this.iTimer)
-      this.iTimer = null
-    }
+    this.clearIT()
     if (this.sessId && this.child?.stdin?.writable) {
       try {
         this.wFrame({
@@ -1078,7 +1030,7 @@ export class AcpSessionRunner extends EventEmitter {
         const timer = setTimeout(() => {
           child.off("close", onClose)
           resolve(false)
-        }, 150)
+        }, 50)
         const onClose = (): void => {
           clearTimeout(timer)
           resolve(true)
@@ -1086,7 +1038,7 @@ export class AcpSessionRunner extends EventEmitter {
         child.once("close", onClose)
       })
       if (!exitedQuickly && child.exitCode === null && child.signalCode === null) {
-        await killProcessTree(child, 6000).catch(() => undefined)
+        await killProcessTree(child, 800).catch(() => {})
       }
     }
   }

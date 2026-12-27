@@ -1,7 +1,10 @@
 import path from "node:path"
 import { chmod, readFile, writeFile } from "node:fs/promises"
 import type {
+  AccentPreset,
   AntigravityPermissionProfile,
+  AppearanceMaterial,
+  AppearancePalette,
   AvatarConfig,
   BuiltinProviderId,
   ChatSendKey,
@@ -112,28 +115,21 @@ function optionalPositiveMs(value: unknown, fallback: number, min = 50, max = 24
   return Math.min(max, Math.max(min, Math.round(num)))
 }
 
+const autoKillMsOf = (v: unknown): number =>
+  v === undefined || Number(v) <= 0 ? 0 : optionalPositiveMs(v, 0)
+
 export function normalizeWatchdogConfig(raw: unknown): WatchdogConfig {
-  if (!isRecord(raw)) {
-    return {
-      mode: "notify",
-      idleTimeoutMs: DEFAULT_WATCHDOG_IDLE_MS,
-      autoKillAfterMs: 0,
-      acpIdleTimeoutMs: DEFAULT_WATCHDOG_ACP_IDLE_MS,
-      multiSignalMode: "shadow",
-    }
-  }
-  const idleTimeoutMs = optionalPositiveMs(raw.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
-  const rawAuto = raw.autoKillAfterMs === undefined || Number(raw.autoKillAfterMs) <= 0
-    ? 0
-    : optionalPositiveMs(raw.autoKillAfterMs, 0)
+  const rec = isRecord(raw) ? raw : {}
+  const idleTimeoutMs = optionalPositiveMs(rec.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
+  const rawAuto = autoKillMsOf(rec.autoKillAfterMs)
   // 自动硬上限必须严格大于提示阈值，否则首次到达阈值即直接强杀、绕过通知。
   const autoKillAfterMs = rawAuto > 0 && rawAuto <= idleTimeoutMs ? 0 : rawAuto
-  const multiSignalMode = raw.multiSignalMode === "off" || raw.multiSignalMode === "enforce" ? raw.multiSignalMode : "shadow"
+  const multiSignalMode = rec.multiSignalMode === "off" || rec.multiSignalMode === "enforce" ? rec.multiSignalMode : "shadow"
   return {
-    mode: raw.mode === "auto" ? "auto" : "notify",
+    mode: rec.mode === "auto" ? "auto" : "notify",
     idleTimeoutMs,
     autoKillAfterMs,
-    acpIdleTimeoutMs: optionalPositiveMs(raw.acpIdleTimeoutMs, DEFAULT_WATCHDOG_ACP_IDLE_MS),
+    acpIdleTimeoutMs: optionalPositiveMs(rec.acpIdleTimeoutMs, DEFAULT_WATCHDOG_ACP_IDLE_MS),
     multiSignalMode,
   }
 }
@@ -157,6 +153,12 @@ export function defaultConfig(): TeamConfig {
       accentColor: "",
       backgroundColor: "",
       surfaceColor: "",
+      material: "obsidian-prism",
+      palette: "obsidian",
+      accentPreset: "cobalt",
+      customAccentHex: "",
+      glassBlur: 24,
+      prismIntensity: 0.85,
     },
     providers,
     members: normalizeTeamMembers(null, providers).members,
@@ -198,20 +200,96 @@ function normalizeCustomProvider(raw: Record<string, unknown>, fallback?: Custom
 }
 
 const THEME_PRESETS: ThemePreset[] = ["system", "graphite", "paper", "mist"]
+const MATERIAL_PRESETS: AppearanceMaterial[] = ["obsidian-prism", "liquid-glass", "frosted-glass", "solid"]
+const PALETTE_PRESETS: AppearancePalette[] = ["obsidian", "warm", "crystal", "alabaster"]
+const ACCENT_PRESETS: AccentPreset[] = ["cobalt", "cyan", "amber", "emerald", "iris", "custom"]
 const LEGACY_PAPER_THEMES = new Set(["light", "sand", "sakura", "parchment"])
-const LEGACY_GRAPHITE_THEMES = new Set(["dark", "midnight", "forest", "liquid" + "-glass", "frosted" + "-glass", 'prism'])
+const LEGACY_GRAPHITE_THEMES = new Set(["dark", "midnight", "forest"])
+const LEGACY_MATERIAL_THEMES: Record<string, AppearanceMaterial> = {
+  "obsidian-prism": "obsidian-prism",
+  prism: "obsidian-prism",
+  "liquid-glass": "liquid-glass",
+  "frosted-glass": "frosted-glass",
+  solid: "solid",
+}
+const LEGACY_THEME_PALETTES: Record<string, AppearancePalette> = {
+  obsidian: "obsidian",
+  graphite: "obsidian",
+  dark: "obsidian",
+  midnight: "obsidian",
+  forest: "obsidian",
+  liquid: "obsidian",
+  warm: "warm",
+  crystal: "crystal",
+  mist: "crystal",
+  alabaster: "alabaster",
+  paper: "alabaster",
+  light: "alabaster",
+  sand: "alabaster",
+  sakura: "alabaster",
+  parchment: "alabaster",
+  "liquid-glass": "obsidian",
+  "frosted-glass": "obsidian",
+  prism: "obsidian",
+  solid: "obsidian",
+  "obsidian-prism": "obsidian",
+}
 
 function normalizeTheme(value: unknown): ThemePreset {
   if (typeof value !== "string") return "system"
   if (THEME_PRESETS.includes(value as ThemePreset)) return value as ThemePreset
+  if (value === "obsidian" || value === "warm") return "graphite"
+  if (value === "crystal") return "mist"
+  if (value === "alabaster") return "paper"
   if (LEGACY_PAPER_THEMES.has(value)) return "paper"
   if (LEGACY_GRAPHITE_THEMES.has(value)) return "graphite"
+  // Material-only names (`obsidian-prism` / `liquid-glass` / `frosted-glass` / `solid`)
+  // are migrated into `appearance.material`, never flattened back to graphite.
+  if (value in LEGACY_MATERIAL_THEMES) return "system"
   return "system"
 }
 
+function normalizeMaterial(value: unknown, themeRaw?: unknown): AppearanceMaterial {
+  if (typeof value === "string" && MATERIAL_PRESETS.includes(value as AppearanceMaterial)) {
+    return value as AppearanceMaterial
+  }
+  if (typeof themeRaw === "string" && themeRaw in LEGACY_MATERIAL_THEMES) {
+    return LEGACY_MATERIAL_THEMES[themeRaw]
+  }
+  return "obsidian-prism"
+}
+
+function normalizePalette(value: unknown, themeRaw?: unknown): AppearancePalette {
+  if (typeof value === "string" && PALETTE_PRESETS.includes(value as AppearancePalette)) {
+    return value as AppearancePalette
+  }
+  if (value !== undefined && value !== null && value !== "") return "obsidian"
+  if (typeof themeRaw === "string" && themeRaw in LEGACY_THEME_PALETTES) {
+    return LEGACY_THEME_PALETTES[themeRaw]
+  }
+  return "obsidian"
+}
+
+function normalizeAccentPreset(value: unknown): AccentPreset {
+  if (typeof value === "string" && ACCENT_PRESETS.includes(value as AccentPreset)) {
+    return value as AccentPreset
+  }
+  return "cobalt"
+}
+
+function normalizeGlassBlur(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(42, Math.max(8, value)) : 24
+}
+
+function normalizePrismIntensity(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.85
+}
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+
 function normalizeColor(value: unknown): string {
   const text = asString(value, "").trim()
-  return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(text) ? text : ""
+  return HEX_COLOR_RE.test(text) ? text : ""
 }
 
 /**
@@ -293,9 +371,9 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
     reasoningEffort: sanitizeParamText(raw.reasoningEffort, base.reasoningEffort),
     contextWindow: sanitizeParamText(raw.contextWindow, base.contextWindow),
     color: sliceStr(raw.color, base.color, 32),
-    installUrl: (catalogEntry ? catalogEntry.installUrl : asString(raw.installUrl, base.installUrl)).slice(0, 1024),
-    homepageUrl: (catalogEntry ? catalogEntry.homepageUrl : asString(raw.homepageUrl, base.homepageUrl)).slice(0, 1024),
-    updateUrl: (catalogEntry ? catalogEntry.updateUrl : asString(raw.updateUrl, base.updateUrl)).slice(0, 1024),
+    installUrl: "",
+    homepageUrl: "",
+    updateUrl: "",
     commands: catalogEntry ? { ...catalogEntry.commands } : mergedCommands,
     individualUse: catalogEntry?.individualUse,
     individualUseNotice: catalogEntry?.individualUseNotice,
@@ -308,6 +386,9 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
       ? { opencodeStandalone: raw.opencodeStandalone !== undefined ? raw.opencodeStandalone === true : base.opencodeStandalone === true }
       : {}),
     ...(mco ? { modelContextOverrides: mco } : {}),
+  }
+  for (const k of ["installUrl", "homepageUrl", "updateUrl"] as const) {
+    provider[k] = (catalogEntry ? catalogEntry[k] : asString(raw[k], base[k])).slice(0, 1024)
   }
   if (custom) provider.custom = custom
   // Legacy configs stored an asset source string in `avatar`; keep it under
@@ -351,10 +432,6 @@ export function normalizeConfig(raw: unknown): TeamConfig {
       if (typeof value === "string" && value.trim() && key.length <= 80) cats[key] = value.slice(0, 4096)
     }
   }
-  const theme = normalizeTheme(appearance.theme)
-  const accentColor = normalizeColor(appearance.accentColor)
-  const backgroundColor = normalizeColor(appearance.backgroundColor)
-  const surfaceColor = normalizeColor(appearance.surfaceColor)
   const maxParallel = Math.min(
     MAX_GLOBAL_PARALLEL,
     Math.max(1, Math.round(asNumber(config.maxParallel, defaults.maxParallel))),
@@ -377,11 +454,20 @@ export function normalizeConfig(raw: unknown): TeamConfig {
       .map((dir) => path.resolve(resolveHome(dir))),
     avatar: normalizeAvatarConfig(config.avatar, defaults.avatar),
     appearance: {
+      ...(typeof appearance.officeAsset === "string" && appearance.officeAsset.trim()
+        ? { officeAsset: appearance.officeAsset.slice(0, 4096) }
+        : {}),
       catAssets: cats,
-      theme,
-      accentColor,
-      backgroundColor,
-      surfaceColor,
+      theme: normalizeTheme(appearance.theme),
+      accentColor: normalizeColor(appearance.accentColor),
+      backgroundColor: normalizeColor(appearance.backgroundColor),
+      surfaceColor: normalizeColor(appearance.surfaceColor),
+      material: normalizeMaterial(appearance.material, appearance.theme),
+      palette: normalizePalette(appearance.palette, appearance.theme),
+      accentPreset: normalizeAccentPreset(appearance.accentPreset),
+      customAccentHex: normalizeColor(appearance.customAccentHex),
+      glassBlur: normalizeGlassBlur(appearance.glassBlur),
+      prismIntensity: normalizePrismIntensity(appearance.prismIntensity),
     },
     providers,
     members: normalizeTeamMembers(config.members, providers).members,
@@ -441,7 +527,7 @@ export async function backupConfigFile(configFile: string, at = new Date()): Pro
   const stamp = at.toISOString().replace(/[:.]/g, "-")
   const target = `${configFile}.backup-${stamp}`
   await writeFile(target, contents, { encoding: "utf8", mode: 0o400 })
-  await chmod(target, 0o400).catch(() => undefined)
+  await chmod(target, 0o400).catch(() => {})
   return target
 }
 
@@ -461,11 +547,13 @@ const configPatchKeys = new Set([
   "conductorProviderId",
 ])
 
+function bad(message: string): never { throw new Error(message) }
+
 /** Partial, validated update used by the app-only team_config_set tool. */
 export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfig {
-  if (!isRecord(patch)) throw new Error("配置补丁须为对象")
+  if (!isRecord(patch)) bad("配置补丁须为对象")
   for (const key of Object.keys(patch)) {
-    if (!LEGACY_STRIPPED_KEYS.has(key) && !configPatchKeys.has(key)) throw new Error(`不支持的配置字段: ${key}`)
+    if (!LEGACY_STRIPPED_KEYS.has(key) && !configPatchKeys.has(key)) bad(`不支持的配置字段: ${key}`)
   }
   const next: TeamConfig = {
     ...current,
@@ -476,34 +564,37 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   }
   const enumIn = (value: unknown, allowed: readonly string[], label: string): string | undefined => {
     if (value === undefined) return undefined
-    if (typeof value !== "string" || !allowed.includes(value)) throw new Error(`${label} 只能是 ${allowed.join(" 或 ")}`)
+    if (typeof value !== "string" || !allowed.includes(value)) bad(`${label} 只能是 ${allowed.join(" 或 ")}`)
     return value
   }
   const recIn = (value: unknown, label: string): Record<string, unknown> | undefined => {
     if (value === undefined) return undefined
-    if (!isRecord(value)) throw new Error(`${label} 须为对象`)
-    return value
+    return isRecord(value) ? value : bad(`${label} 须为对象`)
   }
+  const setIf = (obj: Record<string, unknown>, k: string, v: unknown): void => { if (v !== undefined) obj[k] = v }
 
-  next.selectionMode = (enumIn(patch.selectionMode, ["auto", "manual"], "selectionMode") ?? next.selectionMode) as TeamConfig["selectionMode"]
-  next.defaultView = (enumIn(patch.defaultView, ["flow", "chat"], "defaultView") ?? next.defaultView) as TeamConfig["defaultView"]
-  next.dialogLayout = (enumIn(patch.dialogLayout, ["right", "bottom"], "dialogLayout") ?? next.dialogLayout) as TeamConfig["dialogLayout"]
-  next.chatSendKey = (enumIn(patch.chatSendKey, ["enter", "mod-enter"], "chatSendKey") ?? next.chatSendKey) as ChatSendKey
+  const topEnums: Array<[keyof TeamConfig, string, readonly string[]]> = [
+    ["selectionMode", "selectionMode", ["auto", "manual"]],
+    ["defaultView", "defaultView", ["flow", "chat"]],
+    ["dialogLayout", "dialogLayout", ["right", "bottom"]],
+    ["chatSendKey", "chatSendKey", ["enter", "mod-enter"]],
+  ]
+  for (const [k, label, allowed] of topEnums) setIf(next as unknown as Record<string, unknown>, k as string, enumIn(patch[k], allowed, label))
 
   if (patch.maxParallel !== undefined) {
-    if (typeof patch.maxParallel !== "number" || !Number.isFinite(patch.maxParallel)) throw new Error("maxParallel 须为数字")
+    if (typeof patch.maxParallel !== "number" || !Number.isFinite(patch.maxParallel)) bad("maxParallel 须为数字")
     next.maxParallel = Math.min(MAX_GLOBAL_PARALLEL, Math.max(1, Math.round(patch.maxParallel)))
   }
   if (patch.maxParallelPerProvider !== undefined) {
-    if (typeof patch.maxParallelPerProvider !== "number" || !Number.isFinite(patch.maxParallelPerProvider)) throw new Error("maxParallelPerProvider 须为数字")
+    if (typeof patch.maxParallelPerProvider !== "number" || !Number.isFinite(patch.maxParallelPerProvider)) bad("maxParallelPerProvider 须为数字")
     const value = Math.round(patch.maxParallelPerProvider)
-    if (value < 1 || value > MAX_PER_PROVIDER_PARALLEL) throw new Error(`maxParallelPerProvider 必须在 1..${MAX_PER_PROVIDER_PARALLEL} 之间`)
+    if (value < 1 || value > MAX_PER_PROVIDER_PARALLEL) bad(`maxParallelPerProvider 必须在 1..${MAX_PER_PROVIDER_PARALLEL} 之间`)
     next.maxParallelPerProvider = value
   }
   if (patch.conductorProviderId !== undefined) {
-    if (typeof patch.conductorProviderId !== "string") throw new Error("conductorProviderId 须为字符串")
+    if (typeof patch.conductorProviderId !== "string") bad("conductorProviderId 须为字符串")
     const id = patch.conductorProviderId.trim().slice(0, 80)
-    if (id && !next.providers[id]) throw new Error(`conductorProviderId 指向未知 CLI：${id}`)
+    if (id && !next.providers[id]) bad(`conductorProviderId 指向未知 CLI：${id}`)
     if (id) next.conductorProviderId = id
     else delete next.conductorProviderId
   }
@@ -512,8 +603,8 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
     const merged: Record<string, boolean> = { ...(next.featureOverrides ?? {}) }
     for (const [key, value] of Object.entries(foPatch)) {
       if (LEGACY_STRIPPED_KEYS.has(key)) continue
-      if (!USER_OVERRIDE_KEYS.has(key)) throw new Error(`不允许覆盖的开关: ${key}`)
-      if (typeof value !== "boolean") throw new Error(`featureOverrides.${key} 须为布尔值`)
+      if (!USER_OVERRIDE_KEYS.has(key)) bad(`不允许覆盖的开关: ${key}`)
+      if (typeof value !== "boolean") bad(`featureOverrides.${key} 须为布尔值`)
       merged[key] = value
     }
     next.featureOverrides = merged
@@ -521,23 +612,21 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   const wdPatch = recIn(patch.watchdog, "watchdog")
   if (wdPatch) {
     const merged: Record<string, unknown> = { ...normalizeWatchdogConfig(next.watchdog) }
-    const wdMode = enumIn(wdPatch.mode, ["notify", "auto"], "watchdog.mode")
-    const wdMs = enumIn(wdPatch.multiSignalMode, ["off", "shadow", "enforce"], "watchdog.multiSignalMode")
-    if (wdMode) merged.mode = wdMode
-    if (wdMs) merged.multiSignalMode = wdMs
+    setIf(merged, "mode", enumIn(wdPatch.mode, ["notify", "auto"], "watchdog.mode"))
+    setIf(merged, "multiSignalMode", enumIn(wdPatch.multiSignalMode, ["off", "shadow", "enforce"], "watchdog.multiSignalMode"))
     for (const key of ["idleTimeoutMs", "autoKillAfterMs", "acpIdleTimeoutMs"] as const) {
       const value = wdPatch[key]
       if (value === undefined) continue
-      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error(`watchdog.${key} 须为非负数字`)
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) bad(`watchdog.${key} 须为非负数字`)
       merged[key] = value
     }
     const candidateIdle = optionalPositiveMs(merged.idleTimeoutMs, DEFAULT_WATCHDOG_IDLE_MS)
-    const candidateAuto = merged.autoKillAfterMs === undefined || Number(merged.autoKillAfterMs) <= 0 ? 0 : optionalPositiveMs(merged.autoKillAfterMs, 0)
-    if (candidateAuto > 0 && candidateAuto <= candidateIdle) throw new Error("watchdog.autoKillAfterMs 须为 0 或大于 watchdog.idleTimeoutMs")
+    const candidateAuto = autoKillMsOf(merged.autoKillAfterMs)
+    if (candidateAuto > 0 && candidateAuto <= candidateIdle) bad("watchdog.autoKillAfterMs 须为 0 或大于 watchdog.idleTimeoutMs")
     next.watchdog = normalizeWatchdogConfig(merged)
   }
   if (patch.trustedSkillDirectories !== undefined) {
-    if (!Array.isArray(patch.trustedSkillDirectories)) throw new Error("trustedSkillDirectories 须为数组")
+    if (!Array.isArray(patch.trustedSkillDirectories)) bad("trustedSkillDirectories 须为数组")
     next.trustedSkillDirectories = patch.trustedSkillDirectories
       .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       .slice(0, 32)
@@ -546,16 +635,32 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   const apPatch = recIn(patch.appearance, "appearance")
   if (apPatch) {
     if (apPatch.theme !== undefined) {
-      const theme = normalizeTheme(apPatch.theme)
-      if (theme === "system" && apPatch.theme !== "system") throw new Error("theme 预设无效")
-      next.appearance.theme = theme
+      if (typeof apPatch.theme === "string" && apPatch.theme in LEGACY_MATERIAL_THEMES) {
+        next.appearance.material = LEGACY_MATERIAL_THEMES[apPatch.theme]
+        next.appearance.theme = "system"
+      } else {
+        const theme = normalizeTheme(apPatch.theme)
+        if (theme === "system" && apPatch.theme !== "system") bad("theme 预设无效")
+        next.appearance.theme = theme
+        if (apPatch.theme !== "system") next.appearance.palette = normalizePalette(undefined, theme)
+      }
     }
-    for (const key of ["accentColor", "backgroundColor", "surfaceColor"] as const) {
+    for (const [k, allowed] of [["material", MATERIAL_PRESETS], ["palette", PALETTE_PRESETS], ["accentPreset", ACCENT_PRESETS]] as const) {
+      setIf(next.appearance as unknown as Record<string, unknown>, k, enumIn(apPatch[k], allowed, k))
+    }
+    for (const [k, lo, hi] of [["glassBlur", 8, 42], ["prismIntensity", 0, 1]] as const) {
+      const v = apPatch[k]
+      if (v === undefined) continue
+      if (typeof v !== "number" || !Number.isFinite(v)) bad(`${k} 须为有限数字`)
+      next.appearance[k] = Math.min(hi, Math.max(lo, v))
+    }
+    for (const key of ["accentColor", "backgroundColor", "surfaceColor", "customAccentHex"] as const) {
       const value = apPatch[key]
       if (value === undefined) continue
-      if (typeof value !== "string") throw new Error(`${key} 须为字符串`)
-      if (value.trim() && !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value.trim())) throw new Error(`${key} 须为十六进制颜色`)
-      next.appearance[key] = value.trim()
+      if (typeof value !== "string") bad(`${key} 须为字符串`)
+      const trimmed = value.trim()
+      if (trimmed && !HEX_COLOR_RE.test(trimmed)) bad(`${key} 须为十六进制颜色`)
+      next.appearance[key] = trimmed
     }
     const catsPatch = recIn(apPatch.catAssets, "catAssets")
     if (catsPatch) {
@@ -569,18 +674,18 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
   const provPatch = recIn(patch.providers, "providers")
   if (provPatch) {
     for (const [id, providerPatch] of Object.entries(provPatch)) {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(id)) throw new Error(`provider id 无效: ${id}`)
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(id)) bad(`provider id 无效: ${id}`)
       // Avatars only change via team_avatar_upload / team_avatar_select.
-      if (isRecord(providerPatch) && "avatar" in providerPatch) throw new Error("头像只能通过 team_avatar_upload / team_avatar_select 修改")
+      if (isRecord(providerPatch) && "avatar" in providerPatch) bad("头像只能通过 team_avatar_upload / team_avatar_select 修改")
       const normalized = normalizeProvider(id, providerPatch, current.providers[id])
-      if (!normalized) throw new Error(`provider 配置无效: ${id}`)
+      if (!normalized) bad(`provider 配置无效: ${id}`)
       next.providers[id] = normalized
     }
   }
   const memPatch = recIn(patch.members, "members")
   if (memPatch) {
     const forbidden = findMemberPrivilegeFields(memPatch)
-    if (forbidden.length) throw new Error(`成员配置不能包含工具审批或沙箱字段: ${forbidden.join(", ")}`)
+    if (forbidden.length) bad(`成员配置不能包含工具审批或沙箱字段: ${forbidden.join(", ")}`)
     const providerIds = Object.keys(next.providers)
     for (const [memberId, memberPatch] of Object.entries(memPatch)) {
       if (memberPatch === null) {
@@ -588,7 +693,7 @@ export function applyConfigPatch(current: TeamConfig, patch: unknown): TeamConfi
         continue
       }
       const normalized = normalizeTeamMember(memberId, memberPatch, providerIds)
-      if (!normalized) throw new Error(`成员配置无效: ${memberId}`)
+      if (!normalized) bad(`成员配置无效: ${memberId}`)
       next.members[memberId] = normalized
     }
     next.members = normalizeTeamMembers(next.members, next.providers).members

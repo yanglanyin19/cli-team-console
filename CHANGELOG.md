@@ -4,6 +4,18 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.27.0] - 2026-12-27
+
+### 架构与可靠性（Stage 0–2）
+- **门禁加固与 5 项 P0 清零**：`scripts/check.mjs` 将 `evaluateAppOnlyWritePolicies` 标记缺失改为 fail-closed、`src/server/core/*.ts` 通配 `<= 500` 行、新增 `evaluateCssNoDataImage` 并收紧硬预算至 `dist <= 696,320B`（680KB）/ `app.css <= 53,248B`（52KB）；`task-acp.ts` 严格 `typeof existing?.taskId === "string" && existing.taskId === task.id` fail-closed；`TaskManager.shutdown()` 前置 `flushAll()`、树杀 `<= 800ms`、外包 `deadline(1200)` 竞速并在超时写 `shutdown_unverified`；`tests/v026-release-gates.test.mjs` 夹具迁至仓库内 `.ctc-roots-*`；抽离纯函数 `task-headless-retry.ts` 锁定四层重试安全围栏并补充 OpenCode 1.19.6 帧正则。
+- **真热点拆分与 Thread/Turn 轻量桥梁**：`session-store.ts`（499→412 行）拆出 `tasks-index.ts` 与 `frozen-fragment.ts`，`dispatch.ts` 拆出 `dispatch-meeting.ts`/`dispatch-wait.ts`，`task-headless.ts` 拆出 `task-headless-retry.ts`/`task-headless-doubao.ts`，`task-execution.ts` 下沉 `runtime/task-finalizer.ts`；新增独立于 `tasks/` 的 `core/thread-store.ts`（`<data>/threads/<id>.jsonl`，`0o600`、256KB 上限、尾行半行容错、只读绝不重写、近 16 轮原文无损与早期超长工具输出折叠）；`team_send` 增可选 `providerId` 原地切 CLI（复用 `takeover` 并清空热池/待审/重跑围栏）；`team-context.ts` 双预算分档并扩至 16 轮；80% 水位仅发检查点提醒与可选按钮（零隐式 LLM）。
+- **事件化 `wait()`、ACP 热池、熔断器与关键路径调度**：`wait()` 先订阅 `onRevision` 再读内存态，仅在 `hasPendingEvent()` 或 200ms 兜底时刷新；新增 `runtime/acp-pool.ts`（每 provider `<= 2`、全局 `<= 4`、idle 5min `.unref()`、不重接 `opencodeDaemonPool`）、`runtime/orphan-reaper.ts`（单飞 30s `.unref()`，零子进程热路径判活）、`runtime/circuit-breaker.ts`（60s 滑窗 5 次可归因失败，冷却 30s–10min，`half-open` 并发 1，绝不静默换 provider）；`team_conductor_meeting` 支持单成员临时覆写与上游失败默认跳过继续注明缺席，`pump()` 改为每 provider 独立就绪队列 + 关键路径优先，`buildUpstreamContextBlocks()` 近 2 跳占 60% 预算；移除 `task-execution.ts` 中已解绑的 `opencode-daemon.ts` 死导入。
+
+### 四维正交光学 UI 与性能（Stage 3）
+- **`config.appearance` 10 字段与四维正交引擎**：扩展并白名单校验 `material`/`palette`/`accentPreset`/`customAccentHex`/`glassBlur`/`prismIntensity`（旧玻璃/棱镜不再抹回 `graphite`）；`theme.ts` 亮度阈值 `0.45 → 0.18`，同步写 `data-material`/`data-palette`/`data-accent` 与兼容别名 `data-theme`。
+- **光学材质、对比度与 CSP 兼容**：默认 `obsidian-prism` + 4 色板 + 5 强调色 + 2 滑块；全矩阵对比度 `>= 4.5:1`（`obsidian #8790A4` / `warm #969187` / `crystal #56657C` / `alabaster #666057`）；品牌图标改用 inline `<svg>` DOM 消除严格 `img-src 'self'` 下 CSP 拦截；`frosted-glass` 改 CSS 双渐变点阵，零 `data:image`；玻璃节点配额 `solid === 0`、光学可见 `<= 4` 且无嵌套。
+- **零 reflow 缓存、低帧率降级与交互融合**：`chat.ts` 按签名缓存 blocks 与 `nearBottom`，静音管道 status 噪音改映射呼吸灯与微胶囊（`acp_hot_reused` 600ms 闪现 / `startup_arg_retry` 静态琥珀胶囊），渲染 `provider_switch` `role="separator"` 细线与 80% 检查点按钮；单聊/团队无缝切换含 `⚙` 成员覆写琥珀点；`flow.ts` 退居右侧按需抽屉（折叠 44px / 展开 320px）；新增 `optical-guard.ts` 会话级内存单向降级 `solid`（零 `localStorage`）；清理遗留死 CSS。
+
 ## [0.26.0] - 2026-12-26
 
 ### 架构与减重（四层解耦 + 硬预算大幅收紧）

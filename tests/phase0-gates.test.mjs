@@ -13,11 +13,14 @@ import {
   DIST_REQUIRED,
   DIST_TOTAL_LIMIT,
   FILE_LINE_LIMITS,
+  FILE_LINE_WARNINGS,
   SERVER_LIMIT,
   SRC_BYTES_BASELINE,
   SRC_BYTES_LIMIT,
   SRC_LINE_LIMIT,
+  evaluateAppOnlyWritePolicies,
   evaluateBudgets,
+  evaluateFileLineWarnings,
   evaluateFreshness,
 } from "../scripts/check.mjs"
 
@@ -121,15 +124,26 @@ test("bench parses valid arguments and keeps an absent limit distinct from expli
   assert.ok(valid.output.endsWith("metrics-after.json"))
 })
 
-test("check budget constants stay pinned to the 0.26.0 hard budgets", () => {
+test("check budget constants stay pinned to the 0.27.0 hard budgets", () => {
   assert.equal(SRC_LINE_LIMIT, 57600)
   assert.equal(SRC_BYTES_BASELINE, 1650000)
   assert.equal(SRC_BYTES_LIMIT, Math.floor(1650000 * 1.38))
   assert.equal(SERVER_LIMIT, 420 * 1024)
   assert.equal(APP_JS_LIMIT, 230 * 1024)
-  assert.equal(APP_CSS_LIMIT, 60 * 1024)
-  assert.equal(DIST_TOTAL_LIMIT, 737280)
+  assert.equal(APP_CSS_LIMIT, 53_248)
+  assert.equal(DIST_TOTAL_LIMIT, 696_320)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
+})
+
+test("check FILE_LINE_WARNINGS stays aligned with evaluateFileLineWarnings baselines", () => {
+  for (const name of ["src/server/store.ts", "src/server/tools.ts"]) {
+    const baseline = FILE_LINE_WARNINGS[name]
+    assert.ok(Number.isInteger(baseline) && baseline > 0, `missing warning baseline for ${name}`)
+    assert.deepEqual(evaluateFileLineWarnings({ fileLines: { [name]: baseline } }), [])
+    const warnings = evaluateFileLineWarnings({ fileLines: { [name]: baseline + 1 } })
+    assert.equal(warnings.length, 1)
+    assert.ok(warnings[0].includes(`${name} physical lines ${baseline + 1} exceed baseline warning ${baseline}`))
+  }
 })
 
 test("check evaluateBudgets accepts values exactly at every limit", () => {
@@ -247,4 +261,48 @@ test("split styles have no verified-dead selectors and keep protected ones", asy
   for (const token of ["session-event-flag", "session-event-flags", "status-pill", "chat-view"]) {
     assert.ok(css.includes(`.${token}`), `protected selector .${token} is missing`)
   }
+})
+
+function makeAppOnlyPolicySource() {
+  return [
+    'const APP_ONLY_WRITE_POLICY = { mutating: true, appOnlyWrite: true, owner: "none" }',
+    "export function toolDefinitions() {",
+    "  return [",
+    '    { name: "team_write_ok", annotations: { readOnlyHint: false }, _meta: appOnlyMeta },',
+    "  ]",
+    "}",
+    "function fail() {}",
+    "const TOOL_POLICIES = {",
+    '  team_write_ok: { ...APP_ONLY_WRITE_POLICY, owner: "task" },',
+    "}",
+    "function assertTaskOwner() {}",
+  ].join("\n")
+}
+
+test("evaluateAppOnlyWritePolicies fails closed when required source markers are missing", async () => {
+  const valid = makeAppOnlyPolicySource()
+  assert.deepEqual(evaluateAppOnlyWritePolicies(valid), [])
+
+  const noDefinitions = valid.replace("export function toolDefinitions()", "function removedToolDefinitions()")
+  const missingDefs = evaluateAppOnlyWritePolicies(noDefinitions)
+  assert.ok(missingDefs.some((item) => item.includes("toolDefinitions() marker not found")), JSON.stringify(missingDefs))
+
+  const noPolicies = valid.replace("const TOOL_POLICIES", "const REMOVED_TOOL_POLICIES")
+  const missingPolicies = evaluateAppOnlyWritePolicies(noPolicies)
+  assert.ok(missingPolicies.some((item) => item.includes("const TOOL_POLICIES marker not found")), JSON.stringify(missingPolicies))
+
+  const noOwnerBoundary = valid.replace("function assertTaskOwner()", "function removedAssertTaskOwner()")
+  const missingOwner = evaluateAppOnlyWritePolicies(noOwnerBoundary)
+  assert.ok(
+    missingOwner.some((item) => item.includes("function assertTaskOwner marker not found")),
+    JSON.stringify(missingOwner),
+  )
+
+  // Split layout: toolsSource carries policies while schemasSource carries toolDefinitions.
+  const missingSplitDefs = evaluateAppOnlyWritePolicies(valid, "// schemas module without marker\n")
+  assert.ok(missingSplitDefs.some((item) => item.includes("toolDefinitions() marker not found")), JSON.stringify(missingSplitDefs))
+
+  const realTools = await readFile(path.join(root, "src/server/tools.ts"), "utf8")
+  const realSchemas = await readFile(path.join(root, "src/server/tools/schemas.ts"), "utf8")
+  assert.deepEqual(evaluateAppOnlyWritePolicies(realTools, realSchemas), [])
 })

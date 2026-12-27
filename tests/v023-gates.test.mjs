@@ -95,19 +95,19 @@ test("evaluateServerChunks enforces total, warn, and core-*.js limits while igno
 })
 
 test("evaluateFileLineWarnings stays silent at baseline and warns above baseline", () => {
-  assert.equal(FILE_LINE_WARNINGS["src/server/store.ts"], 1_364)
-  assert.equal(FILE_LINE_WARNINGS["src/server/tools.ts"], 2_045)
+  assert.equal(FILE_LINE_WARNINGS["src/server/store.ts"], 450)
+  assert.equal(FILE_LINE_WARNINGS["src/server/tools.ts"], 350)
 
   assert.deepEqual(
-    evaluateFileLineWarnings({ fileLines: { "src/server/store.ts": 1_364, "src/server/tools.ts": 2_045 } }),
+    evaluateFileLineWarnings({ fileLines: { "src/server/store.ts": 450, "src/server/tools.ts": 350 } }),
     [],
   )
   const warnings = evaluateFileLineWarnings({
-    fileLines: { "src/server/store.ts": 1_370, "src/server/tools.ts": 2_046 },
+    fileLines: { "src/server/store.ts": 456, "src/server/tools.ts": 351 },
   })
   assert.equal(warnings.length, 2)
-  assert.match(warnings[0], /src\/server\/store\.ts physical lines 1370 exceed baseline warning 1364/)
-  assert.match(warnings[1], /src\/server\/tools\.ts physical lines 2046 exceed baseline warning 2045/)
+  assert.match(warnings[0], /src\/server\/store\.ts physical lines 456 exceed baseline warning 450/)
+  assert.match(warnings[1], /src\/server\/tools\.ts physical lines 351 exceed baseline warning 350/)
 })
 
 test("evaluateSkillParity compares normalized LF text and repo SKILL.md mirrors match", async () => {

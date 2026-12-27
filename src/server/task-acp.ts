@@ -11,6 +11,7 @@ import type {
   TeamTask,
 } from "../shared/types.js"
 import { UsageAccumulator, type UsageSample } from "../shared/usage.js"
+import { CHECKPOINT_PROMPT_PREFIX } from "../shared/team-context.js"
 import {
   AcpAuthError,
   AcpSessionRunner,
@@ -29,6 +30,7 @@ import { resolveWatchdogSettings } from "./watchdog.js"
 import type { Store } from "./store.js"
 import { enqueueApproval } from "./task-approvals.js"
 import type { LocalTask, TaskRuntime } from "./task-scheduler.js"
+import { acpHotPool, type AcpHotPool, type AcpHotPoolEntry } from "./runtime/acp-pool.js"
 import { ev, atomicWriteText, formatError, isRecord, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 export const AGY_SESSION_TMP_PREFIX = "agy-settings"
@@ -51,6 +53,17 @@ export const UNRESTRICTED_FAILURE_TEXT: Record<string, string> = {
 }
 
 export { buildAcpBaselineKey } from "./acp-baseline.js"
+
+const sev = (text: string, data?: Record<string, unknown>): { type: "status"; role: "system"; text: string; data?: Record<string, unknown> } =>
+  data === undefined ? ev("status", "system", text) : ev("status", "system", text, data)
+
+const unlMsg = (code: string): string =>
+  `${code}：${UNRESTRICTED_FAILURE_TEXT[code] ?? "高权限免审不可用"}`
+
+function normalizeAgyProfile(provider: ProviderConfig): AntigravityPermissionProfile {
+  const raw = provider.permissionPolicy?.profile
+  return raw === "strict" || raw === "scoped" || raw === "unrestricted" ? raw : "scoped"
+}
 
 function acpCount(record: Record<string, unknown>, keys: readonly string[]): number | undefined {
   for (const key of keys) {
@@ -133,7 +146,8 @@ export async function closeWarmAcp(runtime: TaskRuntime): Promise<boolean> {
   runtime.warmAcp = undefined
   if (!warm) return false
   warm.approvedCache.clear()
-  await warm.runner.close().catch(() => undefined)
+  acpHotPool.forget(warm.runner)
+  await warm.runner.close().catch(() => {})
   return true
 }
 
@@ -145,12 +159,9 @@ export async function buildAntigravitySession(input: {
   failTask: (task: TeamTask, message: string) => Promise<void>
 }): Promise<AntigravitySessionBuild | undefined> {
   const { store, task, provider, effectiveCwd, failTask } = input
-  const rawProfile = provider.permissionPolicy?.profile
-  const profile: AntigravityPermissionProfile =
-    rawProfile === "strict" || rawProfile === "scoped" || rawProfile === "unrestricted" ? rawProfile : "scoped"
+  const profile = normalizeAgyProfile(provider)
   const policy = provider.permissionPolicy ?? { profile: "scoped" }
   const sandboxAvailable = store.health["antigravity"]?.capabilities?.sandbox?.available ?? "probe"
-  const scopedHeadless = true
   const globalRules = await readGlobalAntigravityRules()
   const decision = resolveUnrestricted({
     profile,
@@ -158,15 +169,11 @@ export async function buildAntigravitySession(input: {
     now: Date.now(),
     mode: task.mode,
     cwd: effectiveCwd,
-    scopedHeadlessEnabled: scopedHeadless,
+    scopedHeadlessEnabled: true,
   })
   if (profile === "unrestricted" && !decision.allowed) {
-    const code = decision.reasonCode ?? "unrestricted_not_confirmed"
-    await failTask(task, `${code}：${UNRESTRICTED_FAILURE_TEXT[code] ?? "高权限免审不可用"}`)
+    await failTask(task, unlMsg(decision.reasonCode ?? "unrestricted_not_confirmed"))
     return undefined
-  }
-  if (!scopedHeadless) {
-    return { sandboxAvailable, unrestricted: false }
   }
   const settings = buildSessionSettings({
     platform: process.platform,
@@ -210,6 +217,7 @@ export interface AcpExecutionInput {
   effectiveCwd: string
   addDirs: string[]
   resumeSessionId?: string
+  acpPool?: AcpHotPool
 }
 
 export interface AcpFallbackDecision {
@@ -297,10 +305,7 @@ async function tryRunAcpWithProfile(
     resumeSessionId,
   } = input
   const isAntigravity = providerProfile === "antigravity"
-  const rawProfile = provider.permissionPolicy?.profile
-  const profile: AntigravityPermissionProfile = isAntigravity
-    ? (rawProfile === "strict" || rawProfile === "scoped" || rawProfile === "unrestricted" ? rawProfile : "scoped")
-    : "scoped"
+  const profile: AntigravityPermissionProfile = isAntigravity ? normalizeAgyProfile(provider) : "scoped"
   const policy = provider.permissionPolicy ?? { profile: "scoped" }
   const sandboxAvailable = isAntigravity
     ? (store.health["antigravity"]?.capabilities?.sandbox?.available ?? "probe")
@@ -316,23 +321,25 @@ async function tryRunAcpWithProfile(
       scopedHeadlessEnabled: true,
     })
     if (profile === "unrestricted" && !decision.allowed) {
-      const code = decision.reasonCode ?? "unrestricted_not_confirmed"
-      await failTask(task, `${code}：${UNRESTRICTED_FAILURE_TEXT[code] ?? "高权限免审不可用"}`)
+      await failTask(task, unlMsg(decision.reasonCode ?? "unrestricted_not_confirmed"))
       return "handled"
     }
     unrestricted = profile === "unrestricted" && decision.allowed
   }
+  const model = task.model || provider.model
+  const effort = task.reasoningEffort || provider.reasoningEffort
   const nextBaselineKey = buildAcpBaselineKey({
     cwd: effectiveCwd,
     profile: `${providerProfile}:${profile}`,
     unrestricted,
     mode: task.mode,
-    model: task.model || provider.model || "",
-    reasoningEffort: task.reasoningEffort || provider.reasoningEffort || "",
+    model: model || "",
+    reasoningEffort: effort || "",
     skillIds: task.skillIds,
     addDirs,
   })
   const idleTimeoutMs = resolveWatchdogSettings(store.config.watchdog).acpIdleTimeoutMs
+  const isCheckpointTurn = runtime.followUpPrompt?.trimStart().startsWith(CHECKPOINT_PROMPT_PREFIX) ?? false
   const eventSink = createTaskEventSink((event) => {
     store.appendEvent(
       task.id,
@@ -347,27 +354,46 @@ async function tryRunAcpWithProfile(
   let sessionInfo: AcpSessionInfo | undefined
   let hotReused = false
 
+  const pool = input.acpPool ?? acpHotPool
+  let leasedPoolEntry: AcpHotPoolEntry | undefined = pool.acquire(task, nextBaselineKey, provider.id)
+  if (leasedPoolEntry) {
+    if (runtime.warmAcp?.runner === leasedPoolEntry.runner) {
+      runtime.warmAcpCleanup?.()
+      runtime.warmAcpCleanup = undefined
+      runtime.warmAcp = undefined
+    }
+    runner = leasedPoolEntry.runner as AcpSessionRunner
+    sessionId = leasedPoolEntry.sessionId
+    sessionInfo = leasedPoolEntry.sessionInfo as AcpSessionInfo | undefined
+    hotReused = true
+    runtime.acp = { runner, sessionId }
+    store.appendEvent(task.id, sev(`复用 ACP 跨回合热池会话（generation ${leasedPoolEntry.generation}）`, {
+      kind: "acp_hot_reused", sessionId, generation: leasedPoolEntry.generation, providerId: task.providerId, flashMs: 600,
+    }))
+  }
   const existing = runtime.warmAcp
-  const sameTask = existing?.taskId === undefined || existing.taskId === task.id
+  const sameTask = typeof existing?.taskId === "string" && existing.taskId === task.id
   const reuseAllowed = sameTask
-  if (existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey && reuseAllowed) {
+  if (!runner && existing && existing.runner.isAlive() && existing.baselineKey === nextBaselineKey && reuseAllowed) {
     runner = existing.runner
     sessionId = existing.sessionId
     sessionInfo = existing.sessionInfo
     hotReused = true
+    pool.markLeased(existing.runner)
     runtime.acp = { runner, sessionId }
-    store.appendEvent(task.id, ev("status", "system", `复用 ACP 热会话（generation ${existing.generation}）`, { kind: "acp_hot_reused", sessionId, generation: existing.generation }))
-  } else if (existing) {
+    store.appendEvent(task.id, sev(`复用 ACP 热会话（generation ${existing.generation}）`, { kind: "acp_hot_reused", sessionId, generation: existing.generation, providerId: task.providerId, flashMs: 600 }))
+  } else if (existing && existing.runner !== runner) {
     const reason = existing.runner.isAlive()
       ? (existing.baselineKey !== nextBaselineKey ? "baseline_changed" : "cross_task_reuse_disabled")
       : "runner_dead"
+    pool.forget(existing.runner)
     runtime.warmAcpCleanup?.()
     runtime.warmAcpCleanup = undefined
     existing.approvedCache.clear()
     runtime.warmAcp = undefined
-    if (runtime.acp?.runner === existing.runner) runtime.acp = undefined
-    await existing.runner.close().catch(() => undefined)
-    store.appendEvent(task.id, ev("status", "system", `ACP 热会话不可复用（${reason}），已重建进程`, { kind: "acp_rebuilt", reason, baselineKey: nextBaselineKey }))
+    if (runtime.acp?.runner === existing.runner) runtime.acp = runner ? { runner, sessionId } : undefined
+    await existing.runner.close().catch(() => {})
+    store.appendEvent(task.id, sev(`ACP 热会话不可复用（${reason}），已重建进程`, { kind: "acp_rebuilt", reason, baselineKey: nextBaselineKey }))
   }
 
   if (!runner) {
@@ -378,8 +404,8 @@ async function tryRunAcpWithProfile(
       addDirs,
       sandboxAvailable,
       mode: task.mode,
-      model: task.model || provider.model,
-      reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+      model,
+      reasoningEffort: effort,
       unrestricted,
       ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
       env: {
@@ -402,19 +428,19 @@ async function tryRunAcpWithProfile(
 
       const prefResult = await created.applySessionPreferences(sessionResult, {
         mode: task.mode,
-        model: task.model || provider.model,
-        reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+        model,
+        reasoningEffort: effort,
       })
       if (prefResult.applied.length > 0 || prefResult.warnings.length > 0) {
         const parts: string[] = []
         if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
         if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
-        appendTaskEvent(ev("status", "system", parts.join(" | "), { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings }))
+        appendTaskEvent(sev(parts.join(" | "), { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings }))
       }
     } catch (error) {
       const reason = formatError(error)
       const authError = isAcpAuthError(error)
-      await created.close().catch(() => undefined)
+      await created.close().catch(() => {})
       runtime.acp = undefined
       if (runtime.cancelRequested || runtime.interruptReason || shuttingDown()) {
         throw error
@@ -441,7 +467,7 @@ async function tryRunAcpWithProfile(
         await failTask(task, failureText)
         return "handled"
       }
-      store.appendEvent(task.id, ev("status", "system", `ACP 通道不可用，已回退到 headless：${reason}`, { kind: "acp_fallback", reason, authError: false }))
+      store.appendEvent(task.id, sev(`ACP 通道不可用，已回退到 headless：${reason}`, { kind: "acp_fallback", reason, authError: false }))
       return "fallback"
     }
   }
@@ -459,7 +485,9 @@ async function tryRunAcpWithProfile(
   const seenToolCalls = new Set<string>()
 
   const turnGen = runner.beginTurn()
-  const approvedCache = hotReused && existing ? existing.approvedCache : new Set<string>()
+  const approvedCache = hotReused
+    ? (leasedPoolEntry?.approvedCache ?? (existing && existing.runner === runner ? existing.approvedCache : new Set<string>()))
+    : new Set<string>()
   const isCurrentTurn = (gen?: number): boolean =>
     gen === turnGen && !runtime.cancelRequested && !runtime.interruptReason
   const setWarmActive = async (active: boolean): Promise<void> => {
@@ -506,13 +534,12 @@ async function tryRunAcpWithProfile(
     }
     if (mapped.usage) {
       contextUsage = { ...mapped.usage, usageKind: "context" }
-      for (const event of mapped.events) {
-        if (event.data?.kind === "usage_update") {
-          event.data = { ...event.data, usage: contextUsage, usageKind: "context" }
-        }
-      }
+      store.checkContextCheckpoint(task.id, { used: contextUsage.used, size: contextUsage.size })
     }
     for (const event of mapped.events) {
+      if (mapped.usage && event.data?.kind === "usage_update") {
+        event.data = { ...event.data, usage: contextUsage, usageKind: "context" }
+      }
       const callId = typeof event.data?.toolCallId === "string" ? event.data.toolCallId : undefined
       if (callId && event.type === "tool") seenToolCalls.add(callId)
       appendTaskEvent(event)
@@ -534,7 +561,7 @@ async function tryRunAcpWithProfile(
           })
           task.permissionDenials = [...permissionDenials]
         }
-        appendTaskEvent(ev("status", "system", "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段", { kind: "acp_rule_denied", tool, target }))
+        appendTaskEvent(sev("命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段", { kind: "acp_rule_denied", tool, target }))
       }
     }
   }
@@ -551,7 +578,7 @@ async function tryRunAcpWithProfile(
       current.progress = { phase: "working", label: "执行中（ACP）" }
     })
     const agentVersion = handshake?.agentInfo?.version ?? "v1"
-    appendTaskEvent(ev("status", "system", `已启动 ${provider.name}（ACP ${agentVersion}）`, {
+    appendTaskEvent(sev(`已启动 ${provider.name}（ACP ${agentVersion}）`, {
         kind: "acp_session_init",
         transport: "acp",
         sessionId,
@@ -559,7 +586,7 @@ async function tryRunAcpWithProfile(
         ...(handshake?.agentInfo?.version ? { agentVersion: handshake.agentInfo.version } : {}),
       }))
     if (unrestricted) {
-      appendTaskEvent(ev("status", "system", "Antigravity 高权限免审已启用（ACP）", {
+      appendTaskEvent(sev("Antigravity 高权限免审已启用（ACP）", {
           kind: "unrestricted_enabled",
           confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
           platform: process.platform,
@@ -569,7 +596,7 @@ async function tryRunAcpWithProfile(
     if (isAntigravity) {
       const globalDiagnosis = diagnoseGlobalAcpRules(await readGlobalAntigravityRaw())
       if (globalDiagnosis.broadDeny) {
-        appendTaskEvent(ev("status", "system", "全局 deny 过于宽泛，ACP 审批不会触发", { kind: "acp_broad_deny", rules: globalDiagnosis.matchedDenyRules }))
+        appendTaskEvent(sev("全局 deny 过于宽泛，ACP 审批不会触发", { kind: "acp_broad_deny", rules: globalDiagnosis.matchedDenyRules }))
       }
     }
 
@@ -655,6 +682,24 @@ async function tryRunAcpWithProfile(
     )
     store.recomputeRunStatus(task.runId)
     await store.flushTask(task.id)
+    try {
+      if (resultText) {
+        await store.appendThreadTurn({
+          threadId: task.threadId ?? task.id,
+          taskId: task.id,
+          role: "assistant",
+          providerId: task.providerId,
+          model: task.model || provider.model || undefined,
+          content: resultText,
+          kind: isCheckpointTurn ? "checkpoint" : "message",
+        })
+      }
+      if (!isCheckpointTurn) {
+        store.checkContextCheckpoint(task.id, contextUsage ? { used: contextUsage.used, size: contextUsage.size } : undefined)
+      }
+    } catch (threadError) {
+      store.appendEvent(task.id, sev(`写入 thread 记录失败：${formatError(threadError)}`, { kind: "thread_write_failed" }))
+    }
     keepWarm =
       !failed &&
       !runtime.cancelRequested &&
@@ -670,11 +715,12 @@ async function tryRunAcpWithProfile(
     runner.off("permission", onPermission)
     runner.off("update", onUpdate)
     if (unrestricted) {
-      store.appendEvent(task.id, ev("status", "system", "Antigravity 高权限免审会话结束", { kind: "unrestricted_finished", unrestricted: true }))
+      store.appendEvent(task.id, sev("Antigravity 高权限免审会话结束", { kind: "unrestricted_finished", unrestricted: true }))
     }
     runtime.acp = undefined
     if (keepWarm && sessionInfo) {
       const handle = {
+        providerId: task.providerId,
         runner,
         sessionId,
         sessionInfo,
@@ -687,45 +733,30 @@ async function tryRunAcpWithProfile(
       }
       runtime.warmAcpCleanup?.()
       runtime.warmAcp = handle
+      pool.release(handle)
+      leasedPoolEntry = undefined
+      const logSignal = (kind: string, decision: "notify" | "defer", source: string, note: string): void => {
+        void store.appendWatchdogSignal({ kind, at: nowIso(), taskId: task.id, providerId: task.providerId, decision, idleTimeoutMs, source, sessionId, note })
+      }
       const releaseWarm = (reason: "idle" | "exit"): void => {
+        pool.forget(handle.runner)
         if (runtime.warmAcp !== handle) return
         runtime.warmAcpCleanup?.()
         runtime.warmAcpCleanup = undefined
         runtime.warmAcp = undefined
         approvedCache.clear()
-        store.appendEvent(task.id, ev("status", "system", reason === "idle"
-            ? `ACP 热会话空闲达到阈值（${Math.round(idleTimeoutMs / 1000)} 秒），已释放热会话；任务日志与现场保留`
-            : "ACP 热会话进程已退出", { kind: "acp_warm_closed", reason, sessionId, idleTimeoutMs }))
+        store.appendEvent(task.id, sev(reason === "idle"
+          ? `ACP 热会话空闲（${Math.round(idleTimeoutMs / 1000)}s）达阈值，已释放；日志与现场保留`
+          : "ACP 热会话进程已退出", { kind: "acp_warm_closed", reason, sessionId, idleTimeoutMs }))
         if (reason === "idle") {
-          void store.appendWatchdogSignal({
-            kind: "acp_warm_idle",
-            at: new Date().toISOString(),
-            taskId: task.id,
-            providerId: task.providerId,
-            decision: "notify",
-            idleTimeoutMs,
-            source: "acp_warm_session",
-            sessionId,
-            note: "ACP 热会话空闲阈值（默认 5 分钟）纳入统一看门狗信号日志；只释放热复用，不终止运行中任务",
-          })
+          logSignal("acp_warm_idle", "notify", "acp_warm_session", "ACP 热会话空闲纳入看门狗信号；只释放热复用，不终止运行中任务")
         }
-        void setWarmActive(false).catch(() => undefined)
+        void setWarmActive(false).catch(() => {})
       }
       const onIdle = (payload?: { activeTurn?: boolean }): void => {
-        // 活跃回合的 idle 不释放热会话：否则长工具调用会在 5 分钟后被误判空闲，
-        // 热复用被拆掉且活跃任务看起来像卡住。只记信号日志，保持会话。
+        // 活跃回合的 idle 不释放热会话，只记信号日志。
         if (payload?.activeTurn) {
-          void store.appendWatchdogSignal({
-            kind: "acp_turn_idle",
-            at: new Date().toISOString(),
-            taskId: task.id,
-            providerId: task.providerId,
-            decision: "defer",
-            idleTimeoutMs,
-            source: "acp_active_turn",
-            sessionId,
-            note: "ACP 活跃回合 idle（可能等待长工具调用）；只记录信号，不释放也不终止",
-          })
+          logSignal("acp_turn_idle", "defer", "acp_active_turn", "ACP 活跃回合 idle（可能等待长工具）；只记信号，不释放不终止")
           return
         }
         releaseWarm("idle")
@@ -739,12 +770,13 @@ async function tryRunAcpWithProfile(
       }
       await setWarmActive(true)
     } else {
+      pool.forget(runner)
       runtime.warmAcpCleanup?.()
       runtime.warmAcpCleanup = undefined
       runtime.warmAcp = undefined
       approvedCache.clear()
-      await runner.close().catch(() => undefined)
-      await setWarmActive(false).catch(() => undefined)
+      await runner.close().catch(() => {})
+      await setWarmActive(false).catch(() => {})
     }
   }
 }

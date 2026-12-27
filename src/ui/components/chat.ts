@@ -1,15 +1,16 @@
-import type {ChatSendKey,ProviderConfig,ProviderModels,TaskEvent,TeamSnapshot,TeamTask} from "../../shared/types.js"
-import type {TaskUsageSummary} from "../../shared/usage.js"
-import {CONTEXT_WINDOW_LABELS,resolveProviderCapabilities} from "../../shared/capabilities.js"
-import type {App} from "../app.js"
-import {el,icon} from "../dom.js"
-import {isTaskActive,sessionScope} from "../model.js"
-import {buildStickyApprovalBar,collectStickyApprovalItems} from "./flow.js"
-import {planStreamUpdate} from "../stream-diff.js"
-import {buildHostIsolationBanner,buildTokenHud,cliErrorNote,isHostOwnedInStandalone,isRateLimitTask} from "./shared.js"
-import {buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData} from "./task-session.js"
-import {detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView} from "../slash.js"
-import {createConductorBar,type ConductorBarController} from "./conductor-bar.js"
+import type{ChatSendKey,ProviderConfig,ProviderModels,TaskEvent,TeamSnapshot,TeamTask}from"../../shared/types.js"
+import type{TaskUsageSummary}from"../../shared/usage.js"
+import{CONTEXT_WINDOW_LABELS,resolveProviderCapabilities}from"../../shared/capabilities.js"
+import{CHECKPOINT_PROMPT}from"../../shared/team-context.js" // [CTC_CHECKPOINT] prompt prefix is shared; zero implicit LLM
+import type{App}from"../app.js"
+import{el,icon}from"../dom.js"
+import{isTaskActive,sessionScope}from"../model.js"
+import{buildStickyApprovalBar,collectStickyApprovalItems}from"./flow.js"
+import{planStreamUpdate}from"../stream-diff.js"
+import{buildHostIsolationBanner,buildTokenHud,cliErrorNote,isHostOwnedInStandalone,isRateLimitTask}from"./shared.js"
+import{buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData}from"./task-session.js"
+import{detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView}from"../slash.js"
+import{createConductorBar,createTeamComposerBar,type ConductorBarController,type TeamComposerBarController}from"./conductor-bar.js"
 
 type HS=HTMLSelectElement;type HE=HTMLElement;type HB=HTMLButtonElement;type HI=HTMLInputElement;type Ico=Parameters<typeof icon>[0];type PV=Promise<void>;type PB=Promise<boolean>
 export interface ChatSkillItem{id:string;name:string;description:string;source:string;originLabel?:string;providerId?:string}
@@ -21,7 +22,7 @@ setChatSendKey?(m:ChatSendKey):void;setActiveChatTask?(t:string|null):void;custo
 loadProviderModels(p?:string,o?:{force?:boolean}):PV;loadChatResources?(p?:string):PV
 startChatTurn?(i:{providerId:string;cwd:string;mode:"read"|"edit";model?:string;reasoningEffort?:string;contextWindow?:string;skillIds:string[];prompt:string}):PV;setConductorProvider?(p:string):PV
 startTeamMeeting?(i:{topic:string;conductorProviderId:string;workerProviderIds:string[];mode:"parallel"|"roundtable";cwd?:string}):PB
-sendChatTurn?(t:string,p:string,o?:{model?:string;reasoningEffort?:string;contextWindow?:string;skillIds?:string[];mode?:"read"|"edit"}):PV
+sendChatTurn?(t:string,p:string,o?:{model?:string;reasoningEffort?:string;contextWindow?:string;skillIds?:string[];mode?:"read"|"edit";providerId?:string}):PV
 closeChatSession?(t:string):PV;confirmCancelTask(t:TeamTask,o?:HB):PB;retryTask?(t:TeamTask,o?:HB):PB
 decideWatchdog?(t:string,a:"continue"|"extend"|"terminate",m?:number):PB
 takeoverTask?(t:TeamTask,p:string,o?:HB,c?:string):PB;previewTakeover?(t:string,p:string):Promise<TakeoverPreviewData>
@@ -70,13 +71,32 @@ function sync(s:HS,o:Opt[],cur:string,dis=false){const sig=o.map(i=>i[0]+i[1]).j
 if(s.dataset.signature!==sig||!Array.from(s.options).some(i=>i.value===cur)){const ns=o.map(([v,t])=>new Option(t,v));if(cur&&!o.some(i=>i[0]===cur))ns.push(new Option(cur,cur));s.replaceChildren(...ns);s.dataset.signature=sig}
 if(s.value!==cur)s.value=cur;s.disabled=dis}
 
-type ChatBlock={kind:"user"|"assistant";sig:string;text:string;at:string;isResult?:boolean}|{kind:"tool";sig:string;event:TaskEvent}|{kind:"error";sig:string;event:TaskEvent}|{kind:"status-capsule";sig:string;lines:string[]}|{kind:"live";sig:string;text:string}
+type ChatBlock={kind:"user"|"assistant";sig:string;text:string;at:string;isResult?:boolean}|{kind:"tool";sig:string;event:TaskEvent}|{kind:"error";sig:string;event:TaskEvent}|{kind:"status-capsule";sig:string;lines:string[]}|{kind:"live";sig:string;text:string}|{kind:"divider";sig:string;text:string}
 const det=(cls:string,t:string,b:string)=>{const d=el("details",cls);d.append(el("summary","chat-capsule-summary",t),el("pre","chat-capsule-body",b));return d}
+const eventKind=(e:TaskEvent)=>typeof e.data?.kind==="string"?e.data.kind:""
+const NOISE_STATUS=/(?:任务已排队|任务开始执行|任务已启动|已启动|CLI 会话已初始化|会话已初始化|进程已启动|启动 CLI|开始执行|排队中|正在启动|复用\s*ACP\s*热会话)/i
+/** Pipeline status noise is mapped to pulse/micro-capsules, never stream text. */
+export function isPipelineStatusEvent(e:TaskEvent):boolean{
+const kind=eventKind(e)
+if(kind==="acp_hot_reused"||kind==="startup_arg_retry"||kind==="param_degraded"||kind==="thread_checkpoint_due"||kind==="provider_switch")return true
+if(e.type!=="status"&&e.role!=="system"&&e.type!=="raw")return false
+return NOISE_STATUS.test(e.text??"")
+}
+const lastEventOf=(events:TaskEvent[],...kinds:string[])=>{for(let i=events.length-1;i>=0;i--)if(kinds.includes(eventKind(events[i])))return events[i];return undefined}
 export function buildChatBlocks(t:TeamTask):ChatBlock[]{
 const B:ChatBlock[]=[],L:string[]=[];let cur:{text:string;at:string;seq:number}|null=null
 const flush=()=>{if(cur){B.push({kind:"assistant",sig:`a${cur.seq}:${cur.text.length}`,text:cur.text,at:cur.at});cur=null}}
 for(const e of t.events){
-if(e.type==="status"||e.role==="system"||(e.type==="raw"&&e.role!=="assistant"&&e.role!=="user")){const l=evText(e);if(l&&L.at(-1)!==l)L.push(l);continue}
+if(e.type==="status"||e.role==="system"||(e.type==="raw"&&e.role!=="assistant"&&e.role!=="user")){
+const kind=eventKind(e)
+if(kind==="provider_switch"){
+const d=e.data??{},toId=String(d.toProviderId??d.providerId??t.providerId??""),name=String(d.toProviderName??d.providerName??(toId===t.providerId?t.providerName:toId)??toId)
+const turns=Number.isFinite(Number(d.carriedTurns))?Math.max(0,Math.round(Number(d.carriedTurns))):0
+flush();B.push({kind:"divider",sig:`d${e.seq}:${toId}:${turns}`,text:`已原地切换至 ${name||toId||"CLI"} · 自动衔接前文 ${turns} 轮对话`});continue
+}
+if(isPipelineStatusEvent(e))continue
+const l=evText(e);if(l&&L.at(-1)!==l)L.push(l);continue
+}
 if(e.type==="tool"||e.type==="error"){flush();B.push({kind:e.type,sig:`${e.type[0]}${e.seq}:${e.text.length}`,event:e});continue}
 if(e.type==="message"){const x=e.text.trim();if(e.role==="user"){flush();B.push({kind:"user",sig:`u${e.seq}:${(x||"（空消息）").length}`,text:x||"（空消息）",at:e.at})}else if(e.role==="assistant"&&x)cur={text:cur?`${cur.text}\n${x}`:x,at:e.at,seq:e.seq};continue}
 if(e.type==="result"){const r=e.text.trim();if(cur){const a=cur.text.replace(/\s+/g," ").trim(),n=r.replace(/\s+/g," ").trim();flush();if(!n||a===n||a.includes(n))continue}if(r)B.push({kind:"assistant",sig:`r${e.seq}:${r.length}`,text:r,at:e.at,isResult:true})}
@@ -85,12 +105,15 @@ flush();if(L.length){const l=L.at(-1)!,n=L.length;if(isTaskActive(t))B.push({kin
 return B
 }
 
+const HOT_CAPSULE_MS=600
+
 export class ChatViewController{
 app:ChatHost;snap:TeamSnapshot;root:HE
 sessionSelect!:HS;providerSelect!:HS;modeSelect!:HS;cwdSelect!:HS;modelSelect!:HS;effortSelect!:HS;contextSelect!:HS;sendKeySelect!:HS
 cwdInput!:HI;cwdCarry!:HI;delegateToggle!:HI
 cwdBanner!:HE;envGuardBanner!:HE;providerHint!:HE;effortWrap!:HE;contextWrap!:HE;nextHint!:HE;resourcesBody!:HE;banner!:HE;readOnlyBar!:HE
-stickySlot!:HE;stream!:HE;paramChips!:HE;morePanel!:HE;editConfirmBanner!:HE;resourcesDetails!:HTMLDetailsElement
+stickySlot!:HE;stream!:HE;paramChips!:HE;paramBar!:HE;morePanel!:HE;editConfirmBanner!:HE;resourcesDetails!:HTMLDetailsElement
+pulseSlot!:HE;pulseFlash!:HE;pulseStatic!:HE;checkpointBanner!:HE;checkpointBtn!:HB;modeToggle!:HE;teamBar!:TeamComposerBarController;modeBtns!:Record<"solo"|"team",HB>
 newChatBtn!:HB;sendBtn!:HB;stopBtn!:HB;closeBtn!:HB;moreBtn!:HB;input!:HTMLTextAreaElement;slashPanel!:HE
 slashItems:SlashItemView[]=[];slashActive=-1;slashOpen=false;slashStart=-1
 showDelegateTasks=false;moreOpen=false;onceEditAllowed=false;sessionEditAllowed=false;pendingSendKey:ChatSendKey|null=null
@@ -99,9 +122,12 @@ skillIds=new Set<string>();selectedTaskId:string|null=null;syncedTaskKey=""
 streamTaskId:string|null=null;streamHeadKey="";streamRows:HE[]=[];streamSigs:string[]=[]
 streamEmpty:HE|null=null;bannerKey="";approvalKey="";resourcesSig=""
 paramChipsSig="";submitting=false;conductorBar?:ConductorBarController
+blocksTaskId="";blocksSig="";blocks:ChatBlock[]=[];nearBottom=true;scrollRaf=0;streamObs:ResizeObserver|null=null
+pulseFlashKey="";pulseFlashTimer=0;pulseStaticKey="";checkpointBusy=false;checkpointAck=new Map<string,{attempt:number;seq:number}>()
+teamMode:"solo"|"team"="solo"
 
-constructor(app:ChatHost,snapshot:TeamSnapshot,container:HE){this.app=app;this.snap=snapshot;this.selectedTaskId=typeof app.activeChatTaskId==="string"?app.activeChatTaskId:null;this.root=el("section","chat-view");this.root.dataset.layout="adaptive";this.build();container.append(this.root);this.patch(snapshot)}
-patch(snapshot:TeamSnapshot){const s=this;s.snap=snapshot;const inc=s.app.activeChatTaskId,has=(id:string|null)=>id&&snapshot.tasks.some(t=>t.id===id);if(inc!==undefined)s.selectedTaskId=has(inc)?inc:null;else if(!has(s.selectedTaskId))s.selectedTaskId=null;s.syncSelected();s.syncSessions();s.syncCli();s.syncCwd();s.syncParams();s.conductorBar?.sync(s.snap,s.cwd);s.syncResources();s.syncBanner();s.syncApprovals();s.syncStream();s.syncComposer()}
+constructor(app:ChatHost,snapshot:TeamSnapshot,container:HE){this.app=app;this.snap=snapshot;this.selectedTaskId=typeof app.activeChatTaskId==="string"?app.activeChatTaskId:null;this.root=el("section","chat-view");this.root.dataset.layout="adaptive";this.root.dataset.chatMode="solo";this.build();container.append(this.root);this.patch(snapshot)}
+patch(snapshot:TeamSnapshot){const s=this;s.snap=snapshot;const inc=s.app.activeChatTaskId,has=(id:string|null)=>id&&snapshot.tasks.some(t=>t.id===id);if(inc!==undefined)s.selectedTaskId=has(inc)?inc:null;else if(!has(s.selectedTaskId))s.selectedTaskId=null;s.syncSelected();s.syncSessions();s.syncCli();s.syncCwd();s.syncParams();s.conductorBar?.sync(s.snap,s.cwd);s.syncTeamBar();s.syncResources();s.syncBanner();s.syncApprovals();s.syncPulse();s.syncCheckpoint();s.syncStream();s.syncComposer()}
 task(){return this.selectedTaskId?this.snap.tasks.find(t=>t.id===this.selectedTaskId):undefined}
 scoped(){return sessionScope(this.snap).tasks}
 sendKeyMode():ChatSendKey{return this.snap.config.chatSendKey??this.app.chatSendKey??"enter"}
@@ -125,15 +151,30 @@ s.resourcesBody=box("chat-resources-body");s.resourcesDetails=el("details","chat
 s.editConfirmBanner=hidBox("chat-edit-confirm","editConfirmBanner");s.cwdBanner=hidBox("chat-cwd-banner");s.envGuardBanner=hidBox("chat-cwd-banner");s.cwdCarry=el("input")
 s.providerHint=hidBox("chat-provider-hint");s.readOnlyBar=hidBox("chat-readonly-bar","readonlyBar");s.banner=box("chat-session-banner");s.banner.dataset.sessionBanner=""
 s.stickySlot=box("chat-sticky-slot");s.stream=box("chat-stream")
+s.stream.addEventListener("scroll",()=>{s.captureNearBottom()},{passive:true})
+if(typeof ResizeObserver!=="undefined"){try{s.streamObs=new ResizeObserver(()=>{if(s.stream.isConnected)s.captureNearBottom()});s.streamObs.observe(s.stream)}catch{}}
 s.slashPanel=hidBox("chat-slash-panel");s.slashPanel.id="chat-slash-panel"
 s.input=el("textarea","input textarea chat-input");s.input.dataset.chatInput="";s.input.rows=2;s.input.spellcheck=false;s.input.placeholder="输入消息";s.input.setAttribute("aria-expanded","false");s.input.oninput=()=>s.updateSlash();s.input.onkeydown=e=>s.onKey(e)
 s.sendBtn=btn("btn btn-primary btn-small","发送",()=>void s.submit(),"send");s.stopBtn=btn("btn btn-danger-quiet btn-small","停止",()=>void s.stop(s.stopBtn));s.stopBtn.hidden=true
 s.sendKeySelect=sel("","发送键",v=>{s.app.setChatSendKey?.(v as ChatSendKey)});s.sendKeySelect.dataset.chatSendKey="";s.sendKeySelect.append(new Option("Enter","enter"),new Option("Ctrl+Enter","mod-enter"))
 const cb=createConductorBar(s.app);s.conductorBar=cb
+s.teamBar=createTeamComposerBar();s.teamBar.root.hidden=true
+s.modeToggle=box("chat-action-row");s.modeToggle.setAttribute("role","group");s.modeToggle.setAttribute("aria-label","单聊或团队模式");s.modeBtns={} as Record<"solo"|"team",HB>
+for(const [k,label] of [["solo","单聊"],["team","团队"]] as const){const b=btn(`chat-param-chip chat-mode-btn${k==="solo"?" is-active is-overridden":""}`,label,()=>s.setChatMode(k));b.dataset.chatModeToggle=k;b.setAttribute("aria-pressed",String(k==="solo"));s.modeBtns[k]=b;s.modeToggle.append(b)}
+s.pulseSlot=box("chat-active-chips chat-pulse-capsules");s.pulseSlot.dataset.chatPulseCapsules="";s.pulseSlot.setAttribute("aria-live","polite")
+s.pulseFlash=span("chat-chip chat-pulse-capsule is-flash","");s.pulseFlash.dataset.pulseCapsule="acp_hot_reused";s.pulseFlash.hidden=true
+s.pulseStatic=span("chat-chip chat-pulse-capsule is-warn","");s.pulseStatic.hidden=true
+s.pulseSlot.append(s.pulseFlash,s.pulseStatic)
+s.checkpointBanner=box("chat-cwd-banner checkpoint-banner");s.checkpointBanner.dataset.checkpointBanner="";s.checkpointBanner.hidden=true
+s.checkpointBtn=btn("btn btn-primary btn-small","生成检查点摘要",()=>void s.runCheckpoint(),"sparkle");s.checkpointBtn.dataset.checkpointAction=""
+s.checkpointBanner.append(s.checkpointBtn)
 const chips=box("chat-chip-bar",box("chat-chip",fld("CLI",s.providerSelect)),box("chat-chip",fld("模式",s.modeSelect)),box("chat-chip is-cwd",fld("目录",s.cwdSelect),s.cwdInput));chips.dataset.chatChips=""
-const pb=box("chat-param-bar",box("chat-chip is-model-context",fld("模型",s.modelSelect),s.contextWrap),s.paramChips);pb.dataset.chatParams=""
-s.root.append(cb.root,box("chat-toolbar",fld("会话",s.sessionSelect),s.newChatBtn,s.closeBtn,chips,s.moreBtn),pb,s.editConfirmBanner,s.morePanel,s.providerHint,s.cwdBanner,s.readOnlyBar,s.banner,s.stickySlot,s.stream,box("chat-composer",s.slashPanel,s.input,box("chat-actions",s.sendBtn,s.stopBtn,s.sendKeySelect)))
+const pb=box("chat-param-bar",box("chat-chip is-model-context",fld("模型",s.modelSelect),s.contextWrap),s.paramChips);pb.dataset.chatParams="";s.paramBar=pb
+s.root.append(cb.root,box("chat-toolbar",fld("会话",s.sessionSelect),s.newChatBtn,s.closeBtn,chips,s.moreBtn),pb,s.editConfirmBanner,s.morePanel,s.providerHint,s.cwdBanner,s.readOnlyBar,s.banner,s.pulseSlot,s.checkpointBanner,s.stickySlot,s.stream,box("chat-composer",s.teamBar.root,s.slashPanel,s.input,box("chat-actions",s.modeToggle,box("chat-action-row",s.sendBtn,s.stopBtn,s.sendKeySelect))))
 }
+
+captureNearBottom(){const st=this.stream;this.nearBottom=st.scrollHeight-st.scrollTop-st.clientHeight<30}
+scheduleScroll(){if(this.nearBottom&&!this.scrollRaf&&typeof requestAnimationFrame==="function")this.scrollRaf=requestAnimationFrame(()=>{this.scrollRaf=0;if(this.nearBottom)this.stream.scrollTop=this.stream.scrollHeight})}
 
 onKey(e:KeyboardEvent){
 const s=this;if(e.isComposing||e.keyCode===229)return;const k=e.key,plain=!e.ctrlKey&&!e.metaKey&&!e.altKey;let fn:(()=>void)|null=null
@@ -236,22 +277,52 @@ if(key===s.approvalKey)return;s.approvalKey=key;s.stickySlot.replaceChildren()
 if(it.length)s.stickySlot.append(buildStickyApprovalBar(s.app as unknown as App,it))
 for(const t of wd){const b=buildWatchdogPromptBar(s.app as unknown as App,t);if(b)s.stickySlot.append(b)}
 }
+syncPulse(){
+const s=this,t=s.task(),active=Boolean(t&&isTaskActive(t))
+s.root.dataset.pulse=active?"running":"idle"
+const ev=t?.events??[],retry=lastEventOf(ev,"startup_arg_retry","param_degraded"),hot=lastEventOf(ev,"acp_hot_reused")
+const degraded=Boolean(t?.degradedParams?.length||retry)
+const staticKey=t?`${t.id}|${degraded?1:0}|${retry?.seq??0}|${t.degradedParams?.length??0}`:""
+if(staticKey!==s.pulseStaticKey){s.pulseStaticKey=staticKey;s.pulseStatic.hidden=!degraded;if(degraded){const kind=retry?eventKind(retry):"";s.pulseStatic.dataset.pulseCapsule=kind==="startup_arg_retry"?"startup_arg_retry":"degradedParams";s.pulseStatic.textContent=kind==="startup_arg_retry"?"启动参数已降级":"可选参数已降级"}}
+const hotKey=t&&hot?`${t.id}:${hot.seq}`:""
+if(hotKey&&hotKey!==s.pulseFlashKey){s.pulseFlashKey=hotKey;clearTimeout(s.pulseFlashTimer);s.pulseFlash.hidden=false;s.pulseFlash.textContent="ACP 热会话已复用";s.pulseFlashTimer=setTimeout(()=>{s.pulseFlash.hidden=true},HOT_CAPSULE_MS) as unknown as number}
+else if(!hotKey&&s.pulseFlashKey){s.pulseFlashKey="";clearTimeout(s.pulseFlashTimer);s.pulseFlash.hidden=true}
+}
+syncCheckpoint(){
+const s=this,t=s.task()
+if(!t){s.checkpointBanner.hidden=true;return}
+let dueSeq=0;for(const e of t.events)if(eventKind(e)==="thread_checkpoint_due"&&e.seq>dueSeq)dueSeq=e.seq
+const ack=s.checkpointAck.get(t.id),sameAttempt=Boolean(ack&&ack.attempt===(t.attempt??1))
+const due=dueSeq>0?!sameAttempt||dueSeq>(ack?.seq??0):Boolean(t.checkpointDue)&&!sameAttempt
+s.checkpointBanner.hidden=!due
+}
+async runCheckpoint(){
+const s=this,t=s.task();if(!t||s.checkpointBusy)return
+const send=s.app.sendChatTurn
+if(!send){s.app.notify("不支持检查点摘要","warn");return}
+s.checkpointBusy=true;s.checkpointBtn.disabled=true
+try{await send.call(s.app,t.id,CHECKPOINT_PROMPT);let dueSeq=0;for(const e of t.events)if(eventKind(e)==="thread_checkpoint_due")dueSeq=Math.max(dueSeq,e.seq);s.checkpointAck.set(t.id,{attempt:t.attempt??1,seq:Math.max(dueSeq,t.events.at(-1)?.seq??0)});s.checkpointBanner.hidden=true}catch(e){s.app.notify(`摘要失败：${e instanceof Error?e.message:e}`,"error")}finally{s.checkpointBusy=false;s.checkpointBtn.disabled=false}
+}
 syncStream(){
-const s=this,t=s.task(),atBottom=s.stream.scrollHeight-s.stream.scrollTop-s.stream.clientHeight<30,rst=()=>{s.streamRows=[];s.streamSigs=[];s.streamEmpty=null};let ch=false
-if(!t){if(s.streamHeadKey==="empty")return;s.streamTaskId=null;s.streamHeadKey="empty";rst();s.stream.replaceChildren(el("p","chat-empty","选择会话或输入开始"));return}
-if(s.streamTaskId!==t.id){s.streamTaskId=t.id;s.streamHeadKey="";rst();s.stream.replaceChildren(this.row(t,t.prompt,"user","用户",t.createdAt));ch=true}
-const blocks=buildChatBlocks(t),sigs=blocks.map(b=>b.sig),plan=planStreamUpdate(s.streamSigs,sigs)
-if(plan.drop>0||plan.append>0)ch=true
+const s=this,t=s.task()
+if(!t){if(s.streamHeadKey==="empty")return;s.streamTaskId=null;s.streamHeadKey="empty";s.blocksTaskId="";s.blocksSig="";s.streamRows=[];s.streamSigs=[];s.streamEmpty=null;s.stream.replaceChildren(el("p","chat-empty","选择会话或输入开始"));return}
+if(s.streamTaskId!==t.id){s.streamTaskId=t.id;s.streamHeadKey="";s.blocksTaskId="";s.blocksSig="";s.streamRows=[];s.streamSigs=[];s.streamEmpty=null;s.stream.replaceChildren(this.row(t,t.prompt,"user","用户",t.createdAt))}
+const last=t.events.at(-1),sig=`${t.id}|${t.events.length}|${last?.seq??0}|${last?.type??""}|${last?.text?.length??0}|${t.status}|${t.result?.length??0}|${t.error??""}`
+if(s.blocksTaskId===t.id&&s.blocksSig===sig)return
+s.blocksTaskId=t.id;s.blocksSig=sig;s.blocks=buildChatBlocks(t)
+const blocks=s.blocks,sigs=blocks.map(b=>b.sig),plan=planStreamUpdate(s.streamSigs,sigs)
+let ch=plan.drop>0||plan.append>0
 for(let k=0;k<plan.drop;k++){s.streamRows.pop()?.remove();s.streamSigs.pop()}
 for(let k=plan.keep;k<sigs.length;k++){const r=s.blockRow(t,blocks[k]);s.stream.append(r);s.streamRows.push(r);s.streamSigs.push(sigs[k])}
 if(!blocks.length){if(!s.streamEmpty){s.stream.append(s.streamEmpty=el("p","chat-empty","等待响应…"));ch=true}}else if(s.streamEmpty){s.streamEmpty.remove();s.streamEmpty=null;ch=true}
-if(ch&&atBottom)requestAnimationFrame(()=>{s.stream.scrollTop=s.stream.scrollHeight})
+if(ch)s.scheduleScroll()
 }
 row(task:TeamTask,text:string,tone:"user"|"assistant",roleText:string,at?:string){
 const r=el("article",`chat-msg is-${tone}`),h=box("chat-msg-head",icon(tone==="assistant"?"terminal":"user",13),span("chat-msg-role",roleText));r.append(h,el("p","chat-msg-text",text));return r
 }
 blockRow(task:TeamTask,b:ChatBlock):HE{
 if(b.kind==="user"||b.kind==="assistant"){const r=this.row(task,b.text,b.kind,b.kind==="user"?"用户":(task.providerName||task.providerId||"CLI"));if(b.isResult)r.classList.add("is-result");return r}
+if(b.kind==="divider"){const d=el("div","turn-divider");d.setAttribute("role","separator");d.dataset.turnDivider="";d.textContent=b.text;return d}
 if(b.kind==="live")return box("chat-live-status",span("chat-live-dot",""),span("",b.text))
 if(b.kind==="tool")return det("chat-capsule",evText(b.event).slice(0,90),b.event.text.trim()||"（空事件）")
 if(b.kind==="status-capsule")return det("chat-capsule is-meta",`执行记录（${b.lines.length} 条）`,b.lines.join("\n"))
@@ -259,9 +330,18 @@ if(b.kind!=="error")return el("div")
 const r=this.row(task,evText(b.event),"user","错误");r.className="chat-msg is-error";const n=cliErrorNote(b.event.cliError,"chat-error-note");if(n)r.append(n);return r
 }
 
+setChatMode(mode:"solo"|"team"){
+const s=this;if(s.teamMode===mode)return;s.teamMode=mode;s.root.dataset.chatMode=mode
+for(const k of ["solo","team"] as const){const b=s.modeBtns[k];if(!b)continue;b.classList.toggle("is-active",k===mode);b.classList.toggle("is-overridden",k===mode);b.setAttribute("aria-pressed",String(k===mode))}
+s.input.placeholder=mode==="team"?"输入团队会议议题…":"输入消息"
+s.syncTeamBar();s.syncComposer()
+}
+syncTeamBar(){const s=this;if(!s.teamBar)return;s.teamBar.root.hidden=s.teamMode!=="team";if(s.teamMode==="team")s.teamBar.sync(s.snap,s.app.providerModels??{})}
+
 syncComposer(){
 const s=this,t=s.task(),busy=Boolean(t&&isTaskActive(t)),exp=s.app.sessionExpired===true,ro=s.snap.scheduler?.readOnlyMode===true,ho=isHostOwnedInStandalone(s.app,t),lock=exp||ro||ho
-s.input.disabled=exp||ho;s.sendBtn.disabled=lock||busy||s.submitting||!s.providerId;s.sendBtn.textContent=s.submitting?"发送中":"发送"
+const team=s.teamMode==="team";s.paramBar.hidden=team;s.teamBar.root.hidden=!team;if(team)s.teamBar.sync(s.snap,s.app.providerModels??{})
+s.input.disabled=exp||ho;s.sendBtn.disabled=lock||busy||s.submitting||!s.providerId||(team&&!s.teamBar.selectedWorkerIds().length);s.sendBtn.textContent=s.submitting?(team?"发起中":"发送中"):(team&&!lock&&!busy?"发起会议":"发送")
 s.stopBtn.hidden=!busy;s.stopBtn.disabled=lock;s.closeBtn.disabled=lock||!t;s.newChatBtn.disabled=exp||ro
 const msg=exp?"会话已过期":ho?"原宿主管理":ro?`只读：${s.snap.scheduler?.readOnlyReason?.trim()||"禁用"}`:""
 s.readOnlyBar.hidden=!msg;s.readOnlyBar.textContent=msg;s.sendKeySelect.value=s.sendKeyMode()
@@ -272,12 +352,21 @@ async stop(b:HB){const t=this.task();if(t)await this.app.confirmCancelTask(t,b)}
 async submit(){
 const s=this;if(s.submitting||s.app.sessionExpired)return;s.closeSlash();let p=s.input.value.trim();if(!p)return
 const t=s.task();if(isHostOwnedInStandalone(s.app,t))return
+if(s.teamMode==="team"){
+if(!s.app.startTeamMeeting){s.app.notify("不支持团队会议","warn");return}
+const workers=s.teamBar.selectedWorkerIds();if(!workers.length){s.app.notify("请至少勾选 1 个参会 CLI","warn");return}
+const cwd=(s.cwd||t?.cwd||"").trim()||undefined
+s.submitting=true;s.syncComposer()
+try{const ok=await s.app.startTeamMeeting({topic:p,conductorProviderId:s.providerId||s.snap.config.conductorProviderId||workers[0],workerProviderIds:workers,mode:s.teamBar.getMode(),cwd});if(ok)s.input.value=""}catch(e){s.app.notify(`会议失败：${e instanceof Error?e.message:e}`,"error")}finally{s.submitting=false;s.syncComposer()}
+return
+}
 const mc=/^\/model\s+(\S+)(?:\s+([\s\S]*))?$/.exec(p)
 if(mc){s.model=mc[1];s.syncParams();p=(mc[2]||"").trim();if(!p){s.input.value="";return}}
-const cwd=s.cwd.trim(),nw=Boolean(t&&t.cwd&&cwd&&cwd!==t.cwd),ov={model:s.model||undefined,reasoningEffort:s.effort||undefined,contextWindow:s.context||undefined,skillIds:[...s.skillIds]}
+const cwd=s.cwd.trim(),nw=Boolean(t&&t.cwd&&cwd&&cwd!==t.cwd),switching=Boolean(t&&s.providerId&&s.providerId!==t.providerId)
+const ov={model:s.model||undefined,reasoningEffort:s.effort||undefined,contextWindow:s.context||undefined,skillIds:[...s.skillIds]}
 s.submitting=true;s.syncComposer()
 try{
-if(t&&!nw){if(!s.app.sendChatTurn)throw Error("sendChatTurn 未接线");await s.app.sendChatTurn(t.id,p,{...ov,model:t.model&&!s.model?"":ov.model,mode:s.mode})}
+if(t&&!nw){if(!s.app.sendChatTurn)throw Error("sendChatTurn 未接线");await s.app.sendChatTurn(t.id,p,{...ov,...(switching?{providerId:s.providerId,model:s.model||""}:{model:t.model&&!s.model?"":ov.model}),mode:s.mode})}
 else{if(!s.app.startChatTurn||!s.providerId)throw Error("请先启用 CLI");if(nw&&t)await s.app.closeChatSession?.(t.id).catch(()=>undefined);await s.app.startChatTurn({providerId:s.providerId,cwd:cwd||t?.cwd||"",mode:s.mode,...ov,prompt:p})}
 s.input.value=""
 }catch(e){s.app.notify(`发送失败:${e instanceof Error?e.message:e}`,"error")}

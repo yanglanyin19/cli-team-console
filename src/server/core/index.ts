@@ -3,3 +3,14 @@ export { ConfigStore, type ConfigLoadResult, type ConfigStoreOptions } from "./c
 export { SessionStore, MAX_RESIDENT_TASKS, type SessionStoreOptions, type TasksIndex, type TasksIndexEntry } from "./session-store.js"
 export { DirWatcher, type DirWatcherOptions } from "./dir-watcher.js"
 export { TaskPersistor, type TaskPersistorOptions } from "./task-persistence.js"
+export {
+  ThreadStore,
+  THREAD_MAX_BYTES,
+  THREAD_KEEP_TURNS,
+  collapseLongToolOutput,
+  foldThreadTurns,
+  threadTurnsFilePath,
+  type FoldThreadOptions,
+  type ThreadStoreOptions,
+  type ThreadTurnInput,
+} from "./thread-store.js"

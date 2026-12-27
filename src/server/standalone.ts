@@ -252,7 +252,7 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
         ok: ready,
         ready,
         mode: "standalone",
-        version: options.version ?? "0.26.0",
+        version: options.version ?? "0.27.0",
         uptimeMs: Math.max(0, Date.now() - startedAtMs),
         host: `127.0.0.1:${port}`,
       })

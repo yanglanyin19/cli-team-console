@@ -8,48 +8,18 @@ import path from "node:path"
 import type { TaskEvent, TeamTask } from "../../shared/types.js"
 import type { TaskUsageSummary } from "../../shared/usage.js"
 import type { ServerPaths } from "../paths.js"
-import { isTerminalStatus, MAX_STORED_RESULT_BYTES, normalizeTask, publicTask } from "../store-codec.js"
+import { isTerminalStatus, MAX_STORED_RESULT_BYTES, normalizeTask } from "../store-codec.js"
 import { boundEvent, MAX_EVENTS, TASK_LOG_TAIL_BYTES } from "../store-task-log.js"
-import { atomicWriteText, formatError, isRecord, nowIso, readJsonFile, truncateBytes } from "../util.js"
+import { nowIso, readJsonFile, truncateBytes } from "../util.js"
 import { DirWatcher } from "./dir-watcher.js"
 import { EventBus } from "./event-bus.js"
+import { FrozenFragmentCache } from "./frozen-fragment.js"
+import { buildTasksIndexEntry, isTasksIndexValid, rebuildTasksIndex, type TasksIndexEntry } from "./tasks-index.js"
 import { MAX_RESIDENT_TASKS, mtimeOf, TaskPersistor, tasksDirSignature } from "./task-persistence.js"
 
 export { MAX_RESIDENT_TASKS }
+export type { TasksIndex, TasksIndexEntry } from "./tasks-index.js"
 
-export interface TasksIndexEntry {
-  id: string
-  runId: string
-  sessionId?: string
-  providerId: string
-  providerName: string
-  title: string
-  mode: string
-  model: string
-  status: string
-  createdAt: string
-  startedAt?: string
-  finishedAt?: string
-  cwd: string
-  attempt: number
-  executionMode: string
-  dependsOn: string[]
-  taskRevision: number
-  eventCount: number
-  lastSeq: number
-}
-export interface TasksIndex {
-  version: 1
-  dirMtimeMs: number
-  entries: TasksIndexEntry[]
-}
-interface FrozenFragment {
-  rev: number
-  eventLimit: number
-  compact: boolean
-  usage: TeamTask["usage"]
-  summary: Readonly<TeamTask>
-}
 export interface SessionStoreOptions {
   paths: ServerPaths
   bus: EventBus
@@ -59,20 +29,6 @@ export interface SessionStoreOptions {
 }
 const REFRESH_DEBOUNCE_MS = 250
 const DIR_WATCH_FALLBACK_MS = 2500
-function buildTasksIndexEntry(task: TeamTask, taskRevision: number): TasksIndexEntry {
-  return {
-    id: task.id, runId: task.runId,
-    ...(task.sessionId ? { sessionId: task.sessionId } : {}),
-    providerId: task.providerId, providerName: task.providerName,
-    title: task.title, mode: task.mode, model: task.model, status: task.status,
-    createdAt: task.createdAt,
-    ...(task.startedAt ? { startedAt: task.startedAt } : {}),
-    ...(task.finishedAt ? { finishedAt: task.finishedAt } : {}),
-    cwd: task.cwd, attempt: task.attempt, executionMode: task.executionMode,
-    dependsOn: task.dependsOn, taskRevision,
-    eventCount: task.events.length, lastSeq: task.events.at(-1)?.seq ?? 0,
-  }
-}
 
 export class SessionStore {
   readonly paths: ServerPaths
@@ -94,7 +50,7 @@ export class SessionStore {
   tIRC = 0
   tIHC = 0
   private rM = new Map<string, number>()
-  private fM = new Map<string, FrozenFragment>()
+  private readonly fM = new FrozenFragmentCache()
 
   constructor(options: SessionStoreOptions) {
     this.paths = options.paths
@@ -132,13 +88,9 @@ export class SessionStore {
     for (const id of ids) this.rM.set(id, revision)
   }
   appendLog(id: string, event: TaskEvent): Promise<void> { return this.persistor.taskLog.appendEvent(id, event) }
-  appendWatchdogSignal(record: Record<string, unknown>): Promise<void> {
-    return this.persistor.appendWatchdogSignal(record)
-  }
+  appendWatchdogSignal(record: Record<string, unknown>): Promise<void> { return this.persistor.appendWatchdogSignal(record) }
 
-  private tT(id: string): void {
-    this.rM.set(id, this.bus.increment())
-  }
+  private tT(id: string): void { this.rM.set(id, this.bus.increment()) }
 
   private tR(id: string): void {
     const task = this.tasks.get(id)
@@ -148,20 +100,7 @@ export class SessionStore {
   }
 
   frozenPublicTask(task: TeamTask, eventLimit: number, compact: boolean): Readonly<TeamTask> {
-    const rev = this.rM.get(task.id) ?? 0
-    const cached = this.fM.get(task.id)
-    if (
-      cached && cached.rev === rev && cached.eventLimit === eventLimit &&
-      cached.compact === compact && cached.usage === task.usage
-    ) return cached.summary
-    const summary = publicTask(task, eventLimit, { compact })
-    if (!isTerminalStatus(task.status)) {
-      this.fM.delete(task.id)
-      return summary
-    }
-    Object.freeze(summary)
-    this.fM.set(task.id, { rev, eventLimit, compact, usage: task.usage, summary })
-    return summary
+    return this.fM.get(task, eventLimit, compact, this.rM.get(task.id) ?? 0)
   }
 
   /** Hard-bounded hot cache: evict least-recently-used inactive tasks first. */
@@ -201,37 +140,13 @@ export class SessionStore {
     }
   }
 
-  private tIF(): string { return path.join(this.paths.data, "tasks-index.json") }
-
-  /** Validate `<data>/tasks-index.json` against the live `tasks/` filename set. */
-  private async rI(jsonEntries: string[], dirMtimeMs: number): Promise<boolean> {
-    const raw = await readJsonFile<unknown>(this.tIF())
-    if (!isRecord(raw) || raw.version !== 1 || raw.dirMtimeMs !== dirMtimeMs) return false
-    if (!Array.isArray(raw.entries) || raw.entries.length !== jsonEntries.length) return false
-    const indexedFiles = new Set<string>()
-    for (const entry of raw.entries) {
-      if (!isRecord(entry) || typeof entry.id !== "string") return false
-      indexedFiles.add(`${entry.id}.json`)
-    }
-    return indexedFiles.size === jsonEntries.length && jsonEntries.every((name) => indexedFiles.has(name))
-  }
-
-  private async wI(dirMtimeMs: number, entries: TasksIndexEntry[]): Promise<void> {
-    const index: TasksIndex = { version: 1, dirMtimeMs, entries }
-    try {
-      await atomicWriteText(this.tIF(), `${JSON.stringify(index)}\n`)
-    } catch (error) {
-      process.stderr.write(`cli-team-console: cannot write tasks-index: ${formatError(error)}\n`)
-    }
-  }
-
   async loadTasks(): Promise<void> {
     let entries: string[] = []
     try { entries = await readdir(this.paths.tasks) } catch { return }
     this.lC = null
     const jsonEntries = entries.filter((entry) => entry.endsWith(".json"))
     const dirMtimeMs = await mtimeOf(this.paths.tasks)
-    const indexHit = await this.rI(jsonEntries, dirMtimeMs)
+    const indexHit = await isTasksIndexValid(this.paths.data, jsonEntries, dirMtimeMs)
     const entryById = new Map<string, TasksIndexEntry>()
     for (let index = 0; index < jsonEntries.length; index += 128) {
       const batch = await Promise.all(
@@ -262,9 +177,7 @@ export class SessionStore {
     if (indexHit) {
       this.tIHC += 1
     } else {
-      const writeEntries = [...entryById.values()]
-      for (const entry of writeEntries) entry.taskRevision = revision
-      await this.wI(dirMtimeMs, writeEntries)
+      await rebuildTasksIndex(this.paths.data, dirMtimeMs, entryById.values(), revision)
       this.tIRC += 1
     }
   }

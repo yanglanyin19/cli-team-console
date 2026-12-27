@@ -28,6 +28,12 @@ export interface HostMcpServerSummary {
 
 export type ThemePreset = "system" | "graphite" | "paper" | "mist"
 
+export type AppearanceMaterial = "obsidian-prism" | "liquid-glass" | "frosted-glass" | "solid"
+
+export type AppearancePalette = "obsidian" | "warm" | "crystal" | "alabaster"
+
+export type AccentPreset = "cobalt" | "cyan" | "amber" | "emerald" | "iris" | "custom"
+
 export type DialogLayout = "right" | "bottom"
 
 export type ChatSendKey = "enter" | "mod-enter"

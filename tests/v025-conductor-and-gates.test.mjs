@@ -294,8 +294,9 @@ test("team_conductor_meeting enforces nonce, strict readOnly, WSL isolation, and
   })
   const byId = new Map(failWaited.structuredContent.tasks.map((task) => [task.id, task]))
   assert.equal(byId.get(failMeet.structuredContent.tasks[0].id).status, "failed")
-  assert.equal(byId.get(failMeet.structuredContent.tasks[1].id).status, "blocked_by_upstream")
-  assert.equal(byId.get(failMeet.structuredContent.tasks[2].id).status, "blocked_by_upstream")
+  // 0.27.0 default upstream-failure policy is skip_continue (notes absent upstream member instead of deadlocking)
+  assert.equal(byId.get(failMeet.structuredContent.tasks[1].id).status, "succeeded")
+  assert.equal(byId.get(failMeet.structuredContent.tasks[2].id).status, "succeeded")
 })
 
 test("transport matrix rejects invalid --mode, keeps --mode=mcp on stdio, and exposes hardened /api/health", { timeout: 30_000 }, async (t) => {
@@ -353,7 +354,7 @@ test("transport matrix rejects invalid --mode, keeps --mode=mcp on stdio, and ex
   assert.equal(healthJson.ok, true)
   assert.equal(healthJson.ready, true)
   assert.equal(healthJson.mode, "standalone")
-  assert.equal(healthJson.version, "0.26.0")
+  assert.equal(healthJson.version, "0.27.0")
   assert.equal(typeof healthJson.uptimeMs, "number")
   assert.equal("sessionActive" in healthJson, false, "must not expose sessionActive unauthenticated")
 

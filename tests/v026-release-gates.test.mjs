@@ -106,7 +106,7 @@ test("Stage 2: Antigravity unrestricted mode fails closed without isolated workt
   }
 })
 
-test("Stage 2: normalizeConfig silently strips legacy wsl/wslCliBridge and src has only 1 wsl line", async () => {
+test("Stage 2: normalizeConfig strips legacy wsl/wslCliBridge and migrates material-only theme names into appearance.material", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "ctc-v026-cfg-"))
   try {
     const { normalizeConfig } = await bundleMod("src/server/config.ts", temp)
@@ -118,15 +118,20 @@ test("Stage 2: normalizeConfig silently strips legacy wsl/wslCliBridge and src h
     assert.equal("wsl" in cfg, false)
     assert.equal("wslCliBridge" in (cfg.featureOverrides ?? {}), false)
     assert.equal(cfg.featureOverrides?.taskWatchdog, false)
-    assert.equal(cfg.appearance.theme, "graphite")
+    assert.equal(cfg.appearance.theme, "system")
+    assert.equal(cfg.appearance.material, "liquid-glass")
     assert.equal(normalizeConfig({ appearance: { theme: "sakura" } }).appearance.theme, "paper")
     assert.equal(normalizeConfig({ appearance: { theme: "parchment" } }).appearance.theme, "paper")
     assert.equal(normalizeConfig({ appearance: { theme: "sand" } }).appearance.theme, "paper")
     assert.equal(normalizeConfig({ appearance: { theme: "light" } }).appearance.theme, "paper")
-    assert.equal(normalizeConfig({ appearance: { theme: "prism" } }).appearance.theme, "graphite")
+    const prism = normalizeConfig({ appearance: { theme: "prism" } }).appearance
+    assert.equal(prism.theme, "system")
+    assert.equal(prism.material, "obsidian-prism")
     assert.equal(normalizeConfig({ appearance: { theme: "midnight" } }).appearance.theme, "graphite")
     assert.equal(normalizeConfig({ appearance: { theme: "forest" } }).appearance.theme, "graphite")
-    assert.equal(normalizeConfig({ appearance: { theme: "frosted-glass" } }).appearance.theme, "graphite")
+    const frosted = normalizeConfig({ appearance: { theme: "frosted-glass" } }).appearance
+    assert.equal(frosted.theme, "system")
+    assert.equal(frosted.material, "frosted-glass")
     assert.equal(normalizeConfig({ appearance: { theme: "dark" } }).appearance.theme, "graphite")
 
     const wslHits = execFileSync("git", ["grep", "-in", "wsl", "--", "src/"], { cwd: root, encoding: "utf8" }).trim().split(/\r?\n/).filter(Boolean)
@@ -137,14 +142,128 @@ test("Stage 2: normalizeConfig silently strips legacy wsl/wslCliBridge and src h
   }
 })
 
-test("Stage 5: zero backdrop-filter or removed glass/prism theme names in src/", () => {
-  let hits = ""
-  try {
-    hits = execFileSync("git", ["grep", "-inE", 'backdrop-filter|liquid-glass|frosted-glass|"prism"', "--", "src/"], { cwd: root, encoding: "utf8" }).trim()
-  } catch (err) {
-    if (err.status !== 1) throw err
+test("0.27.0 optical constraints: solid disables backdrop-filter, optical blur scoped, zero CSS data:image and zero Web Storage", async () => {
+  const { readdir, readFile } = await import("node:fs/promises")
+  const walk = async (dir) => {
+    const out = []
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...(await walk(full)))
+      else out.push(full)
+    }
+    return out
   }
-  assert.equal(hits, "", `Unexpected banned theme/blur hits:\n${hits}`)
+  const files = await walk(path.join(root, "src"))
+  const cssFiles = files.filter((file) => file.endsWith(".css"))
+  assert.ok(cssFiles.length > 0, "must find CSS source files under src/")
+
+  // Lightweight CSS block parser (recurses into conditional group rules, skips keyframes).
+  const parseRules = (rawCss, out = []) => {
+    const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, "")
+    let cursor = 0
+    while (cursor < css.length) {
+      const open = css.indexOf("{", cursor)
+      if (open < 0) break
+      const header = css.slice(cursor, open).trim()
+      let depth = 1
+      let pos = open + 1
+      let quote = null
+      for (; pos < css.length && depth > 0; pos += 1) {
+        const ch = css[pos]
+        if (quote) {
+          if (ch === quote && css[pos - 1] !== "\\") quote = null
+          continue
+        }
+        if (ch === '"' || ch === "'") { quote = ch; continue }
+        if (ch === "{") depth += 1
+        else if (ch === "}") depth -= 1
+      }
+      const body = css.slice(open + 1, Math.max(open + 1, pos - 1))
+      cursor = pos
+      if (!header || header.startsWith("@")) {
+        if (/^@(media|supports|layer|container)\b/.test(header)) parseRules(body, out)
+        continue
+      }
+      out.push({ selector: header, body })
+    }
+    return out
+  }
+
+  const splitSelectors = (selectorText) => {
+    const parts = []
+    let current = ""
+    let depth = 0
+    for (const ch of selectorText) {
+      if (ch === "(" || ch === "[") depth += 1
+      if (ch === ")" || ch === "]") depth -= 1
+      if (ch === "," && depth === 0) {
+        parts.push(current.trim())
+        current = ""
+      } else current += ch
+    }
+    if (current.trim()) parts.push(current.trim())
+    return parts
+  }
+
+  const dataImageHits = []
+  const nonSolidBlurViolations = []
+  const scopeViolations = []
+  const opticalSelectors = new Set()
+  let solidGlobalBlurOff = false
+  let solidTokenBlurNone = false
+
+  for (const cssFile of cssFiles) {
+    const text = await readFile(cssFile, "utf8")
+    const rel = path.relative(root, cssFile).replace(/\\/g, "/")
+    if (/data\s*:\s*image\//i.test(text)) dataImageHits.push(rel)
+
+    for (const rule of parseRules(text)) {
+      if (rule.selector.trim() === '[data-material="solid"]' && /--mat-blur\s*:\s*none\b/.test(rule.body)) {
+        solidTokenBlurNone = true
+      }
+      const selectors = splitSelectors(rule.selector)
+      const blurMatches = [...rule.body.matchAll(/(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;}]+)/gi)]
+      for (const match of blurMatches) {
+        const value = match[1].replace(/!important/gi, "").trim().toLowerCase()
+        if (value === "none") {
+          if (selectors.length > 0 && selectors.every((sel) => sel.includes('[data-material="solid"]'))) {
+            solidGlobalBlurOff = true
+          }
+          continue
+        }
+        // Non-none backdrop-filter: must be scoped to non-solid material and an allowed optical surface.
+        for (const sel of selectors) {
+          opticalSelectors.add(sel)
+          if (!sel.includes(':not([data-material="solid"])')) {
+            nonSolidBlurViolations.push(`${rel}: ${sel} -> ${match[1].trim()}`)
+          }
+          const allowedSurface = sel.includes(".topbar")
+            || sel.includes(".chat-composer")
+            || sel.includes(".avatar-popover")
+            || (sel.includes(".flow-drawer") && (sel.includes(".is-open") || sel.includes(".is-expanded") || sel.includes('data-open="true"')))
+          if (!allowedSurface) scopeViolations.push(`${rel}: ${sel} -> ${match[1].trim()}`)
+        }
+      }
+    }
+  }
+
+  assert.equal(solidTokenBlurNone, true, '[data-material="solid"] token block must set --mat-blur: none')
+  assert.equal(solidGlobalBlurOff, true, 'every [data-material="solid"] selector rule must enforce backdrop-filter: none')
+  assert.deepEqual(nonSolidBlurViolations, [], `non-none backdrop-filter must exclude [data-material="solid"]:\n${nonSolidBlurViolations.join("\n")}`)
+  assert.deepEqual(scopeViolations, [], `non-none backdrop-filter must stay within topbar/floating composer/open flow drawer/active popover:\n${scopeViolations.join("\n")}`)
+  assert.ok(opticalSelectors.size >= 4, `expected positive optical surface selectors, found ${opticalSelectors.size}`)
+  assert.deepEqual(dataImageHits, [], `CSS data:image payload is forbidden: ${dataImageHits.join(", ")}`)
+
+  const webStorageHits = []
+  for (const file of files) {
+    if (!/\.(ts|tsx|js|mjs|css)$/.test(file)) continue
+    const content = await readFile(file, "utf8")
+    if (/\b(?:localStorage|sessionStorage)\b/.test(content)) {
+      webStorageHits.push(path.relative(root, file).replace(/\\/g, "/"))
+    }
+  }
+  assert.deepEqual(webStorageHits, [], `Web Storage (localStorage/sessionStorage) is forbidden in src/: ${webStorageHits.join(", ")}`)
+  console.log(`[0.27 optical] cssFiles=${cssFiles.length}, non-none optical selectors=${opticalSelectors.size}, solidBlurOff=${solidGlobalBlurOff}, cssDataImage=0, webStorage=0`)
 })
 
 test("Stage 4: standalone ETag/304, br/gzip, immutable hashed assets, cache=off non-empty body & SSE replay", async () => {
@@ -248,7 +367,11 @@ test("Stage 4: standalone ETag/304, br/gzip, immutable hashed assets, cache=off 
 })
 
 test("0.26.0 UI fix: recentWorkspaceRoots keeps existing non-tmp/non-data dirs and skips missing/tmp/data/plugin dirs", async () => {
-  const temp = await mkdtemp(path.join(os.tmpdir(), "ctc-v026-roots-"))
+  // Keep bundle/temp artifacts outside os.tmpdir() so an os.tmpdir()-polluted fixture
+  // can never be mistaken for the /tmp-filtering subject; tmpTaskDir is filtered by production.
+  const temp = await mkdtemp(path.join(root, ".ctc-roots-"))
+  const tmpTaskDir = path.join(os.tmpdir(), `ctc-v026-tmp-task-${process.pid}-${Math.random().toString(16).slice(2)}`)
+  await mkdir(tmpTaskDir, { recursive: true })
   try {
     const { mergeUniquePaths, recentWorkspaceRoots } = await bundleMod("src/server/tools/shared.ts", temp)
     const realProject = path.resolve(root)
@@ -258,7 +381,7 @@ test("0.26.0 UI fix: recentWorkspaceRoots keeps existing non-tmp/non-data dirs a
     const fakeDataDir = path.join(realProject, "scripts")
     const fakeDataSub = path.join(fakeDataDir, "nested")
     const tasks = [
-      { cwd: temp },
+      { cwd: tmpTaskDir },
       { cwd: missingDir },
       { cwd: fakeDataSub },
       { cwd: dirA },
@@ -271,5 +394,6 @@ test("0.26.0 UI fix: recentWorkspaceRoots keeps existing non-tmp/non-data dirs a
     assert.equal(merged.length, 2)
   } finally {
     await rm(temp, { recursive: true, force: true })
+    await rm(tmpTaskDir, { recursive: true, force: true })
   }
 })

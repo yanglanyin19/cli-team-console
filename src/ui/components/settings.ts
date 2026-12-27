@@ -9,6 +9,8 @@ import { copyButton, providerAvatar } from "./shared.js"
 import { icon, isRecord } from "../dom.js"
 import { confirmAction } from "./confirm.js"
 import { healthFromToolResult, UI_USER_SWITCHES } from "../model.js"
+import { ACCENT_PRESETS, MATERIAL_OPTIONS, PALETTE_OPTIONS, resolveMaterial, resolvePalette } from "../theme.js"
+import type { AccentPreset, AppearanceMaterial, AppearancePalette } from "../../shared/types.js"
 
 type Obj=Record<string,unknown>;type Kid=Node|string|false|null|undefined|Obj;type Opt=readonly[string,string]
 const P="btn btn-primary btn-small"
@@ -34,7 +36,6 @@ const instTxt=(j?:ProviderInstallJob,hl?:any)=>{const k=j?.kind==="install"?"安
 
 const TABS=[["teams","CLI 团队","cpu","teams cli 团队"],["appearance","外观","sparkle","theme 主题"],["safety","安全诊断","shield","safety doctor 安全 看门狗"]]as const
 type TabKey=typeof TABS[number][0]
-const THEMES=[["system","跟随系统",["#141517","#1e2023","#5fd6ae"]],["graphite","石墨黑",["#141517","#1e2023","#5fd6ae"]],["paper","暖白",["#f6f1e7","#fffdf8","#2f8f6b"]],["mist","晨雾",["#eaf0f2","#f7fafb","#3d7f96"]]]as const
 const EFF_LABELS:Record<string,string>={none:"无思考",minimal:"极低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最大"}
 const openAvatarPopovers=new Set<string>()
 const withSaved=(opts:ReadonlyArray<Opt>,cur:string,label?:string):Opt[]=>cur&&!opts.some(([v])=>v===cur)?[opts[0],[cur,label??cur],...opts.slice(1)]:[...opts]
@@ -120,16 +121,43 @@ function buildTeams(app:App,snap:TeamSnapshot):any{
    field("派发模式",sel([["auto","自动路由"],["manual","手动选择"]],snap.config.selectionMode,v=>qp(app,{selectionMode:v}))))))
 }
 
-function buildAppearance(app:App,snap:TeamSnapshot):any{
- const cfg=snap.config.appearance,grid=h("div","theme-grid",{role:"radiogroup","aria-label":"主题"}),cards:Array<[string,any]>=[]
- let cur=cfg.theme
- function sync(){for(const[id,n]of cards){const on=id===cur;n.classList.toggle("is-active",on);sa(n,"aria-checked",on)}}
- const setTheme=(id:string)=>{cur=id as typeof cur;sync();qp(app,{appearance:{theme:id}},"主题已保存")}
- for(const[id,label,[bg,sf,ac]]of THEMES){const c=btn("",()=>setTheme(id),"theme-card");c.dataset.themeCard=id;sa(c,"role","radio");const s=h("span","theme-swatch");s.style.setProperty("--sw-bg",bg);s.style.setProperty("--sw-surface",sf);s.style.setProperty("--sw-accent",ac);c.append(s,h("span","theme-label",label));cards.push([id,c]);grid.append(c)}
- sync()
- return h("div","settings-panel-stack",sb("appearance theme 主题","主题色板",grid))
+const PALETTE_SWATCH: Record<AppearancePalette, [string, string, string, string]> = {
+ obsidian: ["#09090b", "#0e0e11", "#7c8cff", "graphite"],
+ warm: ["#10100f", "#141413", "#fbbf24", "warm"],
+ crystal: ["#e8eef6", "#f4f7fb", "#5e6e86", "mist"],
+ alabaster: ["#ebe6dc", "#f6f4ee", "#706a61", "paper"],
 }
-
+function buildAppearance(app:App,snap:TeamSnapshot):any{
+ const cfg=(snap.config.appearance ?? {}) as Partial<TeamSnapshot["config"]["appearance"]>
+ let curMat:AppearanceMaterial=resolveMaterial(snap.config),curPal:AppearancePalette=resolvePalette(snap.config,null,false),curAcc:AccentPreset=(cfg.accentPreset as AccentPreset)??"cobalt"
+ const synced=(nodes:Map<string,HTMLButtonElement>,cur:string)=>{for(const[id,n]of nodes){const on=id===cur;n.classList.toggle("is-active",on);sa(n,"aria-checked",on)}}
+ const matGrid=h("div","theme-grid",{role:"radiogroup","aria-label":"材质"}),matCards=new Map<string,HTMLButtonElement>()
+ for(const o of MATERIAL_OPTIONS){const c=btn("",()=>{curMat=o.id;synced(matCards,curMat);qp(app,{appearance:{material:o.id}},"材质已保存")},"theme-card material-card");c.dataset.materialCard=o.id;sa(c,"role","radio");c.append(h("span","theme-swatch material-swatch"),h("span","theme-label",o.label));matCards.set(o.id,c);matGrid.append(c)}
+ synced(matCards,curMat)
+ const palGrid=h("div","theme-grid",{role:"radiogroup","aria-label":"基底色板"}),palCards=new Map<string,HTMLButtonElement>()
+ for(const o of PALETTE_OPTIONS){const[bg,sf,ac,alias]=PALETTE_SWATCH[o.id],c=btn("",()=>{curPal=o.id;synced(palCards,curPal);qp(app,{appearance:{palette:o.id}},"色板已保存")},"theme-card palette-card");c.dataset.paletteCard=o.id;c.dataset.themeCard=alias;sa(c,"role","radio");const sw=h("span","theme-swatch");sw.style.setProperty("--sw-bg",bg);sw.style.setProperty("--sw-surface",sf);sw.style.setProperty("--sw-accent",ac);c.append(sw,h("span","theme-label",o.label));palCards.set(o.id,c);palGrid.append(c)}
+ synced(palCards,curPal)
+ const accGrid=h("div","theme-grid",{role:"radiogroup","aria-label":"强调色"}),accCards=new Map<string,HTMLButtonElement>()
+ for(const a of ACCENT_PRESETS){const b=btn("",()=>{curAcc=a.id;syncAcc();qp(app,{appearance:{accentPreset:a.id}},"强调色已保存")},"theme-card accent-card");b.dataset.accentCard=a.id;sa(b,"role","radio");b.style.setProperty("--sw-accent",a.accent);b.append(h("span","accent-swatch"),h("span","theme-label",a.label));accCards.set(a.id,b);accGrid.append(b)}
+ const colorInput=h("input","",{type:"color","aria-label":"自定义强调色",ds:{accentColorPicker:""}})
+ colorInput.value=/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(cfg.customAccentHex??"")?cfg.customAccentHex!:ACCENT_PRESETS.find(a=>a.id===curAcc)?.accent||"#7c8cff"
+ const syncAcc=()=>{synced(accCards,curAcc);colorInput.setAttribute("aria-pressed",String(curAcc==="custom"))}
+ const applyColor=()=>{curAcc="custom";syncAcc();qp(app,{appearance:{accentPreset:"custom",customAccentHex:colorInput.value}},"配色已保存")}
+ colorInput.oninput=applyColor;colorInput.onchange=applyColor;syncAcc()
+ const range=(label:string,min:number,max:number,cur:number,fmt:(v:number)=>string,dataKey:string,toValue:(v:number)=>number)=>{
+  const out=h("output","range-value is-tabular",fmt(cur)),inp=h("input","range-input",{type:"range",min:String(min),max:String(max),step:"1","aria-label":label,ds:{[dataKey]:""}})
+  inp.value=String(cur)
+  const show=()=>{const v=+inp.value;out.textContent=fmt(v);app.previewAppearance?.({[dataKey]:toValue(v)})}
+  inp.oninput=show;inp.onchange=()=>{show();qp(app,{appearance:{[dataKey]:toValue(+inp.value)}},`${label}已保存`)}
+  return h("div","field",h("label","field-label",label,out),inp)
+ }
+ const blur=Math.min(42,Math.max(8,Math.round(Number(cfg.glassBlur)||24))),prism=Math.min(100,Math.max(0,Math.round((typeof cfg.prismIntensity==="number"?cfg.prismIntensity:0.85)*100)))
+ return h("div","settings-panel-stack",
+  sb("appearance material 材质 optics","材质",matGrid),
+  sb("appearance palette 色板 主题 theme","基底色板",palGrid),
+  sb("appearance accent 强调色 配色","强调色",h("div","",accGrid,h("label","color-input-wrap",h("span","field-label","自定义取色"),colorInput))),
+  sb("appearance optics 光学 滑块 模糊 棱镜","光学微调",h("div","form-grid",range("玻璃模糊度",8,42,blur,v=>`${v}px`,"glassBlur",v=>v),range("棱镜强度",0,100,prism,v=>`${v}%`,"prismIntensity",v=>v/100))))
+}
 function agyPolicy(app:App):any{
  const pol=app.snapshot?.config.providers.antigravity?.permissionPolicy
  let profile:AntigravityPermissionProfile=pol?.profile??"scoped",confirmedAt=pol?.unrestrictedConfirmedAt

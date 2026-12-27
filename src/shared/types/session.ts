@@ -101,6 +101,20 @@ export interface AcpTurnUsage {
 
 export type AcpUsage = AcpContextUsage | AcpTurnUsage
 
+export type ThreadTurnKind = "message" | "tool_collapsed" | "provider_switch" | "checkpoint"
+
+export interface ThreadTurnRecord {
+  turnId: string
+  threadId: string
+  taskId?: string
+  role: "user" | "assistant" | "system"
+  providerId?: string
+  model?: string
+  content: string
+  kind?: ThreadTurnKind
+  timestamp: string
+}
+
 export interface TaskEvent {
   seq: number
   at: string
@@ -219,6 +233,10 @@ export interface TeamTask {
   hostIsolated?: boolean
   /** 流式 token 用量汇总（三态诚实契约：verified / partial / unreported）。 */
   usage?: TaskUsageSummary
+  /** Lightweight thread bridge id (`<data>/threads/<threadId>.jsonl`); defaults to task id. */
+  threadId?: string
+  /** Pending user-triggered checkpoint reminder at the 80% context warn threshold (zero implicit LLM). */
+  checkpointDue?: { ratio: number; tokens: number; maxTokens: number }
 }
 
 /** Read-only takeover relay snapshot persisted with mode 0o600 (0.23.0 P0-4). */

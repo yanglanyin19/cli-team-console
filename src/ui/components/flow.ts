@@ -301,3 +301,71 @@ export function renderFlow(app:App,snapshot:TeamSnapshot,container:HTMLElement):
 }
  container.append(...out)
 }
+
+export interface FlowDrawerController {
+ root: HTMLElement
+ isOpen(): boolean
+ toggle(open?: boolean): boolean
+ sync(snapshot: TeamSnapshot | null, view: string, settingsOpen: boolean): void
+}
+
+/**
+ * Right-side on-demand flow drawer for the chat workbench.
+ * Collapsed: 44px rail with active / pending-approval badge; expanded: 320px
+ * with the full multi-task DAG and approval flow. The main `view=flow` route
+ * still renders through `renderFlow` unchanged.
+ */
+export function createFlowDrawer(app:App):FlowDrawerController {
+ const root=h("aside",{class:"flow-drawer",id:"flow-drawer",ds:{flowDrawer:""},"aria-label":"任务流程抽屉"})
+ root.dataset.open="false"
+ const badge=h("span",{class:"flow-chip flow-drawer-badge",ds:{flowDrawerBadge:""}})
+ badge.hidden=true
+ const rail=h("button",{type:"button",class:"btn btn-quiet btn-small flow-drawer-rail flow-drawer-toggle",ds:{flowDrawerRail:""},"aria-controls":"flow-drawer","aria-expanded":"false","aria-label":"展开任务流程"},icon("branch",16),h("span",{class:"flow-drawer-rail-label"},"流程"),badge)
+ const body=h("div",{class:"flow-drawer-body"})
+ body.hidden=true
+ const close=h("button",{type:"button",class:"btn btn-quiet btn-small flow-drawer-close",onClick:()=>app.toggleFlowDrawer(false)},"收起")
+ body.append(h("div",{class:"flow-drawer-head"},h("strong",{},"任务流程"),close))
+ const content=h("div",{class:"flow-drawer-scroll",ds:{flowDrawerContent:""}})
+ body.append(content)
+ root.append(rail,body)
+
+ let open=false,lastSnap:TeamSnapshot|null=null
+ const syncChrome=():void=>{
+  root.dataset.open=String(open);root.classList.toggle("is-open",open);root.classList.toggle("is-expanded",open)
+  body.hidden=!open;rail.setAttribute("aria-expanded",String(open))
+ }
+ const renderBody=():void=>{
+  if(!open||!lastSnap||root.hidden)return
+  content.replaceChildren()
+  renderFlow(app,lastSnap,content)
+ }
+ const sync=(snapshot:TeamSnapshot|null,view:string,settingsOpen:boolean):void=>{
+  lastSnap=snapshot
+  const visible=view==="chat"&&!settingsOpen&&Boolean(snapshot)
+  root.hidden=!visible
+  if(!visible){if(open){open=false;syncChrome()}content.replaceChildren();return}
+  const sc=sessionScope(snapshot),tasks=sc.tasks
+  const active=tasks.filter((t)=>t.status==="running"||t.status==="queued"||t.status==="waiting_approval").length
+  const pending=collectStickyApprovalItems(tasks).length
+  root.dataset.activeCount=String(active)
+  root.dataset.pendingCount=String(pending)
+  const tip=active||pending?`${active} 活跃${pending?` · ${pending} 待审`:""}`:""
+  badge.hidden=!tip;badge.textContent=tip?pending?`${pending}!`:String(active):"";badge.title=tip
+  rail.title=tip?`展开任务流程（${tip}）`:"展开任务流程"
+  rail.dataset.badge=pending?"pending":"active"
+  syncChrome()
+  renderBody()
+ }
+ rail.addEventListener("click",()=>{if(app.toggleFlowDrawer)app.toggleFlowDrawer()})
+ const toggle=(next?:boolean):boolean=>{
+  const target=next??!open
+  if(target&&!lastSnap)return false
+  if(target===open){syncChrome();return open}
+  open=target
+  syncChrome()
+  if(!open){content.replaceChildren()}
+  else renderBody()
+  return open
+ }
+ return {root,isOpen:()=>open,toggle,sync}
+}

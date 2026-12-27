@@ -46,7 +46,73 @@ function featuresFromQuery(raw) {
   return features
 }
 
-function mockSnapshot(defaultView = "flow", preset = "graphite", features = DEFAULT_FEATURES) {
+const MATERIAL_PRESETS = ["obsidian-prism", "liquid-glass", "frosted-glass", "solid"]
+const PALETTE_PRESETS = ["obsidian", "warm", "crystal", "alabaster"]
+const ACCENT_PRESETS = ["cobalt", "cyan", "amber", "emerald", "iris"]
+const PRESET_PALETTE = {
+  graphite: "obsidian",
+  forest: "obsidian",
+  paper: "alabaster",
+  mist: "crystal",
+  obsidian: "obsidian",
+  warm: "warm",
+  crystal: "crystal",
+  alabaster: "alabaster",
+  dark: "obsidian",
+  midnight: "obsidian",
+  light: "alabaster",
+  sand: "alabaster",
+  sakura: "alabaster",
+  parchment: "alabaster",
+}
+const PRESET_MATERIAL = {
+  "obsidian-prism": "obsidian-prism",
+  prism: "obsidian-prism",
+  "liquid-glass": "liquid-glass",
+  "frosted-glass": "frosted-glass",
+  solid: "solid",
+}
+
+/**
+ * Preview appearance query:
+ * `?material=&palette=&accent=` are the 0.27.0 orthogonal dimensions; the
+ * legacy `?preset=graphite|paper|mist|forest` still maps to its palette alias.
+ */
+function appearanceFromQuery(params, theme) {
+  const presetRaw = params.get("preset")
+  const preset = presetRaw ?? (theme === "light" ? "paper" : "graphite")
+  const materialRaw = params.get("material") ?? ""
+  const paletteRaw = params.get("palette") ?? ""
+  const accentRaw = params.get("accent") ?? ""
+  const material = MATERIAL_PRESETS.includes(materialRaw)
+    ? materialRaw
+    : PRESET_MATERIAL[preset] ?? "obsidian-prism"
+  const palette = PALETTE_PRESETS.includes(paletteRaw)
+    ? paletteRaw
+    : PRESET_PALETTE[preset] ?? (theme === "light" ? "alabaster" : "obsidian")
+  let accentPreset = "cobalt"
+  let customAccentHex = ""
+  if (ACCENT_PRESETS.includes(accentRaw)) accentPreset = accentRaw
+  else if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(accentRaw)) {
+    accentPreset = "custom"
+    customAccentHex = accentRaw
+  }
+  return {
+    catAssets: {},
+    theme: preset,
+    accentColor: "",
+    backgroundColor: "",
+    surfaceColor: "",
+    material,
+    palette,
+    accentPreset,
+    customAccentHex,
+    glassBlur: 24,
+    prismIntensity: 0.85,
+  }
+}
+
+function mockSnapshot(defaultView = "flow", preset = "graphite", features = DEFAULT_FEATURES, appearance = appearanceFromQuery(new URLSearchParams(), preset === "paper" || preset === "mist" ? "light" : "dark")) {
   const providers = Object.fromEntries(providerSeed.map(([id, name, executable, color]) => [id, {
     id, name, executable, enabled: true, model: id === "qwen" ? "qwen3-coder-plus" : id === "codebuddy" ? "glm-5.3-flash" : "",
     reasoningEffort: id === "codebuddy" ? "high" : "", contextWindow: id === "codebuddy" ? "400k" : "", color,
@@ -175,7 +241,7 @@ function mockSnapshot(defaultView = "flow", preset = "graphite", features = DEFA
   return {
     revision: 12,
     currentSessionId: "session_demo",
-    config: { version: 1, selectionMode: "auto", maxParallel: 3, maxParallelPerProvider: 2, defaultView, dialogLayout: "right", chatSendKey: "enter", wsl: { enabled: false, distro: "", defaultCwd: "/root" }, trustedSkillDirectories: [], appearance: { catAssets: {}, theme: preset, accentColor: "", backgroundColor: "", surfaceColor: "" }, providers },
+    config: { version: 1, selectionMode: "auto", maxParallel: 3, maxParallelPerProvider: 2, defaultView, dialogLayout: "right", chatSendKey: "enter", wsl: { enabled: false, distro: "", defaultCwd: "/root" }, trustedSkillDirectories: [], appearance, providers },
     runs: [{ id: "run_demo", title: "侧栏控制台演示", createdAt: new Date(now - 120000).toISOString(), taskIds: tasks.map(task => task.id), status: "running" }],
     tasks, health,
     installJobs: [],
@@ -212,6 +278,8 @@ export async function startPreview(port = 0) {
         const headers = { "content-type": "text/html; charset=utf-8" }
         if (url.searchParams.get("csp") === "strict") {
           headers["Content-Security-Policy"] = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:;"
+        } else if (url.searchParams.get("csp") === "strict-nodata") {
+          headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'"
         }
         response.writeHead(200, headers)
         response.end(output)
@@ -221,16 +289,33 @@ export async function startPreview(port = 0) {
       }
       return
     }
+    if (url.pathname.startsWith("/assets/")) {
+      const relative = url.pathname.slice("/assets/".length)
+      if (/^[A-Za-z0-9._/-]+$/.test(relative) && !relative.split("/").includes("..")) {
+        try {
+          const bytes = await readFile(path.join(dist, "assets", relative))
+          const ext = path.extname(relative).toLowerCase()
+          const mime = ext === ".svg" ? "image/svg+xml" : ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "application/octet-stream"
+          response.writeHead(200, { "content-type": mime })
+          response.end(bytes)
+          return
+        } catch {}
+      }
+      response.writeHead(404, { "content-type": "text/plain; charset=utf-8" })
+      response.end("Not found")
+      return
+    }
     const theme = url.searchParams.get("theme") === "light" ? "light" : "dark"
     const view = url.searchParams.get("view") === "chat" ? "chat" : "flow"
     const screen = url.searchParams.get("screen") ?? ""
     const preset = url.searchParams.get("preset") ?? (theme === "light" ? "paper" : "graphite")
     const features = featuresFromQuery(url.searchParams.get("switches"))
+    const appearance = appearanceFromQuery(url.searchParams, theme)
     const failConfigSave = url.searchParams.get("failConfigSave") === "1"
     const readOnly = url.searchParams.get("readOnly") === "1"
     const usageState = url.searchParams.get("usageState") ?? ""
     const expireAfter = url.searchParams.get("expireAfter") === "1"
-    const snapshot = mockSnapshot(view, preset, features)
+    const snapshot = mockSnapshot(view, preset, features, appearance)
     if (readOnly) {
       snapshot.scheduler = { ...snapshot.scheduler, readOnlyMode: true, readOnlyReason: "预览只读：磁盘写入被禁用" }
     }
@@ -267,7 +352,7 @@ const expireAfter=${JSON.stringify(expireAfter)};
 const frame=document.getElementById('app');
 let snapshot=initialSnapshot;
 function send(message){frame.contentWindow.postMessage(message,'*')}
-window.__snapshotCalls=0;
+window.__snapshotCalls=0;window.__snapshotUnchangedCalls=0;window.__configPatches=[];
 const previewAvatarSvg='<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff00ff"/></svg>';
 const avatarResourceError=${JSON.stringify(url.searchParams.get("avatarResourceError") === "1")};
 window.__avatarResourceReads=0;window.__avatarToolReads=0;
@@ -329,7 +414,14 @@ window.addEventListener('message',async event=>{
     }
     const args=message.params?.arguments??{};
     let result={content:[],structuredContent:{}};
-    if(name==='team_snapshot'){window.__snapshotCalls+=1;result.structuredContent=snapshot;}
+    if(name==='team_snapshot'){
+      window.__snapshotCalls+=1;
+      const since=args.sinceRevision;
+      if(args.incremental===true&&typeof since==='number'&&since===snapshot.revision){
+        window.__snapshotUnchangedCalls+=1;
+        result.structuredContent={unchanged:true,revision:snapshot.revision};
+      } else result.structuredContent=snapshot;
+    }
     else if(name==='team_config_set'){
       const badKey=Object.keys(args).find(k=>k!=='patch');
       if(badKey){
@@ -344,6 +436,7 @@ window.addEventListener('message',async event=>{
         send({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'模拟保存失败'}]}});
         return;
       }
+      window.__configPatches.push(args.patch);
       const providers={...snapshot.config.providers};
       for(const [id,patch] of Object.entries(args.patch?.providers??{})){
         providers[id]={...providers[id],...patch};
@@ -464,21 +557,32 @@ window.addEventListener('message',async event=>{
       snapshot={...snapshot,runs:[...snapshot.runs,run],tasks:[...snapshot.tasks,task]};snapshot.revision++;
       result.structuredContent={run,tasks:[task],task};
     } else if(name==='team_conductor_meeting'){
-      const workers=Array.isArray(args.workerProviderIds)?args.workerProviderIds:[];
+      const rawWorkers=Array.isArray(args.workerProviderIds)?args.workerProviderIds:[];
+      const workers=rawWorkers.map(spec=>typeof spec==='string'?{providerId:spec}:spec&&typeof spec==='object'?spec:null).filter(spec=>spec&&typeof spec.providerId==='string');
+      const overrides=args.workerOverrides&&typeof args.workerOverrides==='object'&&!Array.isArray(args.workerOverrides)?args.workerOverrides:{};
       const nowIso=new Date().toISOString();
       const runId='run_meeting_'+Date.now();
-      const mTasks=workers.map((pid,i)=>({
-        id:'task_meeting_'+Date.now()+'_'+i,runId,sessionId:snapshot.currentSessionId??'session_demo',
-        providerId:pid,providerName:snapshot.config.providers[pid]?.name??pid,
-        title:String(args.topic??'团队会议').slice(0,40),prompt:String(args.topic??''),mode:'read',
-        model:snapshot.config.providers[pid]?.model??'',status:'succeeded',createdAt:nowIso,startedAt:nowIso,finishedAt:nowIso,
-        cwd:args.cwd??'D:/workspace/demo',dependsOn:[],executionMode:'parallel',attempt:1,resumeMode:'none',origin:'delegate',
-        skillIds:[],injectedSkills:[],events:[{seq:1,at:nowIso,type:'message',role:'assistant',text:'参会意见（预览）'}],
-        progress:{phase:'done',label:'已完成'},
-      }));
+      const overrideFor=(pid,spec)=>{
+        const base=overrides[pid]&&typeof overrides[pid]==='object'?overrides[pid]:{};
+        const pick=(key)=>spec[key]!==undefined?spec[key]:base[key];
+        return {model:pick('model'),reasoningEffort:pick('reasoningEffort'),contextWindow:pick('contextWindow')};
+      };
+      const mTasks=workers.map((spec,i)=>{
+        const pid=spec.providerId,ov=overrideFor(pid,spec);
+        return {
+          id:'task_meeting_'+Date.now()+'_'+i,runId,sessionId:snapshot.currentSessionId??'session_demo',
+          providerId:pid,providerName:snapshot.config.providers[pid]?.name??pid,
+          title:String(args.topic??'团队会议').slice(0,40),prompt:String(args.topic??''),mode:'read',
+          model:ov.model??snapshot.config.providers[pid]?.model??'',reasoningEffort:ov.reasoningEffort??snapshot.config.providers[pid]?.reasoningEffort??'',contextWindow:ov.contextWindow??snapshot.config.providers[pid]?.contextWindow??'',
+          status:'succeeded',createdAt:nowIso,startedAt:nowIso,finishedAt:nowIso,
+          cwd:args.cwd??'D:/workspace/demo',dependsOn:[],executionMode:'parallel',attempt:1,resumeMode:'none',origin:'delegate',
+          skillIds:[],injectedSkills:[],events:[{seq:1,at:nowIso,type:'message',role:'assistant',text:'参会意见（预览）'}],
+          progress:{phase:'done',label:'已完成'},
+        };
+      });
       const run={id:runId,title:String(args.topic??'团队会议').slice(0,40),createdAt:nowIso,taskIds:mTasks.map(t=>t.id),status:'completed',executionMode:'parallel'};
       snapshot={...snapshot,runs:[...snapshot.runs,run],tasks:[...snapshot.tasks,...mTasks]};snapshot.revision++;
-      result.structuredContent={meeting:{title:run.title,mode:args.mode??'parallel',conductorProviderId:args.conductorProviderId,workerProviderIds:workers},run,tasks:mTasks};
+      result.structuredContent={meeting:{title:run.title,mode:args.mode??'parallel',conductorProviderId:args.conductorProviderId,workerProviderIds:workers.map(spec=>spec.providerId),workerOverrides:overrides},run,tasks:mTasks};
     } else if(name==='team_provider_add'){
       const provider=optionalCatalog[args.providerId];
       if(provider){snapshot={...snapshot,config:{...snapshot.config,providers:{...snapshot.config.providers,[args.providerId]:provider}}};snapshot.revision++;}

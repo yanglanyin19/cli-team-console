@@ -6,6 +6,7 @@ import type {
   TeamTask,
 } from "../shared/types.js"
 import { normalizeAttempt } from "../shared/task-dag.js"
+import { CHECKPOINT_PROMPT_PREFIX } from "../shared/team-context.js"
 import { buildAcpBaselineKey } from "./acp-baseline.js"
 import type { HealthService } from "./health.js"
 import { killProcessTree } from "./process.js"
@@ -18,7 +19,10 @@ import { assertProviderModelKnown, closeWarmAcp, resolveModelSnapshot, resolveSe
 import {
   activeProviderCounts,
   buildDetailPage,
+  assertSkillIds,
+  computeCriticalPathScores,
   dependenciesSatisfied,
+  filterStrings,
   globalMaxParallel,
   isTerminal,
   MAX_PROMPT_BYTES,
@@ -38,7 +42,14 @@ import {
 } from "./task-scheduler.js"
 import { TaskExecutor, sweepProviderOrphanPids } from "./task-execution.js"
 import { validateCwd, WorkspaceEditQueue } from "./runtime/workspace-guard.js"
-import { ev, assertPlainText, formatError, isValidId, nowIso, pathKey, truncateBytes } from "./util.js"
+import { AcpHotPool, acpHotPool } from "./runtime/acp-pool.js"
+import { CircuitBreaker, circuitBreaker } from "./runtime/circuit-breaker.js"
+import { OrphanReaper } from "./runtime/orphan-reaper.js"
+import { ev, assertPlainText, formatError, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
+
+const E = ev
+const sev = (text: string, data?: Record<string, unknown>): { type: "status"; role: "system"; text: string; data?: Record<string, unknown> } =>
+  data === undefined ? E("status", "system", text) : E("status", "system", text, data)
 
 export { buildAcpBaselineKey, taskSummary, validateCwd }
 export type { ApproveOptions, DelegateRequest, DelegateResult, RequestContext }
@@ -53,10 +64,34 @@ export class TaskManager {
   private s = false
   private recovery: TaskRecovery
   private e: TaskExecutor
+  private readonly acpPool: AcpHotPool
+  private readonly breaker: CircuitBreaker
+  private readonly orphanReaper: OrphanReaper
 
-  constructor(store: Store, health: HealthService) {
+  constructor(
+    store: Store,
+    health: HealthService,
+    options: { acpPool?: AcpHotPool; circuitBreaker?: CircuitBreaker; startOrphanReaper?: boolean } = {},
+  ) {
     this.store = store
     this.health = health
+    this.acpPool = options.acpPool ?? acpHotPool
+    this.breaker = options.circuitBreaker ?? circuitBreaker
+    const reaperStartedAt = Date.now()
+    this.orphanReaper = new OrphanReaper({
+      acpPool: this.acpPool,
+      getActiveChildren: () => [...this.r.values()].map((rt) => rt.child).filter((c): c is ChildProcess => !!c),
+      getActivePids: () => [...this.r.values()].map((rt) => rt.acp?.runner.pid()),
+      sweep: async (whitelist) => {
+        const exclude = [...whitelist]
+        await Promise.all(
+          Object.values(this.store.config.providers)
+            .filter((provider) => provider.enabled)
+            .map((provider) => sweepProviderOrphanPids(provider, exclude, reaperStartedAt, 800).catch(() => undefined)),
+        )
+      },
+    })
+    if (options.startOrphanReaper !== false) this.orphanReaper.start()
     this.recovery = new TaskRecovery(store, () => this.pump(), (taskId) => this.rR(taskId))
     this.e = new TaskExecutor({
       store,
@@ -86,6 +121,12 @@ export class TaskManager {
   }
 
   async takeover(taskId: string, providerId: TeamTask["providerId"], reason?: string): Promise<TaskRecoveryResult> {
+    this.store.assertWritable()
+    this.breaker.assertAllowed(providerId)
+    const runtime = this.rF(taskId)
+    await closeWarmAcp(runtime)
+    await this.acpPool.evictForTask(taskId)
+    runtime.pendingApprovals = []
     return this.recovery.takeover(taskId, providerId, reason)
   }
 
@@ -101,31 +142,79 @@ export class TaskManager {
     const max = globalMaxParallel(this.store)
     const perProvider = perProviderMaxParallel(this.store)
     const activeByProvider = activeProviderCounts(this.store, this.active)
+    const allTasks = this.store.listTasks()
+    const scores = computeCriticalPathScores(allTasks)
+    const queues = new Map<string, TeamTask[]>()
+    for (const task of allTasks) {
+      if (task.status !== "queued" || this.active.has(task.id) || this.starting.has(task.id)) continue
+      if (!dependenciesSatisfied(this.store, task) || !serialSlotFree(this.store, this.active, task)) continue
+      const decision = this.breaker.peek(task.providerId)
+      if (!decision.allowed) {
+        void this.failTask(task, this.cMsg(task.providerId, decision)).catch(() => {})
+        continue
+      }
+      const list = queues.get(task.providerId) ?? []
+      list.push(task)
+      queues.set(task.providerId, list)
+    }
+    const rank = (task: TeamTask): { descendants: number; depth: number } =>
+      scores.get(task.id) ?? { descendants: 0, depth: 0 }
+    const better = (a: TeamTask, b: TeamTask): boolean => {
+      const sa = rank(a)
+      const sb = rank(b)
+      if (sa.descendants !== sb.descendants) return sa.descendants > sb.descendants
+      if (sa.depth !== sb.depth) return sa.depth > sb.depth
+      return (a.order ?? 0) !== (b.order ?? 0) ? (a.order ?? 0) < (b.order ?? 0) : a.createdAt < b.createdAt
+    }
+    for (const list of queues.values()) list.sort((a, b) => (better(a, b) ? -1 : better(b, a) ? 1 : 0))
+
+    // Drain independent per-provider ready queues: a saturated/slow provider never blocks fast ones.
+    const picked = new Set<string>()
     while (this.active.size < max) {
-      const next = this.store
-        .listTasks()
-        .find(
-          (task) =>
-            task.status === "queued" &&
-            !this.active.has(task.id) &&
-            !this.starting.has(task.id) &&
-            dependenciesSatisfied(this.store, task) &&
-            serialSlotFree(this.store, this.active, task) &&
-            (activeByProvider.get(task.providerId) ?? 0) < perProvider,
-        )
+      let next: TeamTask | undefined
+      for (const [providerId, list] of queues) {
+        if ((activeByProvider.get(providerId) ?? 0) >= perProvider) continue
+        const candidate = list.find((task) => !picked.has(task.id) && serialSlotFree(this.store, this.active, task))
+        if (candidate && (!next || better(candidate, next))) next = candidate
+      }
       if (!next) break
-      activeByProvider.set(next.providerId, (activeByProvider.get(next.providerId) ?? 0) + 1)
-      this.starting.add(next.id)
-      this.active.add(next.id)
-      void this.execute(next.id)
+      const chosen = next
+      const reserved = this.breaker.check(chosen.providerId)
+      if (!reserved.allowed) {
+        queues.set(chosen.providerId, (queues.get(chosen.providerId) ?? []).filter((t) => t.id !== chosen.id))
+        void this.failTask(chosen, this.cMsg(chosen.providerId, reserved)).catch(() => {})
+        continue
+      }
+      picked.add(chosen.id)
+      activeByProvider.set(chosen.providerId, (activeByProvider.get(chosen.providerId) ?? 0) + 1)
+      this.starting.add(chosen.id)
+      this.active.add(chosen.id)
+      void this.execute(chosen.id)
+        .then(() => this.recordCircuitOutcome(chosen.id, chosen.providerId))
         .catch((error) => {
-          process.stderr.write(`cli-team-console: task ${next.id} crashed: ${formatError(error)}\n`)
+          this.breaker.releaseProbe(chosen.providerId)
+          process.stderr.write(`cli-team-console: task ${chosen.id} crashed: ${formatError(error)}\n`)
         })
         .finally(() => {
-          this.starting.delete(next.id)
-          this.active.delete(next.id)
+          this.starting.delete(chosen.id)
+          this.active.delete(chosen.id)
           this.pump()
         })
+    }
+  }
+
+  private cMsg(providerId: string, d: { message?: string; retryAt?: string }): string {
+    return `${d.message ?? `Provider ${providerId} 熔断中`}（retryAt=${d.retryAt ?? new Date().toISOString()}）`
+  }
+
+  private recordCircuitOutcome(taskId: string, providerId: string): void {
+    const settled = this.store.getTask(taskId)
+    if (settled?.status === "succeeded") this.breaker.recordSuccess(providerId)
+    else if (settled?.status === "failed") {
+      const cliError = [...settled.events].reverse().find((item) => item.cliError)?.cliError
+      this.breaker.recordFailure(providerId, { category: cliError?.category, retryable: cliError?.retryable })
+    } else {
+      this.breaker.releaseProbe(providerId)
     }
   }
 
@@ -206,6 +295,7 @@ export class TaskManager {
     prompt: string,
     context: RequestContext,
     overrides: {
+      providerId?: string
       model?: string
       reasoningEffort?: string
       contextWindow?: string
@@ -221,9 +311,19 @@ export class TaskManager {
     }
     const body = assertPlainText(prompt, "prompt", MAX_PROMPT_BYTES).trim()
     if (!body) throw new Error("prompt 不能为空")
-    const provider = this.store.config.providers[task.providerId]
-    if (!provider) throw new Error(`provider 不存在: ${task.providerId}`)
-    if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
+    const fromProviderId = task.providerId
+    const fromProviderName = task.providerName
+    const targetProviderId = overrides.providerId === undefined
+      ? undefined
+      : assertPlainText(overrides.providerId, "providerId", 80).trim()
+    if (overrides.providerId !== undefined && !targetProviderId) throw new Error("providerId 不能为空")
+    const resolvedProviderId = targetProviderId || task.providerId
+    const provider = this.store.config.providers[resolvedProviderId]
+    if (!provider) throw new Error(`provider 不存在: ${resolvedProviderId}`)
+    if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedProviderId}`)
+    this.breaker.assertAllowed(resolvedProviderId)
+    const switching = provider.id !== fromProviderId
+    const threadId = task.threadId ?? task.id
     const runtime = this.rF(taskId)
     const roots = [...(await skillRootsForRequest(this.store.config, context.cwd, context.additionalDirectories)), task.cwd]
     runtime.allowedRoots = roots.length ? roots : [task.cwd]
@@ -237,15 +337,12 @@ export class TaskManager {
     }
     let nextSkills: SelectedSkill[] | undefined
     if (overrides.skillIds !== undefined) {
-      const skillIds = overrides.skillIds
-        .filter((id): id is string => typeof id === "string")
-        .slice(0, 16)
-      for (const id of skillIds) {
-        if (!isValidId(id)) throw new Error(`skillId 无效: ${id}`)
-      }
+      const skillIds = filterStrings(overrides.skillIds)
+      assertSkillIds(skillIds)
       nextSkills = await resolveSelectedSkills({ skillIds }, this.store.config, runtime.allowedRoots)
     }
 
+    if (switching) runtime.skills = undefined
     if (!runtime.skills) {
       try {
         runtime.skills = task.skillIds.length
@@ -264,46 +361,117 @@ export class TaskManager {
     runtime.cancelReason = undefined
     runtime.interruptReason = undefined
     runtime.pendingApprovals = []
+
+    // 原地切换 CLI：显式关闭 warm ACP（清空 warmAcp 与 approvedCache）并关闭任何残留句柄，
+    // 随后重入运行路径（task-execution 会对新 provider 重新走握手与 evaluateAcpFallback 围栏）。
+    let warmClosed = false
+    if (switching) {
+      warmClosed = await closeWarmAcp(runtime)
+      await this.acpPool.evictForTask(taskId)
+      await this.closeRuntimeAcp(runtime)
+    }
+
     // 本轮模型/上下文变化后重算 modelSnapshot；传空串回退默认模型时同步对齐 provider.model。
+    // 切换 provider 时未显式指定 model 绝不静默换模型（沿用 takeover 契约）。
     const nextContextWindow = overrides.contextWindow !== undefined ? overrides.contextWindow.trim() : task.contextWindow
     const effectiveNextModel = (nextModel !== undefined ? nextModel : task.model) || provider.model || ""
     const refreshedSnapshot: TaskModelSnapshot | undefined = effectiveNextModel
       ? await resolveModelSnapshot(provider, effectiveNextModel, { contextWindow: nextContextWindow?.trim() })
       : undefined
-    await this.store.updateTask(
-      taskId,
-      (current) => {
-        current.status = "queued"
-        current.error = undefined
-        current.exitCode = undefined
-        current.finishedAt = undefined
-        current.startedAt = undefined
-        current.blockedByUpstream = undefined
-        current.pendingApprovals = undefined
-        current.attempt = normalizeAttempt(current.attempt) + 1
-        current.progress = { phase: "queued", label: "追加指令排队中" }
-        if (nextModel !== undefined) current.model = nextModel
-        if (overrides.reasoningEffort !== undefined) current.reasoningEffort = overrides.reasoningEffort.trim() || undefined
-        if (overrides.contextWindow !== undefined) current.contextWindow = overrides.contextWindow.trim() || undefined
-        if (nextMode) current.mode = nextMode
-        if (nextSkills) current.skillIds = nextSkills.map((skill) => skill.id)
-        current.modelSnapshot = refreshedSnapshot
-      },
-      true,
-    )
+    let carriedTurns = 0
+    if (switching) {
+      const priorTurns = await this.store.readThreadTurns(threadId)
+      carriedTurns = priorTurns.slice(-16).length
+    }
+    const nextSkillIds = nextSkills?.map((skill) => skill.id)
+    const applyOverrides = (current: TeamTask): void => {
+      current.threadId = current.threadId ?? threadId
+      if (nextModel !== undefined) current.model = nextModel
+      if (overrides.reasoningEffort !== undefined) current.reasoningEffort = overrides.reasoningEffort.trim() || undefined
+      if (overrides.contextWindow !== undefined) current.contextWindow = overrides.contextWindow.trim() || undefined
+      if (nextMode) current.mode = nextMode
+      if (nextSkillIds) current.skillIds = nextSkillIds
+      current.modelSnapshot = refreshedSnapshot
+      if (body.startsWith(CHECKPOINT_PROMPT_PREFIX)) current.checkpointDue = undefined
+    }
+
+    if (switching) {
+      // 复用 task-recovery takeover 管线：内部负责切换 providerId、resumeMode="context"、清 pendingApprovals、
+      // attempt += 1 并写 relay 快照；deferPump 保证 closeWarmAcp / thread 落盘完成后统一调度一次。
+      await this.recovery.takeover(taskId, provider.id, `team_send 原地切换 CLI：${fromProviderName} → ${provider.name}`, {
+        allowSend: true,
+        deferPump: true,
+      })
+      await this.store.updateTask(taskId, (current) => {
+        applyOverrides(current)
+        if (warmClosed) (current as LocalTask).acpWarmActive = false
+      }, true)
+    } else {
+      await this.store.updateTask(
+        taskId,
+        (current) => {
+          current.status = "queued"
+          current.error = undefined
+          current.exitCode = undefined
+          current.finishedAt = undefined
+          current.startedAt = undefined
+          current.blockedByUpstream = undefined
+          current.pendingApprovals = undefined
+          current.attempt = normalizeAttempt(current.attempt) + 1
+          current.progress = { phase: "queued", label: "追加指令排队中" }
+          applyOverrides(current)
+        },
+        true,
+      )
+    }
     const overridden: string[] = []
     if (nextModel !== undefined) overridden.push(`model=${nextModel || "(清除→CLI 默认)"}`)
-    if (overrides.reasoningEffort !== undefined) overridden.push(`reasoningEffort=${overrides.reasoningEffort.trim() || "(清除)"}`)
-    if (overrides.contextWindow !== undefined) overridden.push(`contextWindow=${overrides.contextWindow.trim() || "(清除)"}`)
+    for (const k of ["reasoningEffort", "contextWindow"] as const) {
+      if (overrides[k] !== undefined) overridden.push(`${k}=${overrides[k].trim() || "(清除)"}`)
+    }
     if (nextMode) overridden.push(`mode=${nextMode}`)
-    if (nextSkills) overridden.push(`skillIds=${nextSkills.map((skill) => skill.id).join(",") || "(空)"}`)
+    if (nextSkillIds) overridden.push(`skillIds=${nextSkillIds.join(",") || "(空)"}`)
     if (overridden.length) {
-      this.store.appendEvent(taskId, ev("status", "system", `本轮覆写参数：${overridden.join(", ")}`, { kind: "chat_param_override", model: nextModel, reasoningEffort: overrides.reasoningEffort, contextWindow: overrides.contextWindow, mode: nextMode, skillIds: nextSkills?.map((skill) => skill.id) }))
+      this.store.appendEvent(taskId, sev(`本轮覆写参数：${overridden.join(", ")}`, { kind: "chat_param_override", model: nextModel, reasoningEffort: overrides.reasoningEffort, contextWindow: overrides.contextWindow, mode: nextMode, skillIds: nextSkillIds }))
+    }
+    if (switching) {
+      const summary = `原地切换 CLI：${fromProviderName} → ${provider.name}（携带近 ${carriedTurns} 轮只读上下文，模型未静默变更）`
+      this.store.appendEvent(taskId, ev("status", "system", summary, {
+        kind: "provider_switch",
+        fromProviderId,
+        toProviderId: provider.id,
+        carriedTurns,
+      }))
+      await this.store.appendThreadTurn({
+        turnId: randomId("turn"), threadId, taskId, role: "system", providerId: provider.id,
+        content: summary, kind: "provider_switch",
+      })
     }
     this.store.appendEvent(taskId, ev("message", "user", truncateBytes(body, 8000)))
+    await this.store.appendThreadTurn({
+      turnId: randomId("turn"), threadId, taskId, role: "user", providerId: provider.id,
+      model: this.store.getTask(taskId)?.model || undefined, content: body, kind: "message",
+    })
     this.store.recomputeRunStatus(task.runId)
     setImmediate(() => this.pump())
     return this.store.getTask(taskId) as TeamTask
+  }
+
+  private async closeRuntimeAcp(runtime: TaskRuntime): Promise<boolean> {
+    const acp = runtime.acp
+    runtime.acp = undefined
+    if (!acp) return false
+    if (acp.sessionId) await acp.runner.cancel(acp.sessionId).catch(() => {})
+    await acp.runner.close().catch(() => {})
+    return true
+  }
+
+  private async closeWarmMarked(taskId: string, runtime: TaskRuntime): Promise<void> {
+    if (await closeWarmAcp(runtime)) {
+      await this.store.updateTask(taskId, (current) => {
+        ;(current as LocalTask).acpWarmActive = false
+      })
+    }
   }
 
   async cancel(taskId: string, reason = "用户取消"): Promise<TeamTask> {
@@ -313,8 +481,14 @@ export class TaskManager {
     const runtime = this.rF(taskId)
     runtime.cancelRequested = true
     runtime.cancelReason = reason
+    const killChild = async (): Promise<void> => {
+      if (runtime.child) {
+        const killed = await killProcessTree(runtime.child, 6000)
+        if (!killed.ok) this.rK(taskId, killed.error)
+      }
+    }
     if (task.status === "queued") {
-      this.store.appendEvent(taskId, ev("status", "system", `任务已取消：${reason}`))
+      this.store.appendEvent(taskId, sev(`任务已取消：${reason}`))
       await this.store.updateTask(
         taskId,
         (current) => {
@@ -326,42 +500,18 @@ export class TaskManager {
         true,
       )
       this.store.recomputeRunStatus(task.runId)
-      if (runtime.child) {
-        const killed = await killProcessTree(runtime.child, 6000)
-        if (!killed.ok) this.rK(taskId, killed.error)
-      }
-      const queuedAcp = runtime.acp
-      runtime.acp = undefined
-      if (queuedAcp) {
-        if (queuedAcp.sessionId) await queuedAcp.runner.cancel(queuedAcp.sessionId).catch(() => undefined)
-        await queuedAcp.runner.close().catch(() => undefined)
-      }
-      if (await closeWarmAcp(runtime)) {
-        await this.store.updateTask(taskId, (current) => {
-          ;(current as LocalTask).acpWarmActive = false
-        })
-      }
+      await killChild()
+      await this.closeRuntimeAcp(runtime)
+      await this.closeWarmMarked(taskId, runtime)
       return this.store.getTask(taskId) as TeamTask
     }
-    this.store.appendEvent(taskId, ev("status", "system", `正在取消任务：${reason}`))
+    this.store.appendEvent(taskId, sev(`正在取消任务：${reason}`))
     this.store.updateTask(taskId, (current) => {
       current.progress = { phase: "finishing", label: "取消中" }
     })
-    const runningAcp = runtime.acp
-    runtime.acp = undefined
-    if (runningAcp) {
-      if (runningAcp.sessionId) await runningAcp.runner.cancel(runningAcp.sessionId).catch(() => undefined)
-      await runningAcp.runner.close().catch(() => undefined)
-    }
-    if (await closeWarmAcp(runtime)) {
-      await this.store.updateTask(taskId, (current) => {
-        ;(current as LocalTask).acpWarmActive = false
-      })
-    }
-    if (runtime.child) {
-      const killed = await killProcessTree(runtime.child, 6000)
-      if (!killed.ok) this.rK(taskId, killed.error)
-    }
+    await this.closeRuntimeAcp(runtime)
+    await this.closeWarmMarked(taskId, runtime)
+    await killChild()
     return (this.store.getTask(taskId) ?? task) as TeamTask
   }
 
@@ -378,15 +528,9 @@ export class TaskManager {
     const task = this.store.getTask(taskId)
     if (!task) return { closed: false }
     const runtime = this.rF(taskId)
-    let closed = false
-    const activeAcp = runtime.acp
-    runtime.acp = undefined
-    if (activeAcp) {
-      if (activeAcp.sessionId) await activeAcp.runner.cancel(activeAcp.sessionId).catch(() => undefined)
-      await activeAcp.runner.close().catch(() => undefined)
-      closed = true
-    }
+    let closed = await this.closeRuntimeAcp(runtime)
     if (await closeWarmAcp(runtime)) closed = true
+    if ((await this.acpPool.evictForTask(taskId)) > 0) closed = true
     if (closed) {
       await this.store.updateTask(taskId, (current) => {
         ;(current as LocalTask).acpWarmActive = false
@@ -418,14 +562,9 @@ export class TaskManager {
   }
 
   private async execute(taskId: string): Promise<void> { return this.e.execute(taskId) }
-  private async fC(task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null): Promise<void> {
-    return this.e.finalizeCancelled(task, runtime, reason, exitCode)
-  }
-  finalizeCancelled(task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null): Promise<void> { return this.fC(task, runtime, reason, exitCode) }
-  finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> { return this.fI(task, runtime) }
-  failTask(task: TeamTask, message: string): Promise<void> { return this.fT(task, message) }
-  private async fI(task: TeamTask, runtime: TaskRuntime): Promise<void> { return this.e.finalizeInterrupted(task, runtime) }
-  private async fT(task: TeamTask, message: string): Promise<void> { return this.e.failTask(task, message) }
+  finalizeCancelled(task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null): Promise<void> { return this.e.finalizeCancelled(task, runtime, reason, exitCode) }
+  finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> { return this.e.finalizeInterrupted(task, runtime) }
+  failTask(task: TeamTask, message: string): Promise<void> { return this.e.failTask(task, message) }
 
   async detail(taskId: string, eventLimit = 400): Promise<TeamTask | undefined> {
     const task = await this.store.ensureTaskLogLoaded(taskId)
@@ -460,100 +599,153 @@ export class TaskManager {
     if (!ids.length) throw new Error("没有可等待的任务")
     const started = Date.now()
     const limit = Math.max(1000, Math.min(120_000, timeoutMs))
-    let iteration = 0
-    while (true) {
-      if (iteration % 3 === 0) await this.store.refreshFromDisk()
-      iteration += 1
-      const tasks = ids.map((id) => this.store.getTask(id)).filter((task): task is TeamTask => !!task)
-      const terminal = tasks.filter((task) => isTerminal(task.status))
-      if (waitFor === "any" ? terminal.length > 0 : tasks.length === ids.length && terminal.length === ids.length) {
-        return { timedOut: false, waitedMs: Date.now() - started, tasks }
-      }
-      // 一旦有任务进入 waiting_approval 且存在尚未升级给用户的待审项，立即唤醒宿主做一审，避免空等 60~120s 超时。
-      const needsHostReview = tasks.some((task) => {
-        if (task.status !== "waiting_approval") return false
-        const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
-        return queue.some((item) => item.status === "pending" && !item.escalatedToUser)
-      })
-      if (needsHostReview) {
-        return { timedOut: false, waitingApproval: true, waitedMs: Date.now() - started, tasks }
-      }
-      if (signal?.aborted) {
-        return { timedOut: false, cancelled: true, waitedMs: Date.now() - started, tasks }
-      }
-      if (Date.now() - started >= limit) {
-        return { timedOut: true, waitedMs: Date.now() - started, tasks }
-      }
-      await new Promise<void>((resolve) => {
-        if (!signal) {
-          setTimeout(resolve, 200)
-          return
+    let r0 = this.store.revision
+    let wake: ((reason: "event" | "timer" | "abort") => void) | null = null
+    // Subscribe BEFORE recording r0 and reading memory so no revision bump can be lost.
+    const unsubscribe = typeof this.store.onRevision === "function"
+      ? this.store.onRevision((revision) => {
+          if (revision > r0) wake?.("event")
+        })
+      : () => {}
+    try {
+      let timerFallback = false
+      while (true) {
+        const diskDirty = typeof this.store.hasPendingEvent === "function" && this.store.hasPendingEvent()
+        if (timerFallback || diskDirty) {
+          try { await this.store.refreshFromDisk(false) } catch { /* best-effort disk reconcile */ }
         }
-        const onAbort = (): void => {
-          clearTimeout(timer)
-          resolve()
+        timerFallback = false
+        r0 = this.store.revision
+        const tasks = ids.map((id) => this.store.getTask(id)).filter((task): task is TeamTask => !!task)
+        const terminal = tasks.filter((task) => isTerminal(task.status))
+        if (waitFor === "any" ? terminal.length > 0 : tasks.length === ids.length && terminal.length === ids.length) {
+          return { timedOut: false, waitedMs: Date.now() - started, tasks }
         }
-        const timer = setTimeout(() => {
-          signal.removeEventListener("abort", onAbort)
-          resolve()
-        }, 200)
-        signal.addEventListener("abort", onAbort, { once: true })
-      })
+        // 一旦有任务进入 waiting_approval 且存在尚未升级给用户的待审项，立即唤醒宿主做一审，避免空等 60~120s 超时。
+        const needsHostReview = tasks.some((task) => {
+          if (task.status !== "waiting_approval") return false
+          const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
+          return queue.some((item) => item.status === "pending" && !item.escalatedToUser)
+        })
+        if (needsHostReview) {
+          return { timedOut: false, waitingApproval: true, waitedMs: Date.now() - started, tasks }
+        }
+        if (signal?.aborted) {
+          return { timedOut: false, cancelled: true, waitedMs: Date.now() - started, tasks }
+        }
+        const remaining = limit - (Date.now() - started)
+        if (remaining <= 0) {
+          return { timedOut: true, waitedMs: Date.now() - started, tasks }
+        }
+        const reason = await new Promise<"event" | "timer" | "abort">((resolve) => {
+          let settled = false
+          const finish = (value: "event" | "timer" | "abort"): void => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            if (wake === finish) wake = null
+            signal?.removeEventListener("abort", onAbort)
+            resolve(value)
+          }
+          const onAbort = (): void => finish("abort")
+          const timer = setTimeout(() => finish("timer"), Math.min(200, Math.max(1, remaining)))
+          signal?.addEventListener("abort", onAbort, { once: true })
+          wake = finish
+          if (this.store.revision > r0) finish("event")
+          else if (signal?.aborted) finish("abort")
+        })
+        if (reason === "timer") timerFallback = true
+      }
+    } finally {
+      unsubscribe()
+      wake = null
     }
   }
 
   async shutdown(): Promise<void> {
     if (this.s) return
     this.s = true
+    this.orphanReaper.stop()
     const mainReason = "MCP Server 已停止，任务中断（不会自动恢复）"
+    const unfinished: TeamTask[] = []
     const pending: ChildProcess[] = []
-    const acpCloses: Promise<void>[] = []
+    const activeAcps: Array<NonNullable<TaskRuntime["acp"]>> = []
+    const warmRunners: Array<NonNullable<TaskRuntime["warmAcp"]>["runner"]> = []
     const orphanSweeps: Array<Promise<void>> = []
     const sweepStart = Date.now()
+
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue
+      unfinished.push(task)
       const runtime = this.rF(task.id)
       runtime.interruptReason = mainReason
       runtime.cancelRequested = true
       if (runtime.child) {
         pending.push(runtime.child)
         if (runtime.child.pid) {
-          orphanSweeps.push(sweepProviderOrphanPids(this.store.config.providers[task.providerId], [runtime.child.pid], sweepStart, 1000))
+          orphanSweeps.push(
+            sweepProviderOrphanPids(this.store.config.providers[task.providerId], [runtime.child.pid], sweepStart, 800),
+          )
         }
-      }
-      const activeAcp = runtime.acp
-      runtime.acp = undefined
-      if (activeAcp) {
-        if (activeAcp.sessionId) {
-          acpCloses.push(activeAcp.runner.cancel(activeAcp.sessionId).catch(() => undefined))
-        }
-        acpCloses.push(activeAcp.runner.close().catch(() => undefined))
       }
     }
     for (const runtime of this.r.values()) {
+      const activeAcp = runtime.acp
+      runtime.acp = undefined
+      if (activeAcp) activeAcps.push(activeAcp)
       runtime.warmAcpCleanup?.()
       runtime.warmAcpCleanup = undefined
       const warm = runtime.warmAcp
       runtime.warmAcp = undefined
-      if (!warm) continue
-      warm.approvedCache.clear()
-      acpCloses.push(warm.runner.close().catch(() => undefined))
+      if (warm) {
+        warm.approvedCache.clear()
+        this.acpPool.forget(warm.runner)
+        warmRunners.push(warm.runner)
+      }
     }
-    for (const runtime of this.r.values()) {
-      const acp = runtime.acp
-      runtime.acp = undefined
-      if (!acp) continue
-      acpCloses.push(acp.runner.close().catch(() => undefined))
+
+    const raceDeadline = (work: Promise<unknown>, ms: number): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), ms)
+        timer.unref?.()
+        const done = (): void => {
+          clearTimeout(timer)
+          resolve(true)
+        }
+        work.then(done, done)
+      })
+
+    // Mark interrupted and persist state BEFORE killing trees so terminal status is never lost.
+    await Promise.all(unfinished.map((task) => this.e.finalizeInterrupted(task, this.rF(task.id)).catch(() => {})))
+    await this.store.flushAll().catch(() => {})
+
+    const acpCloses: Array<Promise<unknown>> = []
+    for (const acp of activeAcps) {
+      if (acp.sessionId) acpCloses.push(acp.runner.cancel(acp.sessionId).catch(() => {}))
+      acpCloses.push(acp.runner.close().catch(() => {}))
     }
-    await Promise.all([
-      ...pending.map((child) => killProcessTree(child, 6000).catch(() => undefined)),
-      ...acpCloses,
-      ...orphanSweeps,
-    ])
-    for (const task of this.store.listTasks()) {
-      if (isTerminal(task.status)) continue
-      await this.fI(task, this.rF(task.id))
+    for (const runner of warmRunners) {
+      acpCloses.push(
+        Promise.resolve()
+          .then(() => runner.killTree?.(800) ?? runner.close())
+          .catch(() => {}),
+      )
     }
-    await this.store.flushAll()
+
+    const cleaned = await raceDeadline(
+      Promise.all([
+        ...pending.map((child) => killProcessTree(child, 800).catch(() => {})),
+        ...acpCloses,
+        this.acpPool.closeAll(800).catch(() => {}),
+        ...orphanSweeps,
+      ]),
+      1200,
+    )
+    if (!cleaned) {
+      for (const task of unfinished) {
+        this.store.appendEvent(task.id, ev("status", "system", "关闭超时，进程树清理未完全核实", { kind: "shutdown_unverified" }))
+      }
+    }
+    await raceDeadline(this.store.flushAll().catch(() => {}), 250)
   }
 }

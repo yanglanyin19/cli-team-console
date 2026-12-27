@@ -134,6 +134,8 @@ export interface ServerPaths {
   health: string
   modelsCache: string
   tasks: string
+  /** Thread/Turn JSONL bridge directory; isolated from `tasks/` so DirWatcher never scans it. */
+  threads: string
   logs: string
   bundles: string
   assets: string
@@ -158,6 +160,7 @@ export function serverPaths(): ServerPaths {
     health: path.join(data, "health.json"),
     modelsCache: path.join(data, "models-cache.json"),
     tasks: path.join(data, "tasks"),
+    threads: path.join(data, "threads"),
     logs: path.join(data, "logs"),
     bundles: path.join(data, "bundles"),
     assets: path.join(data, "assets"),
@@ -175,6 +178,7 @@ export async function ensureServerDirs(paths: ServerPaths): Promise<void> {
   await Promise.all([
     ensureDir(paths.data),
     ensureDir(paths.tasks),
+    ensureDir(paths.threads || path.join(paths.data, "threads")),
     ensureDir(paths.logs),
     ensureDir(paths.bundles),
     ensureDir(paths.assets),

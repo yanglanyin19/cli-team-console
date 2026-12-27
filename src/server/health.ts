@@ -305,7 +305,7 @@ export class HealthService {
     const existing = this.iF.get(providerId)
     if (existing) {
       if (!options.fresh && !options.checkUpdate) return await existing
-      await existing.catch(() => undefined)
+      await existing.catch(() => {})
     }
     const backoff = this.pF.get(providerId)
     if (!options.force && !options.fresh) {
@@ -619,7 +619,7 @@ export class HealthService {
         this.pF.delete(providerId)
         await refreshWindowsPath().catch(() => false)
         clearWhichCache()
-        const health = await this.probeProvider(providerId, { force: true, fresh: true, checkUpdate: false }).catch(() => undefined)
+        const health = await this.probeProvider(providerId, { force: true, fresh: true, checkUpdate: false }).catch(() => {})
         if (health) job.health = health
       }
     } catch (error) {

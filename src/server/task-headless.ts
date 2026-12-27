@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import path from "node:path"
 import type { PermissionDenial, TeamTask, WatchdogSignalSnapshot } from "../shared/types.js"
-import { isQoderSdkWorkerRemoved, isRetryableStartupArgError } from "../shared/capabilities.js"
+import { isQoderSdkWorkerRemoved } from "../shared/capabilities.js"
 import { UsageAccumulator } from "../shared/usage.js"
 import { createParseState, type ProviderAdapter } from "./adapters.js"
 import { providerSpawnEnv } from "./cli-env.js"
@@ -12,28 +12,18 @@ import { LineSplitter, type SpawnSpec } from "./process.js"
 import type { Store } from "./store.js"
 import { detectApprovalPrompt, requestApproval } from "./task-approvals.js"
 import type { TaskRuntime } from "./task-scheduler.js"
+import { DoubaoNoiseFolder, isStructuredJsonLine } from "./task-headless-doubao.js"
+import {
+  formatArgRetryRejectionText,
+  shouldDeferStartupError,
+  shouldRetryStartupArgs,
+} from "./task-headless-retry.js"
 import { recordMetric } from "./metrics.js"
-import { ev, formatError, isRecord, nowIso, randomId, truncateBytes } from "./util.js"
+import { ev, formatError, nowIso, randomId, truncateBytes } from "./util.js"
 import { createProcessWatchdog, formatProcessFailure, resolveWatchdogSettings, waitForProcess } from "./watchdog.js"
 
-const DOUBAO_NOISE_EVENT_RE = /^(?:im_request_|im_stream_|im_task_|cli_task_|cli_device_ready|cli_input_skills_loaded|cli_runtime_update_|sandbox_prepared)/
-
-export function classifyDoubaoInternalNoise(line: string): { isNoise: boolean; eventName?: string } {
-  const match = /^\[cli-chat\]\s*(\{.+\})\s*$/.exec(line.trim())
-  if (!match) return { isNoise: false }
-  try {
-    const parsed = JSON.parse(match[1]) as unknown
-    if (!isRecord(parsed)) return { isNoise: false }
-    const level = typeof parsed.level === "string" ? parsed.level.toLowerCase() : ""
-    const eventName = typeof parsed.eventName === "string" ? parsed.eventName : ""
-    if (level === "info" && DOUBAO_NOISE_EVENT_RE.test(eventName)) {
-      return { isNoise: true, eventName }
-    }
-  } catch {
-    // Non-JSON lines are preserved verbatim.
-  }
-  return { isNoise: false }
-}
+export { classifyDoubaoInternalNoise } from "./task-headless-doubao.js"
+export { shouldRetryStartupArgs } from "./task-headless-retry.js"
 
 /** Antigravity headless auto-denies any tool that needed an interactive prompt. */
 const AGY_SOFT_DENY = /headless mode cannot prompt for, so it was auto-denied/i
@@ -92,8 +82,7 @@ export async function runHeadlessProcess(input: {
   let firstOutput = true
   let hadSideEffects = false
   let hadToolCalls = false
-  let doubaoNoiseCount = 0
-  let doubaoNoiseLastEvent = ""
+  const doubaoNoiseFolder = new DoubaoNoiseFolder()
   // 适配器解析到的 error 事件先挂起：只有确认本次不会触发“剥离可选参数重试”时
   // 才按终态落盘，避免重试前先写一条“不会自动重试”的自相矛盾文案。
   const deferredErrorEvents: ReturnType<ProviderAdapter["parseLine"]>[number][] = []
@@ -113,15 +102,8 @@ export async function runHeadlessProcess(input: {
    * 不可重试”的 error（unknown/process_error）也要先挂起；明确不可重试的类别
    * （限流/配额/鉴权/超时/权限/0xC000013A）仍立即落盘，保持错误可见性。
    */
-  const DEFINITIVE_NON_RETRY_CATEGORIES = new Set(["rate_limit", "quota_exhausted", "auth", "timeout"])
-  const shouldDeferError = (event: ReturnType<ProviderAdapter["parseLine"]>[number]): boolean => {
-    if (!allowArgRetry || hadSideEffects) return false
-    const category = event.cliError?.category
-    if (category && DEFINITIVE_NON_RETRY_CATEGORIES.has(category)) return false
-    if (/0xC000013A|3221225786/.test(event.text)) return false
-    if (event.data?.kind === "permission_denied") return false
-    return true
-  }
+  const shouldDeferError = (event: ReturnType<ProviderAdapter["parseLine"]>[number]): boolean =>
+    shouldDeferStartupError(event, { allowArgRetry, hadSideEffects })
   // 被挂起的 error 事件必须在任何提前返回（中断/取消/终态）前落盘，否则会丢事实。
   const flushDeferredErrors = (): void => {
     if (!deferredErrorEvents.length) return
@@ -129,18 +111,8 @@ export async function runHeadlessProcess(input: {
     for (const event of pending) appendTaskEvent(event)
   }
   const flushDoubaoNoise = (): void => {
-    if (doubaoNoiseCount <= 0) return
-    const count = doubaoNoiseCount
-    const lastEventName = doubaoNoiseLastEvent
-    doubaoNoiseCount = 0
-    doubaoNoiseLastEvent = ""
-    appendTaskEvent(ev("raw", "system", `[豆包内部状态已折叠 ${count} 条${lastEventName ? `，最近: ${lastEventName}` : ""}]`, {
-        stream: "stderr",
-        internalNoise: true,
-        noiseGroup: "doubao_im",
-        collapsedCount: count,
-        ...(lastEventName ? { lastEventName } : {}),
-      }))
+    const summary = doubaoNoiseFolder.flush()
+    if (summary) appendTaskEvent(summary)
   }
 
   const recordDenial = (denial: PermissionDenial): void => {
@@ -326,17 +298,6 @@ export async function runHeadlessProcess(input: {
     }
   }
 
-  const isStructuredJsonLine = (rawLine: string): boolean => {
-    const trimmed = rawLine.trim()
-    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false
-    try {
-      const parsed = JSON.parse(trimmed) as unknown
-      return isRecord(parsed)
-    } catch {
-      return false
-    }
-  }
-
   const drainUsageSamples = (): void => {
     const samples = state.usageSamples ?? []
     if (samples.length <= consumedUsageSamples) return
@@ -390,14 +351,7 @@ export async function runHeadlessProcess(input: {
     stderrTail = truncateBytes(stderrTail + chunk, 64 * 1024)
     for (const line of stderrSplitter.push(chunk)) {
       if (!line.trim()) continue
-      if (task.providerId === "doubao") {
-        const noise = classifyDoubaoInternalNoise(line)
-        if (noise.isNoise) {
-          doubaoNoiseCount += 1
-          doubaoNoiseLastEvent = noise.eventName ?? doubaoNoiseLastEvent
-          continue
-        }
-      }
+      if (task.providerId === "doubao" && doubaoNoiseFolder.absorb(line)) continue
       flushDoubaoNoise()
       appendTaskEvent(ev("raw", "system", truncateBytes(line, 32 * 1024), { stream: "stderr" }))
       if (task.providerId === "antigravity") handleAntigravityStderr(line)
@@ -420,14 +374,7 @@ export async function runHeadlessProcess(input: {
   for (const line of stdoutSplitter.flush()) handleStdout(line)
   for (const line of stderrSplitter.flush()) {
     if (!line.trim()) continue
-    if (task.providerId === "doubao") {
-      const noise = classifyDoubaoInternalNoise(line)
-      if (noise.isNoise) {
-        doubaoNoiseCount += 1
-        doubaoNoiseLastEvent = noise.eventName ?? doubaoNoiseLastEvent
-        continue
-      }
-    }
+    if (task.providerId === "doubao" && doubaoNoiseFolder.absorb(line)) continue
     flushDoubaoNoise()
     appendTaskEvent(ev("raw", "system", truncateBytes(line, 32 * 1024), { stream: "stderr" }))
     if (task.providerId === "antigravity") handleAntigravityStderr(line)
@@ -503,44 +450,19 @@ export async function runHeadlessProcess(input: {
   }
   const succeeded = !failure
   // CLI_TEAM_ERROR_RETRY=0 hard-disables the optional-arg degradation retry.
-  const argRetryEnabled = process.env.CLI_TEAM_ERROR_RETRY !== "0"
-  // A real upstream response failure is never an argument rejection: any 5xx
-  // (server), 401/403 (auth) or 429 (rate/quota) must never trigger a rerun with
-  // stripped optional params, even when the text looks like a rejected flag.
-  const errorStatus = state.cliError?.httpStatus
-  const statusBlocksArgRetry =
-    typeof errorStatus === "number" && (errorStatus >= 500 || errorStatus === 401 || errorStatus === 403 || errorStatus === 429)
-  const categoryBlocksArgRetry =
-    state.cliError?.category === "auth" ||
-    state.cliError?.category === "rate_limit" ||
-    state.cliError?.category === "quota_exhausted"
-  const categoryAllowsArgRetry =
-    outcome.code !== 3221225786 &&
-    !/0xC000013A|3221225786/.test(`${failure}\n${stderrTail}`) &&
-    !statusBlocksArgRetry &&
-    !categoryBlocksArgRetry &&
-    (!state.cliError?.category || state.cliError.category === "unknown" || state.cliError.category === "process_error")
-  if (
-    !succeeded &&
-    allowArgRetry &&
-    argRetryEnabled &&
-    !hadSideEffects &&
-    categoryAllowsArgRetry &&
-    isRetryableStartupArgError(`${failure}\n${stderrTail}`)
-  ) {
-    // 这次失败只是“参数被拒”，马上会剥离可选参数重试一次；把适配器给的终态
-    // 结论（如“不会自动重试”“CLI 调用失败”）从回传文案里去掉，交给调用方按
-    // 重试事实措辞，避免同一次运行先宣告失败又自动重试。
-    // P2-8：全局剥离“CLI 调用失败”及相邻分隔符，覆盖 `HTTP 4xx/5xx · CLI 调用
-    // 失败：...` 这类非行首出现，而不是只锚定行首。
-    const rejectionText = failure
-      .replace(/\s*[·•]\s*不会自动重试/g, "")
-      .replace(/\s*[·•]\s*CLI\s*调用失败\s*[:：]?\s*/g, " · ")
-      .replace(/CLI\s*调用失败\s*[:：]?\s*/g, "")
-      .replace(/(?:\s*[·•]\s*)+/g, " · ")
-      .replace(/^\s*[·•]\s*/, "")
-      .replace(/\s*[·•]\s*$/, "")
-      .trim() || failure
+  // SPEC-FIX-01: all four safety fences live in task-headless-retry.ts (pure function).
+  if (shouldRetryStartupArgs({
+    failed: !succeeded,
+    allowArgRetry,
+    argRetryEnabled: process.env.CLI_TEAM_ERROR_RETRY !== "0",
+    hadSideEffects,
+    exitCode: outcome.code,
+    httpStatus: state.cliError?.httpStatus,
+    category: state.cliError?.category,
+    failureText: failure,
+    stderrText: stderrTail,
+  })) {
+    const rejectionText = formatArgRetryRejectionText(failure)
     // 首轮触发降级重试：首轮 error 事件不落盘，交由 startup_arg_rejected 留痕，
     // 避免既宣告终态失败又自动重试的自相矛盾文案。
     suppressDeferredFlush = true

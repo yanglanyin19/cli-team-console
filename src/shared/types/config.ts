@@ -5,6 +5,9 @@
  * but is imported by none of them (avoiding cycles).
  */
 import type {
+  AccentPreset,
+  AppearanceMaterial,
+  AppearancePalette,
   AvatarConfig,
   ChatSendKey,
   DialogLayout,
@@ -16,7 +19,7 @@ import type {
   ThemePreset,
   WatchdogConfig,
 } from "./ui.js"
-export type { ThemePreset } from "./ui.js"
+export type { AccentPreset, AppearanceMaterial, AppearancePalette, ThemePreset } from "./ui.js"
 import type { ProviderConfig, ProviderHealth, ProviderInstallJob } from "./provider.js"
 import type {
   CrossSessionSlots,
@@ -46,6 +49,12 @@ export interface TeamConfig {
     accentColor: string
     backgroundColor: string
     surfaceColor: string
+    material: AppearanceMaterial
+    palette: AppearancePalette
+    accentPreset: AccentPreset
+    customAccentHex: string
+    glassBlur: number
+    prismIntensity: number
   }
   providers: Record<string, ProviderConfig>
   /** Read-only member projections keyed by memberId; never a scheduler or permission layer. */

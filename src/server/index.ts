@@ -46,7 +46,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.26.0"
+  return "0.27.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot

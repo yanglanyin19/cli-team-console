@@ -8,6 +8,7 @@ import { refreshWindowsPath, runCommand, which } from "./process.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { VENDOR_MODEL_CATALOG } from "./vendor-catalog.js"
 import { isRecord, readJsonFile, resolveHome, atomicWriteJson } from "./util.js"
+import { parseContextWindowTokens } from "../shared/team-context.js"
 
 type ModelOrigin = NonNullable<ProviderModelOption["origin"]>
 type ModelMeta = Pick<ProviderModelOption, "billing" | "billingSource" | "contextMax" | "contextSource">
@@ -79,22 +80,16 @@ async function readConfig(file: string): Promise<string> {
   }
 }
 
-function addModel(sink: ModelSink, id: unknown, name: unknown, source: string, isDefault = false, origin: ModelOrigin = "user", meta?: ModelMeta): void {
-  sink.add(id, name, source, isDefault, origin, meta)
-}
-
 function addNamed(sink: ModelSink, raw: unknown, source: string, origin: ModelOrigin): void {
-  addModel(sink, modelId(raw), isRecord(raw) ? raw.name : undefined, source, true, origin)
+  sink.add(modelId(raw), isRecord(raw) ? raw.name : undefined, source, true, origin)
 }
 
 function collectModelArray(value: unknown, source: string, sink: ModelSink, isDefault = false, origin: ModelOrigin = "user", prefix = ""): void {
   if (!Array.isArray(value)) return
   for (const entry of value) {
-    if (typeof entry === "string") addModel(sink, prefix ? `${prefix}/${cleanModel(entry)}` : entry, undefined, source, isDefault, origin)
-    else if (isRecord(entry)) {
-      const rawId = modelId(entry)
-      addModel(sink, prefix && rawId && !rawId.includes("/") ? `${prefix}/${rawId}` : rawId, entry.name, source, isDefault, origin)
-    }
+    if (!isRecord(entry) && typeof entry !== "string") continue
+    const rawId = modelId(entry)
+    sink.add(prefix && rawId && !rawId.includes("/") ? `${prefix}/${rawId}` : rawId, isRecord(entry) ? entry.name : undefined, source, isDefault, origin)
   }
 }
 
@@ -102,8 +97,8 @@ function collectModelMap(value: unknown, source: string, sink: ModelSink, prefix
   if (!isRecord(value)) return
   for (const [key, entry] of Object.entries(value)) {
     const id = prefix ? `${prefix}/${key}` : key
-    if (typeof entry === "string") addModel(sink, id, entry, source, false, origin)
-    else if (isRecord(entry)) addModel(sink, entry.id ?? id, entry.name ?? entry.model, source, false, origin)
+    if (typeof entry === "string") sink.add(id, entry, source, false, origin)
+    else if (isRecord(entry)) sink.add(entry.id ?? id, entry.name ?? entry.model, source, false, origin)
   }
 }
 
@@ -112,7 +107,7 @@ function collectModelProp(key: string, entry: unknown, source: string, sink: Mod
   if (key !== "models" && key !== "availableModels") return false
   if (Array.isArray(entry)) {
     if (entry.every((item) => typeof item === "string")) {
-      for (const id of entry) addModel(sink, id, undefined, source, false, origin)
+      for (const id of entry) sink.add(id, undefined, source, false, origin)
     } else collectModelArray(entry, source, sink, false, origin, prefix)
   } else if (isRecord(entry)) collectModelMap(entry, source, sink, prefix, origin)
   return true
@@ -155,43 +150,34 @@ function parseTomlModels(text: string, source: string, sink: ModelSink): void {
       continue
     }
     const match = /^(model|review_model)\s*=\s*["']([^"']+)["']/.exec(trimmed)
-    if (match && (!section || section.startsWith("profiles."))) addModel(sink, match[2], undefined, source, match[1] === "model" && !section)
+    if (match && (!section || section.startsWith("profiles."))) sink.add(match[2], undefined, source, match[1] === "model" && !section)
   }
 }
 
 /** [path, sourceLabel, format, origin, envKey] — paths relative to home unless envKey absolute dir applies. */
 function configFiles(providerId: string, home: string, env: NodeJS.ProcessEnv): ConfigFile[] {
-  const dirs: Record<string, [string, string]> = {
-    claude: [env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), ".claude"],
-    codex: [env.CODEX_HOME || path.join(home, ".codex"), ".codex"],
-    opencode: [env.OPENCODE_CONFIG_DIR || path.join(home, ".config", "opencode"), ".config/opencode"],
-    qwen: [env.QWEN_CODE_HOME || path.join(home, ".qwen"), ".qwen"],
-    codebuddy: [path.join(home, ".codebuddy"), ".codebuddy"],
+  const spec: Record<string, [string | undefined, string, string[]]> = {
+    claude: [env.CLAUDE_CONFIG_DIR, ".claude", ["settings.json", "settings.local.json"]],
+    codex: [env.CODEX_HOME, ".codex", ["config.toml", "models.json"]],
+    opencode: [env.OPENCODE_CONFIG_DIR, ".config/opencode", ["opencode.json", "opencode.jsonc", "global.json"]],
+    qwen: [env.QWEN_CODE_HOME, ".qwen", ["settings.json"]],
+    codebuddy: [undefined, ".codebuddy", ["models.json", "settings.json", "config.toml"]],
   }
-  const rels: Record<string, string[]> = {
-    claude: ["settings.json", "settings.local.json"],
-    codex: ["config.toml", "models.json"],
-    opencode: ["opencode.json", "opencode.jsonc", "global.json"],
-    qwen: ["settings.json"],
-    codebuddy: ["models.json", "settings.json", "config.toml"],
+  const homeRels: Record<string, Array<[string, ModelOrigin?]>> = {
+    doubao: [[".doubao/config.json"], [".config/doubao/config.json"]],
+    kimi: [[".kimi/config.json"], [".config/kimi/config.json"]],
+    stepcode: [[".stepcode/config.json"], [".config/stepcode/config.json"]],
+    antigravity: [[".gemini/antigravity-cli/settings.json"], [".antigravity/settings.json"], [".gemini/config/config.json"]],
+    qwen: [[".qwen/model-registry.json", "vendor"]],
+    opencode: [[".cache/opencode/models.json", "vendor"], [".local/share/opencode/models.json", "vendor"]],
   }
-  const homeRels: Record<string, string[]> = {
-    doubao: [".doubao/config.json", ".config/doubao/config.json"],
-    kimi: [".kimi/config.json", ".config/kimi/config.json"],
-    stepcode: [".stepcode/config.json", ".config/stepcode/config.json"],
-    antigravity: [".gemini/antigravity-cli/settings.json", ".antigravity/settings.json", ".gemini/config/config.json"],
-  }
-  const mk = (file: string, source: string, origin: ModelOrigin = "user"): ConfigFile => ({
-    file: resolveHome(file), source, format: file.endsWith(".toml") ? "toml" : "json", origin,
-  })
   const files: ConfigFile[] = []
-  const d = dirs[providerId]
-  if (d) for (const rel of rels[providerId]) files.push(mk(path.join(d[0], rel), `${d[1]}/${rel}`))
-  for (const rel of homeRels[providerId] ?? []) files.push(mk(path.join(home, rel), rel))
-  if (providerId === "qwen") files.push(mk(path.join(home, ".qwen", "model-registry.json"), ".qwen/model-registry.json", "vendor"))
-  if (providerId === "opencode") {
-    for (const rel of [".cache/opencode/models.json", ".local/share/opencode/models.json"]) files.push(mk(path.join(home, rel), rel, "vendor"))
+  const mk = (f: string, source: string, origin: ModelOrigin = "user"): void => {
+    files.push({ file: resolveHome(f), source, format: f.endsWith(".toml") ? "toml" : "json", origin })
   }
+  const sp = spec[providerId]
+  if (sp) for (const rel of sp[2]) mk(path.join(sp[0] || path.join(home, sp[1]), rel), `${sp[1]}/${rel}`)
+  for (const [rel, org] of homeRels[providerId] ?? []) mk(path.join(home, rel), rel, org)
   return files
 }
 
@@ -271,7 +257,7 @@ function collectCodeBuddyPayload(value: unknown, sink: ModelSink, depth = 0): vo
     if (key === "agents" && Array.isArray(entry)) {
       for (const agent of entry) {
         if (isRecord(agent) && Array.isArray(agent.models)) {
-          for (const id of agent.models) addModel(sink, id, undefined, source, false, "vendor")
+          for (const id of agent.models) sink.add(id, undefined, source, false, "vendor")
         }
       }
       continue
@@ -351,10 +337,11 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
     }
     const src = config.source
     const org = config.origin
-    const add = (id: unknown, name?: unknown, def = false, meta?: ModelMeta) => addModel(sink, id, name, src, def, org, meta)
+    const add = (id: unknown, name?: unknown, def = false, meta?: ModelMeta) => sink.add(id, name, src, def, org, meta)
     const arrM = (v: unknown) => collectModelArray(v, src, sink, false, org)
     const mapM = (v: unknown) => collectModelMap(v, src, sink, "", org)
     const bothM = (v: unknown) => { arrM(v); mapM(v) }
+    if (providerId === "qwen" || providerId === "codebuddy" || providerId === "antigravity") addNamed(sink, parsed.model, src, org)
     if (providerId === "claude") {
       add(parsed.model, undefined, true)
       if (isRecord(parsed.env)) {
@@ -375,7 +362,8 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
             const lim = mo && isRecord(mo.limit) ? mo.limit : undefined
             const ctx = lim && typeof lim.context === "number" && Number.isFinite(lim.context) && lim.context >= 1024 ? Math.round(lim.context) : undefined
             const billing = classifyOpenCodeBilling(id, mo && isRecord(mo.cost) ? mo.cost : undefined)
-            sink.add(id, mo && typeof mo.name === "string" ? mo.name : typeof entry === "string" ? entry : undefined, src, false, org, {
+            const rawName = mo ? mo.name : entry
+            sink.add(id, typeof rawName === "string" ? rawName : undefined, src, false, org, {
               billing: billing.billing,
               billingSource: billing.billingSource,
               ...(ctx ? { contextMax: ctx, contextSource: "config" as const } : {}),
@@ -384,7 +372,6 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
         }
       }
     } else if (providerId === "qwen") {
-      addNamed(sink, parsed.model, src, org)
       if (isRecord(parsed.modelProviders)) {
         const before = models.size
         for (const prov of Object.values(parsed.modelProviders)) {
@@ -394,7 +381,6 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
         if (models.size > before) qwenSettingsHasModels = true
       }
     } else if (providerId === "codebuddy") {
-      addNamed(sink, parsed.model, src, org)
       const available = Array.isArray(parsed.availableModels) ? new Set(parsed.availableModels.map(cleanModel).filter(Boolean)) : undefined
       const userFile = src.endsWith("models.json")
       const tagId = (id: string, force = false) => id && !id.startsWith("custom-local:") && (userFile || force) ? `custom-local:${id}` : id
@@ -409,7 +395,6 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
     } else if (providerId === "codex") {
       bothM(parsed.models)
     } else if (providerId === "antigravity") {
-      addNamed(sink, parsed.model, src, org)
       const pm = parsed.models
       if (isRecord(pm)) {
         add(pm.defaultModelId, pm.defaultModelName, true)
@@ -428,7 +413,7 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
   const executable = provider.custom?.executable?.trim() || provider.executable
   if ((await which(executable)) || models.size > 0) {
     for (const model of VENDOR_MODEL_CATALOG[providerId as BuiltinProviderId] ?? []) {
-      addModel(sink, model.id, model.name, "内置模型目录快照", false, "vendor")
+      sink.add(model.id, model.name, "内置模型目录快照", false, "vendor")
     }
   }
   const result = [...models.values()]
@@ -621,7 +606,7 @@ function persistBucket(cacheFile: string, bucket: CacheBucket): void {
     cooldowns: cooldownObj(bucket.cooldownUntil),
     forcedCooldowns: cooldownObj(bucket.forcedCooldownUntil),
   }
-  bucket.writeQueue = bucket.writeQueue.catch(() => undefined).then(() => atomicWriteJson(cacheFile, payload)).catch(() => undefined)
+  bucket.writeQueue = bucket.writeQueue.catch(() => {}).then(() => atomicWriteJson(cacheFile, payload)).catch(() => {})
 }
 
 export function enrichOpenCodeModelMetadata(provider: ProviderConfig, baseModels: ProviderModelOption[]): ProviderModelOption[] {
@@ -711,8 +696,8 @@ function scheduleModelSwrRefresh(provider: ProviderConfig, options: DiscoverMode
   if (modelSwrInflight.has(key)) return
   const timer = setTimeout(() => {
     const run = discoverProviderModels(provider, { homeDir: home, env, cacheFile: options.cacheFile, force: false, cachedOnly: false, skipRealtime: false })
-      .then(() => undefined)
-      .catch(() => undefined)
+      .then(() => {})
+      .catch(() => {})
       .finally(() => modelSwrInflight.delete(key))
     modelSwrInflight.set(key, run)
   }, 0)
@@ -723,7 +708,8 @@ export async function discoverProviderModels(provider: ProviderConfig, options: 
   const home = options.homeDir ?? os.homedir()
   const env = options.env ?? process.env
   const now = Date.now()
-  const bucket = options.cacheFile ? await ensureBucketLoaded(options.cacheFile) : null
+  const cacheFile = options.cacheFile
+  const bucket = cacheFile ? await ensureBucketLoaded(cacheFile) : null
   const respond = (models: ProviderModelOption[], detail: string, extra: Partial<ProviderModels>): ProviderModels => ({
     providerId: provider.id,
     configuredModel: provider.model || undefined,
@@ -791,21 +777,21 @@ export async function discoverProviderModels(provider: ProviderConfig, options: 
       models = [...merged.values()]
     }
     const detail = `实时列表（${realtime.source}）：${models.length} 个模型`
-    if (bucket && options.cacheFile) {
+    if (bucket && cacheFile) {
       bucket.entries.set(provider.id, {
         updatedAt: now,
         models: models.filter((item) => item.origin !== "configured").map((item) => ({ ...item })),
         detail,
         sourcesKey,
       })
-      persistBucket(options.cacheFile, bucket)
+      persistBucket(cacheFile, bucket)
     }
     return respond(models, detail, { cached: false, stale: false })
   }
 
-  if (bucket && realtime?.error) {
+  if (bucket && cacheFile && realtime?.error) {
     bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
-    if (options.cacheFile) persistBucket(options.cacheFile, bucket)
+    persistBucket(cacheFile, bucket)
   }
   const local = await discoverBuiltinModels(provider, home, env)
   const models = mergeModelLists(cached?.models ?? [], local)
@@ -820,17 +806,7 @@ const FORCED_DISCOVERY_COOLDOWN_MS = 30_000
 
 /** Parse a human context-window tier ("128k", "400K", "1048576") into tokens (1024..4M). */
 export function parseContextTokens(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    const rounded = Math.round(value)
-    return rounded >= 1024 && rounded <= 4_000_000 ? rounded : undefined
-  }
-  if (typeof value !== "string") return undefined
-  const match = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(value.trim().toLowerCase().replace(/\s+/g, ""))
-  if (!match) return undefined
-  const base = Number(match[1])
-  if (!Number.isFinite(base) || base <= 0) return undefined
-  const tokens = Math.round(base * (match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1))
-  return tokens >= 1024 && tokens <= 4_000_000 ? tokens : undefined
+  return parseContextWindowTokens(value)
 }
 
 /** Freeze model/billing/contextMax at dispatch time; precedence: task contextWindow > provider overrides > opencode.json. */
@@ -845,7 +821,7 @@ export async function resolveModelSnapshot(
   if (provider.id !== "opencode") return { model: selected, source: `dispatch(${provider.id})`, frozenAt }
   const local = await discoverBuiltinModels(provider, options.homeDir ?? os.homedir(), options.env ?? process.env).catch(() => [] as ProviderModelOption[])
   const localModel = enrichOpenCodeModelMetadata(provider, withConfiguredModel(provider, local)).find((item) => item.id === selected)
-  const overrideTokens = parseContextTokens(options.contextWindow) ?? parseContextTokens(provider.modelContextOverrides?.[selected]) ?? parseContextTokens(provider.contextWindow)
+  const overrideTokens = parseContextWindowTokens(options.contextWindow) ?? parseContextWindowTokens(provider.modelContextOverrides?.[selected]) ?? parseContextWindowTokens(provider.contextWindow)
   const contextMax = overrideTokens ?? localModel?.contextMax
   const billing = localModel?.billing && localModel.billing !== "unknown"
     ? { billing: localModel.billing, billingSource: localModel.billingSource }
@@ -932,7 +908,7 @@ export async function assertProviderModelKnown(
   const persist = () => { if (bucket && options.cacheFile) persistBucket(options.cacheFile, bucket) }
   const known = (list: ProviderModels) => list.models.filter((entry) => entry.origin !== "configured")
   const notListed = (list: ProviderModels) => { const k = known(list); return k.length > 0 && !k.some((entry) => entry.id === model) }
-  const cooldownKey = `${provider.id}\u0000${options.cacheFile ?? ""}`
+  const cooldownKey = realtimeDiscoveryKey(provider, options.cacheFile)
   const forcedCooldownUntil = Math.max(forcedDiscoveryRetryAt.get(cooldownKey) ?? 0, bucket?.forcedCooldownUntil.get(provider.id) ?? 0)
   let live: ProviderModels | undefined
   if (forcedCooldownUntil <= Date.now()) {

@@ -1,6 +1,13 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.26.0）
+# 架构说明（0.27.0）
+
+## 0.27.0 核心变更摘要
+
+- **硬预算收紧与静态门禁升级**：`dist <= 696,320B`（680KB）、`app.css <= 53,248B`（52KB）、`store.ts <= 450`、`tasks.ts <= 800`、`settings.ts <= 600`、全部 `src/server/core/*.ts <= 500`；`scripts/check.mjs` 中 `evaluateAppOnlyWritePolicies` 缺失标记改 fail-closed，新增 `evaluateCssNoDataImage` 扫描 `src/ui/**/*.css` 与 `dist/app.css`。MCP 工具数保持 `36`、`appOnlyWrite = 15`、特性开关 `= 4`（`opencodeDaemonPool` 仍解绑不重接）。
+- **真热点拆分与 Thread/Turn 轻量桥梁**：`core/session-store.ts` 拆出 `tasks-index.ts` 与 `frozen-fragment.ts`；新增 `core/thread-store.ts`（`<data>/threads/<id>.jsonl`，独立于 `tasks/`、`0o600`、256KB 上限、半行容错、只读不重写、近 16 轮原文无损与早期超长工具输出折叠）；`tools/dispatch.ts` 拆出 `dispatch-meeting.ts` / `dispatch-wait.ts`；`task-headless.ts` 拆出纯函数 `task-headless-retry.ts`（四层严格安全围栏 + OpenCode 1.19.6 帧正则）与 `task-headless-doubao.ts`；`task-execution.ts` 下沉 `runtime/task-finalizer.ts`；`team_send` 增加可选 `providerId` 原地切 CLI；`team-context.ts` 双预算分档扩容至 16 轮并复用 80% 检查点提醒（零隐式 LLM）。
+- **事件化引擎、热池、熔断与协调调度**：`tasks.ts` 的 `wait()` 先订阅 `onRevision` 再读内存态，仅 `hasPendingEvent()` 或 200ms 兜底刷新；`shutdown()` 前置 `flushAll()` + `killProcessTree <= 800ms` + `deadline(1200)` + `shutdown_unverified`；新增 `runtime/acp-pool.ts`（每 provider `<= 2`、全局 `<= 4`、idle 5min `.unref()`、严格 `taskId + baselineKey`）、`runtime/orphan-reaper.ts`（单飞 30s `.unref()`）与 `runtime/circuit-breaker.ts`（60s 滑窗 5 次可归因失败、30s–10min 冷却、`half-open` 并发 1、绝不静默换 provider）；`conductor` 支持单成员临时覆写与上游失败默认 `skip_continue` 注明缺席，`pump()` 采用每 provider 独立就绪队列 + 关键路径优先，`buildUpstreamContextBlocks()` 近 2 跳占 60%。
+- **四维正交光学 UI**：`config.appearance` 扩展 10 核心字段白名单校验；`theme.ts` 亮度阈值 `0.18`；`tokens.css` 保留旧语义变量桥，全矩阵对比度 `>= 4.5:1`，零 CSS `data:image`，品牌图标改为 inline `<svg>` DOM 兼容严格 `img-src 'self'`；`optical-guard.ts` 提供会话内存态单向降级 `solid`（零 `localStorage`/`sessionStorage`）；`chat.ts` 缓存 blocks 与 `nearBottom` 消除 reflow，`flow.ts` 支持右侧 44px/320px 抽屉。
 
 ## 0.26.0 核心变更摘要
 

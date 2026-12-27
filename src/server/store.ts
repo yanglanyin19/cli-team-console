@@ -5,10 +5,12 @@
  */
 import { readdir, stat, unlink } from "node:fs/promises"
 import path from "node:path"
-import type { ProviderHealth, TaskEvent, TeamConfig, TeamRun, TeamTask } from "../shared/types.js"
+import type { ProviderHealth, TaskEvent, TeamConfig, TeamRun, TeamTask, ThreadTurnRecord } from "../shared/types.js"
+import { estimateTokens, parseContextWindowTokens } from "../shared/team-context.js"
 import type { TaskUsageSummary } from "../shared/usage.js"
 import { isPidAlive } from "./concurrency-guard.js"
-import { ConfigStore, EventBus, SessionStore } from "./core/index.js"
+import { ConfigStore, EventBus, foldThreadTurns as foldThreadTurnList, SessionStore, ThreadStore } from "./core/index.js"
+import type { FoldThreadOptions, ThreadTurnInput } from "./core/index.js"
 import { mtimeOf, tasksDirSignature } from "./core/task-persistence.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
@@ -26,32 +28,13 @@ import {
 } from "./store-codec.js"
 import { boundEvent, MAX_EVENTS } from "./store-task-log.js"
 import { StoreWriterLock, writerLockFileFor } from "./store-writer-lock.js"
-import { atomicWriteJson, formatError, isRecord, nowIso, readJsonFile } from "./util.js"
+import { atomicWriteJson, ev, formatError, isRecord, nowIso, readJsonFile } from "./util.js"
 
-export { MAX_RESIDENT_TASKS, type TasksIndex, type TasksIndexEntry } from "./core/session-store.js"
+export { MAX_RESIDENT_TASKS, MAX_RESIDENT_TASKS as RESIDENT_TASK_LIMIT, type TasksIndex, type TasksIndexEntry } from "./core/session-store.js"
 export type { PersistedTask, PublicTask, PublicTaskOptions } from "./store-codec.js"
-export {
-  COMPACT_PROMPT_CHARS,
-  COMPACT_RESULT_CHARS,
-  isTerminalStatus,
-  MAX_STORED_RESULT_BYTES,
-  publicTask,
-} from "./store-codec.js"
-export {
-  appendAuditJsonlRotating,
-  AUDIT_LOG_MAX_BYTES,
-  AUDIT_LOG_TAIL_BYTES,
-  auditArchivePath,
-  readAuditJsonlTail,
-} from "./store-audit.js"
-export {
-  boundEvent,
-  MAX_EVENTS,
-  TASK_LOG_TAIL_BYTES,
-  WATCHDOG_SIGNAL_LOG_MAX_BYTES,
-  DEFER_SIGNAL_MIN_INTERVAL_MS,
-} from "./store-task-log.js"
-export { MAX_RESIDENT_TASKS as RESIDENT_TASK_LIMIT } from "./core/session-store.js"
+export { COMPACT_PROMPT_CHARS, COMPACT_RESULT_CHARS, isTerminalStatus, MAX_STORED_RESULT_BYTES, publicTask } from "./store-codec.js"
+export { appendAuditJsonlRotating, AUDIT_LOG_MAX_BYTES, AUDIT_LOG_TAIL_BYTES, auditArchivePath, readAuditJsonlTail } from "./store-audit.js"
+export { boundEvent, MAX_EVENTS, TASK_LOG_TAIL_BYTES, WATCHDOG_SIGNAL_LOG_MAX_BYTES, DEFER_SIGNAL_MIN_INTERVAL_MS } from "./store-task-log.js"
 const REFRESH_DEBOUNCE_MS = 250
 
 export class Store {
@@ -60,6 +43,8 @@ export class Store {
   readonly bus = new EventBus()
   readonly cS: ConfigStore
   readonly session: SessionStore
+  readonly threadStore: ThreadStore
+  private readonly checkpointNotified = new Set<string>()
   runs: TeamRun[] = []
   health: Record<string, ProviderHealth> = {}
   private writerLock: StoreWriterLock
@@ -82,6 +67,10 @@ export class Store {
       assertWritable: () => this.assertWritable(),
       isReadOnly: () => this.writerLock.readOnlyMode,
       readOnlyReason: () => this.writerLock.readOnlyReason,
+    })
+    this.threadStore = new ThreadStore({
+      threadsDir: paths.threads || path.join(paths.data, "threads"),
+      assertWritable: () => this.assertWritable(),
     })
   }
 
@@ -107,6 +96,7 @@ export class Store {
 
   get revision(): number { return this.bus.revision }
   onRevision(listener: (revision: number) => void): () => void { return this.bus.subscribe(listener) }
+  hasPendingEvent(): boolean { return this.session.ensureDirWatcher().hasPendingEvent() }
   bumpRevision(): void { this.bus.increment() }
   taskRevision(id: string): number { return this.session.taskRevision(id) }
   frozenPublicTask(task: TeamTask, eventLimit: number, compact: boolean): Readonly<TeamTask> {
@@ -265,20 +255,86 @@ export class Store {
   }
   updateTaskUsageDebounced(id: string, usage: TaskUsageSummary): void {
     this.session.updateTaskUsageDebounced(id, usage)
+    this.checkContextCheckpoint(id)
   }
-  appendEvent(
+
+  /** Append one turn to `<data>/threads/<threadId>.jsonl` (writer-fenced, 0o600). */
+  async appendThreadTurn(turn: ThreadTurnInput): Promise<ThreadTurnRecord> {
+    this.assertWritable()
+    const record = await this.threadStore.appendThreadTurn(turn, () => this.assertWritable())
+    if (record.kind === "checkpoint" && record.taskId) {
+      const taskId = record.taskId
+      for (const key of [...this.checkpointNotified]) if (key.startsWith(`${taskId}:`)) this.checkpointNotified.delete(key)
+      const current = this.session.getTask(taskId)
+      if (current?.checkpointDue) {
+        await this.updateTask(taskId, (task) => { task.checkpointDue = undefined }, false).catch(() => undefined)
+      }
+    }
+    return record
+  }
+
+  /** Read thread turns tolerantly; never rewrites/truncates files (safe in read-only mode). */
+  async readThreadTurns(threadId: string, options?: number | { limit?: number }): Promise<ThreadTurnRecord[]> { return this.threadStore.readThreadTurns(threadId, options) }
+
+  foldThreadTurns(turns: readonly ThreadTurnRecord[], options?: FoldThreadOptions): ThreadTurnRecord[]
+  foldThreadTurns(threadId: string, options?: FoldThreadOptions): Promise<ThreadTurnRecord[]>
+  foldThreadTurns(
+    target: readonly ThreadTurnRecord[] | string,
+    options?: FoldThreadOptions,
+  ): ThreadTurnRecord[] | Promise<ThreadTurnRecord[]> {
+    if (Array.isArray(target)) return foldThreadTurnList(target, options)
+    return this.threadStore.foldThreadTurns(String(target), { ...options, assertWritable: () => this.assertWritable() })
+  }
+
+  /**
+   * 80% context-watermark check (same warn threshold as computeContextBudgetBar, OD-01).
+   * Zero implicit LLM: records `task.checkpointDue` and emits `thread_checkpoint_due` once per attempt.
+   */
+  checkContextCheckpoint(
     taskId: string,
-    event: Omit<TaskEvent, "seq" | "at"> & { at?: string },
-  ): TaskEvent | undefined { return this.session.appendEvent(taskId, event) }
-  ensureTaskLogLoaded(taskId: string): Promise<TeamTask | undefined> {
-    return this.session.ensureTaskLogLoaded(taskId)
+    context?: { used?: number; size?: number; tokens?: number; threadTokens?: number; threadText?: string; maxTokens?: number },
+  ): { ratio: number; tokens: number; maxTokens: number } | undefined {
+    if (this.isReadOnly()) return undefined
+    const task = this.session.getTask(taskId)
+    if (!task) return undefined
+    const providerWindow = this.config.providers[task.providerId]?.contextWindow
+    const pos = (value: unknown): number | undefined =>
+      typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined
+    const maxTokens = pos(context?.maxTokens) ?? pos(context?.size) ?? pos(task.modelSnapshot?.contextMax) ??
+      parseContextWindowTokens(task.contextWindow) ?? parseContextWindowTokens(providerWindow)
+    if (!maxTokens) return undefined
+    const usage = task.usage
+    const usageTokens = usage && usage.status !== "unreported"
+      ? usage.input + usage.cacheRead + usage.cacheCreation + usage.output
+      : undefined
+    const directTokens = (typeof context?.tokens === "number" && Number.isFinite(context.tokens) && context.tokens >= 0)
+      ? context.tokens
+      : (typeof context?.used === "number" && Number.isFinite(context.used) && context.used >= 0 ? context.used : undefined)
+    const tokens = directTokens ?? usageTokens ?? (typeof context?.threadTokens === "number" ? context.threadTokens : (typeof context?.threadText === "string" ? estimateTokens(context.threadText) : undefined))
+    if (tokens === undefined || tokens < 0) return undefined
+    const ratio = tokens / maxTokens
+    if (ratio < 0.8) return undefined
+    const due = { ratio, tokens, maxTokens }
+    task.checkpointDue = due
+    void this.updateTask(taskId, (current) => { current.checkpointDue = due }).catch(() => undefined)
+    const key = `${taskId}:${task.attempt ?? 1}`
+    if (!this.checkpointNotified.has(key)) {
+      this.checkpointNotified.add(key)
+      this.appendEvent(taskId, ev("status", "system", "上下文水位达到 80%，可点击生成检查点摘要", {
+        kind: "thread_checkpoint_due",
+        ratio,
+        tokens,
+        maxTokens,
+      }))
+    }
+    return due
   }
+  appendEvent(taskId: string, event: Omit<TaskEvent, "seq" | "at"> & { at?: string }): TaskEvent | undefined { return this.session.appendEvent(taskId, event) }
+  ensureTaskLogLoaded(taskId: string): Promise<TeamTask | undefined> { return this.session.ensureTaskLogLoaded(taskId) }
   async flushTask(id: string): Promise<void> { await this.session.flushTask(id) }
   async flushAll(): Promise<void> { await this.session.flushAll() }
   flushAllSync(): void { this.session.flushAllSync() }
-  appendWatchdogSignal(record: Record<string, unknown>): Promise<void> {
-    return this.session.appendWatchdogSignal(record)
-  }
+  appendWatchdogSignal(record: Record<string, unknown>): Promise<void> { return this.session.appendWatchdogSignal(record) }
 
   addRun(run: TeamRun): void {
     this.assertWritable()

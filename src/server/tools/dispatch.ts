@@ -11,7 +11,6 @@ import { buildSnapshotAssets } from "../assets.js"
 import { buildSnapshotAvatarsWithPocket } from "../avatars.js"
 import { computeApprovalBatchDigest } from "../approval-policy.js"
 import { collectPendingSeed } from "../task-approvals.js"
-import { buildTeamMeetingPlan } from "../conductor.js"
 import { featureFlags } from "../features.js"
 import { recordMetric } from "../metrics.js"
 import { saveSnapshotCache } from "../snapshot-cache.js"
@@ -42,6 +41,8 @@ import {
   type ToolCallResult,
   type ToolDependencies,
 } from "./shared.js"
+import { handleTeamMeetingStart } from "./dispatch-meeting.js"
+import { handleTeamWait } from "./dispatch-wait.js"
 
 export type Args = Record<string, unknown>
 type Deps = ToolDependencies
@@ -341,36 +342,6 @@ async function handleTeamTaskDetail(args: Args, _context: RequestContext, deps: 
   })
 }
 
-async function handleTeamWait(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
-  const a = parseParams(args, {
-    taskIds: va(12), runId: vi(), timeoutMs: vn(0, Infinity, 60_000, false), waitFor: ve(["all", "any"]), sinceSeq: V.rec(),
-  }, "team_wait")
-  const taskIds = a.taskIds as string[] | undefined
-  const runId = a.runId as string | undefined
-  if (taskIds) for (const id of taskIds) assertId(id, "taskIds[]")
-  if (!taskIds?.length && runId && !deps.store.getRun(runId)) throw new Error(`run 不存在: ${runId}`)
-  const sinceSeq: Record<string, number> = {}
-  for (const [key, value] of Object.entries((a.sinceSeq as Record<string, unknown>) ?? {})) {
-    if (typeof value === "number" && Number.isFinite(value)) sinceSeq[key] = value
-  }
-  const waited = await deps.tasks.wait(taskIds, runId, a.timeoutMs as number, ((a.waitFor as "all" | "any") ?? "all"), context.signal)
-  const tasks = waited.tasks.map((task) => ({ ...taskSummary(task), events: task.events.filter((event) => event.seq > (sinceSeq[task.id] ?? 0)).slice(-200) }))
-  const approvalLines = waited.tasks.flatMap((task) => {
-    if (task.status !== "waiting_approval") return []
-    const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
-    return queue.filter((item) => item.status === "pending").slice(0, 4)
-      .map((item) => `  [待审 ${item.id} | ${item.riskLevel ?? "high_risk"}${item.escalatedToUser ? " | 已升级" : ""}] ${item.command ? `cmd=${oneLine(item.command, 120)} ` : ""}${oneLine(item.question, 160)}`)
-  })
-  const text = [
-    waited.cancelled ? `等待已取消（${waited.waitedMs}ms）`
-      : waited.waitingApproval ? `等待宿主审批（${waited.waitedMs}ms）：请调用 team_host_review_approval 一审（低危 allow / 偏离 deny / 高危 escalate）`
-        : `${waited.timedOut ? "等待超时" : "等待完成"}（${waited.waitedMs}ms）`,
-    ...waited.tasks.map(taskStatusSummary),
-    ...approvalLines,
-  ].join("\n")
-  return ok(text, { timedOut: waited.timedOut, cancelled: waited.cancelled === true, waitingApproval: waited.waitingApproval === true, waitedMs: waited.waitedMs, tasks })
-}
-
 async function handleTeamDelegate(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
   const a = parseParams(args, {
     title: vs(1000), executionMode: (v, l) => optionalExecutionMode(v, l),
@@ -381,35 +352,19 @@ async function handleTeamDelegate(args: Args, context: RequestContext, deps: Dep
   return ok(delegatedText(result), { run: result.run, tasks: result.tasks.map((task) => taskSummary(task)) })
 }
 
-async function handleTeamMeetingStart(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
-  if (process.env.CLI_TEAM_TASK_ID) throw new Error("禁止在子任务进程内递归拉起团队会议")
-  const a = parseParams(args, {
-    topic: vs(4000, true), conductorProviderId: vs(80), workerProviderIds: va(8),
-    mode: ve(["parallel", "roundtable"]), cwd: (v, l) => asPath(v, l), readOnly: vb(),
-  }, "team_conductor_meeting")
-  const workerProviderIds = a.workerProviderIds as string[]
-  if (workerProviderIds.length === 0) throw new Error("workerProviderIds 至少 1 个参会 CLI")
-  const plan = buildTeamMeetingPlan(deps.store.config, {
-    topic: a.topic as string, conductorProviderId: a.conductorProviderId as string | undefined, workerProviderIds,
-    mode: a.mode as "parallel" | "roundtable" | undefined, cwd: a.cwd as string | undefined, readOnly: (a.readOnly as boolean | undefined) ?? true,
-  }, deps.store.health)
-  const result = await deps.tasks.delegate(plan.delegateInput, resolveDelegateContext(context, plan.delegateInput.tasks))
-  return ok(`已拉起团队会议（${plan.mode === "roundtable" ? "圆桌" : "并行会诊"}，主控 ${plan.conductorProviderId}，${result.tasks.length} 任务）`, {
-    meeting: { title: plan.title, mode: plan.mode, conductorProviderId: plan.conductorProviderId, workerProviderIds: plan.workerProviderIds },
-    run: result.run,
-    tasks: result.tasks.map((task) => taskSummary(task)),
-  })
-}
-
 const taskOk = (text: string, task: TeamTask): ToolCallResult => ok(`${text}\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
 
 async function handleTeamSend(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
   const a = parseParams(args, {
-    taskId: vi(true), prompt: vs(200 * 1024, true), model: vs(200), reasoningEffort: vs(64), contextWindow: vs(64), skillIds: va(16), mode: ve(["read", "edit"]),
+    taskId: vi(true), prompt: vs(200 * 1024, true), providerId: vs(80, false, true),
+    model: vs(200), reasoningEffort: vs(64), contextWindow: vs(64), skillIds: va(16), mode: ve(["read", "edit"]),
   }, "team_send")
   const skillIds = a.skillIds as string[] | undefined
   if (skillIds) for (const id of skillIds) if (!isValidId(id)) throw new Error(`skillIds 含无效 id: ${id}`)
+  const rawProviderId = a.providerId as string | undefined
+  if (rawProviderId !== undefined && !rawProviderId.trim()) throw new Error("providerId 不能为空")
   const task = await deps.tasks.send(a.taskId as string, a.prompt as string, context, stripUndef({
+    providerId: rawProviderId?.trim() || undefined,
     model: a.model, reasoningEffort: a.reasoningEffort, contextWindow: a.contextWindow, skillIds, mode: a.mode,
   }))
   return taskOk("已追加指令并重新排队：", task)
@@ -483,40 +438,40 @@ async function handleTeamHostReviewApproval(args: Args, _context: RequestContext
   return ok(`宿主一审完成（${a.action}）：\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
 }
 
-type Dispatcher = (args: Args, context: RequestContext, deps: Deps, refreshMs: number) => Promise<ToolCallResult>
+async function handleTeamPlaybookList(args: Args): Promise<ToolCallResult> {
+  assertKeys(args, [], "team_playbook_list")
+  const playbooks = listPlaybooks()
+  return ok(`内置 Playbooks（${playbooks.length}）：${playbooks.map((p) => `${p.id}（${p.title}）`).join("、")}`, { playbooks })
+}
 
-const DISPATCHERS: Record<string, Dispatcher> = {
-  team_approve: handleTeamApprove,
-  team_approve_batch: handleTeamApproveBatch,
-  team_host_review_approval: handleTeamHostReviewApproval,
-  team_snapshot: handleTeamSnapshot,
-  team_task_detail: handleTeamTaskDetail,
-  team_wait: handleTeamWait,
-  team_delegate: handleTeamDelegate,
-  team_conductor_meeting: handleTeamMeetingStart,
-  team_send: handleTeamSend,
-  team_watchdog_decision: handleTeamWatchdogDecision,
-  team_task_retry: handleTeamTaskRetry,
-  team_task_takeover: handleTeamTaskTakeover,
-  team_cancel: handleTeamCancel,
-  team_playbook_list: async (args) => {
-    assertKeys(args, [], "team_playbook_list")
-    const playbooks = listPlaybooks()
-    return ok(`内置 Playbooks（${playbooks.length}）：${playbooks.map((p) => `${p.id}（${p.title}）`).join("、")}`, { playbooks })
-  },
-  team_playbook_run: async (args, context, deps) => {
-    const a = parseParams(args, { playbookId: vs(80, true, true), prompt: vs(40_000, true), cwd: vs(2048), providerIds: (v) => v, title: vs(120) }, "team_playbook_run")
-    const requestedIds = Array.isArray(a.providerIds) ? a.providerIds.filter((i): i is string => typeof i === "string" && i.trim().length > 0).map((i) => i.trim()) : []
-    const enabledIds = Object.values(deps.store.config.providers).filter((p) => p.enabled).map((p) => p.id)
-    const input = buildPlaybookDelegateInput(a.playbookId as string, {
-      prompt: a.prompt as string, cwd: a.cwd as string | undefined, providerIds: requestedIds.length ? requestedIds : enabledIds, title: a.title as string | undefined,
-    })
-    const delegated = await deps.tasks.delegate(input, resolveDelegateContext(context, input.tasks))
-    return ok(`已按模板 ${a.playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`, { playbookId: a.playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) })
-  },
+async function handleTeamPlaybookRun(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { playbookId: vs(80, true, true), prompt: vs(40_000, true), cwd: vs(2048), providerIds: (v) => v, title: vs(120) }, "team_playbook_run")
+  const requestedIds = Array.isArray(a.providerIds) ? a.providerIds.filter((i): i is string => typeof i === "string" && i.trim().length > 0).map((i) => i.trim()) : []
+  const enabledIds = Object.values(deps.store.config.providers).filter((p) => p.enabled).map((p) => p.id)
+  const input = buildPlaybookDelegateInput(a.playbookId as string, {
+    prompt: a.prompt as string, cwd: a.cwd as string | undefined, providerIds: requestedIds.length ? requestedIds : enabledIds, title: a.title as string | undefined,
+  })
+  const delegated = await deps.tasks.delegate(input, resolveDelegateContext(context, input.tasks))
+  return ok(`已按模板 ${a.playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`, { playbookId: a.playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) })
 }
 
 export async function dispatchTool(name: string, args: Args, context: RequestContext, deps: Deps, refreshMs: number): Promise<ToolCallResult | undefined> {
-  const handler = DISPATCHERS[name]
-  return handler ? handler(args, context, deps, refreshMs) : undefined
+  switch (name) {
+    case "team_approve": return handleTeamApprove(args, context, deps)
+    case "team_approve_batch": return handleTeamApproveBatch(args, context, deps)
+    case "team_host_review_approval": return handleTeamHostReviewApproval(args, context, deps)
+    case "team_snapshot": return handleTeamSnapshot(args, context, deps, refreshMs)
+    case "team_task_detail": return handleTeamTaskDetail(args, context, deps)
+    case "team_wait": return handleTeamWait(args, context, deps)
+    case "team_delegate": return handleTeamDelegate(args, context, deps)
+    case "team_conductor_meeting": return handleTeamMeetingStart(args, context, deps)
+    case "team_send": return handleTeamSend(args, context, deps)
+    case "team_watchdog_decision": return handleTeamWatchdogDecision(args, context, deps)
+    case "team_task_retry": return handleTeamTaskRetry(args, context, deps)
+    case "team_task_takeover": return handleTeamTaskTakeover(args, context, deps)
+    case "team_cancel": return handleTeamCancel(args, context, deps)
+    case "team_playbook_list": return handleTeamPlaybookList(args)
+    case "team_playbook_run": return handleTeamPlaybookRun(args, context, deps)
+    default: return undefined
+  }
 }

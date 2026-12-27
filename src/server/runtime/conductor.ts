@@ -6,4 +6,6 @@ export {
   type MeetingMode,
   type TeamMeetingPlan,
   type TeamMeetingRequest,
+  type WorkerParamOverride,
+  type WorkerProviderSpec,
 } from "../conductor.js"

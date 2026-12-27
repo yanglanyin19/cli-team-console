@@ -14,10 +14,20 @@ export type MeetingMode = "parallel" | "roundtable"
 
 export const MAX_MEETING_WORKERS = 8
 
+export interface WorkerParamOverride {
+  model?: string
+  reasoningEffort?: string
+  contextWindow?: string
+}
+
+export type WorkerProviderSpec = string | ({ providerId: string } & WorkerParamOverride)
+
 export interface TeamMeetingRequest {
   topic: string
   conductorProviderId?: string
-  workerProviderIds: string[]
+  workerProviderIds: WorkerProviderSpec[]
+  /** Optional per-provider param overrides; missing fields inherit settings-page defaults. */
+  workerOverrides?: Record<string, WorkerParamOverride>
   mode?: MeetingMode
   cwd?: string
   readOnly?: boolean
@@ -96,16 +106,50 @@ export function buildTeamMeetingPlan(
   if (!Array.isArray(req.workerProviderIds)) {
     throw new Error("workerProviderIds 必须是数组")
   }
+  const cleanField = (value: unknown, label: string, max: number): string | undefined => {
+    if (value === undefined) return undefined
+    if (typeof value !== "string") throw new Error(`${label} 必须是字符串`)
+    const trimmed = value.trim()
+    if (!trimmed) return undefined
+    if (trimmed.length > max) throw new Error(`${label} 长度不能超过 ${max}`)
+    return trimmed
+  }
+  const cleanOverride = (raw: unknown, label: string): WorkerParamOverride => {
+    if (raw === undefined) return {}
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${label} 必须是对象`)
+    const record = raw as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      if (!["providerId", "model", "reasoningEffort", "contextWindow"].includes(key)) throw new Error(`${label} 不支持字段 ${key}`)
+    }
+    const model = cleanField(record.model, `${label}.model`, 200)
+    const reasoningEffort = cleanField(record.reasoningEffort, `${label}.reasoningEffort`, 80)
+    const contextWindow = cleanField(record.contextWindow, `${label}.contextWindow`, 40)
+    return {
+      ...(model !== undefined ? { model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    }
+  }
+  const overridesMap = req.workerOverrides ?? {}
+  if (!overridesMap || typeof overridesMap !== "object" || Array.isArray(overridesMap)) {
+    throw new Error("workerOverrides 必须是对象")
+  }
   const uniqueWorkers: string[] = []
-  for (const rawId of req.workerProviderIds) {
-    if (typeof rawId !== "string") throw new Error("workerProviderIds 只能包含字符串 ID")
+  const overrideByWorker = new Map<string, WorkerParamOverride>()
+  for (const rawSpec of req.workerProviderIds) {
+    const inline = typeof rawSpec === "string" ? {} : cleanOverride(rawSpec, "workerProviderIds[]")
+    const rawId = typeof rawSpec === "string" ? rawSpec : rawSpec?.providerId
+    if (typeof rawId !== "string") throw new Error("workerProviderIds 只能包含字符串 ID 或含 providerId 的对象")
     const id = rawId.trim()
     if (!id) throw new Error("workerProviderIds 包含空的 CLI ID")
     if (!providers[id]?.enabled) {
       throw new Error(`指定的参会 CLI 不存在或未启用：${id}`)
     }
     if (!uniqueWorkers.includes(id)) uniqueWorkers.push(id)
+    const merged = { ...cleanOverride(overridesMap[id], `workerOverrides.${id}`), ...overrideByWorker.get(id), ...inline }
+    overrideByWorker.set(id, merged)
   }
+  for (const key of Object.keys(overridesMap)) cleanOverride(overridesMap[key], `workerOverrides.${key}`)
   if (uniqueWorkers.length === 0) {
     throw new Error("请至少选择 1 个已启用的参会 CLI")
   }
@@ -123,15 +167,26 @@ export function buildTeamMeetingPlan(
 
   uniqueWorkers.forEach((providerId, index) => {
     const name = providers[providerId]?.name ?? providerId
+    const override = overrideByWorker.get(providerId) ?? {}
     const dependsOnIndexes = mode === "roundtable" && index > 0 ? Array.from({ length: index }, (_, prev) => prev) : undefined
     const prompt = [
       `团队会议发言（主持：${conductorName}，${mode === "roundtable" ? "圆桌接力" : "并行会诊"}）。成员：${workerNames.join("、")}。你是 ${name}。`,
-      dependsOnIndexes ? "参考前面参会者只读摘要，补充差异、风险与更优方案，避免套话。" : "直接给出独立方案、核心依据与风险，简洁具体。",
+      dependsOnIndexes ? "参考前面参会者只读摘要（若某成员标注【成员缺席】，请知悉其缺席原因并继续补位）补充差异、风险与更优方案，避免套话。" : "直接给出独立方案、核心依据与风险，简洁具体。",
       "",
       `议题：${topic}`,
     ].join("\n")
 
-    tasks.push({ title: `${name} · 会议发言`, prompt, providerId, cwd, mode: readOnly ? "read" : "edit", ...(dependsOnIndexes ? { dependsOnIndexes } : {}) })
+    tasks.push({
+      title: `${name} · 会议发言`,
+      prompt,
+      providerId,
+      cwd,
+      mode: readOnly ? "read" : "edit",
+      ...(override.model !== undefined ? { model: override.model } : {}),
+      ...(override.reasoningEffort !== undefined ? { reasoningEffort: override.reasoningEffort } : {}),
+      ...(override.contextWindow !== undefined ? { contextWindow: override.contextWindow } : {}),
+      ...(dependsOnIndexes ? { dependsOnIndexes } : {}),
+    })
   })
 
   // Append Conductor synthesis task whenever there are 2+ participants or conductor isn't the sole worker.

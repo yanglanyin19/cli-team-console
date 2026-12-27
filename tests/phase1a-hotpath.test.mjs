@@ -303,7 +303,11 @@ describe("Store idle scan skip", () => {
 
   test("external create/delete and in-place config/runs edits are detected while idle skip is on", async (t) => {
     process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN = "1"
-    t.after(() => { delete process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN })
+    process.env.CLI_TEAM_STORE_WATCH = "poll"
+    t.after(() => {
+      delete process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN
+      delete process.env.CLI_TEAM_STORE_WATCH
+    })
     const data = path.join(tmpRoot, "idle-scan-external")
     await mkdir(path.join(data, "tasks"), { recursive: true })
     const store = new storeModule.Store(pathsFor(data))
@@ -342,7 +346,11 @@ describe("Store idle scan skip", () => {
 
   test("in-place task rewrite is a documented boundary until the directory changes", async (t) => {
     process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN = "1"
-    t.after(() => { delete process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN })
+    process.env.CLI_TEAM_STORE_WATCH = "poll"
+    t.after(() => {
+      delete process.env.CLI_TEAM_STORE_IDLE_SKIP_SCAN
+      delete process.env.CLI_TEAM_STORE_WATCH
+    })
     const data = path.join(tmpRoot, "idle-scan-inplace")
     await mkdir(path.join(data, "tasks"), { recursive: true })
     const store = new storeModule.Store(pathsFor(data))

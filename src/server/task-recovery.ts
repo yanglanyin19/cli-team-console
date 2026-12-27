@@ -33,6 +33,10 @@ export interface TakeoverOptions {
   expectedContextDigest?: string
   /** Optional stripped env variable key names to record as provenance (NEVER values). */
   strippedEnvKeys?: readonly string[]
+  /** `team_send` provider switch: allow succeeded/cancelled terminal tasks without taskWatchdog gate. */
+  allowSend?: boolean
+  /** Caller performs its own atomic batch bookkeeping and triggers `pump()` once afterwards. */
+  deferPump?: boolean
 }
 
 export interface TaskRecoveryResult {
@@ -288,10 +292,19 @@ export class TaskRecovery {
     return consumePersistedRelaySync(this.store.paths.data, taskId)
   }
 
-  private aR(task: TeamTask): void {
-    if (!featureEnabled("taskWatchdog")) throw new Error("taskWatchdog 未开启；恢复工具仅用于开发隔离与故障回退。")
-    if (task.status !== "failed" && task.status !== "interrupted") {
-      throw new Error(`仅失败或中断任务可恢复，当前状态=${task.status}`)
+  private aR(task: TeamTask, allowSend = false): void {
+    if (!allowSend && !featureEnabled("taskWatchdog")) {
+      throw new Error("taskWatchdog 未开启；恢复工具仅用于开发隔离与故障回退。")
+    }
+    const allowed: readonly TeamTask["status"][] = allowSend
+      ? ["failed", "interrupted", "succeeded", "cancelled", "blocked_by_upstream"]
+      : ["failed", "interrupted"]
+    if (!allowed.includes(task.status)) {
+      throw new Error(
+        allowSend
+          ? `仅终态任务可通过 team_send 切换 CLI，当前状态=${task.status}`
+          : `仅失败或中断任务可恢复，当前状态=${task.status}`,
+      )
     }
   }
 
@@ -340,12 +353,15 @@ export class TaskRecovery {
     reason = "用户换人接盘",
     options?: TakeoverOptions,
   ): Promise<TaskRecoveryResult> {
+    this.store.assertWritable()
     const task = this.store.getTask(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
-    this.aR(task)
+    this.aR(task, options?.allowSend === true)
     const targetCheck = validateTakeoverTarget(this.store, task, providerId)
     if (!targetCheck.canTakeover) throw new Error(targetCheck.reason ?? "目标 provider 不可接管")
     const target = this.store.config.providers[providerId]!
+    const fromProviderId = task.providerId
+    const fromProviderName = task.providerName
 
     const context = buildTakeoverRelay(task, this.store.listTasks(), {
       strippedEnvKeys: options?.strippedEnvKeys,
@@ -377,13 +393,14 @@ export class TaskRecovery {
       current.pendingApprovals = undefined
       current.watchdogPrompt = undefined
       current.watchdogTerminated = undefined
+      current.threadId = current.threadId ?? current.id
       current.progress = { phase: "queued", label: `等待 ${target.name} 接盘` }
     }, true)
     const updated = this.store.getTask(taskId)!
-    this.store.appendEvent(taskId, ev("status", "system", `换人接盘已排队：${task.providerName} → ${target.name}（attempt=${updated.attempt}）；模型与权限保持不变。`, {
+    this.store.appendEvent(taskId, ev("status", "system", `换人接盘已排队：${fromProviderName} → ${target.name}（attempt=${updated.attempt}）；模型与权限保持不变。`, {
         kind: "task_takeover",
         reason,
-        fromProviderId: task.providerId,
+        fromProviderId,
         toProviderId: target.id,
         attempt: updated.attempt,
         contextTaskIds: context.includedTaskIds,
@@ -393,7 +410,7 @@ export class TaskRecovery {
         strippedEnvKeys: context.strippedEnvKeys,
       }))
     this.onReset?.(taskId)
-    this.pump()
+    if (!options?.deferPump) this.pump()
     return { task: updated, context }
   }
 }
