@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { writeFile } from "node:fs/promises"
+import { chmod, writeFile } from "node:fs/promises"
 import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -86,10 +86,17 @@ rl.on("line", (line) => {
 rl.on("close", () => process.exit(0))
 `
 
-function createLauncher(workDir) {
-  launcherPath = path.join(workDir, "ab-acp-launcher.cmd")
-  const cmd = `@echo off\r\n"${process.execPath}" "${fixtureScript}" %*\r\n`
-  return writeFile(launcherPath, cmd, "utf8")
+async function createLauncher(workDir) {
+  if (process.platform === "win32") {
+    launcherPath = path.join(workDir, "ab-acp-launcher.cmd")
+    const cmd = `@echo off\r\n"${process.execPath}" "${fixtureScript}" %*\r\n`
+    return writeFile(launcherPath, cmd, "utf8")
+  }
+  // POSIX：生成带可执行权限的 shell 启动器，确保 ACP runner 能直接 spawn。
+  launcherPath = path.join(workDir, "ab-acp-launcher.sh")
+  const sh = `#!/bin/sh\nexec "${process.execPath}" "${fixtureScript}" "$@"\n`
+  await writeFile(launcherPath, sh, "utf8")
+  await chmod(launcherPath, 0o755)
 }
 
 async function startRunner(workDir, recordFile) {

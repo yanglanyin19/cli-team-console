@@ -163,6 +163,14 @@ export function resolveTheme(
   return paletteToThemeAlias(resolvePalette(config, hostTheme, prefersLight))
 }
 
+/** Convert 3/6-digit hex to an "r g b" triplet for rgb(var(--aurora-*-rgb) / alpha). */
+export function hexToRgbTriplet(hex: string): string {
+  const raw = hex.trim().replace(/^#/, "")
+  const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw
+  if (!/^[0-9a-f]{6}$/i.test(full)) return ""
+  return [0, 2, 4].map((offset) => parseInt(full.slice(offset, offset + 2), 16)).join(" ")
+}
+
 export function luminance(hex: string): number {
   const value = hex.replace("#", "")
   const full = value.length === 3 ? value.split("").map((char) => char + char).join("") : value
@@ -228,6 +236,11 @@ export function applyTheme(
   root.style.setProperty("--accent-ink", ink)
   root.style.setProperty("--accent-soft", `color-mix(in srgb, ${accent} 14%, transparent)`)
   root.style.setProperty("--accent-line", `color-mix(in srgb, ${accent} 38%, transparent)`)
+  const triplet = (value: string, fallback: string): string => hexToRgbTriplet(value) || fallback
+  root.style.setProperty("--aurora-1-rgb", triplet(accent, "124 140 255"))
+  root.style.setProperty("--aurora-2-rgb", triplet(id === "custom" ? "" : accent2, "56 189 248"))
+  root.style.setProperty("--aurora-3-rgb", triplet(id === "custom" ? "" : accent3, "192 132 252"))
+  root.style.setProperty("--aurora-opacity", material === "solid" ? "0" : palette === "obsidian" ? "0.45" : "0.4")
 
   const blur = clampNumber(appearance?.glassBlur, 8, 42, 24)
   const prism = clampNumber(appearance?.prismIntensity, 0, 1, 0.85)

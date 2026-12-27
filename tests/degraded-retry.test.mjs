@@ -11,7 +11,7 @@
  *   team_snapshot 可见，重试成功或失败后都不丢失。
  */
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -305,6 +305,103 @@ test("P2-8：stderr 晚于 error 事件到达且带 HTTP 400 · CLI 调用失败
 
     const terminalErrors = task.events.filter((event) => event.type === "error")
     assert.deepEqual(terminalErrors, [], `retried startup rejection must not be recorded as a terminal error: ${JSON.stringify(terminalErrors)}`)
+  } finally {
+    await store.releaseWriterLock().catch(() => undefined)
+  }
+})
+
+/**
+ * A2-H2 / OD-07：opencode 配置了 reasoningEffort 时，首轮无副作用失败且 stderr
+ * 带 "Unexpected server error" 诊断，应剥离模型 #variant 后缀与 --thinking 单次重试，
+ * 并在落盘 startup_arg_retry 事件中保留完整 stderr 留痕。
+ */
+async function configureServerErrorProvider(store, name) {
+  const marker = path.join(tmpRoot, `${name}.first-run`)
+  const record = path.join(tmpRoot, `${name}.argv.jsonl`)
+  const script = path.join(tmpRoot, `${name}.mjs`)
+  await writeFile(
+    script,
+    [
+      'import { appendFileSync, existsSync, writeFileSync } from "node:fs"',
+      'const args = process.argv.slice(2)',
+      'if (args.includes("--version")) { process.stdout.write("1.19.6\\n"); process.exit(0) }',
+      'if (args[0] === "models") { process.stdout.write("opencode/big-pickle\\n"); process.exit(0) }',
+      `const marker = ${JSON.stringify(marker)}`,
+      `const record = ${JSON.stringify(record)}`,
+      'appendFileSync(record, JSON.stringify(args) + "\\n")',
+      "if (!existsSync(marker)) {",
+      '  writeFileSync(marker, "1")',
+      // 首轮：无助手正文、无工具调用，仅 stderr 诊断并以退出码 1 结束。
+      '  process.stderr.write("Unexpected server error: upstream stream reset (diag=OD07-UPSTREAM-RESET-7F3A)\\n")',
+      "  process.exit(1)",
+      "}",
+      'process.stdout.write(JSON.stringify({ type: "text", part: { text: "retry-ok" } }) + "\\n")',
+      "process.exit(0)",
+    ].join("\n"),
+    "utf8",
+  )
+  const binDir = path.join(tmpRoot, `${name}-bin`)
+  await mkdir(binDir, { recursive: true })
+  let shim
+  if (process.platform === "win32") {
+    shim = path.join(binDir, "opencode-shim.cmd")
+    await writeFile(shim, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`, "utf8")
+  } else {
+    shim = path.join(binDir, "opencode-shim")
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, "utf8")
+    await chmod(shim, 0o755)
+  }
+  const cfg = store.config
+  const disabled = Object.fromEntries(Object.keys(cfg.providers).map((id) => [id, { enabled: false }]))
+  await store.setConfig({
+    ...cfg,
+    providers: {
+      ...disabled,
+      opencode: {
+        ...cfg.providers.opencode,
+        enabled: true,
+        model: "opencode/big-pickle",
+      },
+    },
+  })
+  // 内置 provider 的 executable 会被 normalizeConfig 重置为目录默认值，这里直接覆盖为测试 shim，
+  // 避免误命中本机真实 opencode CLI。
+  store.config.providers.opencode.executable = shim
+  return record
+}
+
+test("OD-07：opencode Unexpected server error 首轮无副作用失败后剥离 #variant/--thinking 单次重试成功", async () => {
+  const name = "retry-server-error"
+  const workspace = path.join(tmpRoot, `${name}-ws`)
+  await mkdir(workspace, { recursive: true })
+  const store = await createStore(name)
+  try {
+    const record = await configureServerErrorProvider(store, name)
+    const health = new mod.HealthService(store)
+    const manager = new mod.TaskManager(store, health)
+    const delegated = await manager.delegate(delegateInput(workspace), { cwd: workspace, additionalDirectories: [] })
+    const taskId = delegated.tasks[0].id
+    await manager.wait([taskId], undefined, 20_000, "all")
+    const task = store.getTask(taskId)
+    assert.equal(task.status, "succeeded", task.error ?? "")
+    assert.equal(task.error, undefined)
+    assert.equal(task.result, "retry-ok")
+
+    const invocations = (await readFile(record, "utf8")).trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+    assert.equal(invocations.length, 2, `expected first attempt + one retry: ${JSON.stringify(invocations)}`)
+    const modelOf = (argv) => argv[argv.indexOf("--model") + 1]
+    assert.ok(invocations[0].includes("--thinking"), `首轮应带 --thinking: ${JSON.stringify(invocations[0])}`)
+    assert.equal(modelOf(invocations[0]), "opencode/big-pickle#high", "首轮应带 #variant 思考档位后缀")
+    assert.equal(invocations[1].includes("--thinking"), false, `重试不得再带 --thinking: ${JSON.stringify(invocations[1])}`)
+    assert.equal(modelOf(invocations[1]), "opencode/big-pickle", "重试必须剥离 #variant 后缀")
+
+    const retryEvents = task.events.filter((event) => event.data?.kind === "startup_arg_retry")
+    assert.equal(retryEvents.length, 1, `expected exactly one startup_arg_retry: ${JSON.stringify(task.events)}`)
+    const reason = String(retryEvents[0].data?.reason ?? "")
+    assert.match(reason, /Unexpected server error/)
+    assert.match(reason, /OD07-UPSTREAM-RESET-7F3A/, "startup_arg_retry.reason 必须保留 stderr 诊断留痕")
+    const degradedFields = (task.degradedParams ?? []).map((item) => item.field)
+    assert.ok(degradedFields.includes("reasoningEffort"), `degradedParams 应记录剥离 reasoningEffort: ${JSON.stringify(task.degradedParams)}`)
   } finally {
     await store.releaseWriterLock().catch(() => undefined)
   }

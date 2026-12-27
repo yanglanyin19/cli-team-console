@@ -4,6 +4,30 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.28.0] - 2026-12-27
+
+### 热修并入（H1–H4）
+- **H1 团队会议 `workerOverrides` 全链路透传**：团队条控制器新增 `getWorkerOverrides()`，从对话输入区 → App → `startTeamMeeting` → `team_conductor_meeting` 完整透传成员模型/思考强度/上下文覆写。
+- **H2 OpenCode `Unexpected server error` 独立窄门单次重试与网络错误排除（OD-07/08）**：仅在 `providerId === "opencode"`、带思考强度、无 HTTP 状态码且零副作用时，允许剥离 `#variant`/`--thinking` 单次重试并亮琥珀提示胶囊、有界留痕 stderr（上限 2,000B）；`NON_RETRYABLE_STARTUP_PATTERNS` 新增 `fetch failed`、`ECONNRESET`、`ETIMEDOUT`、`ENOTFOUND`、`ECONNREFUSED`、`socket hang up`、`network error` 网络错误词排除，严禁网络抖动误触参数剥离。
+- **H3 `context-budget-ab` 跨平台分支（OD-09）**：测试夹具按 `process.platform` 在 Windows 生成 `.cmd`、在 POSIX 生成 `sh` 脚本并 `chmod 0o755`。
+- **H4 Antigravity 空 stderr exit 1 单次重试与终态诊断（OD-11）**：零副作用、无权限拒绝、无结果文本且 stderr 为空的 exit 1 自动附带 `--no-server`（位于 `-p` 前，原生参数位）单次重试且不剥离思考强度/上下文参数；终态失败摘要透出 `lastStepType`、`eventCount` 与被拒 MCP 工具名及只读权限排查提示。
+
+### Obsidian Prism 对话台重构
+- **46px 单层顶栏 + 232px 实色会话栏**：移除旧 `controlbar`、状态栏与 eyebrow 标签，顶栏单行不换行并将同步诊断迁入 `title`/`aria-label`；新增可折叠 232px 实色会话栏（760px/1100px 响应式断点，App 持有委派显示开关与会话筛选）。
+- **极光纯渐变底与玻璃降级**：新增独立 `--aurora-*-rgb` token 与 `--aurora-opacity`（obsidian `0.45`、warm/crystal/alabaster `0.4`），通过 `rgb(var(--aurora-*-rgb) / var(--aurora-opacity))` 渲染纯渐变背景（不用 `color-mix`）；`solid` 材质、减弱透明、减弱特效与 `forced-colors` 下 `--aurora-opacity` 恒为 `0`。
+- **默认对话视图与显式流程保留**：出厂 `defaultView` 改为 `chat`（冷启空快照同步对齐），用户显式持久化的 `flow` 选择完整保留不被覆盖。
+- **无框阅读流与 `tool-group` 分组折叠**：助手消息去框（14.5px/1.7）与用户圆角气泡区分；`buildChatBlocks` 将连续工具事件折叠为 `tool-group`（error 事件永不入组），通过 `openToolGroups` 跨刷新保留展开态；交接分隔改键帽胶囊、审批卡紧凑琥珀左线。
+- **统一 r=20 玻璃输入胶囊**：流内 sticky 圆角 20px 玻璃输入胶囊（带棱镜边、透明 textarea），内嵌实色团队条。
+- **移除顶部旧指挥栏与内嵌主控下拉（OD-10）**：删除独立顶部 `createConductorBar`，团队条内嵌紧凑主控下拉 `[data-conductor-provider]`，保留成员芯片、覆写弹层与并行/圆桌切换。
+- **全局弹层单例互斥与对话状态提升**：全局弹层统一注册关闭回调实现互斥；`teamMode`/`teamMeetingMode`/`selectedWorkerIds`/`workerOverrides`/`draftText`/`sessionFilter` 等提升至 App 内存态 `chatState`，设置页往返不丢失团队草稿与覆写（全程零 Web Storage）。
+- **左 180px 竖导航设置页与原位 Antigravity 权限**：设置页改为左 180px 竖向 ARIA 导航（`<760px` 横向分段胶囊）、搜索框并入设置头部；CLI 卡片默认单行折叠（展示模型 chip），展开后编辑模型参数并原位调整 Antigravity 权限（`unrestricted` 二次确认保持不变，安全分组仅保留位置指引），外观分组采用色板卡。
+
+### 跨模块预算单源同步
+- **硬预算对齐 `scripts/check.mjs`**：`dist <= 737,280B`、`app.css <= 57,344B`（warn `51,609B`）、`app.js <= 235,520B`（warn `215,040B`），同步 `package.json` bench 参数、预算门禁测试、`architecture.json`、`AGENTS.md` 与 `ARCHITECTURE.md`；MCP 工具 `36`、`appOnlyWrite` `15`、特性开关 `4` 保持不变。
+
+### 修复（Qoder 预检）
+- **Antigravity 解析与重试预检修复**：`parser.ts` 软拒绝不再提前写入 `errorText`（保留真实结果 detail 优先）、非工具 `step_update` 的拒绝匹配收窄到显式工具/错误/拒绝字段避免误伤普通思考文本、普通 `error` 仅在确认为权限拒绝时拼接被拒工具后缀；`capabilities.ts` 同步 OD-08 网络错误词排除；`tests/phase0-gates.test.mjs` 对 gitignored 的 `docs/agent/architecture.json` 增加 `existsSync` 守卫。
+
 ## [0.27.0] - 2026-12-27
 
 ### 架构与可靠性（Stage 0–2）
@@ -14,7 +38,7 @@
 ### 四维正交光学 UI 与性能（Stage 3）
 - **`config.appearance` 10 字段与四维正交引擎**：扩展并白名单校验 `material`/`palette`/`accentPreset`/`customAccentHex`/`glassBlur`/`prismIntensity`（旧玻璃/棱镜不再抹回 `graphite`）；`theme.ts` 亮度阈值 `0.45 → 0.18`，同步写 `data-material`/`data-palette`/`data-accent` 与兼容别名 `data-theme`。
 - **光学材质、对比度与 CSP 兼容**：默认 `obsidian-prism` + 4 色板 + 5 强调色 + 2 滑块；全矩阵对比度 `>= 4.5:1`（`obsidian #8790A4` / `warm #969187` / `crystal #56657C` / `alabaster #666057`）；品牌图标改用 inline `<svg>` DOM 消除严格 `img-src 'self'` 下 CSP 拦截；`frosted-glass` 改 CSS 双渐变点阵，零 `data:image`；玻璃节点配额 `solid === 0`、光学可见 `<= 4` 且无嵌套。
-- **零 reflow 缓存、低帧率降级与交互融合**：`chat.ts` 按签名缓存 blocks 与 `nearBottom`，静音管道 status 噪音改映射呼吸灯与微胶囊（`acp_hot_reused` 600ms 闪现 / `startup_arg_retry` 静态琥珀胶囊），渲染 `provider_switch` `role="separator"` 细线与 80% 检查点按钮；单聊/团队无缝切换含 `⚙` 成员覆写琥珀点；`flow.ts` 退居右侧按需抽屉（折叠 44px / 展开 320px）；新增 `optical-guard.ts` 会话级内存单向降级 `solid`（零 `localStorage`）；清理遗留死 CSS。
+- **零 reflow 缓存、低帧率降级与交互融合**：`chat.ts` 按签名缓存 blocks 与 `nearBottom`，静音管道 status 噪音改映射呼吸灯与微胶囊（`acp_hot_reused` 600ms 闪现 / `startup_arg_retry` 静态琥珀胶囊），渲染 `provider_switch` `role="separator"` 细线与 80% 检查点按钮；单聊/团队无缝切换含 `⚙` 成员覆写琥珀点；`flow.ts` 退居右侧按需抽屉（折叠 44px 抽屉轨 / 展开 320px；顶栏高度 0.27.0 为 44px，0.28.0 起升级为 46px）；新增 `optical-guard.ts` 会话级内存单向降级 `solid`（零 `localStorage`）；清理遗留死 CSS。
 
 ## [0.26.0] - 2026-12-26
 

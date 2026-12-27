@@ -199,6 +199,9 @@ export async function buildAntigravitySession(input: {
     sandboxAvailable,
     sessionSettingsPath: file,
     sessionMode: settings.mode,
+    // 说明：agy v1.6.4 在启用 --disable-slash-commands 时会提示
+    // “--mode plan has no effect while slash command expansion is disabled”，
+    // 因此 read 模式的只读隔离完全依赖 --settings 生成的 permissions.deny，不依赖 --mode plan。
     disableSlashCommands: task.mode === "read",
     unrestricted: decision.allowed && profile === "unrestricted",
   }

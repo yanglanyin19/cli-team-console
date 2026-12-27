@@ -4,18 +4,18 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.27.0`.
+Current version: `0.28.0`.
 
 ## Core Features
 
 - **Task Flow Orchestration & Playbooks**: Dispatch serial, parallel, and DAG-dependent tasks on a pan/zoom flow canvas, or launch built-in multi-CLI Playbook templates.
-- **Adaptive Streaming Chat**: Two-column workbench (44px top bar, auto drawer on narrow windows, 780px centered stream, sticky pill composer), active-value chips, `/` slash palette, and auto-collapsed logs.
+- **Obsidian Prism Streaming Chat**: Opens directly in Chat by default (explicit Flow choice preserved), with a single 46px top bar, collapsible 232px solid session rail (drawer on narrow windows), frameless assistant reading stream with collapsible `tool-group` blocks, a unified r=20 glass composer pill, and an aurora pure-gradient backdrop, plus active-value chips and `/` slash palette.
 - **Serialized Same-Directory Write Guard**: Zero built-in worktree management (delegated to host or CLI); `WorkspaceEditQueue` strictly serializes concurrent edits on identical or ancestor/descendant directories without blocking reads.
-- **Conductor Shell & 1-Click Team Meetings**: Launch parallel or roundtable multi-CLI meetings with redacted, escaped, budgeted upstream summaries.
+- **Conductor Shell & 1-Click Team Meetings**: Embedded solid team bar inside the composer with a conductor dropdown (replacing the old top Conductor Bar) and per-member overrides passed through to parallel or roundtable meetings with redacted, escaped, budgeted upstream summaries.
 - **4D Orthogonal Optical Themes & Solid Fallback**: `Settings -> Appearance` offers 4 materials (`obsidian-prism` / `liquid-glass` / `frosted-glass` / `solid`) × 4 palettes (`obsidian` / `warm` / `crystal` / `alabaster`) × 5 accent presets + custom hex + blur/prism sliders; WCAG `>= 4.5:1` across the matrix, zero CSS `data:image`, session-memory-only low-fps auto-degrade to `solid` (zero `localStorage`), and `forced-colors` support.
 - **Thread/Turn Bridge & In-Place CLI Switching**: Normalized thread history in `<data>/threads/<id>.jsonl` (`0o600`, 256KB cap, read-only never rewrites, recent 16 turns lossless); `team_send` accepts optional `providerId` to switch CLIs in place with redacted, escaped context injection; 80% context watermark only shows an optional checkpoint button (zero implicit LLM calls).
 - **Event-Driven `wait()`, ACP Hot Pool & Circuit Breaker**: `wait()` subscribes to `onRevision` before reading memory state (zero extra `readdir`); thread-scoped ACP hot pool enforces strict `taskId + baselineKey` isolation; provider circuit breaker fails fast without silent swaps; `team_conductor_meeting` supports per-worker overrides, skip-and-continue on upstream failures noting absence, and critical-path scheduling.
-- **Minimal 3-Group Settings & Collapsible Flow Drawer**: Three ARIA APG tabs (`CLI Teams` / `Appearance & Behavior` / `Safety & Diagnostics`) with default model/effort/context controls and collapsed avatar popover, plus a collapsible right-hand flow drawer (44px rail / 320px expanded).
+- **Left-Nav Settings & Collapsible Flow Drawer**: Settings page with a left 180px vertical navigation rail (horizontal segments on narrow screens) across three ARIA APG tabs (`CLI Teams` / `Appearance & Behavior` / `Safety & Diagnostics`), single-line collapsible CLI cards with in-place Antigravity permissions when expanded, and a collapsible right-hand flow drawer (44px rail / 320px expanded).
 - **Named-Pipe Writer Lock & Self-Healing Exit**: Per-dataDir named-pipe/Unix-socket exclusive lock (kernel-released on crash), `ppid` liveness watch, and 1800ms hard shutdown timeout.
 - **Standalone Caching & SSE Resume**: Content-hashed immutable assets, `ETag`/`304`, in-memory `br`/`gzip`, SSE `Last-Event-ID` ring-buffer replay, 15s heartbeat (never extends idle timeout), and `BroadcastChannel` tab sync.
 - **Notify-only Watchdog**: On idle thresholds it records signal snapshots and prompts Continue / Extend / Terminate (thresholds configurable, auto hard cap off by default) while preserving logs and scene; multi-signal liveness starts in shadow mode.
@@ -40,10 +40,10 @@ Requirement: **Node.js `>= 22`**.
 ## Quick Start
 
 1. Invoke `/cli-team` in your host conversation or ask your main agent to delegate work to local coding CLIs.
-2. Open the sidebar and switch between **Flow · Chat · Settings**:
-   - **Flow**: Inspect task DAGs, concurrency, and run details.
-   - **Chat**: Hold streaming multi-turn conversations and handle approval prompts.
-   - **Settings**: Manage enabled CLIs, models, concurrency, optical materials/palettes, and send key preference.
+2. Open the sidebar (lands on **Chat** by default) and switch via the top-bar **Chat · Flow** tabs or the **Settings** button:
+   - **Chat**: Hold streaming multi-turn conversations, launch team meetings, and handle approval prompts.
+   - **Flow**: Inspect task DAGs, concurrency, and run details (also available in the right-hand flow drawer).
+   - **Settings**: Use the left vertical navigation to manage enabled CLIs, models, concurrency, in-place Antigravity permissions, optical materials/palettes, and send key preference.
 3. To add an unlisted local tool, expand **Add Custom CLI** in Settings.
 
 ## Security & Privacy

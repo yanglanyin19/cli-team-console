@@ -320,7 +320,7 @@ export function createFlowDrawer(app:App):FlowDrawerController {
  root.dataset.open="false"
  const badge=h("span",{class:"flow-chip flow-drawer-badge",ds:{flowDrawerBadge:""}})
  badge.hidden=true
- const rail=h("button",{type:"button",class:"btn btn-quiet btn-small flow-drawer-rail flow-drawer-toggle",ds:{flowDrawerRail:""},"aria-controls":"flow-drawer","aria-expanded":"false","aria-label":"展开任务流程"},icon("branch",16),h("span",{class:"flow-drawer-rail-label"},"流程"),badge)
+ const rail=h("button",{type:"button",class:"btn btn-quiet btn-small flow-drawer-rail flow-drawer-toggle",ds:{flowDrawerRail:""},"aria-controls":"flow-drawer","aria-expanded":"false","aria-label":"任务流程抽屉"},icon("branch",16),badge)
  const body=h("div",{class:"flow-drawer-body"})
  body.hidden=true
  const close=h("button",{type:"button",class:"btn btn-quiet btn-small flow-drawer-close",onClick:()=>app.toggleFlowDrawer(false)},"收起")
@@ -351,7 +351,7 @@ export function createFlowDrawer(app:App):FlowDrawerController {
   root.dataset.pendingCount=String(pending)
   const tip=active||pending?`${active} 活跃${pending?` · ${pending} 待审`:""}`:""
   badge.hidden=!tip;badge.textContent=tip?pending?`${pending}!`:String(active):"";badge.title=tip
-  rail.title=tip?`展开任务流程（${tip}）`:"展开任务流程"
+  rail.title=tip?`任务流程抽屉（${tip}）`:"任务流程抽屉"
   rail.dataset.badge=pending?"pending":"active"
   syncChrome()
   renderBody()

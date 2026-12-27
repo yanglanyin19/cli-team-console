@@ -95,7 +95,7 @@ await send("Log.enable", {}, sessionId)
 
 async function evaluate(expression) {
   const response = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId)
-  if (response.exceptionDetails) throw new Error(response.exceptionDetails.text)
+  if (response.exceptionDetails) throw new Error(response.exceptionDetails.exception?.description || response.exceptionDetails.text)
   return response.result.value
 }
 async function evaluateApp(expression) {
@@ -256,7 +256,20 @@ const nodataImageScanExpr = `(() => {
 
 const report = { mockOnly: true, cases: [], failed: [], exceptions, securityErrors: 0 }
 try {
-  // 1. Flow view & DAG canvas (desktop 1200x900)
+  // 0. 0.28.0 默认落地对话页（无 ?view 参数时）
+  await navigate(`${preview.url}/?theme=dark&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view')`)
+  report.cases.push({
+    name: "default-view-chat-without-view-query",
+    ok: await evaluateApp(`(() => {
+      const tab = document.querySelector('[data-view-tab="chat"]');
+      return !!document.querySelector('.chat-view') && !!tab
+        && (tab.getAttribute('aria-selected') === 'true' || tab.classList.contains('is-active'))
+        && !document.querySelector('.flow-root');
+    })()`),
+  })
+
+  // 1. Flow view & DAG canvas (desktop 1200x900, 显式 ?view=flow)
   await navigate(`${preview.url}/?theme=dark&view=flow&preset=graphite`, 1200, 900)
   await waitFor(`!!document.querySelector('.flow-root') && document.querySelectorAll('.flow-node').length === 6`)
   report.cases.push({ name: "flow-desktop-no-overflow", ok: true, noOverflow: await noOverflow() })
@@ -264,12 +277,24 @@ try {
     name: "flow-scoped-no-removed-drawers",
     ok: await evaluateApp(`!document.querySelector('[data-open-diff]') && !document.querySelector('[data-open-playbooks]') && !document.body.textContent.includes('旧会话任务')`),
   })
+  // 新 0.28.0 骨架：单层 46px .topbar，移除 .controlbar / .statusbar / 顶部指挥栏
   report.cases.push({
-    name: "view-tabs-three-nav",
+    name: "topbar-46px-single-shell-anchors",
     ok: await evaluateApp(`(() => {
-      const tabs=[...document.querySelectorAll('.view-tab')];
-      const texts=tabs.map(t=>(t.textContent||'').trim());
-      return tabs.length === 3 && texts.some(t=>t.includes('流程')) && texts.some(t=>t.includes('对话')) && texts.some(t=>t.includes('设置'));
+      const topbars = [...document.querySelectorAll('.topbar')];
+      const top = topbars[0];
+      if (topbars.length !== 1 || !top || document.querySelector('.controlbar') || document.querySelector('.statusbar')) return false;
+      if (document.querySelector('[data-conductor-bar]')) return false;
+      const rect = top.getBoundingClientRect();
+      const chatTab = top.querySelector('[data-view-tab="chat"]');
+      const flowTab = top.querySelector('[data-view-tab="flow"]');
+      const railToggle = top.querySelector('[data-session-rail-toggle]');
+      const pill = top.querySelector('.connection-pill');
+      const flowActive = !!flowTab && (flowTab.getAttribute('aria-selected') === 'true' || flowTab.classList.contains('is-active'));
+      const title = (pill?.getAttribute('title') || '').trim();
+      const aria = (pill?.getAttribute('aria-label') || '').trim();
+      const diagOk = title.length >= 2 && aria.length >= 2 && /[#·]|同步|轮询|事件驱动|连接/.test(title + ' ' + aria);
+      return Math.abs(rect.height - 46) <= 1 && !!chatTab && !!flowTab && flowActive && !!railToggle && !!pill && diagOk;
     })()`),
   })
   report.cases.push({
@@ -293,10 +318,177 @@ try {
     })()`),
   })
 
-  // 2. Settings: 3-group ARIA APG tabs, keyboard nav, 3 user switches, 3+system solid themes
-  await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
+  // 232px 实色会话栏与顶部开关折叠
+  report.cases.push({
+    name: "session-rail-232-solid-and-toggle",
+    ok: await evaluateApp(`(() => {
+      const rail = document.querySelector('.session-rail');
+      const toggle = document.querySelector('[data-session-rail-toggle]');
+      if (!rail || !toggle || rail.hidden || toggle.getAttribute('aria-expanded') !== 'true') return false;
+      const noBlur = (el) => { const cs = getComputedStyle(el); return (cs.backdropFilter || 'none') === 'none' && (cs.webkitBackdropFilter || 'none') === 'none'; };
+      const before = rail.getBoundingClientRect().width;
+      const solidOk = Math.abs(before - 232) <= 1 && noBlur(rail);
+      toggle.click();
+      const closedOk = rail.hidden === true && toggle.getAttribute('aria-expanded') === 'false';
+      toggle.click();
+      const reopened = !rail.hidden && Math.abs(rail.getBoundingClientRect().width - 232) <= 1;
+      return solidOk && closedOk && reopened;
+    })()`),
+  })
+
+  // 0.28.0 Stage D：设置页 180px 竖导航、顶栏搜索框、CLI 单行折叠与原位 AGY 权限
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && !!document.querySelector('.settings-btn')`)
+  await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
   await waitFor(`!!document.querySelector('.settings-hub-nav[role="tablist"]')`)
-  await waitFor(`(() => { const s = [...document.querySelectorAll('[data-provider-model]')].find(el => el.options.length > 1); return !!s; })()`)
+  // 等待默认模型目录读取与首轮重渲染收敛
+  await waitFor(`[...document.querySelectorAll('.provider-card [data-provider-model]')].some((s) => s.options.length > 1)`)
+  await new Promise(resolve => setTimeout(resolve, 120))
+  // 左侧 180px 竖导航（width >= 760）与 .settings-header 顶栏内的 .settings-search
+  const desktopSettingsNav = await evaluateApp(`(() => {
+    const view = document.querySelector('.settings-view.settings-hub');
+    const nav = document.querySelector('.settings-hub-nav[role="tablist"]');
+    const panels = document.querySelector('.settings-hub-panels');
+    const header = document.querySelector('.settings-header');
+    const search = document.querySelector('.settings-search');
+    const tabs = [...(nav?.querySelectorAll('[role="tab"]') || [])];
+    const rects = tabs.map((t) => t.getBoundingClientRect());
+    const navRect = nav?.getBoundingClientRect();
+    const panelsRect = panels?.getBoundingClientRect();
+    const headerRect = header?.getBoundingClientRect();
+    const viewCols = view ? getComputedStyle(view).gridTemplateColumns.split(' ').filter(Boolean) : [];
+    return {
+      viewColumns: viewCols.length,
+      firstColumnPx: viewCols.length ? Math.round(parseFloat(viewCols[0])) : 0,
+      navWidth: navRect ? Math.round(navRect.width) : 0,
+      orientation: nav?.getAttribute('aria-orientation') || '',
+      tabCount: tabs.length,
+      stacked: rects.length === 3 && rects.every((r, i) => i === 0 || r.top >= rects[i - 1].bottom - 1),
+      leftOfPanels: !!navRect && !!panelsRect && navRect.right <= panelsRect.left + 1 && navRect.top >= (headerRect?.bottom ?? 0) - 1,
+      headerSpansRow: !!headerRect && !!navRect && headerRect.width > navRect.width,
+      searchInHeader: !!search && !!header && search.parentElement === header && header.contains(search),
+      noHubToolbar: !document.querySelector('.settings-hub-toolbar'),
+    };
+  })()`)
+  report.cases.push({
+    name: "settings-nav-180-vertical-and-header-search",
+    ok: desktopSettingsNav.viewColumns === 2
+      && desktopSettingsNav.firstColumnPx === 180 && Math.abs(desktopSettingsNav.navWidth - 180) <= 1
+      && desktopSettingsNav.orientation === "vertical" && desktopSettingsNav.tabCount === 3
+      && desktopSettingsNav.stacked && desktopSettingsNav.leftOfPanels && desktopSettingsNav.headerSpansRow
+      && desktopSettingsNav.searchInHeader && desktopSettingsNav.noHubToolbar,
+    detail: desktopSettingsNav,
+  })
+  // 默认折叠态：单行卡片 .provider-body 全部 hidden，模型下拉不平铺
+  const collapsedProviders = await evaluateApp(`(() => {
+    const cards = [...document.querySelectorAll('.provider-card')];
+    const collapsed = cards.filter((c) => !c.classList.contains('is-expanded'));
+    const collapsedOk = collapsed.length > 0 && collapsed.every((c) => {
+      const body = c.querySelector('.provider-body');
+      const toggle = c.querySelector('.provider-head-toggle');
+      return !!body && body.hidden === true && toggle?.getAttribute('aria-expanded') === 'false';
+    });
+    const visibleModelSelects = [...document.querySelectorAll('.provider-card .provider-body [data-provider-model]')].filter((el) => el.getClientRects().length > 0).length;
+    const agyCard = document.querySelector('.provider-card[data-provider-id="antigravity"]');
+    return {
+      cards: cards.length,
+      collapsed: collapsed.length,
+      collapsedOk,
+      visibleModelSelects,
+      hasAgyCard: !!agyCard && agyCard.getClientRects().length > 0,
+      agyExpandedInitially: !!agyCard?.classList.contains('is-expanded'),
+    };
+  })()`)
+  // 点击 Antigravity 卡片 .provider-head-toggle：默认模型下拉与原位权限区同时可见
+  await evaluateApp(`(() => {
+    const card = document.querySelector('.provider-card[data-provider-id="antigravity"]');
+    const toggle = card?.querySelector('.provider-head-toggle');
+    if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+    return true;
+  })()`)
+  await waitFor(`(() => {
+    const card = document.querySelector('.provider-card[data-provider-id="antigravity"]');
+    const body = card?.querySelector('.provider-body');
+    const toggle = card?.querySelector('.provider-head-toggle');
+    const sel = card?.querySelector('[data-provider-model="antigravity"]');
+    const profile = card?.querySelector('[data-agy-profile]');
+    const opts = [...(profile?.querySelectorAll('[data-agy-profile-option]') || [])];
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    return card?.classList.contains('is-expanded') === true && toggle?.getAttribute('aria-expanded') === 'true'
+      && body?.hidden === false && visible(sel) && visible(profile) && opts.length === 3 && opts.every(visible);
+  })()`)
+  const expandedAgy = await evaluateApp(`(() => {
+    const card = document.querySelector('.provider-card[data-provider-id="antigravity"]');
+    const body = card?.querySelector('.provider-body');
+    const toggle = card?.querySelector('.provider-head-toggle');
+    const sel = card?.querySelector('[data-provider-model="antigravity"]');
+    const profile = card?.querySelector('[data-agy-profile]');
+    const opts = [...(profile?.querySelectorAll('[data-agy-profile-option]') || [])];
+    const visible = (el) => !!el && el.getClientRects().length > 0;
+    return {
+      expanded: card?.classList.contains('is-expanded') === true,
+      ariaExpanded: toggle?.getAttribute('aria-expanded') || '',
+      bodyHidden: body?.hidden ?? null,
+      modelVisible: visible(sel),
+      modelInBodyDefaults: !!sel && !!body && body.contains(sel) && !!body.querySelector('.provider-defaults')?.contains(sel),
+      modelValue: sel?.value ?? null,
+      modelOptions: sel?.options?.length ?? 0,
+      profileVisible: visible(profile),
+      profileInBody: !!profile && !!body && body.contains(profile),
+      options: opts.map((b) => ({ value: b.dataset.agyProfileOption || '', checked: b.getAttribute('aria-checked') || '', visible: visible(b) })),
+    };
+  })()`)
+  // 安全诊断 tab 不再重复渲染 [data-agy-profile]，仅保留 3 开关、看门狗与 Doctor
+  await evaluateApp(`document.querySelector('.settings-hub-nav [data-settings-nav="safety"]')?.click()`)
+  await waitFor(`document.querySelector('#settings-panel-safety')?.hidden === false`)
+  const safetyNoAgyProfile = await evaluateApp(`(() => {
+    const panel = document.querySelector('#settings-panel-safety');
+    if (!panel || panel.hidden) return { ok: false, reason: 'safety-panel-hidden' };
+    const switches = [...panel.querySelectorAll('input[data-feature-switch]')].map((i) => i.dataset.featureSwitch).sort();
+    const profilesInSafety = panel.querySelectorAll('[data-agy-profile], [data-agy-profile-option]').length;
+    const profilesTotal = document.querySelectorAll('[data-agy-profile]').length;
+    const agyCard = document.querySelector('.provider-card[data-provider-id="antigravity"]');
+    const text = panel.textContent || '';
+    return {
+      switches,
+      profilesInSafety,
+      profilesTotal,
+      profileOnlyInline: profilesTotal === 1 && !!agyCard && agyCard.contains(document.querySelector('[data-agy-profile]')),
+      hasWatchdog: text.includes('看门狗') && panel.querySelectorAll('.form-grid input, .form-grid select').length >= 4,
+      hasDoctor: !!panel.querySelector('[data-doctor-section]') && !!panel.querySelector('[data-doctor-run]'),
+      sections: ['运行开关', '看门狗', 'Doctor'].every((label) => text.includes(label)),
+      mentionsInline: text.includes('CLI 团队'),
+    };
+  })()`)
+  const agyOptionValues = expandedAgy.options.map((o) => o.value).sort()
+  report.cases.push({
+    name: "settings-cli-single-row-collapse-and-inline-agy",
+    ok: collapsedProviders.collapsedOk && collapsedProviders.visibleModelSelects === 0 && collapsedProviders.hasAgyCard
+      && !collapsedProviders.agyExpandedInitially
+      && expandedAgy.expanded && expandedAgy.ariaExpanded === "true" && expandedAgy.bodyHidden === false
+      && expandedAgy.modelVisible && expandedAgy.modelInBodyDefaults && expandedAgy.modelOptions > 1
+      && expandedAgy.profileVisible && expandedAgy.profileInBody && expandedAgy.options.length === 3
+      && expandedAgy.options.every((o) => o.visible) && agyOptionValues.join(",") === "scoped,strict,unrestricted"
+      && expandedAgy.options.filter((o) => o.checked === "true").length === 1
+      && safetyNoAgyProfile.ok !== false && safetyNoAgyProfile.profilesInSafety === 0
+      && safetyNoAgyProfile.profileOnlyInline
+      && safetyNoAgyProfile.switches.join(",") === "antigravityAcpTransport,doubaoAcpTransport,taskWatchdog"
+      && safetyNoAgyProfile.hasWatchdog && safetyNoAgyProfile.hasDoctor && safetyNoAgyProfile.sections && safetyNoAgyProfile.mentionsInline,
+    detail: { collapsedProviders, expandedAgy, safetyNoAgyProfile },
+  })
+
+  // 2. Settings: 3-group ARIA APG tabs, keyboard nav, 3 user switches, 3+system solid themes
+  await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
+  await waitFor(`!!document.querySelector('.settings-hub-nav[role="tablist"]')`)
+  // 0.28.0 设置卡片为单行折叠态：先展开 codebuddy 卡片再读取模型下拉
+  await evaluateApp(`(() => {
+    const card = document.querySelector('.provider-card[data-provider-id="codebuddy"]') || document.querySelector('.provider-card');
+    if (!card) return false;
+    const toggle = card.querySelector('.provider-head-toggle');
+    if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+    return true;
+  })()`)
+  await waitFor(`(() => { const cards = [...document.querySelectorAll('.provider-card')]; return cards.some(c => { const b = c.querySelector('.provider-body'); const s = c.querySelector('[data-provider-model]'); return (!b || !b.hidden) && !!s && s.options.length > 1; }); })()`)
   const modelAndAvatarCheck = await evaluateApp(`(() => {
     const pops = [...document.querySelectorAll('[data-avatar-popover]')];
     const triggers = [...document.querySelectorAll('[data-avatar-trigger]')];
@@ -306,7 +498,8 @@ try {
     const opened = !pops[0].hidden && triggers[0].getAttribute('aria-expanded') === 'true';
     triggers[0].click();
     const closed = pops[0].hidden && triggers[0].getAttribute('aria-expanded') === 'false';
-    const sel = [...document.querySelectorAll('[data-provider-model]')].find((el) => el.options.length > 1);
+    const expandedCard = [...document.querySelectorAll('.provider-card')].find(c => { const b = c.querySelector('.provider-body'); const s = c.querySelector('[data-provider-model]'); return (!b || !b.hidden) && s && s.options.length > 1; });
+    const sel = expandedCard?.querySelector('[data-provider-model]') || [...document.querySelectorAll('[data-provider-model]')].find((el) => el.options.length > 1);
     if (!sel) return { ok: false, reason: 'missing-model-options' };
     const nextOpt = [...sel.options].find((o) => o.value && o.value !== sel.value);
     if (!nextOpt) return { ok: false, reason: 'no-alternate-model' };
@@ -385,7 +578,7 @@ try {
   })
 
   // Safety tab: 3 user switches, no WSL/mergeWorktreeReview switches
-  await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
+  await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
   await waitFor(`!!document.querySelector('.settings-hub-nav [data-settings-nav="safety"]')`)
   await evaluateApp(`document.querySelector('.settings-hub-nav [data-settings-nav="safety"]')?.click()`)
   await waitFor(`document.querySelectorAll('input[data-feature-switch]').length === 3`)
@@ -430,15 +623,53 @@ try {
     ok: delegateHiddenBefore,
   })
 
-  // 4. Narrow drawer / mobile widths zero overflow
-  for (const [w, h, view] of [[480, 900, "flow"], [320, 700, "flow"], [480, 900, "chat"]]) {
-    await navigate(`${preview.url}/?theme=dark&view=${view}&preset=graphite`, w, h)
-    await waitFor(view === "flow" ? `!!document.querySelector('.flow-root')` : `!!document.querySelector('.chat-view')`)
-    report.cases.push({ name: `narrow-${view}-${w}-no-overflow`, ok: true, noOverflow: await noOverflow() })
+  // 4. 窄屏设置页零溢出（480px 覆盖全部 3 个 tab；对话与流程的五档宽度矩阵见下方 multi-viewport 用例）
+  await navigate(`${preview.url}/?theme=dark&view=chat&preset=graphite`, 480, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && !!document.querySelector('.settings-btn')`)
+  await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
+  await waitFor(`!!document.querySelector('.settings-hub-nav[role="tablist"]')`)
+  const narrowSettingsOverflow = []
+  for (const key of ["teams", "appearance", "safety"]) {
+    await evaluateApp(`document.querySelector('.settings-hub-nav [data-settings-nav="${key}"]')?.click()`)
+    await waitFor(`(() => { const panel = document.querySelector('#settings-panel-${key}'); return !!panel && panel.hidden === false; })()`)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    narrowSettingsOverflow.push({ tab: key, noOverflow: await noOverflow() })
   }
-  await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
-  await waitFor(`!!document.querySelector('.settings-hub')`)
-  report.cases.push({ name: "narrow-settings-480-no-overflow", ok: true, noOverflow: await noOverflow() })
+  report.cases.push({
+    name: "narrow-settings-480-no-overflow",
+    ok: narrowSettingsOverflow.every((item) => item.noOverflow),
+    noOverflow: narrowSettingsOverflow.every((item) => item.noOverflow),
+    detail: narrowSettingsOverflow,
+  })
+  // 0.28.0 Stage D：width < 760 时竖导航转为横向 3 列分段胶囊
+  const narrowSettingsNav = await evaluateApp(`(() => {
+    const view = document.querySelector('.settings-view.settings-hub');
+    const nav = document.querySelector('.settings-hub-nav[role="tablist"]');
+    const panels = document.querySelector('.settings-hub-panels');
+    const tabs = [...(nav?.querySelectorAll('[role="tab"]') || [])];
+    const rects = tabs.map((t) => t.getBoundingClientRect());
+    const navRect = nav?.getBoundingClientRect();
+    const panelsRect = panels?.getBoundingClientRect();
+    const navCols = nav ? getComputedStyle(nav).gridTemplateColumns.split(' ').filter(Boolean) : [];
+    const viewCols = view ? getComputedStyle(view).gridTemplateColumns.split(' ').filter(Boolean) : [];
+    const widths = rects.map((r) => Math.round(r.width));
+    return {
+      navColumns: navCols.length,
+      viewColumns: viewCols.length,
+      tabCount: tabs.length,
+      widths,
+      sameRow: rects.length === 3 && rects.every((r) => Math.abs(r.top - rects[0].top) <= 1),
+      leftToRight: rects.length === 3 && rects[0].left < rects[1].left && rects[1].left < rects[2].left,
+      equalWidth: widths.length === 3 && Math.max(...widths) - Math.min(...widths) <= 2,
+      belowNav: !!navRect && !!panelsRect && panelsRect.top >= navRect.bottom - 1,
+    };
+  })()`)
+  report.cases.push({
+    name: "settings-nav-480-horizontal-three-column-capsule",
+    ok: narrowSettingsNav.navColumns === 3 && narrowSettingsNav.viewColumns === 1 && narrowSettingsNav.tabCount === 3
+      && narrowSettingsNav.sameRow && narrowSettingsNav.leftToRight && narrowSettingsNav.equalWidth && narrowSettingsNav.belowNav,
+    detail: narrowSettingsNav,
+  })
 
   // 4b. Preview query appearance dimensions + legacy preset compatibility
   await navigate(`${preview.url}/?theme=dark&view=flow&material=liquid-glass&palette=warm&accent=amber`, 1200, 900)
@@ -658,13 +889,13 @@ try {
   // 4g. Chat right-side flow drawer collapse / expand
   await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
   await waitFor(`!!document.querySelector('.chat-view') && !document.querySelector('#flow-drawer')?.hidden`)
+  // 0.28.0 抽屉边界以 46px .topbar 下沿与 .stage-body 下沿（替代已删除的 controlbar/statusbar）为基准
   const drawerBefore = await evaluateApp(`(() => {
     const d = document.querySelector('#flow-drawer');
     const b = d?.querySelector('.flow-drawer-body');
-    const t = document.querySelector('[data-flow-drawer-toggle]');
-    const cb = document.querySelector('.controlbar')?.getBoundingClientRect();
-    const sb = document.querySelector('.statusbar')?.getBoundingClientRect();
-    const st = document.querySelector('[data-view-tab="settings"]')?.getBoundingClientRect();
+    const t = document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]');
+    const tb = document.querySelector('.topbar')?.getBoundingClientRect();
+    const stage = document.querySelector('.stage-body')?.getBoundingClientRect();
     const dr = d?.getBoundingClientRect();
     return {
       visible: !!d && !d.hidden,
@@ -674,20 +905,19 @@ try {
       height: dr ? Math.round(dr.height) : 0,
       top: dr ? Math.round(dr.top) : 0,
       bottom: dr ? Math.round(dr.bottom) : 0,
-      controlbarBottom: cb ? Math.round(cb.bottom) : 0,
-      statusbarTop: sb ? Math.round(sb.top) : 0,
-      settingsRight: st ? Math.round(st.right) : 0,
+      topbarBottom: tb ? Math.round(tb.bottom) : 0,
+      stageBottom: stage ? Math.round(stage.bottom) : window.innerHeight,
       expanded: t?.getAttribute('aria-expanded'),
     };
   })()`)
-  await evaluateApp(`document.querySelector('[data-flow-drawer-toggle]')?.click()`)
+  await evaluateApp(`(document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]'))?.click()`)
   await waitFor(`document.querySelector('#flow-drawer')?.dataset.open === 'true' && document.querySelector('#flow-drawer .flow-drawer-body')?.hidden === false && !!document.querySelector('#flow-drawer .flow-root')`)
   const drawerExpanded = await evaluateApp(`(() => {
     const d = document.querySelector('#flow-drawer');
     const b = d.querySelector('.flow-drawer-body');
-    const t = document.querySelector('[data-flow-drawer-toggle]');
-    const cb = document.querySelector('.controlbar')?.getBoundingClientRect();
-    const sb = document.querySelector('.statusbar')?.getBoundingClientRect();
+    const t = document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]');
+    const tb = document.querySelector('.topbar')?.getBoundingClientRect();
+    const stage = document.querySelector('.stage-body')?.getBoundingClientRect();
     const dr = d.getBoundingClientRect();
     return {
       open: d.dataset.open,
@@ -695,8 +925,8 @@ try {
       width: Math.round(dr.width),
       top: Math.round(dr.top),
       bottom: Math.round(dr.bottom),
-      controlbarBottom: cb ? Math.round(cb.bottom) : 0,
-      statusbarTop: sb ? Math.round(sb.top) : 0,
+      topbarBottom: tb ? Math.round(tb.bottom) : 0,
+      stageBottom: stage ? Math.round(stage.bottom) : window.innerHeight,
       expanded: t?.getAttribute('aria-expanded'),
       nodes: d.querySelectorAll('.flow-node').length,
       contentChildren: d.querySelector('.flow-drawer-scroll')?.children.length ?? 0,
@@ -707,7 +937,7 @@ try {
   const drawerCollapsed = await evaluateApp(`(() => {
     const d = document.querySelector('#flow-drawer');
     const b = d.querySelector('.flow-drawer-body');
-    const t = document.querySelector('[data-flow-drawer-toggle]');
+    const t = document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]');
     const dr = d.getBoundingClientRect();
     return { open: d.dataset.open, bodyHidden: b.hidden, width: Math.round(dr.width), height: Math.round(dr.height), expanded: t?.getAttribute('aria-expanded'), contentChildren: d.querySelector('.flow-drawer-scroll')?.children.length ?? 0 };
   })()`)
@@ -715,9 +945,9 @@ try {
     name: "chat-flow-drawer-collapse-expand",
     ok: drawerBefore.visible && drawerBefore.open === "false" && drawerBefore.bodyHidden === true && drawerBefore.width <= 60
       && drawerBefore.height > 0 && drawerBefore.height <= 140
-      && drawerBefore.top >= drawerBefore.controlbarBottom - 1 && drawerBefore.bottom <= drawerBefore.statusbarTop + 1
+      && drawerBefore.top >= drawerBefore.topbarBottom - 1 && drawerBefore.bottom <= drawerBefore.stageBottom + 1
       && drawerExpanded.open === "true" && drawerExpanded.bodyHidden === false && drawerExpanded.width >= 300 && drawerExpanded.width <= 340
-      && drawerExpanded.top >= drawerExpanded.controlbarBottom - 1 && drawerExpanded.bottom <= drawerExpanded.statusbarTop + 1
+      && drawerExpanded.top >= drawerExpanded.topbarBottom - 1 && drawerExpanded.bottom <= drawerExpanded.stageBottom + 1
       && drawerExpanded.nodes >= 1 && drawerExpanded.contentChildren >= 1 && drawerExpanded.expanded === "true"
       && drawerCollapsed.open === "false" && drawerCollapsed.bodyHidden === true && drawerCollapsed.width <= 60
       && drawerCollapsed.height > 0 && drawerCollapsed.height <= 140
@@ -777,6 +1007,459 @@ try {
       && codexTask?.model === "gpt-5.5-mini" && codexTask?.reasoningEffort === "high" && codexTask?.contextWindow === "400k"
       && Boolean(meetingResponse.workerOverrides && meetingResponse.workerOverrides.codex),
     detail: meetingResponse,
+  })
+
+  // ---- W2A-3 新增 5 组关键用例 ----
+
+  // A1-H1：团队覆写随 team_conductor_meeting 透传 workerOverrides
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && (document.querySelectorAll('#chat-model option').length || 0) > 1`)
+  await evaluateApp(`document.querySelector('[data-chat-mode-toggle="team"]')?.click()`)
+  try {
+    await waitFor(`document.querySelector('.chat-view')?.dataset.chatMode === 'team' && document.querySelectorAll('[data-team-bar] [data-team-member]').length >= 2 && [...document.querySelectorAll('[data-team-bar] [data-member-model]')].some(s => [...s.options].some(o => o.value))`, 8000)
+  } catch {}
+  // OD-10：内嵌团队条头部保留 [data-conductor-provider] 下拉
+  report.cases.push({
+    name: "team-bar-embedded-conductor-provider-od10",
+    ok: await evaluateApp(`(() => {
+      const bar = document.querySelector('[data-team-bar]');
+      const sel = bar?.querySelector('select[data-conductor-provider]') || document.querySelector('select[data-conductor-provider]');
+      if (!bar || !sel || bar.hidden === true) return false;
+      const cs = getComputedStyle(bar);
+      return sel.options.length >= 2 && !!sel.value && (sel.getAttribute('aria-label') || '').includes('主控') && (cs.backdropFilter || 'none') === 'none';
+    })()`),
+  })
+  const overrideTopic = `覆写透传议题 ${Date.now()}`
+  const overrideSetup = await evaluateApp(`(() => {
+    const topic = ${JSON.stringify(overrideTopic)};
+    const members = [...document.querySelectorAll('[data-team-bar] [data-team-member]')];
+    let chosen = null;
+    for (const m of members) {
+      const pid = m.dataset.teamMember;
+      const ms = document.querySelector('[data-member-model="' + pid + '"]');
+      if (ms && [...ms.options].some(o => o.value)) { chosen = { pid, ms }; break; }
+    }
+    if (!chosen) {
+      for (const m of members) {
+        const pid = m.dataset.teamMember;
+        const es = document.querySelector('[data-member-effort="' + pid + '"]');
+        if (es && [...es.options].some(o => o.value)) { chosen = { pid, ms: null }; break; }
+      }
+    }
+    if (!chosen) return { ok: false, reason: 'no-overridable-member' };
+    const pid = chosen.pid, ms = chosen.ms;
+    const wrap = document.querySelector('[data-team-bar] [data-team-member="' + pid + '"]');
+    const chip = wrap?.querySelector('[data-team-chip]');
+    if (chip && chip.getAttribute('aria-pressed') !== 'true') chip.click();
+    const gear = document.querySelector('[data-member-settings="' + pid + '"]');
+    const pop = document.querySelector('[data-member-override="' + pid + '"]');
+    const cb = document.querySelector('[data-member-use-default="' + pid + '"]');
+    const dot = document.querySelector('[data-override-dot="' + pid + '"]');
+    if (!gear || !pop || !cb || !dot) return { ok: false, reason: 'missing-controls', pid };
+    if (pop.hidden) gear.click();
+    if (pop.hidden) return { ok: false, reason: 'popover-closed', pid };
+    cb.checked = false;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    let pickedModel = '';
+    if (ms) {
+      const opts = [...ms.options].filter(o => o.value);
+      const alt = opts.find(o => o.value !== ms.value) || opts[0];
+      if (alt) { ms.value = alt.value; ms.dispatchEvent(new Event('change', { bubbles: true })); pickedModel = ms.value; }
+    }
+    if (!pickedModel) {
+      const es = document.querySelector('[data-member-effort="' + pid + '"]');
+      const opt = es && [...es.options].find(o => o.value && o.value !== es.value);
+      if (es && opt) { es.value = opt.value; es.dispatchEvent(new Event('change', { bubbles: true })); }
+    }
+    const dotOn = !dot.hidden && wrap?.dataset.overridden === 'true';
+    gear.click();
+    const input = document.querySelector('.chat-input, [data-chat-input]');
+    input.value = topic;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const sendBtn = [...document.querySelectorAll('.chat-actions button')].find(b => /发起会议|发送/.test(b.textContent || '') && !b.disabled);
+    if (!sendBtn) return { ok: false, reason: 'send-disabled', pid };
+    sendBtn.click();
+    return { ok: true, pid, pickedModel, dotOn, chipSelected: chip?.getAttribute('aria-pressed') === 'true' };
+  })()`)
+  let meetingCall = null
+  const meetingDeadline = Date.now() + 8000
+  while (Date.now() < meetingDeadline) {
+    meetingCall = await evaluate(`(() => {
+      const list = Array.isArray(window.__toolCalls) ? window.__toolCalls : [];
+      const hits = list.filter(c => c && c.name === 'team_conductor_meeting' && c.args && c.args.topic === ${JSON.stringify(overrideTopic)});
+      return hits.length ? hits[hits.length - 1] : null;
+    })()`)
+    if (meetingCall) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  const ovPatch = meetingCall?.args?.workerOverrides?.[overrideSetup.pid]
+  const ovNonEmpty = ovPatch && typeof ovPatch === "object" ? Object.values(ovPatch).some(v => typeof v === "string" && v.trim().length > 0) : false
+  report.cases.push({
+    name: "chat-team-override-sent-to-meeting",
+    ok: Boolean(overrideSetup.ok && overrideSetup.dotOn && overrideSetup.chipSelected && meetingCall && ovNonEmpty)
+      && Array.isArray(meetingCall?.args?.workerProviderIds) && meetingCall.args.workerProviderIds.includes(overrideSetup.pid)
+      && (!overrideSetup.pickedModel || ovPatch.model === overrideSetup.pickedModel),
+    detail: { overrideSetup, toolCallsCount: await evaluate(`Array.isArray(window.__toolCalls) ? window.__toolCalls.length : -1`), meetingArgs: meetingCall?.args ?? null },
+  })
+
+  // Stage C 状态提升：团队模式/参会成员/覆写琥珀点/草稿在设置页往返后全部保留
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view')`)
+  await evaluateApp(`document.querySelector('[data-chat-mode-toggle="team"]')?.click()`)
+  try {
+    await waitFor(`document.querySelector('.chat-view')?.dataset.chatMode === 'team' && document.querySelectorAll('[data-team-bar] [data-team-chip]').length >= 2`)
+  } catch {}
+  const draftSetup = await evaluateApp(`(() => {
+    const chips = [...document.querySelectorAll('[data-team-bar] [data-team-chip]')];
+    const unselected = chips.find(c => c.getAttribute('aria-pressed') !== 'true');
+    if (unselected) unselected.click();
+    const selectedIds = [...document.querySelectorAll('[data-team-bar] [data-team-chip]')]
+      .filter(c => c.getAttribute('aria-pressed') === 'true').map(c => c.dataset.teamChip).sort();
+    let pid = selectedIds[0] || '';
+    for (const id of selectedIds) {
+      const ms = document.querySelector('[data-member-model="' + id + '"]');
+      if (ms && [...ms.options].some(o => o.value)) { pid = id; break; }
+    }
+    const ms = document.querySelector('[data-member-model="' + pid + '"]');
+    const gear = document.querySelector('[data-member-settings="' + pid + '"]');
+    const cb = document.querySelector('[data-member-use-default="' + pid + '"]');
+    if (!pid || !gear || !cb || !ms) return { ok: false, reason: 'missing-override-controls' };
+    if (gear.getAttribute('aria-expanded') !== 'true') gear.click();
+    cb.checked = false;
+    cb.dispatchEvent(new Event('change', { bubbles: true }));
+    const alt = [...ms.options].find(o => o.value && o.value !== ms.value) || [...ms.options].find(o => o.value);
+    if (alt) { ms.value = alt.value; ms.dispatchEvent(new Event('change', { bubbles: true })); }
+    const pickedModel = ms.value;
+    if (!pickedModel) {
+      const es = document.querySelector('[data-member-effort="' + pid + '"]');
+      const opt = es && [...es.options].find(o => o.value && o.value !== es.value);
+      if (es && opt) { es.value = opt.value; es.dispatchEvent(new Event('change', { bubbles: true })); }
+    }
+    const dot = document.querySelector('[data-override-dot="' + pid + '"]');
+    const dotBefore = !!dot && !dot.hidden;
+    if (gear.getAttribute('aria-expanded') === 'true') gear.click();
+    const draft = '团队草稿往返保留 ' + Date.now();
+    const input = document.querySelector('.chat-input, [data-chat-input]');
+    input.value = draft;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    return { ok: selectedIds.length >= 2 && dotBefore && Boolean(input.value), pid, selectedIds, pickedModel, draft };
+  })()`)
+  await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
+  await waitFor(`!!document.querySelector('.settings-hub')`)
+  await evaluateApp(`(() => {
+    const back = [...document.querySelectorAll('.settings-header button, .settings-hub button')].find(b => (b.textContent || '').includes('返回'));
+    if (back) back.click();
+    else (document.querySelector('.topbar [data-view-tab="chat"]') || document.querySelector('.settings-btn'))?.click();
+    return true;
+  })()`)
+  try {
+    await waitFor(`!document.querySelector('.settings-hub') && !!document.querySelector('.chat-view') && document.querySelectorAll('[data-team-bar] [data-team-member]').length >= 2`)
+  } catch {}
+  await new Promise(resolve => setTimeout(resolve, 250))
+  const roundtripAfter = await evaluateApp(`(() => {
+    const root = document.querySelector('.chat-view');
+    const pid = ${JSON.stringify(draftSetup.pid || "")};
+    const wrap = pid ? document.querySelector('[data-team-bar] [data-team-member="' + pid + '"]') : null;
+    const dot = pid ? document.querySelector('[data-override-dot="' + pid + '"]') : null;
+    const cb = pid ? document.querySelector('[data-member-use-default="' + pid + '"]') : null;
+    const ms = pid ? document.querySelector('[data-member-model="' + pid + '"]') : null;
+    return {
+      chatMode: root?.dataset.chatMode,
+      teamPressed: document.querySelector('[data-chat-mode-toggle="team"]')?.getAttribute('aria-pressed'),
+      selectedIds: [...document.querySelectorAll('[data-team-bar] [data-team-chip]')].filter(c => c.getAttribute('aria-pressed') === 'true').map(c => c.dataset.teamChip).sort(),
+      inputValue: document.querySelector('.chat-input, [data-chat-input]')?.value ?? null,
+      dotVisible: !!dot && !dot.hidden,
+      overridden: wrap?.dataset.overridden ?? null,
+      useDefaultChecked: cb?.checked ?? null,
+      modelValue: ms?.value ?? null,
+    };
+  })()`)
+  report.cases.push({
+    name: "settings-roundtrip-keeps-team-draft",
+    ok: Boolean(draftSetup.ok)
+      && roundtripAfter.chatMode === "team" && roundtripAfter.teamPressed === "true"
+      && JSON.stringify(roundtripAfter.selectedIds) === JSON.stringify(draftSetup.selectedIds)
+      && roundtripAfter.inputValue === draftSetup.draft
+      && roundtripAfter.dotVisible && roundtripAfter.overridden === "true" && roundtripAfter.useDefaultChecked === false
+      && (!draftSetup.pickedModel || roundtripAfter.modelValue === draftSetup.pickedModel),
+    detail: { draftSetup, roundtripAfter },
+  })
+
+  // Stage C tool-group：连续 tool 聚合组展开态在流式追加后存活，且 unchanged/幂等刷新零 DOM mutation
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view')`)
+  const tgTaskId = `task_tg_${Date.now()}`
+  await evaluate(`(() => {
+    const frame = document.getElementById('app');
+    const now = new Date().toISOString();
+    const task = {
+      id: ${JSON.stringify(tgTaskId)}, runId: 'run_tg_check', sessionId: snapshot.currentSessionId || 'session_demo',
+      providerId: 'claude', providerName: 'Claude Code', title: '工具分组流式测试', prompt: '连续执行多个工具',
+      mode: 'read', model: '', reasoningEffort: '', contextWindow: '', status: 'running',
+      createdAt: now, startedAt: now, cwd: 'D:/workspace/demo', dependsOn: [], executionMode: 'standalone',
+      resumeMode: 'none', origin: 'chat', skillIds: [], injectedSkills: [],
+      events: [
+        { seq: 1, at: now, type: 'message', role: 'user', text: '连续执行多个工具检查' },
+        { seq: 2, at: now, type: 'tool', role: 'assistant', text: '工具调用: Read src/a.ts' },
+        { seq: 3, at: now, type: 'tool', role: 'assistant', text: '工具调用: Read src/b.ts' },
+        { seq: 4, at: now, type: 'tool', role: 'assistant', text: '工具调用: Grep target' }
+      ],
+      progress: { phase: 'working', label: '执行中' }
+    };
+    snapshot.tasks = [...snapshot.tasks.filter(t => t.id !== task.id), task];
+    snapshot.revision += 1;
+    frame.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [], structuredContent: { ...snapshot, view: '预览' } } }, '*');
+    return true;
+  })()`)
+  try {
+    await waitFor(`[...(document.querySelector('#chat-session')?.options ?? [])].some(o => o.value === ${JSON.stringify(tgTaskId)})`, 8000)
+    await evaluateApp(`(() => { const s = document.querySelector('#chat-session'); s.value = ${JSON.stringify(tgTaskId)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`)
+    await waitFor(`document.querySelectorAll('.chat-tool-group').length >= 1`, 8000)
+  } catch {}
+  const tgOpenBefore = await evaluateApp(`(() => {
+    const g = document.querySelector('.chat-tool-group');
+    if (!g) return { ok: false };
+    const det = g.tagName === 'DETAILS' ? g : (g.querySelector('details') || g);
+    if (!det.open) det.open = true;
+    det.dispatchEvent(new Event('toggle'));
+    return { ok: det.open === true, key: g.getAttribute('data-tool-group-key') || '', count: document.querySelectorAll('.chat-tool-group').length };
+  })()`)
+  // 展开状态下先测真实 unchanged 轮询零 DOM 变更（paint=0）
+  await evaluateApp(`(() => {
+    const win = document.defaultView, stream = document.querySelector('.chat-stream');
+    win.__tgUnchangedMut = 0;
+    const Obs = win.MutationObserver || MutationObserver;
+    win.__tgUnchangedObs = new Obs(list => { for (const m of list) if (m.type === 'childList' || m.type === 'characterData') win.__tgUnchangedMut += 1; });
+    win.__tgUnchangedObs.observe(stream, { childList: true, subtree: true, characterData: true });
+    return true;
+  })()`)
+  const tgCallsBase = await evaluate(`window.__snapshotCalls || 0`)
+  const tgUnchangedBase = await evaluate(`window.__snapshotUnchangedCalls || 0`)
+  const tgPollDeadline = Date.now() + 9000
+  while (Date.now() < tgPollDeadline) {
+    const cur = await evaluate(`({ calls: window.__snapshotCalls || 0, unchanged: window.__snapshotUnchangedCalls || 0 })`)
+    if (cur.calls >= tgCallsBase + 2 && cur.unchanged >= tgUnchangedBase + 2) break
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  const tgPollDelta = await evaluate(`({ calls: (window.__snapshotCalls || 0) - ${tgCallsBase}, unchanged: (window.__snapshotUnchangedCalls || 0) - ${tgUnchangedBase}, mut: document.querySelector('#app').contentWindow.__tgUnchangedMut })`)
+  await evaluateApp(`(() => { const win = document.defaultView; win.__tgUnchangedObs?.disconnect(); return true; })()`)
+
+  // 流式追加第 4 条连续 tool 事件，验证同一 groupKey 仍保持 open
+  await evaluate(`(() => {
+    const frame = document.getElementById('app');
+    const t = snapshot.tasks.find(item => item.id === ${JSON.stringify(tgTaskId)});
+    if (!t) return false;
+    const nextSeq = (t.events.at(-1)?.seq || 0) + 1;
+    t.events.push({ seq: nextSeq, at: new Date().toISOString(), type: 'tool', role: 'assistant', text: '工具调用: Read appended-stream-marker.ts' });
+    snapshot.revision += 1;
+    frame.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [], structuredContent: { ...snapshot, view: '预览' } } }, '*');
+    return true;
+  })()`)
+  try {
+    await waitFor(`(document.querySelector('.chat-stream')?.textContent || '').includes('appended-stream-marker')`, 6000)
+  } catch {}
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const tgAfterAppend = await evaluateApp(`(() => {
+    const groups = [...document.querySelectorAll('.chat-tool-group')];
+    const key = ${JSON.stringify(tgOpenBefore.key || "")};
+    const g = (key && groups.find(el => (el.getAttribute('data-tool-group-key') || '') === key)) || groups[0];
+    if (!g) return { found: false };
+    const det = g.tagName === 'DETAILS' ? g : (g.querySelector('details') || g);
+    return { found: true, sameKey: (g.getAttribute('data-tool-group-key') || '') === key, open: det.open === true, streamHasNew: (document.querySelector('.chat-stream')?.textContent || '').includes('appended-stream-marker') };
+  })()`)
+  // syncStream 幂等：同事件序列仅递增 revision 的重复快照不应重建对话流 DOM，且展开态不变
+  await evaluateApp(`(() => {
+    const win = document.defaultView, stream = document.querySelector('.chat-stream');
+    win.__tgIdemMut = 0;
+    const Obs = win.MutationObserver || MutationObserver;
+    win.__tgIdemObs = new Obs(list => { for (const m of list) if (m.type === 'childList' || m.type === 'characterData') win.__tgIdemMut += 1; });
+    win.__tgIdemObs.observe(stream, { childList: true, subtree: true, characterData: true });
+    return true;
+  })()`)
+  await evaluate(`(() => {
+    const frame = document.getElementById('app');
+    for (let i = 0; i < 3; i += 1) {
+      snapshot.revision += 1;
+      frame.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [], structuredContent: { ...snapshot, view: '预览幂等' } } }, '*');
+    }
+    return true;
+  })()`)
+  await new Promise(resolve => setTimeout(resolve, 350))
+  const tgIdemResult = await evaluateApp(`(() => {
+    const win = document.defaultView;
+    win.__tgIdemObs?.disconnect();
+    const groups = [...document.querySelectorAll('.chat-tool-group')];
+    const key = ${JSON.stringify(tgOpenBefore.key || "")};
+    const g = (key && groups.find(el => (el.getAttribute('data-tool-group-key') || '') === key)) || groups[0];
+    const det = g ? (g.tagName === 'DETAILS' ? g : (g.querySelector('details') || g)) : null;
+    return { mut: win.__tgIdemMut, open: !!det && det.open === true };
+  })()`)
+  report.cases.push({
+    name: "tool-group-open-state-survives-stream",
+    ok: tgOpenBefore.ok && tgPollDelta.unchanged >= 2 && tgPollDelta.mut === 0
+      && tgAfterAppend.found && tgAfterAppend.open && tgAfterAppend.sameKey && tgAfterAppend.streamHasNew
+      && tgIdemResult.mut === 0 && tgIdemResult.open,
+    detail: { tgOpenBefore, tgPollDelta, tgAfterAppend, tgIdemResult },
+  })
+
+  // OD-12 极光合成对比度：4 色板 × 5 强调色 + solid / reduced-transparency / reduced-effects 下 opacity=0
+  const palettes = [["obsidian", "dark"], ["warm", "dark"], ["crystal", "light"], ["alabaster", "light"]]
+  const accents = ["cobalt", "cyan", "amber", "emerald", "iris"]
+  const auroraCombos = []
+  for (const [palette, themeAlias] of palettes) {
+    for (const accent of accents) {
+      await navigate(`${preview.url}/?theme=${themeAlias}&view=chat&material=obsidian-prism&palette=${palette}&accent=${accent}`, 1200, 900)
+      try {
+        await waitFor(`document.documentElement.dataset.palette === ${JSON.stringify(palette)} && document.documentElement.dataset.accent === ${JSON.stringify(accent)}`, 8000)
+      } catch {}
+      const m = await evaluateApp(`(() => {
+        const cs = getComputedStyle(document.documentElement);
+        const parseRgb = (input) => {
+          const s = String(input || '').trim();
+          if (!s) return null;
+          if (s[0] === '#') {
+            const full = s.length === 4 ? s.slice(1).split('').map(c => c + c).join('') : s.slice(1);
+            return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+          }
+          const parts = s.split(/[^0-9.]+/).filter(Boolean).map(Number).filter(Number.isFinite);
+          return parts.length >= 3 ? parts.slice(0, 3) : null;
+        };
+        const comp = (fg, bg, a) => fg.map((v, i) => v * a + bg[i] * (1 - a));
+        const lum = (rgb) => { const l = rgb.map((v) => { const ch = v / 255; return ch <= 0.03928 ? ch / 12.92 : ((ch + 0.055) / 1.055) ** 2.4; }); return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]; };
+        const ratio = (a, b) => { const la = lum(a), lb = lum(b); const hi = Math.max(la, lb), lo = Math.min(la, lb); return (hi + 0.05) / (lo + 0.05); };
+        const bg = parseRgb(cs.getPropertyValue('--bg-canvas'));
+        const ink1 = parseRgb(cs.getPropertyValue('--ink-1'));
+        const ink2 = parseRgb(cs.getPropertyValue('--ink-2'));
+        const stops = [1, 2, 3].map(i => parseRgb(cs.getPropertyValue('--aurora-' + i + '-rgb')));
+        const liveOpacity = parseFloat(cs.getPropertyValue('--aurora-opacity'));
+        if (!bg || !ink1 || !ink2 || stops.some(s => !s)) return { ok: false, reason: 'token-parse-failed', bg, ink1, ink2, stops };
+        // 名义极光强度（obsidian 0.45，其余 0.4）：--ink-1 按单层 rgb(r g b / opacity) 与 --bg-canvas 合成最严苛校验；
+        // .aurora-backdrop 自身 opacity: var(--aurora-opacity) 叠加渐变 alpha，故 --ink-2 按实际两层合成有效 alpha 校验。
+        const nominalAlpha = ${JSON.stringify(palette)} === 'obsidian' ? 0.45 : 0.4;
+        const effAlpha = nominalAlpha * nominalAlpha;
+        const ink1Ratios = [...stops.map(s => ratio(ink1, comp(s, bg, nominalAlpha))), ratio(ink1, bg)];
+        const ink2Ratios = [...stops.map(s => ratio(ink2, comp(s, bg, effAlpha))), ratio(ink2, bg)];
+        const minInk1 = Math.min(...ink1Ratios), minInk2 = Math.min(...ink2Ratios);
+        return { ok: minInk1 >= 4.5 && minInk2 >= 4.5, liveOpacity, minInk1, minInk2 };
+      })()`)
+      auroraCombos.push({ palette, accent, ...m, minInk1: m?.minInk1 ? Number(m.minInk1.toFixed(2)) : m?.minInk1, minInk2: m?.minInk2 ? Number(m.minInk2.toFixed(2)) : m?.minInk2, ok: Boolean(m?.ok) })
+    }
+  }
+  // material=solid 下 --aurora-opacity 必须为 0
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`document.documentElement.dataset.material === 'solid'`)
+  const solidAuroraOpacity = await evaluateApp(`parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--aurora-opacity'))`)
+  // 在光学材质页面上测 data-reduced-effects 与模拟 prefers-reduced-transparency
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=obsidian-prism&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`document.documentElement.dataset.palette === 'obsidian'`)
+  const reducedEffectsOpacity = await evaluateApp(`(() => {
+    document.documentElement.dataset.reducedEffects = 'true';
+    const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--aurora-opacity'));
+    delete document.documentElement.dataset.reducedEffects;
+    return v;
+  })()`)
+  let reducedTransparencyState = { matched: false, opacity: -1, supported: false }
+  try {
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-transparency", value: "reduce" }] }, sessionId)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    reducedTransparencyState = await evaluateApp(`({ supported: true, matched: window.matchMedia('(prefers-reduced-transparency: reduce)').matches, opacity: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--aurora-opacity')) })`)
+  } catch {
+    reducedTransparencyState = { matched: false, opacity: -1, supported: false }
+  } finally {
+    try { await send("Emulation.setEmulatedMedia", { features: [] }, sessionId) } catch {}
+  }
+  const reducedTransparencyOk = !reducedTransparencyState.matched || reducedTransparencyState.opacity === 0
+  report.cases.push({
+    name: "aurora-contrast-4x5-wcag",
+    ok: auroraCombos.every(c => c.ok) && solidAuroraOpacity === 0 && reducedEffectsOpacity === 0 && reducedTransparencyOk,
+    detail: {
+      minInk1Overall: Number(Math.min(...auroraCombos.map(c => c.minInk1)).toFixed(2)),
+      minInk2Overall: Number(Math.min(...auroraCombos.map(c => c.minInk2)).toFixed(2)),
+      solidAuroraOpacity, reducedEffectsOpacity, reducedTransparencyState,
+      combos: auroraCombos,
+    },
+  })
+
+  // 多视口零溢出：320 / 360 / 440 / 480 / 1100 五档宽度（对话、流程及窄屏会话抽屉展开）
+  const viewportResults = []
+  for (const w of [320, 360, 440, 480, 1100]) {
+    await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, w, 800)
+    await waitFor(`!!document.querySelector('.chat-view')`)
+    const chatBase = await noOverflow()
+    let railOverlay = true
+    if (w < 760) {
+      await evaluateApp(`(() => {
+        const rail = document.querySelector('.session-rail');
+        if (rail?.hidden) document.querySelector('[data-session-rail-toggle]')?.click();
+        return true;
+      })()`)
+      await new Promise(resolve => setTimeout(resolve, 80))
+      railOverlay = await noOverflow()
+    }
+    await navigate(`${preview.url}/?theme=dark&view=flow&material=solid&palette=obsidian&accent=cobalt`, w, 800)
+    await waitFor(`!!document.querySelector('.flow-root')`)
+    const flowBase = await noOverflow()
+    viewportResults.push({ width: w, chatBase, railOverlay, flowBase, ok: chatBase && railOverlay && flowBase })
+    report.cases.push({ name: `narrow-chat-${w}-no-overflow`, ok: chatBase && railOverlay, noOverflow: chatBase && railOverlay })
+    report.cases.push({ name: `narrow-flow-${w}-no-overflow`, ok: flowBase, noOverflow: flowBase })
+  }
+  report.cases.push({
+    name: "multi-viewport-no-overflow-320-360-440-480-1100",
+    ok: viewportResults.every(r => r.ok),
+    noOverflow: viewportResults.every(r => r.ok),
+    detail: viewportResults,
+  })
+
+  // 玻璃配额与非玻璃表面扫描：solid=0、optical<=4 无嵌套，指定组件 backdrop-filter 严格为 none
+  const nonGlassCheckExpr = `(() => {
+    const keys = ['.session-rail', '.team-chips', '.chat-msg.is-user', '.chat-tool-group', '.sticky-approval-bar'];
+    const out = {};
+    for (const key of keys) {
+      const els = [...document.querySelectorAll(key)];
+      out[key] = { count: els.length, allNone: els.length > 0 && els.every(el => { const cs = getComputedStyle(el); return (cs.backdropFilter || 'none') === 'none' && (cs.webkitBackdropFilter || 'none') === 'none'; }) };
+    }
+    return out;
+  })()`
+  const glassQuotaResults = []
+  for (const material of ["solid", "obsidian-prism", "liquid-glass", "frosted-glass"]) {
+    await navigate(`${preview.url}/?theme=dark&view=chat&material=${material}&palette=obsidian&accent=cobalt`, 1200, 900)
+    await waitFor(`!!document.querySelector('.chat-view')`)
+    await evaluateApp(`(() => {
+      if (document.querySelector('.chat-view')?.dataset.chatMode !== 'team') document.querySelector('[data-chat-mode-toggle="team"]')?.click();
+      const rail = document.querySelector('.session-rail');
+      if (rail?.hidden) document.querySelector('[data-session-rail-toggle]')?.click();
+      return true;
+    })()`)
+    try {
+      await waitFor(`document.querySelector('.team-chips')?.hidden === false`, 6000)
+    } catch {}
+    await evaluateApp(`(() => {
+      const sel = document.querySelector('#chat-session');
+      if (sel && [...sel.options].some(o => o.value === 'task_demo_1')) {
+        sel.value = 'task_demo_1';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      if (document.querySelector('#flow-drawer')?.dataset.open !== 'true') {
+        (document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]'))?.click();
+      }
+      return true;
+    })()`)
+    try {
+      await waitFor(`document.querySelectorAll('.chat-tool-group').length >= 1 && !!document.querySelector('.chat-msg.is-user') && !!document.querySelector('.sticky-approval-bar')`, 6000)
+    } catch {}
+    const scan = await evaluateApp(visibleBackdropScanExpr)
+    const nonGlass = await evaluateApp(nonGlassCheckExpr)
+    const optical = await evaluateApp(`document.documentElement.dataset.optics === 'optical'`)
+    const allSolidNoBlur = Object.values(nonGlass).every(v => v.allNone)
+    const quotaOk = optical
+      ? scan.count >= 1 && scan.count <= OPTICAL_THEME_MAX_BACKDROP && scan.maxDepth <= 1
+      : scan.count === SOLID_THEME_MAX_BACKDROP && scan.maxDepth <= 1
+    glassQuotaResults.push({ material, optical, count: scan.count, maxDepth: scan.maxDepth, samples: scan.samples, nonGlass, ok: quotaOk && allSolidNoBlur })
+  }
+  report.cases.push({
+    name: "glass-quota-and-solid-surfaces-no-backdrop",
+    ok: glassQuotaResults.every(r => r.ok),
+    detail: glassQuotaResults,
   })
 
   // 4h. Settings 3-tab four-dimension controls: patch-only saves and focus-preserving sliders

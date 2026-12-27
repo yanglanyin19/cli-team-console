@@ -4,12 +4,46 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { build } from "esbuild"
 import { installSessionNonce } from "./helpers/session.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const fixture = path.join(root, "tests/fixtures/antigravity-cli.mjs")
 const CORE_PROVIDER_IDS = ["claude", "codex", "codebuddy", "qwen", "doubao", "kimi", "stepcode", "opencode", "antigravity", "qoder"]
+
+let unitBundleDir
+let buildAntigravity
+let buildSessionSettings
+
+test.before(async () => {
+  // 纯函数单测所需的模块打包（adapter 参数构建 + antigravity 权限策略）。
+  unitBundleDir = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-unit-"))
+  const outfile = path.join(unitBundleDir, "agy-unit.mjs")
+  await build({
+    stdin: {
+      loader: "ts",
+      resolveDir: root,
+      contents: [
+        `export { buildAntigravity } from ${JSON.stringify(path.join(root, "src/providers/antigravity/adapter.ts").replace(/\\/g, "/"))};`,
+        `export { buildSessionSettings } from ${JSON.stringify(path.join(root, "src/server/antigravity-policy.ts").replace(/\\/g, "/"))};`,
+      ].join("\n"),
+    },
+    outfile,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    logLevel: "silent",
+  })
+  const mod = await import(pathToFileURL(outfile).href)
+  buildAntigravity = mod.buildAntigravity
+  buildSessionSettings = mod.buildSessionSettings
+})
+
+test.after(async () => {
+  if (unitBundleDir) await rm(unitBundleDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined)
+})
 
 function disabledCore() {
   return Object.fromEntries(CORE_PROVIDER_IDS.map((id) => [id, { enabled: false }]))
@@ -114,8 +148,8 @@ async function setup(t, scenario, extraEnv = {}) {
   })
   t.after(async () => {
     await closeClient(client)
-    await cleanup(dataDir)
-    await cleanup(home)
+    await cleanup(dataDir).catch(() => undefined)
+    await cleanup(home).catch(() => undefined)
   })
   await initClient(client)
   const configured = await client.request("tools/call", {
@@ -124,6 +158,72 @@ async function setup(t, scenario, extraEnv = {}) {
   })
   assert.equal(configured.isError, undefined, JSON.stringify(configured))
   return { client, dataDir, home, record, settingsFile }
+}
+
+/** 安装指向自定义 fixture 脚本的 `agy` 启动器。 */
+async function installAgyScript(binDir, scriptPath) {
+  await mkdir(binDir, { recursive: true })
+  if (process.platform === "win32") {
+    const cmd = `@ECHO off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`
+    await writeFile(path.join(binDir, "agy.cmd"), cmd)
+  } else {
+    await writeFile(path.join(binDir, "agy"), `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 })
+  }
+}
+
+/** 用测试内生成的自定义 agy fixture 脚本拉起隔离服务（A4-H4 场景）。 */
+async function setupWithScript(t, scriptSource, extraEnv = {}) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-data-"))
+  const home = await mkdtemp(path.join(os.tmpdir(), "cli-team-agy-home-"))
+  const binDir = path.join(dataDir, "bin")
+  const settingsDir = path.join(home, ".gemini", "antigravity-cli")
+  await mkdir(settingsDir, { recursive: true })
+  const settingsFile = path.join(settingsDir, "settings.json")
+  await writeFile(settingsFile, JSON.stringify({ permissions: { deny: ["command(rm)"], ask: [] } }))
+  const scriptPath = path.join(dataDir, "agy-custom-fixture.mjs")
+  await writeFile(scriptPath, scriptSource, "utf8")
+  await installAgyScript(binDir, scriptPath)
+  const record = path.join(dataDir, "agy-record.jsonl")
+  const client = createClient(dataDir, {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    AGY_FIXTURE_RECORD: record,
+    ...extraEnv,
+  })
+  t.after(async () => {
+    await closeClient(client)
+    await cleanup(dataDir).catch(() => undefined)
+    await cleanup(home).catch(() => undefined)
+  })
+  await initClient(client)
+  const configured = await client.request("tools/call", {
+    name: "team_config_set",
+    arguments: { patch: { providers: { ...disabledCore(), antigravity: { enabled: true, model: "" } } } },
+  })
+  assert.equal(configured.isError, undefined, JSON.stringify(configured))
+  return { client, dataDir, home, record, settingsFile }
+}
+
+/** 自定义 fixture 公共前缀：应答健康探针并记录任务调用 argv。 */
+const AGY_CUSTOM_FIXTURE_PREFIX = [
+  'import fs from "node:fs"',
+  "const args = process.argv.slice(2)",
+  'const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n")',
+  'if (args.includes("--version")) { process.stdout.write("1.6.4\\n"); process.exit(0) }',
+  'if (args[0] === "auth") { process.stdout.write("logged in as fixture\\n"); process.exit(0) }',
+  'if (args[0] === "usage") { process.stdout.write(JSON.stringify({ used: 0, limit: 100 }) + "\\n"); process.exit(0) }',
+  'if (args[0] === "models") { process.stdout.write("fixture-model\\tFixture Model\\n"); process.exit(0) }',
+  'if (process.env.AGY_FIXTURE_RECORD) fs.appendFileSync(process.env.AGY_FIXTURE_RECORD, JSON.stringify(args) + "\\n")',
+].join("\n")
+
+function customFixtureScript(lines) {
+  return [AGY_CUSTOM_FIXTURE_PREFIX, ...lines].join("\n")
+}
+
+async function readInvocations(record) {
+  const text = await readFile(record, "utf8").catch(() => "")
+  return text.trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
 }
 
 async function delegate(client, dataDir, mode = "read") {
@@ -329,4 +429,185 @@ test("Store.init sweeps agy-settings-*.json older than 24h while keeping recent 
   const entries = await readdir(tmpDir)
   assert.equal(entries.includes("agy-settings-old-1234.json"), false)
   assert.equal(entries.includes("agy-settings-new-5678.json"), true)
+})
+
+// ---- 0.28.0 A4-H4 新增：--no-server 单次重试、终态诊断摘要与 read 模式只读隔离 ----
+
+test("A4-H4(a): buildAntigravity 在 noServer=true 时把 --no-server 放在 -p 之前", () => {
+  const baseInput = {
+    provider: { id: "antigravity", executable: "agy" },
+    prompt: "只回复 正常完成",
+    mode: "read",
+    model: "",
+    addDirs: [],
+    pluginDirs: [],
+  }
+  const withNoServer = buildAntigravity({ ...baseInput, antigravity: { noServer: true } })
+  const flagIndex = withNoServer.args.indexOf("--no-server")
+  const printIndex = withNoServer.args.indexOf("-p")
+  assert.ok(flagIndex >= 0, `--no-server 缺失: ${JSON.stringify(withNoServer.args)}`)
+  assert.ok(printIndex >= 0, `-p 缺失: ${JSON.stringify(withNoServer.args)}`)
+  assert.ok(flagIndex < printIndex, `--no-server 必须位于 -p 之前: ${JSON.stringify(withNoServer.args)}`)
+  // 未设置 noServer 时不得注入该参数
+  const withoutFlag = buildAntigravity({ ...baseInput, antigravity: {} })
+  assert.equal(withoutFlag.args.includes("--no-server"), false, JSON.stringify(withoutFlag.args))
+})
+
+test("A4-H4(e): read 模式 buildSessionSettings 以 permissions.deny 实现只读隔离", () => {
+  const base = {
+    platform: process.platform,
+    mode: "read",
+    sandboxAvailable: "probe",
+    taskCwd: path.join(os.tmpdir(), "agy-read-cwd"),
+    homeDir: path.join(os.tmpdir(), "agy-read-home"),
+  }
+  const settings = buildSessionSettings({ ...base, profile: "scoped" })
+  const deny = settings.settings.permissions.deny
+  for (const rule of ["write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]) {
+    assert.ok(deny.includes(rule), `read 模式 deny 规则缺少 ${rule}: ${JSON.stringify(deny)}`)
+  }
+  // 内置敏感路径与危险命令 deny 规则同样随 --settings 下发
+  assert.ok(deny.some((rule) => rule.startsWith("read_file(") && rule.includes(".ssh")), JSON.stringify(deny))
+  assert.ok(deny.some((rule) => rule.startsWith("read_file(") && rule.includes(".env")), JSON.stringify(deny))
+  assert.ok(deny.some((rule) => rule.startsWith("command(regex:")), JSON.stringify(deny))
+  // strict 只读额外拒绝 command(*)
+  const strict = buildSessionSettings({ ...base, profile: "strict" })
+  assert.ok(strict.settings.permissions.deny.includes("command(*)"), JSON.stringify(strict.settings.permissions.deny))
+})
+
+test("A4-H4(b): 空 stderr exit 1 触发单次 --no-server 重试，第二次仍失败即停止（无第三次执行）", async (t) => {
+  const { client, dataDir, record } = await setupWithScript(t, customFixtureScript([
+    "// 零副作用：不输出任何 JSON 事件、助手正文或工具调用，stderr 为空",
+    "process.exit(1)",
+  ]))
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 2, `只允许首次 + 单次 --no-server 重试: ${JSON.stringify(invocations)}`)
+  assert.equal(invocations[0].includes("--no-server"), false, `首轮不应带 --no-server: ${JSON.stringify(invocations[0])}`)
+  const flagIndex = invocations[1].indexOf("--no-server")
+  const printIndex = invocations[1].indexOf("-p")
+  assert.ok(flagIndex >= 0 && printIndex >= 0 && flagIndex < printIndex, `重试必须把 --no-server 放在 -p 之前: ${JSON.stringify(invocations[1])}`)
+
+  const retryEvents = task.events.filter((event) => event.data?.kind === "startup_arg_retry")
+  assert.equal(retryEvents.length, 1, `expected exactly one startup_arg_retry: ${JSON.stringify(task.events)}`)
+  assert.equal(retryEvents[0].data?.retryKind, "agy_empty_exit1")
+  assert.match(String(retryEvents[0].data?.reason ?? ""), /空 stderr|--no-server/)
+})
+
+test("A4-H4(b): 第二次携带 --no-server 时成功返回并保留 startup_arg_retry", async (t) => {
+  const { client, dataDir, record } = await setupWithScript(t, customFixtureScript([
+    'if (args.includes("--no-server")) {',
+    '  out({ event: "init", init: { cwd: process.cwd(), tools: ["a"], permission_mode: "request-review" } })',
+    '  out({ event: "result", result: { status: "SUCCESS", response: "重试完成" } })',
+    "  process.exit(0)",
+    "}",
+    "process.exit(1)",
+  ]))
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "succeeded", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  assert.equal(task.result, "重试完成")
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 2, JSON.stringify(invocations))
+  assert.equal(invocations[0].includes("--no-server"), false)
+  assert.ok(invocations[1].includes("--no-server"))
+  assert.ok(invocations[1].indexOf("--no-server") < invocations[1].indexOf("-p"))
+  const retryEvents = task.events.filter((event) => event.data?.kind === "startup_arg_retry")
+  assert.equal(retryEvents.length, 1, JSON.stringify(task.events))
+})
+
+test("A4-H4(c)/(e): 非空 stderr 不触发 --no-server 重试，且 read 模式 --settings 内含 permissions.deny", async (t) => {
+  const snapshot = path.join(os.tmpdir(), `agy-settings-snapshot-${process.pid}-${Date.now()}.json`)
+  t.after(() => rm(snapshot, { force: true }).catch(() => undefined))
+  const { client, dataDir, record } = await setupWithScript(t, customFixtureScript([
+    'const settingsIndex = args.indexOf("--settings")',
+    "if (settingsIndex >= 0 && process.env.AGY_SETTINGS_SNAPSHOT) {",
+    '  const settings = JSON.parse(fs.readFileSync(args[settingsIndex + 1], "utf8"))',
+    "  fs.writeFileSync(process.env.AGY_SETTINGS_SNAPSHOT, JSON.stringify(settings))",
+    "}",
+    'process.stderr.write("fatal: upstream workspace mount unavailable\\n")',
+    "process.exit(1)",
+  ]), { AGY_SETTINGS_SNAPSHOT: snapshot })
+
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 1, `非空 stderr 不得触发 --no-server 重试: ${JSON.stringify(invocations)}`)
+  assert.equal(task.events.some((event) => event.data?.kind === "startup_arg_retry"), false)
+
+  // read 模式通过 --settings 写入 permissions.deny 实现只读隔离（不依赖 --mode plan）
+  const settingsIndex = invocations[0].indexOf("--settings")
+  assert.ok(settingsIndex >= 0 && invocations[0][settingsIndex + 1]?.endsWith(".json"), JSON.stringify(invocations[0]))
+  const settings = JSON.parse(await readFile(snapshot, "utf8"))
+  const deny = settings?.permissions?.deny
+  assert.ok(Array.isArray(deny), `--settings 缺少 permissions.deny: ${JSON.stringify(settings)}`)
+  for (const rule of ["write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]) {
+    assert.ok(deny.includes(rule), `--settings permissions.deny 缺少 ${rule}: ${JSON.stringify(deny)}`)
+  }
+  assert.ok(deny.some((rule) => rule.startsWith("command(regex:")), `--settings permissions.deny 缺少内置危险命令规则: ${JSON.stringify(deny)}`)
+})
+
+test("A4-H4(c): 有副作用（已输出助手正文）时不触发 --no-server 重试", async (t) => {
+  const { client, dataDir, record } = await setupWithScript(t, customFixtureScript([
+    'out({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "已开始处理" } })',
+    "process.exit(1)",
+  ]))
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 1, `有副作用不得触发 --no-server 重试: ${JSON.stringify(invocations)}`)
+  assert.equal(task.events.some((event) => event.data?.kind === "startup_arg_retry"), false)
+})
+
+test("A4-H4(c): CLI_TEAM_ERROR_RETRY=0 时不触发 --no-server 重试", async (t) => {
+  const { client, dataDir, record } = await setupWithScript(
+    t,
+    customFixtureScript(["process.exit(1)"]),
+    { CLI_TEAM_ERROR_RETRY: "0" },
+  )
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 1, `CLI_TEAM_ERROR_RETRY=0 不得触发重试: ${JSON.stringify(invocations)}`)
+  assert.equal(task.events.some((event) => event.data?.kind === "startup_arg_retry"), false)
+})
+
+test("A4-H4(d): 终态失败摘要包含 lastStepType/eventCount 与被拒 MCP 工具名", async (t) => {
+  const { client, dataDir, record } = await setupWithScript(t, customFixtureScript([
+    'out({ event: "init", init: { cwd: process.cwd(), tools: ["mcp_agy-fast_fast_batch_search"], permission_mode: "request-review" } })',
+    'out({ event: "step_update", step_update: { step_type: "tool", tool_name: "mcp_agy-fast_fast_batch_search", state: "ERROR", tool_info: "permission denied: tool requires approval (auto-denied)" } })',
+    'process.stderr.write("fixture: terminal failure after denied MCP tool\\n")',
+    "process.exit(2)",
+  ]))
+  const taskId = await delegate(client, dataDir)
+  const waited = await waitTask(client, taskId)
+  assert.equal(waited.structuredContent.tasks[0].status, "failed", JSON.stringify(waited.structuredContent.tasks[0]))
+
+  const task = await taskDetail(client, taskId)
+  const error = String(task.error ?? "")
+  assert.match(error, /lastStepType=tool/, `终态失败摘要缺少 lastStepType: ${error}`)
+  assert.match(error, /eventCount=2/, `终态失败摘要缺少 eventCount: ${error}`)
+  assert.match(error, /mcp_agy-fast_fast_batch_search/, `终态失败摘要缺少被拒 MCP 工具名: ${error}`)
+  assert.ok(
+    task.permissionDenials?.some((item) => item.tool === "mcp_agy-fast_fast_batch_search"),
+    `permissionDenials 必须保留 data.tool 具体工具名: ${JSON.stringify(task.permissionDenials)}`,
+  )
+  // 工具事件属于副作用，不得触发 --no-server 重试
+  const invocations = await readInvocations(record)
+  assert.equal(invocations.length, 1, JSON.stringify(invocations))
 })

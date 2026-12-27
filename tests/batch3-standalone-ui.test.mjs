@@ -14,9 +14,9 @@ import path from "node:path"
 import { after, before, test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { build, stop } from "esbuild"
+import { APP_JS_LIMIT } from "../scripts/check.mjs"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
-const APP_JS_LIMIT = 230 * 1024
 
 let tmpRoot
 let standaloneMod

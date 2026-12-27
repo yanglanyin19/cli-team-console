@@ -115,8 +115,9 @@ test("V06: bridge.callTool 在 isError:true 时抛错（不假成功）", async 
   }
 })
 
-test("V29: defaultView=chat 写入后 normalizeConfig 重读保持 chat", () => {
+test("V29: 出厂默认 defaultView 为 chat，写入 chat 后 normalizeConfig 重读保持 chat", () => {
   const base = config.defaultConfig()
+  assert.equal(base.defaultView, "chat")
   const patched = config.applyConfigPatch(base, { defaultView: "chat" })
   assert.equal(patched.defaultView, "chat")
   const reread = config.normalizeConfig(patched)
@@ -125,9 +126,17 @@ test("V29: defaultView=chat 写入后 normalizeConfig 重读保持 chat", () => 
   assert.equal(reread2.defaultView, "chat")
 })
 
-test("V29: 非法 defaultView 回退 flow（不污染）", () => {
+test("V29: 显式持久化 flow 时 normalizeConfig 仍保留 flow", () => {
+  const base = config.defaultConfig()
+  assert.equal(config.normalizeConfig({ ...base, defaultView: "flow" }).defaultView, "flow")
+  const patched = config.applyConfigPatch(base, { defaultView: "flow" })
+  assert.equal(patched.defaultView, "flow")
+  assert.equal(config.normalizeConfig(patched).defaultView, "flow")
+})
+
+test("V29: 非法 defaultView 回退出厂默认 chat（不污染）", () => {
   const reread = config.normalizeConfig({ ...config.defaultConfig(), defaultView: "weird" })
-  assert.equal(reread.defaultView, "flow")
+  assert.equal(reread.defaultView, "chat")
 })
 
 test("N2: usage_update 映射为 context usage，不带 turn 语义", () => {

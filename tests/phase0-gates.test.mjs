@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -8,7 +9,9 @@ import { fileURLToPath } from "node:url"
 import { distBytes, parseArgs, validateMaxDistBytes } from "../scripts/bench.mjs"
 import {
   APP_CSS_LIMIT,
+  APP_CSS_WARN_LIMIT,
   APP_JS_LIMIT,
+  APP_JS_WARN_LIMIT,
   DIST_MAIN,
   DIST_REQUIRED,
   DIST_TOTAL_LIMIT,
@@ -124,15 +127,28 @@ test("bench parses valid arguments and keeps an absent limit distinct from expli
   assert.ok(valid.output.endsWith("metrics-after.json"))
 })
 
-test("check budget constants stay pinned to the 0.27.0 hard budgets", () => {
+test("check budget constants stay pinned to the 0.28.0 hard budgets and mirror architecture.json/package.json", async () => {
   assert.equal(SRC_LINE_LIMIT, 57600)
   assert.equal(SRC_BYTES_BASELINE, 1650000)
   assert.equal(SRC_BYTES_LIMIT, Math.floor(1650000 * 1.38))
   assert.equal(SERVER_LIMIT, 420 * 1024)
   assert.equal(APP_JS_LIMIT, 230 * 1024)
-  assert.equal(APP_CSS_LIMIT, 53_248)
-  assert.equal(DIST_TOTAL_LIMIT, 696_320)
+  assert.equal(APP_JS_WARN_LIMIT, 215_040)
+  assert.equal(APP_CSS_LIMIT, 57_344)
+  assert.equal(APP_CSS_WARN_LIMIT, Math.floor(57_344 * 0.9))
+  assert.equal(DIST_TOTAL_LIMIT, 737_280)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
+  const archPath = path.join(root, "docs/agent/architecture.json")
+  if (existsSync(archPath)) {
+    const arch = JSON.parse(await readFile(archPath, "utf8"))
+    assert.equal(arch.hardBudgets.distTotalBytesMax, DIST_TOTAL_LIMIT)
+    assert.equal(arch.hardBudgets.appCssBytesMax, APP_CSS_LIMIT)
+    assert.equal(arch.hardBudgets.appCssWarnBytes, APP_CSS_WARN_LIMIT)
+    assert.equal(arch.hardBudgets.appJsBytesMax, APP_JS_LIMIT)
+    assert.equal(arch.hardBudgets.appJsWarnBytes, APP_JS_WARN_LIMIT)
+  }
+  const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
+  assert.ok(String(pkg.scripts?.check ?? "").includes(`--max-dist-bytes ${DIST_TOTAL_LIMIT}`))
 })
 
 test("check FILE_LINE_WARNINGS stays aligned with evaluateFileLineWarnings baselines", () => {

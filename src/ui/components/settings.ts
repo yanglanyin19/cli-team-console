@@ -58,7 +58,7 @@ function providerDefaultsBlock(app:App,p:ProviderConfig,hl:any,disabled:boolean)
 }
 
 function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
- const hl=snap.health[p.id],job=snap.installJobs.find(i=>i.providerId===p.id),exp=app.expandedProviders.has(p.id),busy=app.configBusy,ro=snap.scheduler?.readOnlyMode===true,dis=busy||ro,status=stLine(),pid=p.id,runJob=job?.status==="running",showInlineDefaults=p.enabled&&hl?.installed!==false
+ const hl=snap.health[p.id],job=snap.installJobs.find(i=>i.providerId===p.id),exp=app.expandedProviders.has(p.id),busy=app.configBusy,ro=snap.scheduler?.readOnlyMode===true,dis=busy||ro,status=stLine(),pid=p.id,runJob=job?.status==="running"
  const card=h("article","provider-card"+(exp?" is-expanded":""),{ds:{providerId:pid,installStatus:runJob?"installing":hl?.installState==="broken"?"broken":hl?.installed?"installed":hl?"missing":"unknown"}})
  card.style.setProperty("--provider-color",providerColor(pid,p.color))
  const avOpen=openAvatarPopovers.has(pid)
@@ -66,10 +66,12 @@ function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
  const avBtn=h("button","provider-avatar-trigger",{type:"button",title:"点击更换头像","aria-label":`更换 ${p.name} 头像`,"aria-expanded":avOpen,disabled:dis,ds:{avatarTrigger:pid}},providerAvatar(app,p,30))
  const setAvOpen=(open:boolean)=>{open?openAvatarPopovers.add(pid):openAvatarPopovers.delete(pid);avPop.hidden=!open;sa(avBtn,"aria-expanded",open)}
  avBtn.onclick=(e:Event)=>{e.stopPropagation();setAvOpen(avPop.hidden)}
- const tb=h("button","provider-head-toggle",{type:"button"}),body=h("div","provider-body");body.hidden=!exp
- sa(tb,"aria-expanded",exp);tb.append(h("span","provider-identity",`${p.name} · ${pid}`),h("span","mini-badge",instTxt(job,hl)))
+ const tb=h("button","provider-head-toggle",{type:"button",title:exp?"收起配置":"展开配置"}),body=h("div","provider-body");body.hidden=!exp
+ sa(tb,"aria-expanded",exp)
+ const modelLabel=p.model?app.providerModels[pid]?.models?.find(m=>m.id===p.model)?.name||p.model:"默认"
+ tb.append(h("span","provider-identity",`${p.name} · ${pid}`),h("span","mini-badge",instTxt(job,hl)),h("span","provider-model-chip",modelLabel))
  const en=sw("启用",p.enabled,on=>qp(app,pv(pid,{enabled:on}),`已${on?"启用":"停用"} ${p.name}`)),ein=en.querySelector("input")!;ein.disabled=dis;sa(ein,"aria-label",`启用 ${p.name}`)
- tb.onclick=()=>{const n=!app.expandedProviders.has(pid);n?app.expandedProviders.add(pid):app.expandedProviders.delete(pid);body.hidden=!n;sa(tb,"aria-expanded",n);card.classList.toggle("is-expanded",n)}
+ tb.onclick=()=>{const n=!app.expandedProviders.has(pid);n?app.expandedProviders.add(pid):app.expandedProviders.delete(pid);body.hidden=!n;sa(tb,"aria-expanded",n);sa(tb,"title",n?"收起配置":"展开配置");card.classList.toggle("is-expanded",n)}
 
  const av=h("div","avatar-library"),actB=p.avatar?.source==="builtin"?p.avatar.builtinId:undefined
  const avTask=(pr:Promise<unknown>,msg:string)=>void pr.then(()=>{setAvOpen(false);setSt(status,msg,"success");return app.refreshNow(true)}).catch(e=>setSt(status,errorText(e),"error"))
@@ -78,11 +80,9 @@ function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
  const avClose=btn("关闭",()=>setAvOpen(false))
  avPop.append(h("div","provider-avatar-popover-head",h("span","field-label","选择头像"),h("div","provider-avatar-popover-actions",rst,avClose)),av)
 
- const defaults=providerDefaultsBlock(app,p,hl,dis)
  const customModel=h("input","input input-compact",{type:"text",placeholder:"自定义模型 ID（留空则使用下拉/默认）",disabled:dis,ds:{providerModelInput:pid},onchange:()=>qp(app,pv(pid,{model:customModel.value.trim()}),`${p.name} 默认模型已保存`)});customModel.value=p.model??"";customModel.spellcheck=false
- card.append(h("div","provider-head",h("div","provider-head-main",avBtn,tb),en),avPop,...(showInlineDefaults?[defaults]:[]),body,status)
- if(!showInlineDefaults)body.append(defaults)
- body.append(field("手动模型 ID",customModel))
+ card.append(h("div","provider-head",h("div","provider-head-main",avBtn,tb),en),avPop,body,status)
+ body.append(providerDefaultsBlock(app,p,hl,dis),field("手动模型 ID",customModel))
 
  const act=(label:string,fn:()=>Promise<unknown>,d=false)=>{const b=btn(label);b.disabled=d;b.onclick=async()=>{b.disabled=true;setSt(status,label+"中…");try{await fn();await app.refreshNow(true);setSt(status,"完成","success")}catch(e){setSt(status,errorText(e),"error")}finally{b.disabled=false}};return b}
  const iCmd=argvStr(p.commands.install??[]),uCmd=argvStr(p.commands.update),probe=(checkUpdate:boolean)=>app.tool("team_provider_probe",{providerId:pid,checkUpdate},"read").then(r=>{const n=healthFromToolResult(r,pid);if(n)app.setHealth(pid,n)})
@@ -91,6 +91,7 @@ function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
  if(uCmd)acts.append(act("更新",()=>app.tool("team_provider_update",{providerId:pid},"write"),runJob||dis))
  if(providerCatalogEntry(pid)?.group==="optional"||p.custom){const rb=btn("移除",()=>void confirmAction({title:`移除 ${p.name}？`,message:"仅从配置移除。",confirmLabel:"移除",danger:true}).then(ok=>{if(ok)void app.removeOptionalProvider(pid,p.name)}));rb.disabled=dis;acts.append(rb)}
  body.append(acts)
+ if(pid==="antigravity")body.append(h("div","agy-inplace",h("div","settings-section-head",h("h3","settings-section-title","Antigravity 权限")),agyPolicy(app)))
  return card
 }
 
@@ -191,17 +192,16 @@ function buildSafety(app:App,snap:TeamSnapshot):any{
    num("提示阈值（秒）",idle,10,3600,v=>wPatch("idleTimeoutMs",v*1000)),
    num("硬上限（秒）",Math.round((wc.autoKillAfterMs??0)/1000),0,7200,v=>{if(v!==0&&v<=idle){app.notify("硬上限须大于提示阈值","warn");return}wPatch("autoKillAfterMs",v*1000)}),
    wSel("多信号判活",[["off","关闭"],["shadow","影子"],["enforce","强制"]],wc.multiSignalMode??"shadow","multiSignalMode"))),
-  sb("antigravity 权限","权限策略",agyPolicy(app)),
+  blk("antigravity 权限",h("p","muted-note","Antigravity 权限策略位于「CLI 团队 → Antigravity 卡片展开区」。")),
   blk("doctor 诊断",h("section","settings-section",{ds:{doctorSection:""}},h("h2","settings-section-title","Doctor"),h("div","settings-actions",dRun,dCp),dOut)))
 }
 
 export function renderSettings(app:App,snap:TeamSnapshot,container?:any):any{
  const root:HTMLElement=h("div","settings-view settings-hub"),back=btn("返回",()=>app.closeSettings());back.prepend(icon("chevronLeft",12))
- root.append(h("div","settings-header",back,h("div","settings-title",h("h1","","团队设置")),h("div","settings-autosave",pill(app))))
- if(snap.scheduler?.readOnlyMode)root.append(h("div","settings-readonly-bar",{role:"alert",ds:{settingsReadonly:""}},`只读：${snap.scheduler.readOnlyReason||"写入已禁用"}`))
  const search=h("input","input input-compact settings-search",{type:"search",placeholder:"搜索设置…","aria-label":"搜索设置",ds:{settingsSearch:""}});search.value=app.settingsSearch
+ root.append(h("div","settings-header",back,h("div","settings-title",h("h1","","团队设置")),search,h("div","settings-autosave",pill(app))))
+ if(snap.scheduler?.readOnlyMode)root.append(h("div","settings-readonly-bar",{role:"alert",ds:{settingsReadonly:""}},`只读：${snap.scheduler.readOnlyReason||"写入已禁用"}`))
  const empty=h("p","muted-note settings-empty",{ds:{settingsEmpty:""}},"无匹配项");empty.hidden=true
- root.append(h("div","settings-hub-toolbar",search),empty)
  const nav=h("div","settings-hub-nav",{role:"tablist","aria-orientation":"vertical"}),panels=h("div","settings-hub-panels")
  const tabs=new Map<TabKey,HTMLButtonElement>(),pMap=new Map<TabKey,HTMLElement>()
  const build:Record<TabKey,()=>any>={teams:()=>buildTeams(app,snap),appearance:()=>buildAppearance(app,snap),safety:()=>buildSafety(app,snap)}
@@ -215,7 +215,7 @@ export function renderSettings(app:App,snap:TeamSnapshot,container?:any):any{
   b.onkeydown=(e:KeyboardEvent)=>{const ord=TABS.filter(t=>!tabs.get(t[0])?.hidden).map(t=>t[0]) as TabKey[],i=ord.indexOf(key),nxt=e.key==="ArrowDown"||e.key==="ArrowRight"?ord[(i+1)%ord.length]:e.key==="ArrowUp"||e.key==="ArrowLeft"?ord[(i-1+ord.length)%ord.length]:e.key==="Home"?ord[0]:e.key==="End"?ord[ord.length-1]:undefined;if(nxt){e.preventDefault();activate(nxt,true)}}
   const p:HTMLElement=h("section","settings-hub-panel",{id:`settings-panel-${key}`,role:"tabpanel","aria-labelledby":b.id,ds:{settingsPanel:key}},build[key]());tabs.set(key,b);pMap.set(key,p);nav.append(b);panels.append(p)
  }
- root.append(nav,panels)
+ root.append(nav,panels,empty)
  const filter=()=>{const q=search.value.trim().toLowerCase();app.settingsSearch=q;let any=false
   for(const[key,,,alias]of TABS){let hp=false;pMap.get(key)!.querySelectorAll<HTMLElement>("[data-search-alias]").forEach(n=>{const hit=!q||(n.dataset.searchAlias+" "+n.textContent).toLowerCase().includes(q)||alias.includes(q);n.hidden=!hit;if(hit)hp=true})
    tabs.get(key)!.hidden=!!q&&!hp;if(hp)any=true}

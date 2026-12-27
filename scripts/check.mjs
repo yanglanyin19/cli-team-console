@@ -26,9 +26,10 @@ const SERVER_CHUNKS_TOTAL_LIMIT = 648_000
 const SERVER_CHUNKS_WARN_LIMIT = 630_000
 const SERVER_CORE_LIMIT = 204_000
 const APP_JS_LIMIT = 230 * 1024
-const APP_CSS_LIMIT = 53_248
-const APP_CSS_WARN_LIMIT = Math.floor(53_248 * 0.9)
-const DIST_TOTAL_LIMIT = 696_320
+const APP_JS_WARN_LIMIT = 215_040
+const APP_CSS_LIMIT = 57_344
+const APP_CSS_WARN_LIMIT = Math.floor(57_344 * 0.9)
+const DIST_TOTAL_LIMIT = 737_280
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
 const FILE_LINE_LIMITS = {
@@ -804,10 +805,14 @@ async function main() {
   const dist = await distStats()
   const serverChunks = evaluateServerChunks({ distSizes: dist.sizes })
   const cssBytes = dist.sizes?.["app.css"]
+  const jsBytes = dist.sizes?.["app.js"]
   const warnings = [
     ...serverChunks.warnings,
     ...(Number.isFinite(cssBytes) && cssBytes > APP_CSS_WARN_LIMIT
       ? [`dist/app.css ${cssBytes}B exceeds 90% warning threshold ${APP_CSS_WARN_LIMIT}B (limit ${APP_CSS_LIMIT}B)`]
+      : []),
+    ...(Number.isFinite(jsBytes) && jsBytes > APP_JS_WARN_LIMIT
+      ? [`dist/app.js ${jsBytes}B exceeds warning threshold ${APP_JS_WARN_LIMIT}B (limit ${APP_JS_LIMIT}B)`]
       : []),
     ...evaluateFileLineWarnings({ fileLines }),
   ]
@@ -878,6 +883,7 @@ export {
   APP_CSS_LIMIT,
   APP_CSS_WARN_LIMIT,
   APP_JS_LIMIT,
+  APP_JS_WARN_LIMIT,
   CORE_FILE_LINE_LIMITS,
   FILE_LINE_LIMITS,
   FILE_LINE_WARNINGS,

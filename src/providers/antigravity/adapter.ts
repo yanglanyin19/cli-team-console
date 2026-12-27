@@ -70,6 +70,10 @@ export function buildAntigravity(input: InvocationInput): Invocation {
   if (agy?.unrestricted === true) {
     args.push("--dangerously-skip-permissions")
   }
+  if (agy?.noServer === true) {
+    // --no-server 属于 agy 原生选项，必须放在 -p 之前。
+    args.push("--no-server")
+  }
 
   args.push(manifest?.prompt.promptFlag ?? "-p", input.prompt)
   return attachDegradedParams(

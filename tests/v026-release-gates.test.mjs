@@ -251,7 +251,8 @@ test("0.27.0 optical constraints: solid disables backdrop-filter, optical blur s
   assert.equal(solidGlobalBlurOff, true, 'every [data-material="solid"] selector rule must enforce backdrop-filter: none')
   assert.deepEqual(nonSolidBlurViolations, [], `non-none backdrop-filter must exclude [data-material="solid"]:\n${nonSolidBlurViolations.join("\n")}`)
   assert.deepEqual(scopeViolations, [], `non-none backdrop-filter must stay within topbar/floating composer/open flow drawer/active popover:\n${scopeViolations.join("\n")}`)
-  assert.ok(opticalSelectors.size >= 4, `expected positive optical surface selectors, found ${opticalSelectors.size}`)
+  // 0.28.0 已移除死选择器 .avatar-popover，仅保留 3 个真实光学玻璃面（topbar/chat-composer/展开的 flow-drawer）。
+  assert.ok(opticalSelectors.size >= 3, `expected positive optical surface selectors, found ${opticalSelectors.size}`)
   assert.deepEqual(dataImageHits, [], `CSS data:image payload is forbidden: ${dataImageHits.join(", ")}`)
 
   const webStorageHits = []

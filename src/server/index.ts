@@ -46,7 +46,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.27.0"
+  return "0.28.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -205,7 +205,7 @@ const EMPTY_FALLBACK_CONFIG: Record<string, unknown> = {
   selectionMode: "auto",
   maxParallel: 3,
   maxParallelPerProvider: 2,
-  defaultView: "flow",
+  defaultView: "chat",
   dialogLayout: "right",
   chatSendKey: "enter",
   trustedSkillDirectories: [],
@@ -225,8 +225,8 @@ const EMPTY_FALLBACK_CONFIG: Record<string, unknown> = {
 }
 
 function emptySnapshotConfig(raw: Record<string, unknown> | null): Record<string, unknown> {
-  // V29: defaultView 只认合法的 chat/flow，配置文件存在时保留用户选择。
-  const defaultView = raw?.defaultView === "chat" ? "chat" : "flow"
+  // defaultView 只认合法的 chat/flow，配置文件存在时完整保留用户显式持久化的 flow，缺省/非法回退 chat。
+  const defaultView = raw?.defaultView === "flow" ? "flow" : "chat"
   const rawProviders = raw && isRecord(raw.providers) && Object.keys(raw.providers).length > 0 ? raw.providers : null
   return {
     ...EMPTY_FALLBACK_CONFIG,

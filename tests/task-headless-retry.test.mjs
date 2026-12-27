@@ -47,6 +47,7 @@ test("module exports expected pure helpers and pattern tables", () => {
     "isCategoryAllowingArgRetry",
     "isStartupArgRejectionText",
     "shouldRetryStartupArgs",
+    "shouldRetryAntigravityEmptyExit1",
     "formatArgRetryRejectionText",
     "shouldDeferStartupError",
   ]) {
@@ -274,5 +275,96 @@ test("shouldDeferStartupError holds only non-definitive startup errors before si
   ]
   for (const { event, context, expected } of cases) {
     assert.equal(retryMod.shouldDeferStartupError(event, context), expected, JSON.stringify({ event, context }))
+  }
+})
+
+test("OD-07：Unexpected server error 仅对 opencode + reasoningEffort + 无 HTTP 状态窄门放行", () => {
+  const base = {
+    failed: true,
+    allowArgRetry: true,
+    hadSideEffects: false,
+    category: "unknown",
+    failureText: "Unexpected server error",
+  }
+  const cases = [
+    {
+      label: "正例：opencode + reasoningEffort + 无副作用 + httpStatus undefined",
+      input: { providerId: "opencode", hasReasoningEffort: true, hadSideEffects: false, httpStatus: undefined },
+      expected: true,
+    },
+    { label: "负例：codebuddy 遇到同文案", input: { providerId: "codebuddy", hasReasoningEffort: true }, expected: false },
+    { label: "负例：claude 遇到同文案", input: { providerId: "claude", hasReasoningEffort: true }, expected: false },
+    { label: "负例：opencode 未启用 reasoningEffort", input: { providerId: "opencode", hasReasoningEffort: false }, expected: false },
+    { label: "负例：opencode + httpStatus 500", input: { providerId: "opencode", hasReasoningEffort: true, httpStatus: 500 }, expected: false },
+    { label: "负例：opencode + httpStatus 502", input: { providerId: "opencode", hasReasoningEffort: true, httpStatus: 502 }, expected: false },
+    { label: "负例：opencode + httpStatus 429", input: { providerId: "opencode", hasReasoningEffort: true, httpStatus: 429 }, expected: false },
+    { label: "负例：opencode + reasoningEffort + 已有副作用", input: { providerId: "opencode", hasReasoningEffort: true, hadSideEffects: true }, expected: false },
+  ]
+  for (const { label, input, expected } of cases) {
+    assert.equal(retryMod.shouldRetryStartupArgs({ ...base, ...input }), expected, label)
+  }
+})
+
+test("OD-08：网络错误词排除，哪怕同时含 Unexpected server error 也不触发重试", () => {
+  const networkErrors = [
+    "fetch failed",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "socket hang up",
+    "ECONNREFUSED",
+  ]
+  for (const networkError of networkErrors) {
+    // 与 Unexpected server error 同时出现：opencode 窄门必须被网络错误词阻断。
+    for (const failureText of [`${networkError}: Unexpected server error`, `Unexpected server error\n${networkError}`]) {
+      assert.equal(
+        retryMod.shouldRetryStartupArgs({
+          failed: true,
+          allowArgRetry: true,
+          hadSideEffects: false,
+          category: "unknown",
+          providerId: "opencode",
+          hasReasoningEffort: true,
+          httpStatus: undefined,
+          failureText,
+        }),
+        false,
+        `网络错误词必须阻断 OD-07 窄门: ${JSON.stringify(failureText)}`,
+      )
+    }
+    // 常规启动参数拒绝文案叠加网络错误词时同样不得重试。
+    assert.equal(
+      retryMod.shouldRetryStartupArgs(baseInput({ failureText: `${networkError}: unknown flag: --thinking` })),
+      false,
+      `网络错误词必须阻断启动参数重试: ${networkError}`,
+    )
+  }
+})
+
+test("OD-11：shouldRetryAntigravityEmptyExit1 仅放行 antigravity 零副作用空 stderr exit 1", () => {
+  const base = {
+    providerId: "antigravity",
+    argRetryEnabled: true,
+    allowAgyEmptyRetry: true,
+    exitCode: 1,
+    hadSideEffects: false,
+    permissionDenied: false,
+    stderrText: "",
+    hasResultText: false,
+  }
+  const cases = [
+    { label: "正例：空 stderr", overrides: { stderrText: "" }, expected: true },
+    { label: "正例：空白 stderr（含换行）", overrides: { stderrText: "   \n" }, expected: true },
+    { label: "负例：非空 stderr", overrides: { stderrText: "boom" }, expected: false },
+    { label: "负例：hadSideEffects true", overrides: { hadSideEffects: true }, expected: false },
+    { label: "负例：exitCode 2", overrides: { exitCode: 2 }, expected: false },
+    { label: "负例：allowAgyEmptyRetry false", overrides: { allowAgyEmptyRetry: false }, expected: false },
+    { label: "负例：argRetryEnabled false（CLI_TEAM_ERROR_RETRY=0）", overrides: { argRetryEnabled: false }, expected: false },
+    { label: "负例：providerId 为 opencode", overrides: { providerId: "opencode" }, expected: false },
+    { label: "负例：hasResultText true", overrides: { hasResultText: true }, expected: false },
+    { label: "负例：permissionDenied true", overrides: { permissionDenied: true }, expected: false },
+  ]
+  for (const { label, overrides, expected } of cases) {
+    assert.equal(retryMod.shouldRetryAntigravityEmptyExit1({ ...base, ...overrides }), expected, label)
   }
 })

@@ -366,6 +366,14 @@ const NON_RETRYABLE_PATTERNS: readonly RegExp[] = [
   /auth/i,
   /timeout/i,
   /permission/i,
+  // OD-08：同步网络错误词排除，避免与 task-headless-retry.ts 副本漂移。
+  /fetch\s+failed/i,
+  /ECONNRESET/i,
+  /ETIMEDOUT/i,
+  /ENOTFOUND/i,
+  /ECONNREFUSED/i,
+  /socket\s+hang\s+up/i,
+  /network\s+error/i,
 ]
 
 export function isRetryableStartupArgError(text: string): boolean {

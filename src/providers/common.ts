@@ -16,6 +16,8 @@ export interface AntigravityInvocationOptions {
   printTimeoutMs?: number
   /** 仅当 unrestricted 门禁全部满足时由 tasks.ts 设为 true */
   unrestricted?: boolean
+  /** 零副作用空 stderr exit 1 单次重试标志（位于 -p 之前） */
+  noServer?: boolean
 }
 
 export interface InvocationInput {
@@ -76,6 +78,10 @@ export interface ParseState {
   outputText: string[]
   /** 从 init 事件记录的真实权限模式（反映 toolPermission，不是 --mode） */
   permissionMode?: string
+  /** 最近一条解析到的步骤类型（如 init / agent_response / tool / result） */
+  lastStepType?: string
+  /** 已解析到的合法 JSON 事件总数 */
+  eventCount?: number
 }
 
 export interface ParseStateOptions {
@@ -90,6 +96,7 @@ export function createParseState(options?: ParseStateOptions): ParseState {
     usageSamples: [],
     attempt: options?.attempt ?? 1,
     invocationId: options?.invocationId ?? "default",
+    eventCount: 0,
   }
 }
 

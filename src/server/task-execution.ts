@@ -458,6 +458,7 @@ export class TaskExecutor {
         spec,
         stdin: invocation.stdin,
         allowArgRetry: hadOptionalParams,
+        allowAgyEmptyRetry: task.providerId === "antigravity" && !(agy as (typeof agy & { noServer?: boolean }) | undefined)?.noServer,
         opencodeContextEnv: opencodeInjectedEnv,
       })
       observeSpawn()
@@ -465,6 +466,39 @@ export class TaskExecutor {
         invocationDone = true
       })
       if (firstOutcome.deferredRetry) {
+        if (firstOutcome.retryKind === "agy_empty_exit1") {
+          // OD-11：仅附带 --no-server 单次重试，不剥离思考强度/上下文参数
+          appendStartupEvent(sev("Antigravity 零副作用空 stderr exit 1，已附带 --no-server 单次重试", {
+            kind: "startup_arg_retry",
+            reason: firstOutcome.rejectionText ?? firstOutcome.failureText,
+            retryKind: "agy_empty_exit1",
+          }))
+          const retryInvocation = adapter.build({
+            provider,
+            prompt,
+            mode: task.mode,
+            model: effectiveModel,
+            reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
+            contextWindow: task.contextWindow || provider.contextWindow,
+            opencodeContextInjected,
+            providerVersion: store.health[provider.id]?.version,
+            resumeSessionId,
+            preferContinue,
+            addDirs: plan.addDirs,
+            pluginDirs: plan.pluginDirs,
+            antigravity: { ...agy, noServer: true } as Parameters<typeof adapter.build>[0]["antigravity"],
+          })
+          const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args)
+          this.ck(runtime)
+          await runHeadlessProcess({
+            ...headlessBase,
+            spec: retrySpec,
+            stdin: retryInvocation.stdin,
+            allowArgRetry: false,
+            allowAgyEmptyRetry: false,
+            opencodeContextEnv: opencodeInjectedEnv,
+          })
+        } else {
         const strippedDegradations: ParamDegradation[] = []
         const requestedEffort = (task.reasoningEffort || provider.reasoningEffort)?.trim()
         const requestedContext = (task.contextWindow || provider.contextWindow)?.trim()
@@ -508,8 +542,10 @@ export class TaskExecutor {
           spec: retrySpec,
           stdin: retryInvocation.stdin,
           allowArgRetry: false,
+          allowAgyEmptyRetry: false,
           opencodeContextEnv: opencodeInjectedEnv,
         })
+        }
       }
       const settled = store.getTask(taskId)
       if (settled?.status === "succeeded" && settled.result) {

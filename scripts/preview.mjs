@@ -112,7 +112,7 @@ function appearanceFromQuery(params, theme) {
   }
 }
 
-function mockSnapshot(defaultView = "flow", preset = "graphite", features = DEFAULT_FEATURES, appearance = appearanceFromQuery(new URLSearchParams(), preset === "paper" || preset === "mist" ? "light" : "dark")) {
+function mockSnapshot(defaultView = "chat", preset = "graphite", features = DEFAULT_FEATURES, appearance = appearanceFromQuery(new URLSearchParams(), preset === "paper" || preset === "mist" ? "light" : "dark")) {
   const providers = Object.fromEntries(providerSeed.map(([id, name, executable, color]) => [id, {
     id, name, executable, enabled: true, model: id === "qwen" ? "qwen3-coder-plus" : id === "codebuddy" ? "glm-5.3-flash" : "",
     reasoningEffort: id === "codebuddy" ? "high" : "", contextWindow: id === "codebuddy" ? "400k" : "", color,
@@ -306,7 +306,8 @@ export async function startPreview(port = 0) {
       return
     }
     const theme = url.searchParams.get("theme") === "light" ? "light" : "dark"
-    const view = url.searchParams.get("view") === "chat" ? "chat" : "flow"
+    // 默认落在对话页，仅显式 ?view=flow 时切到流程页
+    const view = url.searchParams.get("view") === "flow" ? "flow" : "chat"
     const screen = url.searchParams.get("screen") ?? ""
     const preset = url.searchParams.get("preset") ?? (theme === "light" ? "paper" : "graphite")
     const features = featuresFromQuery(url.searchParams.get("switches"))
@@ -352,7 +353,7 @@ const expireAfter=${JSON.stringify(expireAfter)};
 const frame=document.getElementById('app');
 let snapshot=initialSnapshot;
 function send(message){frame.contentWindow.postMessage(message,'*')}
-window.__snapshotCalls=0;window.__snapshotUnchangedCalls=0;window.__configPatches=[];
+window.__snapshotCalls=0;window.__snapshotUnchangedCalls=0;window.__configPatches=[];window.__toolCalls=[];
 const previewAvatarSvg='<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#ff00ff"/></svg>';
 const avatarResourceError=${JSON.stringify(url.searchParams.get("avatarResourceError") === "1")};
 window.__avatarResourceReads=0;window.__avatarToolReads=0;
@@ -406,13 +407,15 @@ window.addEventListener('message',async event=>{
   }
   if(message.method==='tools/call'){
     const name=message.params?.name;
+    const args=message.params?.arguments??{};
+    // 记录所有 MCP 工具调用轨迹，供 UI 测试断言透传参数
+    window.__toolCalls.push({name,args:JSON.parse(JSON.stringify(args))});
     if(name==='team_avatar_read'){
       window.__avatarToolReads+=1;
       if(avatarResourceError)send({jsonrpc:'2.0',id:message.id,result:{content:[],structuredContent:{mime:'image/svg+xml',dataBase64:btoa(previewAvatarSvg)}}});
       else send({jsonrpc:'2.0',id:message.id,result:{content:[],structuredContent:{},isError:true}});
       return;
     }
-    const args=message.params?.arguments??{};
     let result={content:[],structuredContent:{}};
     if(name==='team_snapshot'){
       window.__snapshotCalls+=1;

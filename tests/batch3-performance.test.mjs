@@ -337,7 +337,8 @@ describe("D6 emptySnapshot cold-start fast path", () => {
       assert.equal(typeof structured.epoch, "string")
       assert.ok(structured.epoch.includes(":"), "epoch must be pid:startTime")
       assert.ok(structured.config && structured.config.providers && Object.keys(structured.config.providers).length > 0)
-      assert.equal(structured.config.defaultView, "flow")
+      // 0.28.0 Stage B：出厂默认 defaultView 由 flow 改为 chat
+      assert.equal(structured.config.defaultView, "chat")
       assert.ok(first.content?.[0]?.text?.includes("空数据目录"))
 
       // Wait for the background core to become ready, then verify the real
@@ -394,6 +395,42 @@ describe("D6 emptySnapshot cold-start fast path", () => {
       assert.equal(structured.cached, true)
       assert.equal(structured.loading, true)
       assert.equal(structured.config?.defaultView, "chat")
+      assert.equal(structured.tasks.length, 0)
+    } finally {
+      await server.close()
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined)
+    }
+  })
+
+  test("emptySnapshot preserves explicit defaultView=flow from config.json", { timeout: 30_000 }, async () => {
+    const dataDir = await mkdtemp(path.join(tmpRoot, "empty-flow-"))
+    await writeFile(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        version: 1,
+        defaultView: "flow",
+        providers: {
+          qoder: {
+            id: "qoder",
+            name: "Qoder CLI",
+            executable: "qodercli",
+            enabled: true,
+            model: "",
+            color: "#27bd51",
+            commands: { version: ["--version"], auth: [], install: [], update: [], checkUpdate: [], quota: [], models: [] },
+          },
+        },
+      }),
+    )
+    const server = startServer(dataDir)
+    try {
+      await handshake(server)
+      const result = await snapshot(server)
+      const structured = result?.structuredContent ?? {}
+      assert.equal(structured.cached, true)
+      assert.equal(structured.loading, true)
+      // 显式持久化的 flow 必须完整保留，不能被新的出厂默认 chat 覆盖
+      assert.equal(structured.config?.defaultView, "flow")
       assert.equal(structured.tasks.length, 0)
     } finally {
       await server.close()

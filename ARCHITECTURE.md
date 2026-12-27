@@ -1,6 +1,18 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.27.0）
+# 架构说明（0.28.0）
+
+## 0.28.0 核心变更摘要（OD-05 ~ OD-13）
+
+- **硬预算同步（`scripts/check.mjs` 为唯一源，并由 `tests/phase0-gates.test.mjs` 交叉断言）**：`dist <= 737,280B`（720KB）、`app.css <= 57,344B`（56KB，90% 警告 `51,609B`）、`app.js <= 235,520B`（230KiB，警告 `215,040B`）。MCP 工具数 `36`、`appOnlyWrite = 15`、特性开关 `= 4` 保持不变。其余决策见 `docs/agent/roadmap-0.28.json`（OD-05 ~ OD-13）。
+- **热修 H1–H4**：
+  - H1：`conductor-bar.ts` 的 `TeamComposerBarController.getWorkerOverrides()` 经 `chat.ts` → `app.ts` → `team_conductor_meeting` 全链路透传 `workerOverrides`。
+  - H2（OD-07/08）：`task-headless-retry.ts` 为 OpenCode `Unexpected server error` 设独立窄门（仅 `providerId === "opencode"` + 带思考强度 + 无 HTTP 状态码 + 零副作用时剥离 `#variant`/`--thinking` 单次重试），`NON_RETRYABLE_STARTUP_PATTERNS` 与 `capabilities.ts` 同步补 `fetch failed`/`ECONNRESET`/`ETIMEDOUT`/`ENOTFOUND`/`ECONNREFUSED`/`socket hang up`/`network error` 网络错误词排除，stderr 尾部完整留痕并复用琥珀胶囊；`tests/context-budget-ab.test.mjs` 增 POSIX `sh` + `chmod 0o755` 跨平台分支（H3，OD-09）。
+  - H4（OD-11）：Antigravity 零副作用、空 stderr、无结果文本且无权限拒绝的 exit 1 单次自动附带 `--no-server`（`adapter.ts` 置于 `-p` 前）重试且不剥离思考强度/上下文；`parser.ts`/`common.ts` `ParseState` 记录 `lastStepType`/`eventCount`，终态失败透出二者与被拒 MCP 工具名；受 `CLI_TEAM_ERROR_RETRY=0` 统一回退保护。
+- **Obsidian Prism 外壳与极光纯渐变底**：`app.ts` 改为 46px 单层顶栏（nowrap，诊断信息迁入连接状态 `title`/`aria-label`）+ 可折叠 232px 实色会话栏（760px/1100px 断点，App 持有会话筛选与委派显示开关），移除旧 `controlbar`、statusbar 与顶部旧指挥栏；默认 `defaultView = "chat"`（`config.ts`/`index.ts`/`model.ts` 同步），显式持久化 `flow` 完整保留。极光背景使用独立 RGB token 经 `rgb(var(--aurora-*-rgb) / var(--aurora-opacity))` 纯渐变渲染（避开 `color-mix`），`--aurora-opacity` 默认 obsidian `0.45`、其余三板的 `0.4`，`solid`/减弱透明/`data-reduced-effects`/`forced-colors` 下强制为 `0`。
+- **无框阅读流、`tool-group` 与统一玻璃输入胶囊**：`chat.ts` 助手消息去框（14.5px/1.7），`buildChatBlocks` 输出 `tool-group` 分组折叠（error 永不入组）并以 `openToolGroups` 保持展开态；输入区统一为 r=20 玻璃胶囊（透明 textarea）；团队条实色内嵌主控下拉 `[data-conductor-provider]`（OD-10）与成员覆写；全局弹层通过 `popoverClosers` 单例互斥；`teamMode`/`teamMeetingMode`/`selectedWorkerIds`/`workerOverrides`/`draftText`/`sessionFilter` 提升至 App 内存态 `chatState`（零 Web Storage，设置往返不丢草稿）。
+- **左 180px 竖导航设置页与原位权限**：`settings.ts` 采用左 180px 竖向 ARIA `tablist`（`<760px` 横向分段胶囊），搜索框并入设置头部；CLI 卡片默认单行折叠（含模型 chip），展开后编辑模型参数并内嵌 `agyPolicy` 原位调整 Antigravity 权限（`unrestricted` 二次确认不变，安全分组保留位置指引）。
+- **Qoder 预检修复**：Antigravity `parser.ts` 移除软拒绝提前写 `errorText`、非工具 `step_update` 拒绝正则收窄到显式工具/错误/拒绝字段、普通 `error` 仅在确认权限拒绝时拼接被拒工具后缀；`capabilities.ts` 同步 OD-08 网络错误词；`tests/phase0-gates.test.mjs` 对 gitignored `docs/agent/architecture.json` 加 `existsSync` 守卫。
 
 ## 0.27.0 核心变更摘要
 
@@ -68,7 +80,7 @@
 - `src/server/antigravity-policy.ts`：0.22.0 兼容 re-export（`export * from ../shared/antigravity-policy.js`）；规范实现已迁至 `src/shared/antigravity-policy.ts`，使 UI 不再依赖 server 层。
 - `src/server/acp-runner.ts`：通用 ACP v1 NDJSON 客户端（支持 `antigravity` `acp --stdio` 与 `doubao` `acp serve` 两类 Profile，永不自动绕过权限），维护 generation 与单会话热复用状态机，失败时确定性回退 headless。
 - `src/server/conductor.ts`：0.25.0 新增的借壳主控与多 CLI 团队会议纯编排层（无内置 LLM 推理），结合 `PROVIDER_CATALOG` 与 `health.installed` 排序，显式无效 conductor/worker 一律 fail-closed，`roundtable` 模式第 N 个 worker 依赖全部前序 worker `[0..N-1]`，最多 8 个参会 CLI。
-- `src/server/tools.ts`：41 个 MCP 工具定义、参数校验、`team_snapshot` 条件响应（默认仅返回同会话任务正文与 `crossSessionSlots` 轻量占槽计数，`includeCrossSession: true` 标记外会话任务 `hostIsolated: true`）、`team_conductor_meeting`（方案 X：`appOnlyWrite: true`, `owner: "batch"`，严禁递归拉会/非布尔 `readOnly`/混合 Windows+WSL）、`team_watchdog_decision`、`team_task_detail` 分页及只读 `takeoverPreview`、`team_task_takeover`（校验 `contextDigest` 防 TOCTOU）、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`；17 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true` 并由运行期 `sessionNonce` + `assertTaskOwner` 强校验（Standalone 拒管宿主带 `sessionId` 任务）。
+- `src/server/tools.ts`：41 个 MCP 工具定义、参数校验、`team_snapshot` 条件响应（默认仅返回同会话任务正文与 `crossSessionSlots` 轻量占槽计数，`includeCrossSession: true` 标记外会话任务 `hostIsolated: true`）、`team_conductor_meeting`（方案 X：`appOnlyWrite: true`, `owner: "batch"`，严禁递归拉会/非布尔 `readOnly`/混合 Windows+WSL）、`team_watchdog_decision`、`team_task_detail` 分页及只读 `takeoverPreview`、`team_task_takeover`（校验 `contextDigest` 防 TOCTOU）、Worktree 审查/预览/安全合并/24h 撤销、Playbooks、`team_doctor`；15 个 appOnly 写工具在 `_meta` 与 `TOOL_POLICIES` 双重显式标注 `appOnlyWrite: true` 并由运行期 `sessionNonce` + `assertTaskOwner` 强校验（Standalone 拒管宿主带 `sessionId` 任务）。
 - `src/server/tasks.ts`：薄编排门面（`<= 800` 行硬预算，0.22.0 解耦目标），将调度（`task-scheduler.ts`）、执行细节（`task-execution.ts`）、worktree/realpath 守卫（`task-worktree.ts`）、审批与先写审计（`task-approvals.ts`）、headless 进程/零输出检测/豆包噪声折叠（`task-headless.ts`）、ACP 生命周期（`task-acp.ts`）、看门狗（`watchdog.ts`）与恢复（`task-recovery.ts`）拆分为专注子模块。
 - `src/server/worktree-merge.ts`：按需加载的 Worktree Unified Diff 审查、`git merge-tree --write-tree` 零副作用预检、5 分钟一次性 `confirmToken`、`--no-ff` 安全合并、备份引用 `refs/cli-team-backup/<taskId>`、先写 `<data>/audit/merges.jsonl` 审计、24 小时 `git revert -m 1` 撤销与二次确认清理。
 - `src/server/runtime-auth.ts`：运行期每进程 256-bit `sessionNonce` 生成、UI HTML `<meta name="cli-team-nonce">` 注入追踪与恒定时间校验。
@@ -241,7 +253,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 17 个 appOnly 写工具显式 `appOnlyWrite: true`。0.26.0 目标预算（见 `docs/agent/roadmap-0.26.json` `hardBudgets`，随各 stage 收紧并由 `check.mjs` 渐进强制）：`dist <= 720 KB`、`app.js <= 230 KB`、`app.css <= 60 KB`、MCP 工具 36、appOnlyWrite 15、开关 4。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 15 个 appOnly 写工具显式 `appOnlyWrite: true`。当前硬预算以 `scripts/check.mjs` 为唯一源（详见顶部 0.28.0 开发中变更摘要）：`dist <= 737,280B`、`app.js <= 235,520B`（warn `215,040B`）、`app.css <= 57,344B`（warn `51,609B`）、MCP 工具 36、appOnlyWrite 15、开关 4。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

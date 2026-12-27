@@ -4,6 +4,30 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.28.0] - 2026-12-27
+
+### Hotfixes Merged (H1–H4)
+- **H1 Full-Chain `workerOverrides` Passthrough for Team Meetings**: Added `getWorkerOverrides()` on the team bar controller, threading member model/effort/context overrides from the composer team bar through the App to `startTeamMeeting` and `team_conductor_meeting`.
+- **H2 OpenCode `Unexpected server error` Narrow Gate & Network Exclusions (OD-07/08)**: Allows a single retry stripping `#variant`/`--thinking` only when `providerId === "opencode"`, reasoning effort is set, no HTTP status code is present, and there were zero side effects (with amber notice capsule and full stderr trail). Added network error words (`fetch failed`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, `ECONNREFUSED`, `socket hang up`, `network error`) to `NON_RETRYABLE_STARTUP_PATTERNS` so network failures never trigger arg-stripping retries.
+- **H3 Cross-Platform `context-budget-ab` Fixture (OD-09)**: Generates `.cmd` on Windows and POSIX `sh` scripts with `chmod 0o755` on other platforms via `process.platform`.
+- **H4 Antigravity `--no-server` Single Retry & Terminal Diagnostics (OD-11)**: Zero-side-effect, empty-stderr, no-result exit 1 without permission denials retries once with `--no-server` placed before `-p` (keeping effort/context parameters). Terminal Antigravity failures now surface `lastStepType`, `eventCount`, and denied MCP tool names with a read-only permission hint.
+
+### Obsidian Prism Chat Console Refactor
+- **46px Single-Layer Top Bar + 232px Solid Session Rail**: Removed legacy `controlbar`, statusbar, and eyebrow labels; single-row `nowrap` top bar moves sync diagnostics into `title`/`aria-label`. Added a collapsible 232px solid session rail (760px/1100px breakpoints, App-owned delegate-task toggle and session filter).
+- **Aurora Pure-Gradient Backdrop & Solid/Reduced Fallback**: Independent `--aurora-*-rgb` tokens and `--aurora-opacity` (`0.45` obsidian, `0.4` warm/crystal/alabaster) render `rgb(var(--aurora-*-rgb) / var(--aurora-opacity))` without `color-mix`. `--aurora-opacity` is forced to `0` under `solid`, reduced-transparency, reduced-effects, and `forced-colors`.
+- **Default Chat View Preserving Explicit Flow**: Factory `defaultView` is now `chat` (including cold-start empty snapshots), while an explicitly persisted `flow` choice is fully respected.
+- **Frameless Reading Stream & `tool-group` Folding**: Borderless assistant messages (14.5px/1.7) with distinct user bubbles; `buildChatBlocks` folds consecutive tool events into collapsible `tool-group` blocks (errors never grouped) and `openToolGroups` preserves expansion state. Keycap handoff dividers and compact amber-edged approval cards.
+- **Unified r=20 Glass Composer Capsule**: Sticky in-flow rounded-20px glass composer with prism rim and transparent textarea, embedding the solid team bar.
+- **Removed Top Conductor Bar & Embedded Conductor Dropdown (OD-10)**: Removed the standalone top `createConductorBar`; the team bar embeds a compact conductor dropdown `[data-conductor-provider]` alongside member chips, override popovers, and parallel/roundtable toggle.
+- **Singleton Popover Mutex & Lifted Chat State**: Global popovers register close callbacks for mutual exclusion; `teamMode`, `teamMeetingMode`, `selectedWorkerIds`, `workerOverrides`, `draftText`, and `sessionFilter` are lifted into App-memory `chatState` so settings roundtrips never lose drafts or overrides (zero Web Storage).
+- **180px Left-Nav Settings & In-Place Antigravity Permissions**: Left 180px vertical ARIA tablist (horizontal segmented pills below `760px`) with search in the settings header; CLI cards collapse to a single line by default (with model chip) and expand to model/parameter controls plus in-place Antigravity permissions (`unrestricted` double confirmation unchanged; safety tab keeps a location note); theme swatch cards in Appearance.
+
+### Single-Source Cross-Module Budget Sync
+- **Hard Budgets Aligned with `scripts/check.mjs`**: `dist <= 737,280B`, `app.css <= 57,344B` (warn `51,609B`), `app.js <= 235,520B` (warn `215,040B`), synced across `package.json` bench args, budget gate tests, `architecture.json`, `AGENTS.md`, and `ARCHITECTURE.md`. MCP tools `36`, `appOnlyWrite` `15`, and feature switches `4` are unchanged.
+
+### Fixes (Qoder Preflight)
+- **Antigravity Parser & Retry Preflight Fixes**: `parser.ts` no longer writes soft-denial `errorText` prematurely (real result detail takes priority), narrows non-tool `step_update` denial matching to explicit tool/error/denial fields so ordinary thinking text is not misclassified, and only appends denied-tool suffixes to `error` events on confirmed permission denials. `capabilities.ts` mirrors the OD-08 network error exclusions, and `tests/phase0-gates.test.mjs` guards reads of gitignored `docs/agent/architecture.json` with `existsSync`.
+
 ## [0.27.0] - 2026-12-27
 
 ### Architecture & Reliability (Stages 0–2)
@@ -14,7 +38,7 @@ All notable user-facing changes to `cli-team-console` are documented in this fil
 ### 4D Orthogonal Optical UI & Performance (Stage 3)
 - **10-Field `config.appearance` & `theme.ts`**: Whitelisted and validated `material`/`palette`/`accentPreset`/`customAccentHex`/`glassBlur`/`prismIntensity` without flattening legacy glass/prism names; lowered luminance threshold `0.45 → 0.18`; writes `data-material`/`data-palette`/`data-accent` alongside `data-theme` alias.
 - **Materials, Contrast & Strict CSP**: Default `obsidian-prism` + 4 palettes + 5 accents + 2 sliders; full WCAG `>= 4.5:1` contrast (`obsidian #8790A4` / `warm #969187` / `crystal #56657C` / `alabaster #666057`); converted brand icon to inline `<svg>` DOM for strict `img-src 'self'`; `frosted-glass` uses CSS dual repeating gradients (zero `data:image`); glass quota `solid === 0`, optical visible `<= 4`, no nesting.
-- **Zero-Reflow Chat, Optical Guard & Drawer**: Cached blocks and `nearBottom` in `chat.ts`, silenced pipeline status noise into pulse dots & micro-capsules (`acp_hot_reused` 600ms flash / `startup_arg_retry` amber capsule), rendered `provider_switch` `role="separator"` dividers and 80% checkpoint button; single/team composer switch with `⚙` override amber dot; `flow.ts` collapsible right drawer (44px / 320px); added session-memory-only `optical-guard.ts` (zero `localStorage`); pruned dead legacy CSS.
+- **Zero-Reflow Chat, Optical Guard & Drawer**: Cached blocks and `nearBottom` in `chat.ts`, silenced pipeline status noise into pulse dots & micro-capsules (`acp_hot_reused` 600ms flash / `startup_arg_retry` amber capsule), rendered `provider_switch` `role="separator"` dividers and 80% checkpoint button; single/team composer switch with `⚙` override amber dot; `flow.ts` collapsible right drawer (44px drawer rail / 320px expanded; top bar height was 44px in 0.27.0 and upgrades to 46px in 0.28.0); added session-memory-only `optical-guard.ts` (zero `localStorage`); pruned dead legacy CSS.
 
 ## [0.26.0] - 2026-12-26
 

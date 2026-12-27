@@ -430,7 +430,7 @@ test("[data-material=\"solid\"] disables backdrop-filter and optical blur is sco
     }
   }
   assert.deepEqual(violations, [], `unscoped backdrop-filter violations:\n  ${violations.join("\n  ")}`)
-  for (const requiredTarget of [".topbar", ".chat-composer", ".avatar-popover"]) {
+  for (const requiredTarget of [".topbar", ".chat-composer", ".flow-drawer"]) {
     assert.ok(seenTargets.has(requiredTarget), `expected optical backdrop-filter rule for ${requiredTarget}`)
   }
 

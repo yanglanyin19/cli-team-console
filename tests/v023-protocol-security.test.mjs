@@ -168,7 +168,10 @@ test("F04: task-execution passes opencodeContextInjected on retry and single ope
   const injectedMatches = execSrc.match(/\bopencodeContextInjected\b/g) ?? []
   assert.ok(injectedMatches.length >= 3, "expected declaration + initial build + retry build references")
   const envPassMatches = execSrc.match(/opencodeContextEnv:\s*opencodeInjectedEnv/g) ?? []
-  assert.equal(envPassMatches.length, 2, "both initial and retry runHeadlessProcess calls must pass opencodeContextEnv")
+  const headlessCalls = execSrc.match(/\brunHeadlessProcess\s*\(/g) ?? []
+  // 0.28.0 新增 OD-11 Antigravity --no-server 单次重试后共有 3 处 runHeadlessProcess 调用，必须全部透传单一 opencodeContextEnv。
+  assert.equal(envPassMatches.length, headlessCalls.length, "every runHeadlessProcess call must pass opencodeContextEnv")
+  assert.ok(envPassMatches.length >= 3, "expected initial + startup_args retry + agy_empty_exit1 retry calls")
   assert.match(headlessSrc, /input\.opencodeContextEnv\s*\?\?/)
 })
 

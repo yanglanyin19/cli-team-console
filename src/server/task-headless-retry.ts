@@ -31,6 +31,14 @@ export const NON_RETRYABLE_STARTUP_PATTERNS: readonly RegExp[] = [
   /permission/i,
   /permission_denied/i,
   /权限被拒/,
+  // OD-08：网络层错误不属于启动参数拒绝，严禁触发可选参数剥离重试
+  /fetch\s+failed/i,
+  /ECONNRESET/i,
+  /ETIMEDOUT/i,
+  /ENOTFOUND/i,
+  /ECONNREFUSED/i,
+  /socket\s+hang\s+up/i,
+  /network\s+error/i,
 ]
 
 /** Extra OpenCode startup-arg rejection frames (variant / thinking / flag level only). */
@@ -72,7 +80,12 @@ export interface StartupArgRetryInput {
   permissionDenied?: boolean
   failureText: string
   stderrText?: string
+  providerId?: string
+  hasReasoningEffort?: boolean
 }
+
+// OD-07：OpenCode 专属窄门，严禁并入全 provider 共享正则
+const OPENCODE_UNEXPECTED_SERVER_ERROR_RE = /unexpected\s+server\s+error/i
 
 export function shouldRetryStartupArgs(input: StartupArgRetryInput): boolean {
   if (!input.failed || !input.allowArgRetry || input.argRetryEnabled === false) return false
@@ -80,7 +93,34 @@ export function shouldRetryStartupArgs(input: StartupArgRetryInput): boolean {
   if (input.exitCode === 3221225786) return false
   if (isHttpStatusBlockingArgRetry(input.httpStatus)) return false
   if (!isCategoryAllowingArgRetry(input.category)) return false
-  return isStartupArgRejectionText(`${input.failureText}\n${input.stderrText ?? ""}`)
+  const combined = `${input.failureText}\n${input.stderrText ?? ""}`
+  if (isStartupArgRejectionText(combined)) return true
+  // OpenCode 独立窄门：带思考强度参数且无任何 HTTP 状态码时才允许剥离重试
+  return input.providerId === "opencode" &&
+    input.hasReasoningEffort === true &&
+    input.httpStatus === undefined &&
+    !NON_RETRYABLE_STARTUP_PATTERNS.some((pattern) => pattern.test(combined)) &&
+    OPENCODE_UNEXPECTED_SERVER_ERROR_RE.test(combined)
+}
+
+export interface AntigravityEmptyExit1RetryInput {
+  providerId?: string
+  argRetryEnabled?: boolean
+  allowAgyEmptyRetry?: boolean
+  exitCode?: number | null
+  hadSideEffects: boolean
+  permissionDenied?: boolean
+  stderrText?: string
+  hasResultText: boolean
+}
+
+/** OD-11：Antigravity 零副作用、空 stderr、无结果文本的 exit 1 才允许 --no-server 单次重试。 */
+export function shouldRetryAntigravityEmptyExit1(input: AntigravityEmptyExit1RetryInput): boolean {
+  if (input.providerId !== "antigravity") return false
+  if (input.argRetryEnabled === false || input.allowAgyEmptyRetry !== true) return false
+  if (input.exitCode !== 1) return false
+  if (input.hadSideEffects || input.permissionDenied || input.hasResultText) return false
+  return !(input.stderrText ?? "").trim()
 }
 
 /** Strip premature terminal-failure wording before handing retry facts to task-execution. */

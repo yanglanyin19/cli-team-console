@@ -16,6 +16,7 @@ import { DoubaoNoiseFolder, isStructuredJsonLine } from "./task-headless-doubao.
 import {
   formatArgRetryRejectionText,
   shouldDeferStartupError,
+  shouldRetryAntigravityEmptyExit1,
   shouldRetryStartupArgs,
 } from "./task-headless-retry.js"
 import { recordMetric } from "./metrics.js"
@@ -43,13 +44,19 @@ export async function runHeadlessProcess(input: {
   keepStdinOpen: boolean
   unrestricted: boolean
   allowArgRetry?: boolean
+  allowAgyEmptyRetry?: boolean
   /** Precomputed OpenCode context injection env from task-execution.ts (avoids duplicate calculation). */
   opencodeContextEnv?: Record<string, string>
   /** Shared accumulator across retried invocations within the same attempt. */
   usageAccumulator?: UsageAccumulator
   finalizeInterrupted: (task: TeamTask, runtime: TaskRuntime) => Promise<void>
   finalizeCancelled: (task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null) => Promise<void>
-}): Promise<{ deferredRetry: boolean; failureText: string; rejectionText?: string }> {
+}): Promise<{
+  deferredRetry: boolean
+  failureText: string
+  rejectionText?: string
+  retryKind?: "startup_args" | "agy_empty_exit1"
+}> {
   const {
     store,
     health,
@@ -62,6 +69,7 @@ export async function runHeadlessProcess(input: {
     keepStdinOpen,
     unrestricted,
     allowArgRetry = false,
+    allowAgyEmptyRetry = false,
     usageAccumulator: sharedUsageAccumulator,
     finalizeInterrupted,
     finalizeCancelled,
@@ -456,17 +464,59 @@ export async function runHeadlessProcess(input: {
     allowArgRetry,
     argRetryEnabled: process.env.CLI_TEAM_ERROR_RETRY !== "0",
     hadSideEffects,
+    permissionDenied: denialCount > 0,
     exitCode: outcome.code,
     httpStatus: state.cliError?.httpStatus,
     category: state.cliError?.category,
     failureText: failure,
     stderrText: stderrTail,
+    providerId: task.providerId,
+    hasReasoningEffort: Boolean((task.reasoningEffort || store.config.providers[task.providerId]?.reasoningEffort)?.trim()),
   })) {
-    const rejectionText = formatArgRetryRejectionText(failure)
+    let rejectionText = formatArgRetryRejectionText(failure)
+    const trimmedStderr = stderrTail.trim()
+    if (trimmedStderr && !rejectionText.includes(trimmedStderr)) {
+      const cleanedStderr = formatArgRetryRejectionText(truncateBytes(trimmedStderr, 2000))
+      if (cleanedStderr && !rejectionText.includes(cleanedStderr)) {
+        rejectionText = `${rejectionText}\n${cleanedStderr}`
+      }
+    }
     // 首轮触发降级重试：首轮 error 事件不落盘，交由 startup_arg_rejected 留痕，
     // 避免既宣告终态失败又自动重试的自相矛盾文案。
     suppressDeferredFlush = true
-    return { deferredRetry: true, failureText: failure, rejectionText }
+    return { deferredRetry: true, retryKind: "startup_args", failureText: failure, rejectionText }
+  }
+  // OD-11：Antigravity 零副作用、空 stderr 的 exit 1 尝试 --no-server 单次重试
+  if (task.providerId === "antigravity" && shouldRetryAntigravityEmptyExit1({
+    providerId: task.providerId,
+    argRetryEnabled: process.env.CLI_TEAM_ERROR_RETRY !== "0",
+    allowAgyEmptyRetry: allowAgyEmptyRetry === true,
+    exitCode: outcome.code,
+    hadSideEffects,
+    permissionDenied: denialCount > 0,
+    stderrText: stderrTail,
+    hasResultText: Boolean(resultText),
+  })) {
+    suppressDeferredFlush = true
+    return {
+      deferredRetry: true,
+      retryKind: "agy_empty_exit1",
+      failureText: failure,
+      rejectionText: "Antigravity 零副作用空 stderr exit 1（准备 --no-server 单次重试）",
+    }
+  }
+  if (!succeeded && task.providerId === "antigravity") {
+    const agyState = state as typeof state & { lastStepType?: string; eventCount?: number }
+    if (!failure.includes("lastStepType=")) {
+      failure = `${failure}（lastStepType=${agyState.lastStepType ?? "none"}，eventCount=${agyState.eventCount ?? 0}）`
+    }
+    if (denialCount > 0) {
+      const tools = [...new Set(permissionDenials.map((item) => item.tool ?? item.action).filter(Boolean))].join(", ")
+      const hasToolInFailure = permissionDenials.some((item) => failure.includes(item.tool ?? item.action))
+      if (tools && !hasToolInFailure) {
+        failure = `${failure}；被拒工具：${tools}；请检查 read 模式只读权限策略或显式放行`
+      }
+    }
   }
   const result = resultText || (succeeded ? "编辑任务已完成（检测到文件/工具变更，CLI 未返回总结文本）。" : "")
   // 到这里已确认本次不会触发降级重试：把挂起的 error 事件按产生顺序补写，
