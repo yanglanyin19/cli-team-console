@@ -1,4 +1,5 @@
 import type { AntigravityPermissionProfile, ProviderConfig, ProviderInstallJob, TeamSnapshot } from "../../shared/types.js"
+import { CONTEXT_WINDOW_LABELS, resolveProviderCapabilities } from "../../shared/capabilities.js"
 import { PROVIDER_CATALOG, providerCatalogEntry } from "../../shared/providers.js"
 import { buildGlobalRulesSnippet, builtinDenyRules, validateExtraAllowCommands } from "../../shared/antigravity-policy.js"
 import type { App } from "../app.js"
@@ -34,29 +35,60 @@ const instTxt=(j?:ProviderInstallJob,hl?:any)=>{const k=j?.kind==="install"?"安
 const TABS=[["teams","CLI 团队","cpu","teams cli 团队"],["appearance","外观","sparkle","theme 主题"],["safety","安全诊断","shield","safety doctor 安全 看门狗"]]as const
 type TabKey=typeof TABS[number][0]
 const THEMES=[["system","跟随系统",["#141517","#1e2023","#5fd6ae"]],["graphite","石墨黑",["#141517","#1e2023","#5fd6ae"]],["paper","暖白",["#f6f1e7","#fffdf8","#2f8f6b"]],["mist","晨雾",["#eaf0f2","#f7fafb","#3d7f96"]]]as const
+const EFF_LABELS:Record<string,string>={none:"无思考",minimal:"极低",low:"低",medium:"中",high:"高",xhigh:"极高",max:"最大"}
+const openAvatarPopovers=new Set<string>()
+const withSaved=(opts:ReadonlyArray<Opt>,cur:string,label?:string):Opt[]=>cur&&!opts.some(([v])=>v===cur)?[opts[0],[cur,label??cur],...opts.slice(1)]:[...opts]
+
+function providerDefaultsBlock(app:App,p:ProviderConfig,hl:any,disabled:boolean):any{
+ const pid=p.id,caps=resolveProviderCapabilities(pid,hl?.version),models=app.providerModels[pid]?.models??[]
+ const modelOpts=withSaved([["","跟随 CLI 默认"],...models.map(m=>[m.id,m.name||m.id]as Opt)],p.model)
+ const mSel=sel(modelOpts,p.model,v=>qp(app,pv(pid,{model:v}),`${p.name} 默认模型已保存`));mSel.dataset.providerModel=pid;mSel.disabled=disabled;sa(mSel,"aria-label",`${p.name} 默认模型`)
+ const mRef=btn("刷新",()=>{mRef.disabled=true;mRef.textContent="刷新中…";void app.loadProviderModels(pid,{force:true}).finally(()=>{if(mRef.isConnected){mRef.disabled=disabled;mRef.textContent="刷新"}})},"btn btn-quiet btn-small provider-model-refresh")
+ mRef.dataset.providerModelsRefresh=pid;mRef.disabled=disabled;mRef.title="重新读取本机模型列表"
+ const wrap=h("div","provider-defaults",h("div","provider-model-row",mSel,mRef))
+ const hasEff=caps.reasoningEfforts.length>0||Boolean(p.reasoningEffort),hasCtx=caps.contextWindows.length>0||Boolean(p.contextWindow)
+ if(hasEff||hasCtx){
+  const pRow=h("div","provider-param-row")
+  if(hasEff){const eOpts=withSaved([["","默认强度"],...caps.reasoningEfforts.map(v=>[v,EFF_LABELS[v]??v]as Opt)],p.reasoningEffort??"",EFF_LABELS[p.reasoningEffort??""]??p.reasoningEffort);const eSel=sel(eOpts,p.reasoningEffort??"",v=>qp(app,pv(pid,{reasoningEffort:v}),`${p.name} 思考强度已保存`));eSel.dataset.providerEffort=pid;eSel.disabled=disabled;sa(eSel,"aria-label",`${p.name} 默认思考强度`);pRow.append(eSel)}
+  if(hasCtx){const cOpts=withSaved([["","默认上下文"],...caps.contextWindows.map(v=>[v,CONTEXT_WINDOW_LABELS[v]??v]as Opt)],p.contextWindow??"",CONTEXT_WINDOW_LABELS[p.contextWindow??""]??p.contextWindow);const cSel=sel(cOpts,p.contextWindow??"",v=>qp(app,pv(pid,{contextWindow:v}),`${p.name} 上下文已保存`));cSel.dataset.providerContext=pid;cSel.disabled=disabled;sa(cSel,"aria-label",`${p.name} 默认上下文`);pRow.append(cSel)}
+  wrap.append(pRow)
+ }
+ return wrap
+}
 
 function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
- const hl=snap.health[p.id],job=snap.installJobs.find(i=>i.providerId===p.id),exp=app.expandedProviders.has(p.id),busy=app.configBusy,status=stLine(),pid=p.id,runJob=job?.status==="running"
+ const hl=snap.health[p.id],job=snap.installJobs.find(i=>i.providerId===p.id),exp=app.expandedProviders.has(p.id),busy=app.configBusy,ro=snap.scheduler?.readOnlyMode===true,dis=busy||ro,status=stLine(),pid=p.id,runJob=job?.status==="running",showInlineDefaults=p.enabled&&hl?.installed!==false
  const card=h("article","provider-card"+(exp?" is-expanded":""),{ds:{providerId:pid,installStatus:runJob?"installing":hl?.installState==="broken"?"broken":hl?.installed?"installed":hl?"missing":"unknown"}})
  card.style.setProperty("--provider-color",providerColor(pid,p.color))
+ const avOpen=openAvatarPopovers.has(pid)
+ const avPop=h("div","provider-avatar-popover",{ds:{avatarPopover:pid}});avPop.hidden=!avOpen
+ const avBtn=h("button","provider-avatar-trigger",{type:"button",title:"点击更换头像","aria-label":`更换 ${p.name} 头像`,"aria-expanded":avOpen,disabled:dis,ds:{avatarTrigger:pid}},providerAvatar(app,p,30))
+ const setAvOpen=(open:boolean)=>{open?openAvatarPopovers.add(pid):openAvatarPopovers.delete(pid);avPop.hidden=!open;sa(avBtn,"aria-expanded",open)}
+ avBtn.onclick=(e:Event)=>{e.stopPropagation();setAvOpen(avPop.hidden)}
  const tb=h("button","provider-head-toggle",{type:"button"}),body=h("div","provider-body");body.hidden=!exp
- sa(tb,"aria-expanded",exp);tb.append(providerAvatar(app,p,32),h("span","provider-identity",`${p.name} · ${pid}`),h("span","mini-badge",instTxt(job,hl)))
- const en=sw("启用",p.enabled,on=>qp(app,pv(pid,{enabled:on}),`已${on?"启用":"停用"} ${p.name}`)),ein=en.querySelector("input")!;ein.disabled=busy;sa(ein,"aria-label",`启用 ${p.name}`)
+ sa(tb,"aria-expanded",exp);tb.append(h("span","provider-identity",`${p.name} · ${pid}`),h("span","mini-badge",instTxt(job,hl)))
+ const en=sw("启用",p.enabled,on=>qp(app,pv(pid,{enabled:on}),`已${on?"启用":"停用"} ${p.name}`)),ein=en.querySelector("input")!;ein.disabled=dis;sa(ein,"aria-label",`启用 ${p.name}`)
  tb.onclick=()=>{const n=!app.expandedProviders.has(pid);n?app.expandedProviders.add(pid):app.expandedProviders.delete(pid);body.hidden=!n;sa(tb,"aria-expanded",n);card.classList.toggle("is-expanded",n)}
- card.append(h("div","provider-head",tb,en),body,status)
 
  const av=h("div","avatar-library"),actB=p.avatar?.source==="builtin"?p.avatar.builtinId:undefined
- const avTask=(pr:Promise<unknown>,msg:string)=>void pr.then(()=>{setSt(status,msg,"success");return app.refreshNow(true)}).catch(e=>setSt(status,errorText(e),"error"))
- for(const id of BUILTIN_AVATAR_CHOICES)av.append(h("button",`avatar-choice${actB===id?" is-active":""}`,{type:"button","aria-label":id,disabled:busy,onclick:()=>avTask(app.tool("team_avatar_select",{providerId:pid,builtinId:id},"write"),"已切换")},h("img","",{src:BUILTIN_AVATAR_LIBRARY[id],width:28,height:28})))
- const rst=btn("恢复默认",()=>void confirmAction({title:"恢复默认头像？",message:p.name,confirmLabel:"恢复",danger:true}).then(ok=>{if(ok)avTask(app.tool("team_avatar_select",{providerId:pid},"write"),"已恢复默认")}));rst.disabled=busy
- body.append(h("div","provider-avatar-editor",av,rst))
+ const avTask=(pr:Promise<unknown>,msg:string)=>void pr.then(()=>{setAvOpen(false);setSt(status,msg,"success");return app.refreshNow(true)}).catch(e=>setSt(status,errorText(e),"error"))
+ for(const id of BUILTIN_AVATAR_CHOICES)av.append(h("button",`avatar-choice${actB===id?" is-active":""}`,{type:"button","aria-label":id,disabled:dis,onclick:()=>avTask(app.tool("team_avatar_select",{providerId:pid,builtinId:id},"write"),"已切换")},h("img","",{src:BUILTIN_AVATAR_LIBRARY[id],width:24,height:24})))
+ const rst=btn("恢复默认",()=>void confirmAction({title:"恢复默认头像？",message:p.name,confirmLabel:"恢复",danger:true}).then(ok=>{if(ok)avTask(app.tool("team_avatar_select",{providerId:pid},"write"),"已恢复默认")}));rst.disabled=dis
+ const avClose=btn("关闭",()=>setAvOpen(false))
+ avPop.append(h("div","provider-avatar-popover-head",h("span","field-label","选择头像"),h("div","provider-avatar-popover-actions",rst,avClose)),av)
 
- const act=(label:string,fn:()=>Promise<unknown>,dis=false)=>{const b=btn(label);b.disabled=dis;b.onclick=async()=>{b.disabled=true;setSt(status,label+"中…");try{await fn();await app.refreshNow(true);setSt(status,"完成","success")}catch(e){setSt(status,errorText(e),"error")}finally{b.disabled=false}};return b}
+ const defaults=providerDefaultsBlock(app,p,hl,dis)
+ const customModel=h("input","input input-compact",{type:"text",placeholder:"自定义模型 ID（留空则使用下拉/默认）",disabled:dis,ds:{providerModelInput:pid},onchange:()=>qp(app,pv(pid,{model:customModel.value.trim()}),`${p.name} 默认模型已保存`)});customModel.value=p.model??"";customModel.spellcheck=false
+ card.append(h("div","provider-head",h("div","provider-head-main",avBtn,tb),en),avPop,...(showInlineDefaults?[defaults]:[]),body,status)
+ if(!showInlineDefaults)body.append(defaults)
+ body.append(field("手动模型 ID",customModel))
+
+ const act=(label:string,fn:()=>Promise<unknown>,d=false)=>{const b=btn(label);b.disabled=d;b.onclick=async()=>{b.disabled=true;setSt(status,label+"中…");try{await fn();await app.refreshNow(true);setSt(status,"完成","success")}catch(e){setSt(status,errorText(e),"error")}finally{b.disabled=false}};return b}
  const iCmd=argvStr(p.commands.install??[]),uCmd=argvStr(p.commands.update),probe=(checkUpdate:boolean)=>app.tool("team_provider_probe",{providerId:pid,checkUpdate},"read").then(r=>{const n=healthFromToolResult(r,pid);if(n)app.setHealth(pid,n)})
  const acts=h("div","provider-actions",act("探测",()=>probe(false)),act("检查更新",()=>probe(true)))
- if(iCmd||hl?.installState==="broken"||hl?.repairable)acts.append(act("安装",()=>app.tool("team_provider_install",{providerId:pid},"write"),!iCmd||runJob||busy),copyButton("复制",iCmd,app,"icon-btn tiny"))
- if(uCmd)acts.append(act("更新",()=>app.tool("team_provider_update",{providerId:pid},"write"),runJob||busy))
- if(providerCatalogEntry(pid)?.group==="optional"||p.custom){const rb=btn("移除",()=>void confirmAction({title:`移除 ${p.name}？`,message:"仅从配置移除。",confirmLabel:"移除",danger:true}).then(ok=>{if(ok)void app.removeOptionalProvider(pid,p.name)}));rb.disabled=busy;acts.append(rb)}
+ if(iCmd||hl?.installState==="broken"||hl?.repairable)acts.append(act("安装",()=>app.tool("team_provider_install",{providerId:pid},"write"),!iCmd||runJob||dis),copyButton("复制",iCmd,app,"icon-btn tiny"))
+ if(uCmd)acts.append(act("更新",()=>app.tool("team_provider_update",{providerId:pid},"write"),runJob||dis))
+ if(providerCatalogEntry(pid)?.group==="optional"||p.custom){const rb=btn("移除",()=>void confirmAction({title:`移除 ${p.name}？`,message:"仅从配置移除。",confirmLabel:"移除",danger:true}).then(ok=>{if(ok)void app.removeOptionalProvider(pid,p.name)}));rb.disabled=dis;acts.append(rb)}
  body.append(acts)
  return card
 }

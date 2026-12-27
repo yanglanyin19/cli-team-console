@@ -187,6 +187,30 @@ try {
   // 2. Settings: 3-group ARIA APG tabs, keyboard nav, 3 user switches, 3+system solid themes
   await evaluateApp(`document.querySelector('.settings-btn')?.click()`)
   await waitFor(`!!document.querySelector('.settings-hub-nav[role="tablist"]')`)
+  await waitFor(`(() => { const s = [...document.querySelectorAll('[data-provider-model]')].find(el => el.options.length > 1); return !!s; })()`)
+  const modelAndAvatarCheck = await evaluateApp(`(() => {
+    const pops = [...document.querySelectorAll('[data-avatar-popover]')];
+    const triggers = [...document.querySelectorAll('[data-avatar-trigger]')];
+    if (!pops.length || !triggers.length) return { ok: false, reason: 'missing-avatar-controls' };
+    if (!pops.every((p) => p.hidden)) return { ok: false, reason: 'avatar-popover-not-collapsed' };
+    triggers[0].click();
+    const opened = !pops[0].hidden && triggers[0].getAttribute('aria-expanded') === 'true';
+    triggers[0].click();
+    const closed = pops[0].hidden && triggers[0].getAttribute('aria-expanded') === 'false';
+    const sel = [...document.querySelectorAll('[data-provider-model]')].find((el) => el.options.length > 1);
+    if (!sel) return { ok: false, reason: 'missing-model-options' };
+    const nextOpt = [...sel.options].find((o) => o.value && o.value !== sel.value);
+    if (!nextOpt) return { ok: false, reason: 'no-alternate-model' };
+    sel.value = nextOpt.value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: opened && closed, reason: opened && closed ? '' : 'toggle-failed', picked: nextOpt.value };
+  })()`)
+  await waitFor(`!!document.querySelector('[data-autosave-state="saved"]')`)
+  report.cases.push({
+    name: "settings-provider-default-model-and-collapsed-avatar",
+    ok: modelAndAvatarCheck.ok && await evaluateApp(`!document.querySelector('.toast-error')`),
+    detail: modelAndAvatarCheck,
+  })
   report.cases.push({
     name: "settings-three-aria-tabs-and-keyboard",
     ok: await evaluateApp(`(() => {
