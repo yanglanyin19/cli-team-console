@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "目标发布标签（例如 v0.27.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, package & publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: 解析并校验目标标签
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::非法标签格式: $TAG（期望 vX.Y.Z 或 vX.Y.Z-prerelease）"
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: 检出目标标签源码
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: 配置 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 校验 package.json 与标签版本一致
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const expected = process.env.EXPECTED_VERSION;
+            if (pkg.version !== expected) {
+              console.error(`版本不一致: package.json=${pkg.version}, tag=${expected}`);
+              process.exit(1);
+            }
+            console.log(`版本校验通过: ${pkg.version}`);
+          '
+
+      - name: 类型检查、构建与静态门禁
+        run: |
+          npm run typecheck
+          npm run build
+          node scripts/check.mjs
+
+      - name: 打包插件与生成校验和
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          npm run package
+          VERSIONED_ZIP="cli-team-console-${TAG}.zip"
+          cp cli-team-console.zip "$VERSIONED_ZIP"
+          sha256sum cli-team-console.zip "$VERSIONED_ZIP" > SHA256SUMS.txt
+          ls -lh cli-team-console.zip "$VERSIONED_ZIP" SHA256SUMS.txt
+
+      - name: 抽取中英文变更日志
+        id: notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            const headingPrefix = `## [${version}]`;
+            function extract(file) {
+              if (!fs.existsSync(file)) return "";
+              const lines = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n").split("\n");
+              const start = lines.findIndex((line) => line === headingPrefix || line.startsWith(`${headingPrefix} `) || line.startsWith(`${headingPrefix}-`));
+              if (start < 0) return "";
+              const out = [];
+              for (let i = start + 1; i < lines.length; i++) {
+                if (lines[i].startsWith("## [")) break;
+                out.push(lines[i]);
+              }
+              return out.join("\n").trim();
+            }
+            const zh = extract("CHANGELOG.md");
+            const en = extract("CHANGELOG.en.md");
+            if (!zh && !en) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=false\n");
+              console.log(`未在 CHANGELOG 中找到 ${version}，将回退 GitHub 自动生成说明。`);
+              process.exit(0);
+            }
+            const parts = [];
+            if (zh) parts.push(zh);
+            if (en) {
+              parts.push(`<details>\n<summary>English Changelog</summary>\n\n${en}\n\n</details>`);
+            }
+            const body = parts.join("\n\n") + "\n";
+            fs.writeFileSync("/tmp/release-notes.md", body, "utf8");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=true\n");
+            console.log(`已抽取变更日志: zh=${zh.length} chars, en=${en.length} chars`);
+          '
+
+      - name: 发布或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
+        run: |
+          VERSIONED_ZIP="cli-team-console-${TAG}.zip"
+          ASSETS=("cli-team-console.zip" "$VERSIONED_ZIP" "SHA256SUMS.txt")
+          NOTE_ARGS=()
+          if [[ "$HAS_NOTES" == "true" ]]; then
+            NOTE_ARGS+=(--notes-file /tmp/release-notes.md)
+          else
+            NOTE_ARGS+=(--generate-notes)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" "${NOTE_ARGS[@]}"
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            PRERELEASE_ARGS=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              PRERELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" --title "$TAG" "${NOTE_ARGS[@]}" "${PRERELEASE_ARGS[@]}"
+          fi
