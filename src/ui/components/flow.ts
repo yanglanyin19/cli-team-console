@@ -1,1572 +1,303 @@
-import type { FlowProjection, ProviderConfig, TeamSnapshot, TeamTask } from "../../shared/types.js"
-import { legacyStatusRank, selectFlowProjection } from "../../shared/flow-projection.js"
-import { CYCLIC_LANE, IMPLICIT_ROOT_LANE } from "../../shared/task-dag.js"
+import type {TeamSnapshot,TeamTask} from "../../shared/types.js"
+import {selectFlowProjection} from "../../shared/flow-projection.js"
+import {CYCLIC_LANE,IMPLICIT_ROOT_LANE} from "../../shared/task-dag.js"
 import {
-  FLOW_CANVAS_DEFAULT_NODE_HEIGHT,
-  FLOW_CANVAS_NODE_OVERHANG,
-  FLOW_CANVAS_NODE_WIDTH,
-  clampFlowScale,
-  defaultViewport,
-  fitViewport,
-  flowCanvasEdgePath,
-  layoutFlowCanvas,
-  nearestNodeInDirection,
-  normalizeViewport,
-  panIntoView,
-  panViewport,
-  placementInViewport,
-  viewportTransform,
-  zoomViewportAt,
-  type FlowCanvasLaneInput,
-  type FlowCanvasLayout,
-  type FlowViewport,
+FLOW_CANVAS_DEFAULT_NODE_HEIGHT as DH,FLOW_CANVAS_NODE_WIDTH as DW,defaultViewport,fitViewport,flowCanvasEdgePath,
+layoutFlowCanvas,normalizeViewport,panViewport,viewportTransform,zoomViewportAt as zoomAt,type FlowCanvasLayout,
 } from "../../shared/flow-canvas.js"
+import type {App} from "../app.js"
+import {icon} from "../dom.js"
+import {isTaskActive,sessionScope,taskForProvider} from "../model.js"
+import {PHASE_STEPS,STATUS_META,phaseIndex} from "../status.js"
+import {cliErrorNote,emptyState,isHostOwnedInStandalone,isRateLimitTask,latestCliError,modelLabel,modeLabel,providerAvatar,statusPill} from "./shared.js"
+import {approvalRiskBadge,renderTaskApproval,buildWatchdogPromptBar} from "./task-session.js"
 
-/** Lane prefix used by the legacy status projection (`status:<status>`). */
-const LEGACY_LANE_PREFIX = "status:"
-import type { App } from "../app.js"
-import { confirmAction } from "./confirm.js"
-import { el, icon } from "../dom.js"
-import { isTaskActive, sessionScope, taskForProvider } from "../model.js"
-import { PHASE_STEPS, STATUS_META, phaseIndex } from "../status.js"
-import {
-  cliErrorNote,
-  emptyState,
-  isHostOwnedInStandalone,
-  isRateLimitTask,
-  latestCliError,
-  modelLabel,
-  modeLabel,
-  providerAvatar,
-  statusPill,
-} from "./shared.js"
-import { approvalRiskBadge, renderTaskApproval ,buildWatchdogPromptBar} from "./task-session.js"
+type F=(...a:any[])=>any
+const NS="http://www.w3.org/2000/svg",BT="btn btn-quiet btn-small",BD="btn btn-danger-quiet btn-small",BP="btn btn-primary btn-small"
+const FIN=new Set(["succeeded","failed","cancelled","interrupted"]),SM:any=STATUS_META
 
-interface FlowRun {
-  id: string
-  title: string
-  tasks: TeamTask[]
-  createdAt: string
-  lanes: FlowLane[]
+const ds:F=(n,o)=>Object.assign(n.dataset,o)
+const h:F=(tag,o={},...kids)=>{
+ const n=document.createElement(tag)
+ for(const k in o) {
+  const v=o[k]; if(v == null || v === false) continue
+  if(k === "class") n.className=v
+  else if(k === "ds") ds(n,v)
+  else if(k === "css") for(const sk in v) n.style.setProperty(sk,v[sk])
+  else if(k[0] === "o" && k[1] === "n" && typeof v === "function") n.addEventListener(k.slice(2).toLowerCase(),v)
+  else if(k.indexOf("-") < 0 && k in n) (n as any)[k]=v
+  else n.setAttribute(k,v)
+}
+ for(const k of kids.flat(9)) if(k != null && k !== false) n.append(k)
+ return n
+}
+const dv:F=(c,...k)=>h("div",c ? {class:c} :{},...k),sp:F=(c,...k)=>h("span",c ? {class:c} :{},...k)
+const btn:F=(cls,onClick,o={},...k)=>h("button",{type:"button",class:cls,onClick,...o},...k)
+const stop:F=(f)=>(e:any)=>{e.stopPropagation(); f(e)}
+const chip:F=(t,m="",x?:string,i?:any,d?:any)=>h("span",{class:m ? "flow-chip "+m :"flow-chip",title:x,ds:d},i ? icon(i,10) :null,t)
+const isRO:F=(a)=>a.snapshot?.scheduler?.readOnlyMode === true,maxPar:F=(s)=>Math.max(1,Math.min(32,s.scheduler?.maxParallel ?? s.config.maxParallel ?? 1))
+const prune:F=(m,seen)=>{for(const [k,v] of m) if(!seen.has(k)) {v.remove(); m.delete(k)}}
+
+const taskPercent:F=(t)=>FIN.has(t.status) || t.status === "blocked_by_upstream" ? 100 :t.status === "queued" ? 0 :Math.max(4,Math.round((phaseIndex(t)+1) / PHASE_STEPS.length * 100))
+const elapsed:F=(t)=>{
+ const st=t.startedAt ? Date.parse(t.startedAt) :NaN; if(!isFinite(st)) return "未启动"
+ const s=Math.floor(Math.max(0,(t.finishedAt ? Date.parse(t.finishedAt) :Date.now()) - st) / 1000),hh=Math.floor(s / 3600),m=Math.floor((s % 3600) / 60),p:F=(v)=>("0"+v).slice(-2)
+ return !s ? "0s" :hh ? `${hh}h${p(m)}m` :m ? `${m}m${p(s % 60)}s` :`${s % 60}s`
+}
+const buildExecIndicator:F=(s,tasks:TeamTask[])=>{
+ const sc=s.scheduler,max=maxPar(s),r=sc?.runningCount ?? tasks.filter((t)=>t.status === "running" || t.status === "waiting_approval").length,qn=sc?.queuedCount ?? tasks.filter((t)=>t.status === "queued").length,q=qn ? ` · ${qn} 排队` :""
+ const [txt,tone]=!r && !qn ? [`空闲 · 上限 ${max}`,"idle"] :max <= 1 ? [`串行 · 上限 1${q}`,"serial"] :!r ? [`等待执行${q}`,"waiting"] :[`并行 ${r}/${max}${q}`,"parallel"]
+ return h("div",{class:`flow-exec-mode is-${tone}`,ds:{execMode:tone}},h("i",{class:"flow-exec-dot"}),sp("flow-exec-text is-tabular",txt),
+  sc?.readOnlyMode ? h("span",{class:"flow-chip is-readonly",ds:{readonlyMode:"true"},role:"alert"},"只读模式") :null)
+}
+const executionBadge:F=(s,t)=>t.status === "running" || t.status === "waiting_approval" ? {text:"执行中",tone:"parallel"} :t.status === "queued" ? {text:"排队",tone:"waiting"} :null
+const buildLanes:F=(tasks:TeamTask[],proj)=>{
+ const byId=new Map(tasks.map((t)=>[t.id,t])),ls=new Map<string,any>()
+ for(const it of proj.nodes) {
+  const t=byId.get(it.taskId); if(!t) continue
+  let l=ls.get(it.lane)
+  if(!l) {
+   const id=it.lane,n=+id.replace("layer:",""),root=id === IMPLICIT_ROOT_LANE,cyc=id === CYCLIC_LANE
+   l={id,rank:root ? -1 :cyc ? 1e15 :isFinite(n) ? n :0,label:root ? "无显式依赖" :cyc ? "依赖成环" :`第 ${(isFinite(n) ? n :0)+1} 层`,hint:root ? "无依赖" :cyc ? "成环" :"同层无依赖",tasks:[]}
+   ls.set(id,l)
+ }
+  l.tasks.push(t)
+}
+ return [...ls.values()].sort((a,b)=>a.rank - b.rank)
+}
+const buildRoot:F=(run,a,w)=>{
+ const st=w ? ["is-waiting","等待授权"] :a ? ["is-running","派发中"] :["","已结束"],pn=new Set(run.tasks.map((t:any)=>t.providerId)).size
+ return h("article",{class:`flow-root${a ? " is-live" :""}`},
+  h("span",{class:"flow-root-mark"},icon("sparkle",18)),
+  dv("flow-root-copy",sp("eyebrow","主控 AGENT"),h("h2",{title:run.title},run.title),h("p",{class:"is-tabular"},`${pn} CLI · ${run.tasks.length} 任务`)),
+  sp(st[0] ? `flow-root-state ${st[0]}` :"flow-root-state",st[1]))
 }
 
-interface FlowLane {
-  id: string
-  label: string
-  hint: string
-  tasks: TeamTask[]
+const buildNode:F=(app,t,p,sel)=>{
+ const pct=taskPercent(t),ex=executionBadge(app.snapshot,t),ml=modelLabel(t,p)
+ const open=()=>app.openTaskSession(t.id),st=stop(open),head=dv("flow-node-head",dv("flow-node-identity",h("strong",{},p?.name || t.providerName || t.providerId),sp("mono",t.providerId)),
+  statusPill(t),ex ? sp(`flow-node-exec is-${ex.tone}`,ex.text) :null)
+ const foot=dv("flow-node-footer",dv("flow-node-actions",
+  btn(BT,st,{"aria-haspopup":"dialog"},icon("arrowUpRight",11),"打开会话"),
+  isRateLimitTask(t) && app.providers.some((x:any)=>x.enabled && x.id !== t.providerId) ? btn(BT,st,{ds:{ratelimitSwitch:t.id},disabled:isHostOwnedInStandalone(app,t) || isRO(app)},"换个 CLI") :null,
+  isTaskActive(t) ? btn(BD,stop((e:any)=>app.confirmCancelTask(t,e.currentTarget)),{},icon("stop",10),"停止") :null))
+ return h("article",{class:`flow-node tone-${SM[t.status].tone}${sel ? " is-selected" :""}`,ds:{taskId:t.id,providerId:t.providerId,focusKey:`flow-task-${t.id}`},css:p ? {"--flow-accent":p.color} :0,onClick:(e:any)=>{if(!e.target.closest("button,textarea,.inline-approval")) open()}},
+  sp("flow-node-avatar",providerAvatar(app,p,42)),head,
+  dv("flow-node-meta",
+   chip(ml,"",ml,"cpu"),chip(modeLabel(t)),chip(elapsed(t),"is-tabular",undefined,"clock",{flowElapsed:"true"}),
+   chip(`第 ${t.attempt} 次尝试`,"is-tabular")),
+  h("h3",{class:"flow-node-title",title:t.title,tabIndex:0,onClick:st,onKeydown:(e:any)=>{if(e.key === "Enter") {e.preventDefault(); open()}}},t.title),
+  dv("flow-progress",dv("flow-progress-track",h("i",{css:{width:pct+"%"}})),h("strong",{class:"is-tabular"},pct+"%")),
+  cliErrorNote(latestCliError(t),"flow-node-reason"),
+  t.blockedByUpstream?.length ? h("p",{class:"flow-node-blocked",role:"alert"},`前置未完成：${t.blockedByUpstream.length}`) :null,
+  renderTaskApproval(app,t),foot)
 }
-
-function taskPercent(task: TeamTask): number {
-  if (task.status === "succeeded" || task.status === "failed" || task.status === "cancelled" || task.status === "interrupted" || task.status === "blocked_by_upstream") return 100
-  if (task.status === "queued") return 0
-  const index = phaseIndex(task)
-  return Math.max(4, Math.round(((index + 1) / PHASE_STEPS.length) * 100))
-}
-
-function fmtDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0s"
-  const totalSeconds = Math.floor(ms / 1000)
-  const hours = Math.floor(totalSeconds / 3600)
-  const minutes = Math.floor((totalSeconds % 3600) / 60)
-  const seconds = totalSeconds % 60
-  if (hours > 0) return `${hours}h${minutes.toString().padStart(2, "0")}m`
-  if (minutes > 0) return `${minutes}m${seconds.toString().padStart(2, "0")}s`
-  return `${seconds}s`
-}
-
-function elapsed(task: TeamTask): string {
-  const started = task.startedAt ? new Date(task.startedAt).getTime() : NaN
-  if (!Number.isFinite(started)) return "未启动"
-  const stopped = task.finishedAt ? new Date(task.finishedAt).getTime() : Date.now()
-  return fmtDuration((Number.isFinite(stopped) ? stopped : Date.now()) - started)
-}
-
-function snapshotForNode(app: App): TeamSnapshot {
-  return app.snapshot as TeamSnapshot
-}
-
-function buildExecutionIndicator(snapshot: TeamSnapshot, tasks: TeamTask[]): HTMLElement {
-  const mode = executionMode(snapshot, tasks)
-  const scheduler = snapshot.scheduler
-  const node = document.createElement("div")
-  node.className = `flow-exec-mode is-${mode.tone}`
-  node.dataset.execMode = mode.tone
-  node.setAttribute("role", "status")
-  node.title = "由配置 maxParallel、当前运行/排队数与同目录互斥实时推导"
-  const dot = el("i", "flow-exec-dot")
-  const text = el("span", "flow-exec-text is-tabular")
-  text.textContent = mode.text
-  node.append(dot, text)
-  if (scheduler?.readOnlyMode) {
-    // 只读模式：调度器拒绝一切写入派发，这里给出常驻醒目标签。
-    const readonlyTag = el("span", "flow-chip is-readonly")
-    readonlyTag.dataset.readonlyMode = "true"
-    readonlyTag.setAttribute("role", "alert")
-    readonlyTag.textContent = "只读模式"
-    readonlyTag.title = scheduler.readOnlyReason ?? "只读模式下不派发写入任务"
-    node.appendChild(readonlyTag)
-  }
-  return node
-}
-
-function cwdSerialDetected(tasks: TeamTask[], max: number): boolean {
-  if (max <= 1) return false
-  const now = Date.now()
-  const groups = new Map<string, TeamTask[]>()
-  for (const task of tasks) {
-    if (!task.startedAt) continue
-    const key = task.cwd.toLowerCase()
-    const list = groups.get(key) ?? []
-    list.push(task)
-    groups.set(key, list)
-  }
-  for (const group of groups.values()) {
-    if (group.length < 2) continue
-    const sorted = [...group].sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""))
-    let overlaps = false
-    for (let index = 1; index < sorted.length; index += 1) {
-      const previousEnd = sorted[index - 1].finishedAt ? new Date(sorted[index - 1].finishedAt as string).getTime() : now
-      const started = new Date(sorted[index].startedAt as string).getTime()
-      if (Number.isFinite(previousEnd) && Number.isFinite(started) && started < previousEnd) {
-        overlaps = true
-        break
-      }
-    }
-    if (overlaps) continue
-    for (let index = 1; index < sorted.length; index += 1) {
-      const previousEnd = sorted[index - 1].finishedAt
-      if (!previousEnd) continue
-      if (new Date(sorted[index].createdAt).getTime() < new Date(previousEnd).getTime()) return true
-    }
-  }
-  return false
-}
-
-function executionMode(snapshot: TeamSnapshot, tasks: TeamTask[]): { text: string; tone: string } {
-  const scheduler = snapshot.scheduler
-  const max = Math.max(1, Math.min(32, scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
-  const running = scheduler?.runningCount ?? tasks.filter((task) => task.status === "running" || task.status === "waiting_approval").length
-  const queued = scheduler?.queuedCount ?? tasks.filter((task) => task.status === "queued").length
-  const perMax = Math.max(1, Math.min(16, scheduler?.maxParallelPerProvider ?? 2))
-  const per = running > 0 ? ` · 单CLI ${perMax}` : ""
-  if (running === 0 && queued === 0) {
-    const finished = tasks.length > 0 && tasks.every((task) => task.status === "succeeded" || task.status === "failed" || task.status === "cancelled" || task.status === "interrupted")
-    return { text: `${finished ? "已结束" : "空闲"} · 上限 ${max}`, tone: "idle" }
-  }
-  if (max <= 1) return { text: `串行 · 上限 1${per}${queued ? ` · ${queued} 个排队` : ""}`, tone: "serial" }
-  if ((scheduler?.cwdBlockedQueued ?? 0) > 0 || cwdSerialDetected(tasks, max)) {
-    return { text: `实际串行（同目录互斥）${per}${queued ? ` · ${queued} 个排队` : ""}`, tone: "cwd" }
-  }
-  if (running === 0 && queued > 0) return { text: `等待执行 · ${queued} 个排队`, tone: "waiting" }
-  if (running <= 1 && queued > 0) return { text: `并行派发 · 当前 ${running} 个执行中${per} · ${queued} 个排队`, tone: "parallel" }
-  return { text: `并行 · 上限 ${max} · 当前 ${running} 个执行中${per}`, tone: "parallel" }
-}
-
-function executionBadge(snapshot: TeamSnapshot, task: TeamTask): { text: string; tone: string } | null {
-  const scheduler = snapshot.scheduler
-  const max = Math.max(1, Math.min(32, scheduler?.maxParallel ?? snapshot.config.maxParallel ?? 1))
-  if (task.status === "running" || task.status === "waiting_approval") {
-    return max > 1 ? { text: "并行中", tone: "parallel" } : { text: "串行执行", tone: "serial" }
-  }
-  if (task.status === "queued") {
-    const sameCwdRunning = (scheduler?.activeCwds ?? []).some((cwd) => cwd.toLowerCase() === task.cwd.toLowerCase())
-    return max <= 1 || sameCwdRunning ? { text: "排队（等待前序）", tone: "waiting" } : { text: "排队", tone: "waiting" }
-  }
-  return null
-}
-
-function buildLegend(): HTMLElement {
-  const legend = el("div", "flow-legend")
-  legend.setAttribute("aria-label", "任务状态图例")
-  const items: Array<[TeamTask["status"], string]> = [
-    ["running", "执行中"],
-    ["waiting_approval", "等授权"],
-    ["queued", "排队"],
-    ["succeeded", "已完成"],
-    ["failed", "失败"],
-  ]
-  for (const [status, label] of items) {
-    const item = document.createElement("span")
-    item.className = `flow-legend-item tone-${STATUS_META[status].tone}`
-    const dot = el("i", "flow-legend-dot")
-    item.append(dot, document.createTextNode(label))
-    legend.appendChild(item)
-  }
-  return legend
-}
-
-function laneMeta(laneId: string): { label: string; hint: string } {
-  if (laneId === IMPLICIT_ROOT_LANE) {
-    return {
-      label: "无显式依赖",
-      hint: "这些任务没有 dependsOn：历史任务或独立派发，插件不会按状态排序为它们伪造因果连线。",
-    }
-  }
-  if (laneId === CYCLIC_LANE) {
-    return {
-      label: "依赖成环（未分层）",
-      hint: "这些任务的依赖无法分层，仅作诊断展示；派发时成环依赖会被服务端拒绝。",
-    }
-  }
-  if (laneId.startsWith(LEGACY_LANE_PREFIX)) {
-    const status = laneId.slice(LEGACY_LANE_PREFIX.length) as TeamTask["status"]
-    return {
-      label: STATUS_META[status]?.label ?? status,
-      hint: "旧读投影（flow.dataSource 已关闭）：按状态分组排序，不表达任何依赖因果；写路径与增量字段不受影响。",
-    }
-  }
-  const layer = Number.parseInt(laneId.replace("layer:", ""), 10)
-  return {
-    label: `第 ${(Number.isFinite(layer) ? layer : 0) + 1} 层`,
-    hint: "按 dependsOn 拓扑分层：同层任务之间没有互相依赖。",
-  }
-}
-
-function laneRank(laneId: string): number {
-  if (laneId === IMPLICIT_ROOT_LANE) return -1
-  if (laneId === CYCLIC_LANE) return Number.MAX_SAFE_INTEGER
-  if (laneId.startsWith(LEGACY_LANE_PREFIX)) {
-    return 1000 + legacyStatusRank(laneId.slice(LEGACY_LANE_PREFIX.length) as TeamTask["status"])
-  }
-  const layer = Number.parseInt(laneId.replace("layer:", ""), 10)
-  return Number.isFinite(layer) ? layer : 0
-}
-
-function buildLanes(tasks: TeamTask[], projection: FlowProjection): FlowLane[] {
-  const byId = new Map(tasks.map((task) => [task.id, task]))
-  const lanes = new Map<string, FlowLane>()
-  for (const item of projection.nodes) {
-    const task = byId.get(item.taskId)
-    if (!task) continue
-    const meta = laneMeta(item.lane)
-    const lane = lanes.get(item.lane) ?? { id: item.lane, label: meta.label, hint: meta.hint, tasks: [] }
-    lane.tasks.push(task)
-    lanes.set(item.lane, lane)
-  }
-  return [...lanes.values()].sort((a, b) => laneRank(a.id) - laneRank(b.id))
-}
-
-function buildRoot(run: FlowRun, active: number, waiting: number): HTMLElement {
-  const root = document.createElement("article")
-  root.className = `flow-root${active > 0 ? " is-live" : ""}`
-  const mark = el("span", "flow-root-mark")
-  mark.style.animation = "none"
-  mark.appendChild(icon("sparkle", 18))
-  const copy = el("div", "flow-root-copy")
-  const eyebrow = el("span", "eyebrow")
-  eyebrow.textContent = "主控 AGENT"
-  const title = document.createElement("h2")
-  title.textContent = run.title
-  title.title = run.title
-  const meta = el("p", "is-tabular")
-  const providers = new Set(run.tasks.map((task) => task.providerId)).size
-  meta.textContent = `主控 → ${providers} 个 CLI · ${run.tasks.length} 个任务${active ? ` · ${active} 个子任务运行中` : ""}${waiting ? ` · ${waiting} 个等待授权` : ""}`
-  copy.append(eyebrow, title, meta)
-  root.append(mark, copy)
-  const state = document.createElement("span")
-  state.className = `flow-root-state${waiting ? " is-waiting" : active ? " is-running" : ""}`
-  state.textContent = waiting ? "等待授权" : active ? "派发中" : "已结束"
-  root.appendChild(state)
-  return root
-}
-
-function taskSignal(task: TeamTask): string {
-  const explicit = task.error || task.result
-  if (explicit) return explicit.replace(/\s+/g, " ").trim()
-  for (let index = task.events.length - 1; index >= 0; index -= 1) {
-    const event = task.events[index]
-    if (event.role !== "assistant" && event.type !== "error" && event.type !== "result") continue
-    const text = event.text.replace(/\s+/g, " ").trim()
-    if (text) return text
-  }
-  return ""
-}
-
-function instanceNumberFor(app: App, task: TeamTask): number | null {
-  const own = task.instanceNumber
-  if (typeof own === "number" && Number.isInteger(own) && own > 0) return own
-  // 旧快照没有 instanceNumber：同 Provider 多实例时按创建时间派生，绝不复用画布位置。
-  const peers = snapshotForNode(app).tasks.filter((item) => item.providerId === task.providerId)
-  if (peers.length < 2) return null
-  const ordered = [...peers].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-  const index = ordered.findIndex((item) => item.id === task.id)
-  return index >= 0 ? index + 1 : null
-}
-
-function buildNode(app: App, task: TeamTask, provider: ProviderConfig | undefined, selected: boolean): HTMLElement {
-  const meta = STATUS_META[task.status]
-  const node = document.createElement("article")
-  node.className = `flow-node tone-${meta.tone}${selected ? " is-selected" : ""}`
-  node.dataset.taskId = task.id
-  node.dataset.providerId = task.providerId
-  node.dataset.focusKey = `flow-task-${task.id}`
-  if (provider) node.style.setProperty("--flow-accent", provider.color)
-
-  const avatar = el("span", "flow-node-avatar")
-  avatar.appendChild(providerAvatar(app, provider, 42))
-  const live = el("i", "flow-node-live")
-  live.style.animation = "none"
-  live.setAttribute("aria-hidden", "true")
-  avatar.appendChild(live)
-  node.appendChild(avatar)
-
-  const head = el("div", "flow-node-head")
-  const identity = el("div", "flow-node-identity")
-  const name = document.createElement("strong")
-  name.textContent = provider?.name || task.providerName || task.providerId
-  const cli = el("span", "mono")
-  cli.textContent = task.providerId
-  identity.append(name, cli)
-  head.append(identity, statusPill(task))
-  // 独立实例号：同一 CLI 的并发实例各占一卡，编号来自任务字段而非画布位置。
-  const instanceNumber = instanceNumberFor(app, task)
-  if (instanceNumber) {
-    const tag = el("span", "flow-instance-tag is-tabular")
-    tag.dataset.instanceNumber = String(instanceNumber)
-    tag.textContent = `#${instanceNumber}`
-    tag.title = `instanceNumber: ${instanceNumber}`
-    head.insertBefore(tag, head.children[1] ?? null)
-  }
-  const exec = executionBadge(snapshotForNode(app), task)
-  if (exec) {
-    const badge = document.createElement("span")
-    badge.className = `flow-node-exec is-${exec.tone}`
-    badge.textContent = exec.text
-    head.appendChild(badge)
-  }
-  node.appendChild(head)
-
-  const chips = el("div", "flow-node-meta")
-  const model = el("span", "flow-chip")
-  model.appendChild(icon("cpu", 10))
-  model.appendChild(document.createTextNode(modelLabel(task, provider)))
-  model.title = model.textContent
-  const mode = el("span", "flow-chip")
-  mode.textContent = modeLabel(task)
-  const time = el("span", "flow-chip is-tabular")
-  time.dataset.flowElapsed = "true"
-  time.appendChild(icon("clock", 10))
-  time.appendChild(document.createTextNode(elapsed(task)))
-  chips.append(model, mode, time)
-
-  const execMode = el("span", "flow-chip")
-  execMode.textContent = task.executionMode === "serial" ? "串行" : task.executionMode === "parallel" ? "并行" : "独立"
-  execMode.title = `executionMode: ${task.executionMode}`
-  chips.appendChild(execMode)
-
-  const attempt = el("span", "flow-chip is-tabular")
-  attempt.textContent = `第 ${task.attempt} 次尝试`
-  attempt.title = `attempt: ${task.attempt}`
-  chips.appendChild(attempt)
-
-  // Frozen member facts of the dispatch: later member edits never rewrite them.
-  if (task.memberSnapshot) {
-    const member = el("span", "flow-chip is-member")
-    member.textContent = `成员 ${task.memberSnapshot.displayName} · ${task.memberSnapshot.role}`
-    member.title = `memberId: ${task.memberSnapshot.memberId} · contextScope: ${task.memberSnapshot.contextScope}`
-    chips.appendChild(member)
-  }
-
-  if (task.dependsOn.length) {
-    const deps = el("span", "flow-chip is-tabular")
-    deps.appendChild(icon("branch", 10))
-    deps.appendChild(document.createTextNode(`依赖 ${task.dependsOn.length}`))
-    deps.title = `dependsOn: ${task.dependsOn.join(", ")}`
-    chips.appendChild(deps)
-  } else {
-    const implicit = el("span", "flow-chip is-implicit")
-    implicit.textContent = "无显式依赖"
-    chips.appendChild(implicit)
-  }
-  node.appendChild(chips)
-
-  const title = el("h3", "flow-node-title")
-  title.textContent = task.title
-  title.title = task.title
-  title.tabIndex = 0
-  title.addEventListener("click", (event) => {
-    event.stopPropagation()
-    app.openTaskSession(task.id)
-  })
-  title.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault()
-      app.openTaskSession(task.id)
-    }
-  })
-  node.appendChild(title)
-
-  const percent = taskPercent(task)
-  const progress = el("div", "flow-progress")
-  const track = el("div", "flow-progress-track")
-  const fill = document.createElement("i")
-  fill.style.width = `${percent}%`
-  track.appendChild(fill)
-  const percentLabel = el("strong", "is-tabular")
-  percentLabel.textContent = `${percent}%`
-  progress.append(track, percentLabel)
-  node.appendChild(progress)
-
-  const signalText = taskSignal(task)
-  if (signalText) {
-    const signal = el("div", "flow-node-event")
-    signal.textContent = signalText.length > 180 ? `${signalText.slice(0, 179)}…` : signalText
-    signal.title = signalText
-    node.appendChild(signal)
-  }
-  const reason = cliErrorNote(latestCliError(task), "flow-node-reason")
-  if (reason) node.appendChild(reason)
-
-  if (task.blockedByUpstream?.length) {
-    const blocked = el("p", "flow-node-blocked")
-    blocked.setAttribute("role", "alert")
-    blocked.textContent = `前置任务未完成：${task.blockedByUpstream.join(", ")}`
-    blocked.title = task.error ?? `blocked_by_upstream: ${task.blockedByUpstream.join(", ")}`
-    node.appendChild(blocked)
-  }
-
-  // 交叉修改预警：其它实例已改动本任务作用域内的文件，派发前提示覆盖风险。
-  const crossModified = (task as { crossModifiedFiles?: string[] }).crossModifiedFiles
-  if (crossModified?.length) {
-    const names = crossModified.slice(0, 3).map((file) => file.split(/[\\/]/).pop() || file)
-    const warn = el("p", "flow-node-cross")
-    warn.dataset.crossModified = "true"
-    warn.setAttribute("role", "alert")
-    warn.textContent = `交叉修改 ${names.join("、")}${crossModified.length > 3 ? ` 等 ${crossModified.length} 个文件` : ""}`
-    warn.title = crossModified.join("\n")
-    node.appendChild(warn)
-  }
-
-  const approval = renderTaskApproval(app, task)
-  if (approval) node.appendChild(approval)
-
-  const footer = el("div", "flow-node-footer")
-  const actions = el("div", "flow-node-actions")
-  const open = document.createElement("button")
-  open.type = "button"
-  open.className = "btn btn-quiet btn-small"
-  open.setAttribute("aria-haspopup", "dialog")
-  open.appendChild(icon("arrowUpRight", 11))
-  open.appendChild(document.createTextNode("打开会话"))
-  open.addEventListener("click", (event) => {
-    event.stopPropagation()
-    app.openTaskSession(task.id)
-  })
-  actions.appendChild(open)
-  if (task.worktreePath) {
-    const diffBtn = document.createElement("button")
-    diffBtn.type = "button"
-    diffBtn.className = "btn btn-quiet btn-small"
-    diffBtn.dataset.openDiff = task.id
-    diffBtn.appendChild(document.createTextNode("查看 Diff"))
-    diffBtn.addEventListener("click", (event) => {
-      event.stopPropagation()
-      void app.openWorktreeDiff(task, diffBtn)
-    })
-    actions.appendChild(diffBtn)
-  }
-  if (isRateLimitTask(task) && app.providers.some((p) => p.enabled && p.id !== task.providerId)) {
-    const switchBtn = document.createElement("button")
-    switchBtn.type = "button"
-    switchBtn.className = "btn btn-quiet btn-small"
-    switchBtn.dataset.ratelimitSwitch = task.id
-    switchBtn.textContent = "换个 CLI"
-    switchBtn.disabled =
-      isHostOwnedInStandalone(app, task) ||
-      (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
-    switchBtn.addEventListener("click", (event) => {
-      event.stopPropagation()
-      app.openTaskSession(task.id)
-    })
-    actions.appendChild(switchBtn)
-  }
-  if (isTaskActive(task)) {
-    const stop = document.createElement("button")
-    stop.type = "button"
-    stop.className = "btn btn-danger-quiet btn-small"
-    stop.appendChild(icon("stop", 10))
-    stop.appendChild(document.createTextNode("停止"))
-    stop.addEventListener("click", (event) => {
-      event.stopPropagation()
-      void app.confirmCancelTask(task, stop)
-    })
-    actions.appendChild(stop)
-  }
-  footer.appendChild(actions)
-  node.appendChild(footer)
-
-  node.addEventListener("click", (event) => {
-    if ((event.target as HTMLElement).closest("button, textarea, .inline-approval")) return
-    app.openTaskSession(task.id)
-  })
-  node.setAttribute("role", "group")
-  node.setAttribute("aria-label", nodeAriaLabel(task, provider, percent))
-  return node
-}
-
-function nodeAriaLabel(task: TeamTask, provider: ProviderConfig | undefined, percent: number): string {
-  return `${provider?.name ?? task.providerName}，${STATUS_META[task.status].label}。任务：${task.title}。进度 ${percent}%。`
-}
-
-function buildLane(app: App, lane: FlowLane, selectedTaskId: string | undefined): HTMLElement {
-  const wrap = document.createElement("div")
-  wrap.className = `flow-lane${lane.id === IMPLICIT_ROOT_LANE ? " is-implicit" : ""}`
-  wrap.dataset.lane = lane.id
-  const head = el("div", "flow-lane-head")
-  const title = document.createElement("h3")
-  title.textContent = lane.label
-  const hint = document.createElement("p")
-  hint.textContent = lane.hint
-  head.append(title, hint)
-  wrap.appendChild(head)
-  const grid = document.createElement("div")
-  grid.className = lane.tasks.length === 1 ? "flow-grid is-single" : "flow-grid"
-  for (const task of lane.tasks) {
-    grid.appendChild(
-      buildNode(
-        app,
-        task,
-        app.providers.find((provider) => provider.id === task.providerId),
-        task.id === selectedTaskId,
-      ),
-    )
-  }
-  wrap.appendChild(grid)
-  return wrap
-}
-
-function buildRun(app: App, run: FlowRun, selectedTaskId: string | undefined): HTMLElement {
-  const section = el("section", "flow-run")
-  const active = run.tasks.filter((task) => task.status === "running").length
-  const waiting = run.tasks.filter((task) => task.status === "waiting_approval").length
-  section.appendChild(buildRoot(run, active, waiting))
-  const connector = el("div", "flow-connector")
-  connector.setAttribute("aria-hidden", "true")
-  connector.append(document.createElement("i"), document.createElement("i"))
-  section.appendChild(connector)
-  for (const lane of run.lanes) {
-    section.appendChild(buildLane(app, lane, selectedTaskId))
-  }
-  return section
-}
-
-function buildProviderStrip(app: App, tasks: TeamTask[]): HTMLElement {
-  const strip = el("section", "flow-providers")
-  strip.setAttribute("aria-label", "CLI 待命状态")
-  const head = el("div", "flow-providers-head")
-  const title = document.createElement("h2")
-  title.textContent = "CLI 状态"
-  const hint = document.createElement("span")
-  hint.textContent = "点击查看任务或设置"
-  head.append(title, hint)
-  strip.appendChild(head)
-  const list = el("div", "flow-provider-list")
-  for (const provider of app.providers) {
-    const task = taskForProvider(tasks, provider.id)
-    const chip = document.createElement("button")
-    chip.type = "button"
-    chip.className = "flow-provider"
-    chip.style.setProperty("--provider-color", provider.color)
-    chip.appendChild(providerAvatar(app, provider, 28))
-    const text = el("span", "flow-provider-text")
-    const name = document.createElement("strong")
-    name.textContent = provider.name
-    const state = document.createElement("span")
-    const active = task && isTaskActive(task)
-    if (!provider.enabled) state.textContent = "已停用"
-    else if (task?.status === "running") state.textContent = "工作中"
-    else if (task?.status === "waiting_approval") state.textContent = "等授权"
-    else if (task?.status === "queued") state.textContent = "排队"
-    else state.textContent = "空闲 · 摸鱼"
-    text.append(name, state)
-    chip.appendChild(text)
-    chip.dataset.providerId = provider.id
-    chip.addEventListener("click", () => {
-      if (task && (active || task.status === "succeeded" || task.status === "failed")) app.openTaskSession(task.id)
-      else app.openProviderSettings(provider.id)
-    })
-    list.appendChild(chip)
-  }
-  strip.appendChild(list)
-  return strip
-}
-
-/* ------------------------------------------------------------------ *
- * 3b: lightweight native canvas (SVG edges + DOM transform node layer)
- * ------------------------------------------------------------------ */
-
-const SVG_NS = "http://www.w3.org/2000/svg"
-const ZOOM_KEY_FACTOR = 1.2
-const PAN_KEY_STEP = 80
-const DRAG_THRESHOLD = 4
 
 export interface FlowCanvasController {
-  /** Toolbar + viewport wrapper; re-attached to the view on every render. */
-  root: HTMLElement
-  viewport: HTMLElement
-  stage: HTMLElement
-  edges: SVGSVGElement
-  laneLayer: HTMLElement
-  nodeLayer: HTMLElement
-  scaleLabel: HTMLElement
-  /** Node elements keyed by stable taskId: patched, never rebuilt wholesale. */
-  nodes: Map<string, HTMLElement>
-  paths: Map<string, SVGPathElement>
-  laneLabels: Map<string, HTMLElement>
-  layout: FlowCanvasLayout | null
-  /** Measured node sizes keyed by taskId, invalidated by the node signature. */
-  nodeSizes: Map<string, { signature: string; width: number; height: number }>
-  /** Layout key of the most recent relayout; skips redundant work when unchanged. */
-  lastLayoutKey: string
+ root:HTMLElement; viewport:HTMLElement; stage:HTMLElement; edges:SVGSVGElement; laneLayer:HTMLElement; nodeLayer:HTMLElement; scaleLabel:HTMLElement
+ nodes:Map<string,HTMLElement>; paths:Map<string,SVGPathElement>; laneLabels:Map<string,HTMLElement>
+ layout:FlowCanvasLayout | null; nodeSizes:Map<string,{signature:string; width:number; height:number}>; lastLayoutKey:string
 }
 
-function canvasButton(label: string, text: string, action: string): HTMLButtonElement {
-  const button = document.createElement("button")
-  button.type = "button"
-  button.className = "btn btn-quiet btn-small"
-  button.textContent = text
-  button.title = label
-  button.setAttribute("aria-label", label)
-  button.dataset.canvasAction = action
-  return button
+const createFlowCanvas:F=(app)=>{
+ const scaleLabel=h("span",{class:"flow-canvas-scale is-tabular",ds:{canvasScale:"true"}})
+ const toolbar=h("div",{class:"flow-canvas-toolbar",role:"toolbar"},
+  ...[["放大","zoom-in"],["缩小","zoom-out"],["适配视图","fit"],["重置","reset"]].map(([t,a])=>btn(BT,0,{ds:{canvasAction:a}},t)),scaleLabel)
+ const edges=document.createElementNS(NS,"svg"); edges.setAttribute("class","flow-canvas-edges"); edges.setAttribute("aria-hidden","true")
+ const laneLayer=dv("flow-canvas-lanes"),nodeLayer=dv("flow-canvas-nodes"),stage=dv("flow-canvas-stage",edges,laneLayer,nodeLayer)
+ const viewport=h("div",{class:"flow-canvas",tabIndex:0,ds:{focusKey:"flow-canvas"},role:"group"},stage)
+ const root=dv("flow-canvas-wrap",toolbar,viewport),c={root,viewport,stage,edges,laneLayer,nodeLayer,scaleLabel,nodes:new Map(),paths:new Map(),laneLabels:new Map(),layout:null,nodeSizes:new Map(),lastLayoutKey:""}
+ attachCanvasEvents(app,c)
+ return c
+}
+export function ensureFlowCanvas(app:App):FlowCanvasController {
+ return (app.flowCanvas ??= createFlowCanvas(app)) as FlowCanvasController
 }
 
-function createFlowCanvas(app: App): FlowCanvasController {
-  const root = el("div", "flow-canvas-wrap")
+const paintVp:F=(app,c)=>{
+ const v=app.flowViewport,d=c.viewport.dataset
+ c.stage.style.transform=viewportTransform(v); d.scale=String(Math.round(v.scale * 1000) / 1000); d.viewportX=String(Math.round(v.x)); d.viewportY=String(Math.round(v.y)); d.userAdjusted=String(v.userAdjusted)
+ c.scaleLabel.textContent=Math.round(v.scale * 100)+"%"
+}
+const applyVp:F=(app,c,next)=>{const v=normalizeViewport(next); Object.assign(app.flowViewport,v); paintVp(app,c)}
+const viewSize:F=(c)=>{const r=c.viewport.getBoundingClientRect(); return [r.width || c.viewport.clientWidth,r.height || c.viewport.clientHeight]}
+const fitCanvas:F=(app,c,ua)=>{
+ const l=c.layout; if(!l) return
+ const [w,hh]=viewSize(c); if(!w || !hh) return paintVp(app,c)
+ applyVp(app,c,{...fitViewport(l.width,l.height,w,hh),userAdjusted:ua})
+}
+const zoomCenter:F=(app,c,f)=>{const [w,hh]=viewSize(c); applyVp(app,c,zoomAt(app.flowViewport,f,w / 2,hh / 2))}
 
-  const toolbar = el("div", "flow-canvas-toolbar")
-  toolbar.setAttribute("role", "toolbar")
-  toolbar.setAttribute("aria-label", "画布视图控制")
-  const scaleLabel = el("span", "flow-canvas-scale is-tabular")
-  scaleLabel.dataset.canvasScale = "true"
-  scaleLabel.setAttribute("role", "status")
-  const hint = el("span", "flow-canvas-hint")
-  hint.textContent = "滚轮缩放 · 拖拽平移 · 方向键移动焦点 · + / - 缩放 · 0 重置 · f 适配"
-  toolbar.append(
-    canvasButton("放大画布", "放大", "zoom-in"),
-    canvasButton("缩小画布", "缩小", "zoom-out"),
-    canvasButton("适配视图", "适配视图", "fit"),
-    canvasButton("重置视图", "重置", "reset"),
-    scaleLabel,
-    hint,
-  )
-
-  const viewport = el("div", "flow-canvas")
-  viewport.tabIndex = 0
-  viewport.dataset.focusKey = "flow-canvas"
-  viewport.setAttribute("role", "group")
-  viewport.setAttribute(
-    "aria-label",
-    "任务流程画布：滚轮缩放，拖拽平移，方向键在节点之间移动焦点，加号与减号缩放，0 重置，f 适配视图。",
-  )
-  const stage = el("div", "flow-canvas-stage")
-  const edges = document.createElementNS(SVG_NS, "svg")
-  edges.setAttribute("class", "flow-canvas-edges")
-  edges.setAttribute("aria-hidden", "true")
-  edges.setAttribute("focusable", "false")
-  const laneLayer = el("div", "flow-canvas-lanes")
-  const nodeLayer = el("div", "flow-canvas-nodes")
-  stage.append(edges, laneLayer, nodeLayer)
-  viewport.appendChild(stage)
-  root.append(toolbar, viewport)
-
-  const canvas: FlowCanvasController = {
-    root,
-    viewport,
-    stage,
-    edges,
-    laneLayer,
-    nodeLayer,
-    scaleLabel,
-    nodes: new Map(),
-    paths: new Map(),
-    laneLabels: new Map(),
-    layout: null,
-    nodeSizes: new Map(),
-    lastLayoutKey: "",
-  }
-  attachCanvasEvents(app, canvas)
-  return canvas
+const attachCanvasEvents:F=(app,c)=>{
+ const vp=c.viewport,fv=app.flowViewport,av:F=(x)=>applyVp(app,c,x)
+ let drag:number[] | null=null,sup=false
+ const on:F=(k,f,o)=>vp.addEventListener(k,f as EventListener,o)
+ on("wheel",(e:any)=>{
+  e.preventDefault(); const r=vp.getBoundingClientRect(),u=e.deltaMode ? 16 :1,dx=e.deltaX * u,dy=e.deltaY * u
+    av(zoomAt(fv,Math.exp(-dy * (e.ctrlKey ? 0.01 :0.0015)),e.clientX - r.left,e.clientY - r.top))
+},{passive:false})
+ on("pointerdown",(e:any)=>{
+  if(e.button !== 0 || e.target?.closest?.("button,textarea,input,select,a,.inline-approval")) return
+  sup=false; drag=[e.pointerId,e.clientX,e.clientY,fv.x,fv.y,0]
+  try {vp.setPointerCapture(e.pointerId)} catch {}
+  app.flowCanvasInteracting=true; vp.classList.add("is-panning")
+})
+ on("pointermove",(e:any)=>{
+  if(!drag || drag[0] !== e.pointerId) return
+  const dx=e.clientX - drag[1],dy=e.clientY - drag[2]; if(!drag[5] && Math.hypot(dx,dy) < 4) return
+  drag[5]=1; av({x:drag[3]+dx,y:drag[4]+dy,scale:fv.scale,userAdjusted:true})
+})
+ const endP:F=(e)=>{
+  if(drag && drag[0] === e.pointerId) {if(drag[5]) sup=true; drag=null; vp.classList.remove("is-panning")}
+  app.flowCanvasInteracting=false
+}
+ on("pointerup",endP); on("pointercancel",endP)
+ on("click",(e:any)=>{if(sup) {sup=false; e.stopPropagation(); e.preventDefault()}},true)
+ c.root.addEventListener("click",(e:any)=>{
+  const a=e.target?.closest?.("[data-canvas-action]")?.dataset.canvasAction
+  if(a === "zoom-in") zoomCenter(app,c,1.2); else if(a === "zoom-out") zoomCenter(app,c,1 / 1.2)
+  else if(a === "fit") fitCanvas(app,c,true); else if(a === "reset") av(defaultViewport())
+})
 }
 
-export function ensureFlowCanvas(app: App): FlowCanvasController {
-  if (!app.flowCanvas) app.flowCanvas = createFlowCanvas(app)
-  return app.flowCanvas
+const approvalKey:F=(t)=>t.status === "waiting_approval" && t.approval?.status === "pending" ? `${t.approval.id}:${t.approval.command || ""}:${t.approval.question}` :""
+const nodeSig:F=(app,t,p)=>[t.status,modelLabel(t,p),t.attempt,(t.blockedByUpstream || []).length,executionBadge(app.snapshot,t)?.text,latestCliError(t)?.rawSummary,t.error,t.result,approvalKey(t),isTaskActive(t)].join("|")
+const createCanvasNode:F=(app,t,p,sel)=>{
+ const n=buildNode(app,t,p,sel); n.classList.add("flow-canvas-node"); n.tabIndex=0; n.style.width=DW+"px"
+ ds(n,{flowNode:"true",signature:nodeSig(app,t,p),approvalKey:approvalKey(t)})
+ n.onfocusin=()=>{app.flowFocusTaskId=t.id}
+ return n
+}
+const syncLaneLabels:F=(c,l)=>{
+ const seen=new Set<string>()
+ for(const ln of l.lanes) {
+  seen.add(ln.lane)
+  let n:any=c.laneLabels.get(ln.lane)
+  if(!n) {n=dv("flow-canvas-lane",h("strong"),h("span")); n.dataset.lane=ln.lane; c.laneLayer.append(n); c.laneLabels.set(ln.lane,n)}
+  n.firstElementChild.textContent=ln.label; n.lastElementChild.textContent=ln.hint
+  n.style.left=ln.x+"px"; n.style.top=ln.y+"px"; n.classList.toggle("is-implicit",ln.lane === IMPLICIT_ROOT_LANE)
+}
+ prune(c.laneLabels,seen)
+}
+const syncEdges:F=(c,proj,l,byId)=>{
+ const seen=new Set<string>(),tones:any={failed:" is-failed",succeeded:" is-done"}
+ for(const e of proj.edges) {
+  const f=l.placements.find((p:any)=>p.taskId === e.from),t=l.placements.find((p:any)=>p.taskId === e.to); if(!f || !t) continue
+  const k=`${e.from}->${e.to}`; seen.add(k)
+  let p:any=c.paths.get(k)
+  if(!p) {p=document.createElementNS(NS,"path"); p.dataset.edge=k; c.edges.append(p); c.paths.set(k,p)}
+  p.setAttribute("d",flowCanvasEdgePath(f,t))
+  p.setAttribute("class","flow-canvas-edge"+((byId.get(e.to)?.blockedByUpstream ?? []).includes(e.from) ? " is-blocked" :tones[byId.get(e.from)?.status || ""] || ""))
+}
+ prune(c.paths,seen)
+}
+const syncCanvas:F=(app,c,run,proj,selId)=>{
+ const seen=new Set<string>(),sz=c.nodeSizes as Map<string,any>
+ for(const t of run.tasks as TeamTask[]) {
+  seen.add(t.id)
+  const p=app.providers.find((x:any)=>x.id === t.providerId),sel=t.id === selId,old=c.nodes.get(t.id)
+  let n=old
+  if(old) patchCanvasNode(app,old,t,p,sel); else {n=createCanvasNode(app,t,p,sel); c.nodes.set(t.id,n); c.nodeLayer.append(n)}
+  const sg=n.dataset.signature || "",ca=sz.get(t.id)
+  if(!ca || ca.signature !== sg) sz.set(t.id,{signature:sg,width:n.offsetWidth || DW,height:n.offsetHeight || DH})
+}
+ for(const [id,n] of [...c.nodes]) if(!seen.has(id)) {n.remove(); c.nodes.delete(id); c.nodeSizes.delete(id)}
+ const lanes=run.lanes.map((l:any)=>({lane:l.id,label:l.label,hint:l.hint,taskIds:l.tasks.map((t:TeamTask)=>t.id)}))
+ const key=lanes.map((l:any)=>l.lane+"["+l.taskIds.map((id:string)=>{const s=sz.get(id); return `${id}:${s?.width || 0}x${s?.height || 0}`}).join(",")+"]").join("|")
+ let lay=c.layout
+ if(!lay || c.lastLayoutKey !== key) {
+  lay=layoutFlowCanvas(lanes,sz); c.layout=lay; c.lastLayoutKey=key
+  for(const p of lay.placements) {const n=c.nodes.get(p.taskId); if(n) {n.style.left=p.x+"px"; n.style.top=p.y+"px"; n.style.width=p.width+"px"; ds(n,{lane:p.lane,canvasIndex:String(p.index)})}}
+  syncLaneLabels(c,lay)
+}
+ syncEdges(c,proj,lay,new Map((run.tasks as TeamTask[]).map((t)=>[t.id,t])))
+ c.stage.style.width=lay.width+"px"; c.stage.style.height=lay.height+"px"
+ c.edges.setAttribute("width",String(lay.width)); c.edges.setAttribute("height",String(lay.height))
+ ds(c.viewport,{nodeCount:String(c.nodes.size),canvasReady:"true"})
+ if(app.flowViewport.userAdjusted) paintVp(app,c); else fitCanvas(app,c,false)
+}
+const patchCanvasNode:F=(app,n,t,p,sel)=>{
+ n.className=`flow-node flow-canvas-node tone-${SM[t.status].tone}${sel ? " is-selected" :""}`
+ if(p) n.style.setProperty("--flow-accent",p.color)
+ const pct=taskPercent(t),q:F=(s)=>n.querySelector(s),f=q(".flow-progress-track i"),lb=q(".flow-progress strong"),et=q("[data-flow-elapsed]")?.lastChild
+ if(f) f.style.width=pct+"%"
+ if(lb) lb.textContent=pct+"%"
+ if(et?.nodeType === 3) et.textContent=elapsed(t)
+ const sig=nodeSig(app,t,p); if(n.dataset.signature === sig) return
+ const ak=approvalKey(t),ae=document.activeElement
+ if(ae && n.contains(ae) && /^(TEXTAREA|INPUT|SELECT)$/.test(ae.tagName) && n.dataset.approvalKey === ak) return
+ n.replaceChildren(...Array.from(buildNode(app,t,p,sel).childNodes) as Node[])
+ ds(n,{signature:sig,approvalKey:ak})
 }
 
-function storeViewport(app: App, next: FlowViewport): void {
-  const viewport = normalizeViewport(next)
-  app.flowViewport.x = viewport.x
-  app.flowViewport.y = viewport.y
-  app.flowViewport.scale = viewport.scale
-  app.flowViewport.userAdjusted = viewport.userAdjusted
-}
-
-function paintViewport(app: App, canvas: FlowCanvasController): void {
-  const viewport = app.flowViewport
-  canvas.stage.style.transform = viewportTransform(viewport)
-  canvas.viewport.dataset.scale = String(Math.round(viewport.scale * 1000) / 1000)
-  canvas.viewport.dataset.viewportX = String(Math.round(viewport.x))
-  canvas.viewport.dataset.viewportY = String(Math.round(viewport.y))
-  canvas.viewport.dataset.userAdjusted = String(viewport.userAdjusted)
-  canvas.scaleLabel.textContent = `${Math.round(viewport.scale * 100)}%`
-}
-
-function applyViewport(app: App, canvas: FlowCanvasController, next: FlowViewport): void {
-  storeViewport(app, next)
-  paintViewport(app, canvas)
-}
-
-function viewSize(canvas: FlowCanvasController): { width: number; height: number } {
-  const rect = canvas.viewport.getBoundingClientRect()
-  return {
-    width: rect.width || canvas.viewport.clientWidth,
-    height: rect.height || canvas.viewport.clientHeight,
-  }
-}
-
-function fitCanvas(app: App, canvas: FlowCanvasController, userAdjusted: boolean): void {
-  const layout = canvas.layout
-  if (!layout) return
-  const { width, height } = viewSize(canvas)
-  if (!width || !height) {
-    paintViewport(app, canvas)
-    return
-  }
-  const fitted = fitViewport(layout.width, layout.height, width, height)
-  applyViewport(app, canvas, { ...fitted, userAdjusted })
-}
-
-function zoomAtCenter(app: App, canvas: FlowCanvasController, factor: number): void {
-  const { width, height } = viewSize(canvas)
-  applyViewport(app, canvas, zoomViewportAt(app.flowViewport, factor, width / 2, height / 2))
-}
-
-function focusNodeInDirection(
-  app: App,
-  canvas: FlowCanvasController,
-  fromTaskId: string,
-  key: string,
-): void {
-  const layout = canvas.layout
-  if (!layout) return
-  const direction = key === "ArrowLeft" ? "left" : key === "ArrowRight" ? "right" : key === "ArrowUp" ? "up" : "down"
-  const nextId = nearestNodeInDirection(layout.placements, fromTaskId, direction)
-  if (!nextId) return
-  const node = canvas.nodes.get(nextId)
-  if (!node) return
-  app.flowFocusTaskId = nextId
-  node.focus({ preventScroll: true })
-  const placement = layout.placements.find((item) => item.taskId === nextId)
-  if (!placement) return
-  const { width, height } = viewSize(canvas)
-  if (!width || !height) return
-  const box = placementInViewport(
-    {
-      x: placement.x,
-      y: placement.y - FLOW_CANVAS_NODE_OVERHANG,
-      width: placement.width,
-      height: placement.height + FLOW_CANVAS_NODE_OVERHANG,
-    },
-    app.flowViewport,
-  )
-  applyViewport(app, canvas, panIntoView(app.flowViewport, box, width, height))
-}
-
-function attachCanvasEvents(app: App, canvas: FlowCanvasController): void {
-  const view = canvas.viewport
-  const pointers = new Map<number, { x: number; y: number }>()
-  let drag: { pointerId: number; startX: number; startY: number; originX: number; originY: number; moved: boolean } | null = null
-  let pinch: { distance: number; scale: number } | null = null
-  let suppressClick = false
-
-  view.addEventListener(
-    "wheel",
-    (event: WheelEvent) => {
-      // The canvas owns the gesture: never let it scroll the page underneath.
-      event.preventDefault()
-      const rect = view.getBoundingClientRect()
-      const anchorX = event.clientX - rect.left
-      const anchorY = event.clientY - rect.top
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height || 1 : 1
-      const deltaX = event.deltaX * unit
-      const deltaY = event.deltaY * unit
-      // Trackpad two-finger horizontal swipe pans; every other wheel zooms.
-      if (!event.ctrlKey && Math.abs(deltaX) > Math.abs(deltaY) * 1.2 && deltaX !== 0) {
-        applyViewport(app, canvas, panViewport(app.flowViewport, -deltaX, 0))
-        return
-      }
-      const sensitivity = event.ctrlKey ? 0.01 : 0.0015
-      const factor = Math.min(4, Math.max(0.25, Math.exp(-deltaY * sensitivity)))
-      applyViewport(app, canvas, zoomViewportAt(app.flowViewport, factor, anchorX, anchorY))
-    },
-    { passive: false },
-  )
-
-  view.addEventListener("pointerdown", (event: PointerEvent) => {
-    if (event.button !== 0) return
-    const target = event.target instanceof HTMLElement ? event.target : null
-    if (target?.closest("button, textarea, input, select, a, .inline-approval")) return
-    suppressClick = false
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-    try {
-      view.setPointerCapture(event.pointerId)
-    } catch {
-      /* synthetic pointer: capture is unavailable, listeners still fire */
-    }
-    app.flowCanvasInteracting = true
-    if (pointers.size >= 2) {
-      const [first, second] = [...pointers.values()]
-      pinch = {
-        distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
-        scale: app.flowViewport.scale,
-      }
-      drag = null
-      return
-    }
-    drag = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: app.flowViewport.x,
-      originY: app.flowViewport.y,
-      moved: false,
-    }
-    view.classList.add("is-panning")
-  })
-
-  view.addEventListener("pointermove", (event: PointerEvent) => {
-    if (!pointers.has(event.pointerId)) return
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-    if (pinch && pointers.size >= 2) {
-      const [first, second] = [...pointers.values()]
-      const distance = Math.max(1, Math.hypot(first.x - second.x, first.y - second.y))
-      const rect = view.getBoundingClientRect()
-      const anchorX = (first.x + second.x) / 2 - rect.left
-      const anchorY = (first.y + second.y) / 2 - rect.top
-      const base = { ...app.flowViewport, scale: pinch.scale }
-      const factor = clampFlowScale((pinch.scale * distance) / pinch.distance) / pinch.scale
-      applyViewport(app, canvas, zoomViewportAt(base, factor, anchorX, anchorY))
-      return
-    }
-    if (!drag || drag.pointerId !== event.pointerId) return
-    const dx = event.clientX - drag.startX
-    const dy = event.clientY - drag.startY
-    if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return
-    drag.moved = true
-    applyViewport(app, canvas, {
-      x: drag.originX + dx,
-      y: drag.originY + dy,
-      scale: app.flowViewport.scale,
-      userAdjusted: true,
-    })
-  })
-
-  const endPointer = (event: PointerEvent): void => {
-    pointers.delete(event.pointerId)
-    try {
-      view.releasePointerCapture(event.pointerId)
-    } catch {
-      /* never captured */
-    }
-    if (pointers.size < 2) pinch = null
-    if (drag && drag.pointerId === event.pointerId) {
-      if (drag.moved) suppressClick = true
-      drag = null
-      view.classList.remove("is-panning")
-    }
-    if (pointers.size === 0) app.flowCanvasInteracting = false
-  }
-  view.addEventListener("pointerup", endPointer)
-  view.addEventListener("pointercancel", endPointer)
-
-  // A completed pan must not also open the session of the card under the pointer.
-  view.addEventListener(
-    "click",
-    (event: MouseEvent) => {
-      if (!suppressClick) return
-      suppressClick = false
-      event.stopPropagation()
-      event.preventDefault()
-    },
-    true,
-  )
-
-  view.addEventListener("keydown", (event: KeyboardEvent) => {
-    const target = event.target instanceof HTMLElement ? event.target : null
-    if (target?.closest("textarea, input, select")) return
-    const node = target?.closest<HTMLElement>(".flow-node") ?? null
-    const key = event.key
-    if (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") {
-      event.preventDefault()
-      if (node?.dataset.taskId) {
-        focusNodeInDirection(app, canvas, node.dataset.taskId, key)
-        return
-      }
-      const step = event.shiftKey ? PAN_KEY_STEP * 3 : PAN_KEY_STEP
-      const dx = key === "ArrowLeft" ? step : key === "ArrowRight" ? -step : 0
-      const dy = key === "ArrowUp" ? step : key === "ArrowDown" ? -step : 0
-      applyViewport(app, canvas, panViewport(app.flowViewport, dx, dy))
-      return
-    }
-    if (key === "+" || key === "=") {
-      event.preventDefault()
-      zoomAtCenter(app, canvas, ZOOM_KEY_FACTOR)
-      return
-    }
-    if (key === "-" || key === "_") {
-      event.preventDefault()
-      zoomAtCenter(app, canvas, 1 / ZOOM_KEY_FACTOR)
-      return
-    }
-    if (key === "0") {
-      event.preventDefault()
-      applyViewport(app, canvas, defaultViewport())
-      return
-    }
-    if (key === "f" || key === "F" || key === "Home") {
-      event.preventDefault()
-      fitCanvas(app, canvas, true)
-    }
-  })
-
-  view.addEventListener("focusin", (event: FocusEvent) => {
-    const target = event.target instanceof HTMLElement ? event.target : null
-    const node = target?.closest<HTMLElement>(".flow-node")
-    if (node?.dataset.taskId) app.flowFocusTaskId = node.dataset.taskId
-  })
-
-  canvas.root.addEventListener("click", (event: MouseEvent) => {
-    const target = event.target instanceof HTMLElement ? event.target : null
-    const action = target?.closest<HTMLElement>("[data-canvas-action]")?.dataset.canvasAction
-    if (!action) return
-    if (action === "zoom-in") zoomAtCenter(app, canvas, ZOOM_KEY_FACTOR)
-    else if (action === "zoom-out") zoomAtCenter(app, canvas, 1 / ZOOM_KEY_FACTOR)
-    else if (action === "fit") fitCanvas(app, canvas, true)
-    else if (action === "reset") applyViewport(app, canvas, defaultViewport())
-  })
-}
-
-function approvalKey(task: TeamTask): string {
-  const approval = task.approval
-  if (task.status !== "waiting_approval" || !approval || approval.status !== "pending") return ""
-  return `${approval.id}:${approval.status}:${approval.command ?? ""}:${approval.question}`
-}
-
-/**
- * Structural fingerprint of a node card. While it is unchanged the card keeps
- * its DOM, so a poll never interrupts a drag, a focus or a typed approval.
- */
-function nodeSignature(app: App, task: TeamTask, provider: ProviderConfig | undefined): string {
-  return [
-    task.id,
-    task.status,
-    task.title,
-    task.providerId,
-    provider?.name ?? "",
-    provider?.color ?? "",
-    modelLabel(task, provider),
-    task.mode,
-    task.executionMode,
-    task.attempt,
-    task.dependsOn.join(","),
-    (task.blockedByUpstream ?? []).join(","),
-    task.memberSnapshot?.memberId ?? "",
-    "member",
-    executionBadge(snapshotForNode(app), task)?.text ?? "",
-    taskSignal(task),
-    latestCliError(task)?.rawSummary ?? "",
-    task.error ?? "",
-    task.result ?? "",
-    approvalKey(task),
-    isTaskActive(task) ? "active" : "idle",
-  ].join("|")
-}
-
-function createCanvasNode(
-  app: App,
-  task: TeamTask,
-  provider: ProviderConfig | undefined,
-  selected: boolean,
-): HTMLElement {
-  const node = buildNode(app, task, provider, selected)
-  node.classList.add("flow-canvas-node")
-  node.tabIndex = 0
-  // Fixed card width: the layout must not depend on shrink-to-fit measurement.
-  node.style.width = `${FLOW_CANVAS_NODE_WIDTH}px`
-  node.dataset.flowNode = "true"
-  node.dataset.signature = nodeSignature(app, task, provider)
-  node.dataset.approvalKey = approvalKey(task)
-  node.addEventListener("focusin", () => {
-    app.flowFocusTaskId = task.id
-  })
-  return node
-}
-
-/**
- * Incremental update of one card: cheap attributes are always patched, the
- * inner DOM is only rebuilt when the structural signature actually changed and
- * never while the user is typing into an approval command that is still pending.
- */
-function patchCanvasNode(
-  app: App,
-  node: HTMLElement,
-  task: TeamTask,
-  provider: ProviderConfig | undefined,
-  selected: boolean,
-): void {
-  const meta = STATUS_META[task.status]
-  node.className = `flow-node flow-canvas-node tone-${meta.tone}${selected ? " is-selected" : ""}`
-  node.dataset.taskId = task.id
-  node.dataset.providerId = task.providerId
-  node.dataset.focusKey = `flow-task-${task.id}`
-  node.tabIndex = 0
-  if (provider) node.style.setProperty("--flow-accent", provider.color)
-  if (selected) node.setAttribute("aria-current", "true")
-  else node.removeAttribute("aria-current")
-
-  const percent = taskPercent(task)
-  const fill = node.querySelector<HTMLElement>(".flow-progress-track i")
-  if (fill) fill.style.width = `${percent}%`
-  const percentLabel = node.querySelector<HTMLElement>(".flow-progress strong")
-  if (percentLabel) percentLabel.textContent = `${percent}%`
-  const elapsedChip = node.querySelector<HTMLElement>('[data-flow-elapsed="true"]')
-  // Only the text node is patched so the chip keeps its icon.
-  const elapsedText = elapsedChip?.lastChild
-  if (elapsedText && elapsedText.nodeType === Node.TEXT_NODE) elapsedText.textContent = elapsed(task)
-  node.setAttribute("aria-label", nodeAriaLabel(task, provider, percent))
-
-  const signature = nodeSignature(app, task, provider)
-  if (node.dataset.signature === signature) return
-  const nextApprovalKey = approvalKey(task)
-  const active = document.activeElement
-  const editing =
-    active instanceof HTMLElement &&
-    node.contains(active) &&
-    (active instanceof HTMLTextAreaElement ||
-      active instanceof HTMLInputElement ||
-      active instanceof HTMLSelectElement)
-  // Keep the user's unsaved command text; a resolved approval always refreshes.
-  if (editing && node.dataset.approvalKey === nextApprovalKey) return
-  const fresh = buildNode(app, task, provider, selected)
-  node.replaceChildren(...Array.from(fresh.childNodes))
-  node.dataset.signature = signature
-  node.dataset.approvalKey = nextApprovalKey
-}
-
-function syncLaneLabels(canvas: FlowCanvasController, layout: FlowCanvasLayout): void {
-  const seen = new Set<string>()
-  for (const lane of layout.lanes) {
-    seen.add(lane.lane)
-    let label = canvas.laneLabels.get(lane.lane)
-    if (!label) {
-      label = el("div", "flow-canvas-lane")
-      label.dataset.lane = lane.lane
-      label.append(el("strong"), el("span"))
-      canvas.laneLayer.appendChild(label)
-      canvas.laneLabels.set(lane.lane, label)
-    }
-    const title = label.firstElementChild as HTMLElement
-    const hint = label.lastElementChild as HTMLElement
-    if (title.textContent !== lane.label) title.textContent = lane.label
-    if (hint.textContent !== lane.hint) hint.textContent = lane.hint
-    label.style.left = `${lane.x}px`
-    label.style.top = `${lane.y}px`
-    label.classList.toggle("is-implicit", lane.lane === IMPLICIT_ROOT_LANE)
-  }
-  for (const [laneId, label] of canvas.laneLabels) {
-    if (seen.has(laneId)) continue
-    label.remove()
-    canvas.laneLabels.delete(laneId)
-  }
-}
-
-function syncEdges(
-  canvas: FlowCanvasController,
-  projection: FlowProjection,
-  layout: FlowCanvasLayout,
-  tasksById: Map<string, TeamTask>,
-): void {
-  const placements = new Map(layout.placements.map((item) => [item.taskId, item]))
-  const seen = new Set<string>()
-  for (const edge of projection.edges) {
-    const from = placements.get(edge.from)
-    const to = placements.get(edge.to)
-    if (!from || !to) continue
-    const key = `${edge.from}->${edge.to}`
-    seen.add(key)
-    let path = canvas.paths.get(key)
-    if (!path) {
-      path = document.createElementNS(SVG_NS, "path")
-      path.dataset.edge = key
-      canvas.edges.appendChild(path)
-      canvas.paths.set(key, path)
-    }
-    path.setAttribute("d", flowCanvasEdgePath(from, to))
-    const source = tasksById.get(edge.from)
-    const target = tasksById.get(edge.to)
-    const blocked = (target?.blockedByUpstream ?? []).includes(edge.from)
-    const tone = blocked
-      ? " is-blocked"
-      : source?.status === "failed"
-        ? " is-failed"
-        : source?.status === "succeeded"
-          ? " is-done"
-          : ""
-    path.setAttribute("class", `flow-canvas-edge${tone}`)
-  }
-  for (const [key, path] of canvas.paths) {
-    if (seen.has(key)) continue
-    path.remove()
-    canvas.paths.delete(key)
-  }
-}
-
-/** Patch the persistent canvas to the current projection; never rebuilds it. */
-function syncCanvas(
-  app: App,
-  canvas: FlowCanvasController,
-  run: FlowRun,
-  projection: FlowProjection,
-  selectedTaskId: string | undefined,
-): void {
-  const tasksById = new Map(run.tasks.map((task) => [task.id, task]))
-  const seen = new Set<string>()
-  for (const lane of run.lanes) {
-    for (const task of lane.tasks) {
-      seen.add(task.id)
-      const provider = app.providers.find((item) => item.id === task.providerId)
-      const selected = task.id === selectedTaskId
-      const existing = canvas.nodes.get(task.id)
-      if (existing) patchCanvasNode(app, existing, task, provider, selected)
-      else {
-        const node = createCanvasNode(app, task, provider, selected)
-        canvas.nodes.set(task.id, node)
-        canvas.nodeLayer.appendChild(node)
-      }
-    }
-  }
-  for (const [taskId, node] of canvas.nodes) {
-    if (seen.has(taskId)) continue
-    node.remove()
-    canvas.nodes.delete(taskId)
-    canvas.nodeSizes.delete(taskId)
-  }
-
-  const sizes = new Map<string, { width: number; height: number }>()
-  for (const [taskId, node] of canvas.nodes) {
-    const signature = node.dataset.signature ?? ""
-    const cached = canvas.nodeSizes.get(taskId)
-    if (!cached || cached.signature !== signature) {
-      const width = node.offsetWidth || FLOW_CANVAS_NODE_WIDTH
-      const height = node.offsetHeight || FLOW_CANVAS_DEFAULT_NODE_HEIGHT
-      canvas.nodeSizes.set(taskId, { signature, width, height })
-      sizes.set(taskId, { width, height })
-    } else {
-      sizes.set(taskId, { width: cached.width, height: cached.height })
-    }
-  }
-
-  const lanes: FlowCanvasLaneInput[] = run.lanes.map((lane) => ({
-    lane: lane.id,
-    label: lane.label,
-    hint: lane.hint,
-    taskIds: lane.tasks.map((task) => task.id),
-  }))
-
-  // Layout key: lane structure + each task's measured size. An unchanged key
-  // means the geometry is still valid, so relayout and geometry writes can be
-  // skipped on this poll; edges are always refreshed because they are cheap.
-  const layoutKey = run.lanes
-    .map((lane) => {
-      const parts = lane.tasks
-        .map((task) => {
-          const size = sizes.get(task.id)
-          const width = size?.width ?? FLOW_CANVAS_NODE_WIDTH
-          const height = size?.height ?? FLOW_CANVAS_DEFAULT_NODE_HEIGHT
-          return `${task.id}:${width}x${height}`
-        })
-        .join(",")
-      return `${lane.id}[${parts}]`
-    })
-    .join("|")
-
-  const canReuseLayout =
-    canvas.layout !== null &&
-    canvas.lastLayoutKey === layoutKey &&
-    canvas.layout.placements.every((placement) => canvas.nodes.has(placement.taskId))
-
-  let layout: FlowCanvasLayout
-  if (canReuseLayout && canvas.layout) {
-    layout = canvas.layout
-  } else {
-    layout = layoutFlowCanvas(lanes, sizes)
-    canvas.layout = layout
-    canvas.lastLayoutKey = layoutKey
-    for (const placement of layout.placements) {
-      const node = canvas.nodes.get(placement.taskId)
-      if (!node) continue
-      node.style.left = `${placement.x}px`
-      node.style.top = `${placement.y}px`
-      node.style.width = `${placement.width}px`
-      node.dataset.lane = placement.lane
-      node.dataset.canvasIndex = String(placement.index)
-    }
-    syncLaneLabels(canvas, layout)
-  }
-  syncEdges(canvas, projection, layout, tasksById)
-
-  canvas.stage.style.width = `${layout.width}px`
-  canvas.stage.style.height = `${layout.height}px`
-  canvas.edges.setAttribute("width", String(layout.width))
-  canvas.edges.setAttribute("height", String(layout.height))
-  canvas.viewport.dataset.nodeCount = String(canvas.nodes.size)
-  canvas.viewport.dataset.canvasReady = "true"
-
-  // An untouched viewport keeps following the content; a viewport the user
-  // moved is restored as-is and never re-fitted behind their back.
-  if (app.flowViewport.userAdjusted) paintViewport(app, canvas)
-  else fitCanvas(app, canvas, false)
-}
-
-function buildCanvasRun(app: App, run: FlowRun): HTMLElement {
-  const section = el("section", "flow-run is-canvas")
-  const active = run.tasks.filter((task) => task.status === "running").length
-  const waiting = run.tasks.filter((task) => task.status === "waiting_approval").length
-  section.appendChild(buildRoot(run, active, waiting))
-  const connector = el("div", "flow-connector")
-  connector.setAttribute("aria-hidden", "true")
-  connector.append(document.createElement("i"), document.createElement("i"))
-  section.appendChild(connector)
-  section.appendChild(ensureFlowCanvas(app).root)
-  return section
-}
-
-/** 置顶审批条里单条待审请求的最小视图（含 0.14 新增的风险研判字段）。 */
 export interface StickyApprovalItem {
-  task: TeamTask
-  id: string
-  question: string
-  command?: string
-  requestedAt?: string
-  riskLevel?: string
-  hostAssessment?: string
-  batchDigest?: string
+ task:TeamTask; id:string; question:string; command?:string; requestedAt?:string; riskLevel?:string; hostAssessment?:string; batchDigest?:string
+}
+const rStr:F=(o,k)=>(typeof o[k] === "string" && o[k] ? o[k] :undefined)
+
+export function collectStickyApprovalItems(tasks:TeamTask[]):StickyApprovalItem[] {
+ const out:StickyApprovalItem[]=[]
+ for(const t of tasks) {
+  if(t.status !== "waiting_approval") continue
+  const raw=(t as any).pendingApprovals,q:any[]=Array.isArray(raw) ? raw :t.approval ? [t.approval] :[]
+  for(const a of q) {
+   if(a?.status !== "pending") continue
+   out.push({task:t,id:rStr(a,"id") || `${t.id}-${out.length+1}`,question:rStr(a,"question") || "CLI 请求授权",command:rStr(a,"command"),requestedAt:rStr(a,"requestedAt"),riskLevel:rStr(a,"riskLevel"),hostAssessment:rStr(a,"hostAssessment"),batchDigest:rStr(a,"batchDigest")})
+ }
+}
+ return out
+}
+const callResp:F=(app,i,d,op)=>app.respondApproval(i.task,d,op,undefined,i.id)
+
+export function buildStickyApprovalBar(app:App,items:StickyApprovalItem[]):HTMLElement {
+ const ro=isRO(app),high=items.some((i)=>(i.riskLevel || "").toLowerCase() !== "low_risk")
+ const sa:F=(s)=>`sticky-approval-${s}`,ab:F=(cls,label,f,o={})=>{o.disabled=ro; return btn(cls,f,o,label)}
+ let batch:any=null
+ if(items.length >= 2) {
+  const dig=items.map((i)=>i.batchDigest).filter(Boolean).pop() || ""; let busy=false
+  const rb:F=(d)=>{
+   if(busy || ro) return
+   void(async()=>{
+    busy=true; aa.disabled=da.disabled=true
+    try {
+     const bf=(app as any).respondApprovalBatch
+     if(typeof bf === "function") await bf.call(app,{items:items.map((i)=>({taskId:i.task.id,approvalId:i.id,command:i.command})),decision:d,batchDigest:dig})
+     else for(const i of items) {try {await callResp(app,i,d)} catch {}}
+   } finally {busy=false; aa.disabled=da.disabled=false}
+  })
+ }
+  const aa=ab(BP,"批量允许全部",()=>rb("allow"),{ds:{batchDecision:"allow"}}),da=ab(BD,"批量拒绝全部",()=>rb("deny"),{ds:{batchDecision:"deny"}})
+  batch=dv(sa("batch"),h("span",{class:sa("digest")+" is-tabular",ds:{batchDigest:dig}},dig || "待刷新摘要"),aa,da)
+}
+ return h("section",{class:sa("bar"),ds:{stickyApproval:""}},
+  dv(sa("head"),sp(sa("mark"),icon("shield",14)),h("strong",{class:sa("title")+" is-tabular"},`待审批 ${items.length} 项`),approvalRiskBadge(high ? "high_risk" :"low_risk"),sp(sa("hint"),high ? "含高危" :"低危")),
+  h("ul",{class:sa("list")},...items.map((it)=>{
+   let busy=false
+   const rp:F=(d,e)=>{const b=e.currentTarget as HTMLButtonElement; if(busy || ro) return; busy=true; b.disabled=true; void callResp(app,it,d,b).finally(()=>{busy=false; if(b.isConnected) b.disabled=false})}
+   return h("li",{class:sa("item")},
+    dv(sa("text"),h("span",{class:sa("target")},it.task.title),
+     h("span",{class:sa("assessment"),ds:{hostAssessment:it.hostAssessment ? "" :"absent"}},it.hostAssessment || "未研判按高危处理"),
+     h("code",{class:sa("command"),title:it.question},it.command || it.question)),
+    dv(sa("actions"),ab(BP,"允许",(e:any)=>rp("allow",e)),ab(BD,"拒绝",(e:any)=>rp("deny",e))))
+ })),batch,
+  ro ? h("p",{class:sa("readonly"),ds:{readonlyApproval:""}},"只读模式：审批已禁用。") :null)
 }
 
-function readApprovalString(source: Record<string, unknown>, key: string): string | undefined {
-  const value = source[key]
-  return typeof value === "string" && value ? value : undefined
+export function renderFlow(app:App,snapshot:TeamSnapshot,container:HTMLElement):void {
+ const sc=sessionScope(snapshot),runId=sc.latestRunTasks[0]?.runId,run=snapshot.runs.find((r)=>r.id === runId)
+ const pr=selectFlowProjection(sc.latestRunTasks,run?.taskIds,true),byId=new Map<string,TeamTask>(sc.latestRunTasks.map((t)=>[t.id,t]))
+ const rt:TeamTask[]=pr.order.flatMap((id:string)=>byId.get(id) ?? []),act=rt.filter((t)=>t.status === "running").length,wt=rt.filter((t)=>t.status === "waiting_approval").length
+ const out:any[]=[dv("flow-head",dv("",sp("eyebrow","TASK FLOW"),h("h1",{},"任务流程"),h("p",{class:"is-tabular"},sc.fallback ? "当前会话暂无任务。" :`${act} 执行中 · ${wt} 待授权`)),dv("flow-head-tools",buildExecIndicator(snapshot,rt)))]
+ const pd=collectStickyApprovalItems(sc.tasks)
+ if(pd.length) out.push(buildStickyApprovalBar(app,pd))
+ for(const t of sc.tasks) if(t.watchdogPrompt) {const b=buildWatchdogPromptBar(app,t); if(b) out.push(b)}
+ if(!sc.tasks.length) {
+  out.push(emptyState({icon:"branch",title:"当前会话还没有任务",body:"派发任务后显示流程与授权。"}))
+} else if(rt.length) {
+  const sel=app.selectedTaskId && rt.some((t)=>t.id === app.selectedTaskId) ? app.selectedTaskId :undefined,fr={title:run?.title || rt[0].providerName || "最近任务",tasks:rt,lanes:buildLanes(rt,pr)}
+  const c=ensureFlowCanvas(app)
+  out.push(dv("flow-board",h("section",{class:"flow-run is-canvas"},buildRoot(fr,act,wt),h("div",{class:"flow-connector","aria-hidden":"true"},h("i"),h("i")),c.root)))
+  syncCanvas(app,c,fr,pr,sel)
 }
-
-/**
- * 汇总当前会话内所有 `waiting_approval` 任务的待审请求：
- * 优先读取多槽 `pendingApprovals`，缺失时回退到单槽 `approval`。
- */
-export function collectStickyApprovalItems(tasks: TeamTask[]): StickyApprovalItem[] {
-  const items: StickyApprovalItem[] = []
-  for (const task of tasks) {
-    if (task.status !== "waiting_approval") continue
-    const rawQueue = (task as { pendingApprovals?: unknown }).pendingApprovals
-    const queue: unknown[] = Array.isArray(rawQueue) ? rawQueue : task.approval ? [task.approval] : []
-    for (const entry of queue) {
-      if (!entry || typeof entry !== "object") continue
-      const approval = entry as Record<string, unknown>
-      if (approval.status !== "pending") continue
-      const id = readApprovalString(approval, "id") ?? `${task.id}-${items.length + 1}`
-      items.push({
-        task,
-        id,
-        question: readApprovalString(approval, "question") ?? "CLI 请求授权",
-        command: readApprovalString(approval, "command"),
-        requestedAt: readApprovalString(approval, "requestedAt"),
-        riskLevel: readApprovalString(approval, "riskLevel"),
-        hostAssessment: readApprovalString(approval, "hostAssessment"),
-        batchDigest: readApprovalString(approval, "batchDigest"),
-      })
-    }
-  }
-  return items
-}
-
-/** 批次摘要：仅使用服务端下发的 SHA-256 摘要，缺失时返回空串触发刷新对账。 */
-function resolveBatchDigest(items: StickyApprovalItem[]): string {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    if (items[index].batchDigest) return items[index].batchDigest!
-  }
-  return ""
-}
-
-function approvalTargetLabel(item: StickyApprovalItem): string {
-  return item.task.providerName ? `${item.task.title} · ${item.task.providerName}` : item.task.title
-}
-
-function describeApprovalItem(item: StickyApprovalItem): string {
-  return `· ${approvalTargetLabel(item)}：${item.command ?? item.question}`
-}
-
-function approvalActionButton(
-  label: string,
-  className: string,
-  onClick: () => void,
-): HTMLButtonElement {
-  const button = el("button", className, label)
-  button.type = "button"
-  button.addEventListener("click", onClick)
-  return button
-}
-
-/** 置顶吸顶审批条：汇总整个会话的待审请求，单条可决策，多条可二次确认后批量决策。 */
-export function buildStickyApprovalBar(app: App, items: StickyApprovalItem[]): HTMLElement {
-  const bar = el("section", "sticky-approval-bar")
-  bar.dataset.stickyApproval = ""
-  bar.setAttribute("aria-label", `待审授权请求，共 ${items.length} 项`)
-  const readOnly = (app.snapshot?.scheduler as { readOnlyMode?: boolean } | undefined)?.readOnlyMode === true
-
-  const highRisk = items.some((item) => (item.riskLevel ?? "").toLowerCase() !== "low_risk")
-  const head = el("div", "sticky-approval-head")
-  const mark = el("span", "sticky-approval-mark")
-  mark.appendChild(icon("shield", 14))
-  const title = el("strong", "sticky-approval-title is-tabular", `待审批 ${items.length} 项`)
-  const hint = el(
-    "span",
-    "sticky-approval-hint",
-    highRisk ? "含高危或未定级请求，请逐条确认后再放行" : "均为低危请求，可逐条或批量放行",
-  )
-  head.append(mark, title, approvalRiskBadge(highRisk ? "high_risk" : "low_risk"), hint)
-  bar.appendChild(head)
-
-  const list = el("ul", "sticky-approval-list")
-  for (const item of items) {
-    const row = el("li", "sticky-approval-item")
-    const text = el("div", "sticky-approval-text")
-    const target = el("span", "sticky-approval-target", approvalTargetLabel(item))
-    target.title = item.hostAssessment ?? ""
-    const assessment = el(
-      "span",
-      "sticky-approval-assessment",
-      item.hostAssessment ?? "宿主尚未给出风险研判，按高危处理",
-    )
-    assessment.dataset.hostAssessment = item.hostAssessment ? "" : "absent"
-    const detail = el("code", "sticky-approval-command", item.command ?? item.question)
-    detail.title = item.question
-    text.append(target, assessment, detail)
-    const actions = el("div", "sticky-approval-actions")
-    let busy = false
-    const respond = (decision: "allow" | "deny", button: HTMLButtonElement): void => {
-      if (busy || readOnly) return
-      busy = true
-      button.disabled = true
-      // 第 5 个参数是审批槽 id：主控接线后用于精确回传，未接线时被忽略。
-      void (app as unknown as {
-        respondApproval: (
-          task: TeamTask,
-          decision: "allow" | "deny",
-          opener?: HTMLButtonElement,
-          command?: string,
-          approvalId?: string,
-        ) => Promise<boolean>
-      })
-        .respondApproval(item.task, decision, button, undefined, item.id)
-        .finally(() => {
-          busy = false
-          if (button.isConnected) button.disabled = false
-        })
-    }
-    const allow = approvalActionButton("允许", "btn btn-primary btn-small", () => respond("allow", allow))
-    const deny = approvalActionButton("拒绝", "btn btn-danger-quiet btn-small", () => respond("deny", deny))
-    if (readOnly) {
-      allow.disabled = true
-      deny.disabled = true
-    }
-    actions.append(allow, deny)
-    row.append(text, actions)
-    list.appendChild(row)
-  }
-  bar.appendChild(list)
-
-  if (items.length >= 2) {
-    const digest = resolveBatchDigest(items)
-    const batch = el("div", "sticky-approval-batch")
-    const digestText = el(
-      "span",
-      "sticky-approval-digest is-tabular",
-      digest ? `批次摘要 ${digest} · 共 ${items.length} 项` : `共 ${items.length} 项待审（待刷新摘要）`,
-    )
-    digestText.dataset.batchDigest = digest
-    digestText.title = "批量决策会把整批请求一次性回传；摘要用于事后核对"
-    let busy = false
-    const runBatch = (decision: "allow" | "deny"): void => {
-      if (busy || readOnly) return
-      const verb = decision === "allow" ? "允许" : "拒绝"
-      void confirmAction({
-        title: `确认批量${verb} ${items.length} 项请求？`,
-        message: `批次摘要：${digest || "待刷新"}\n${items.map(describeApprovalItem).join("\n")}`,
-        confirmLabel: `批量${verb}`,
-        danger: true,
-      }).then((confirmed) => {
-        if (!confirmed || busy) return
-        busy = true
-        allowAll.disabled = true
-        denyAll.disabled = true
-        const settle = (): void => {
-          busy = false
-          if (allowAll.isConnected) allowAll.disabled = false
-          if (denyAll.isConnected) denyAll.disabled = false
-        }
-        const batchRespond = (app as {
-          respondApprovalBatch?: (input: {
-            items: Array<{ taskId: string; approvalId: string; command?: string }>
-            decision: "allow" | "deny"
-            batchDigest: string
-          }) => Promise<unknown>
-        }).respondApprovalBatch
-        if (typeof batchRespond === "function") {
-          void Promise.resolve(
-            batchRespond.call(app, {
-              items: items.map((item) => ({
-                taskId: item.task.id,
-                approvalId: item.id,
-                command: item.command,
-              })),
-              decision,
-              batchDigest: digest,
-            }),
-          ).finally(settle)
-          return
-        }
-        // 主控尚未接线批量接口时降级为串行回传，保证吸顶条仍然可用。
-        void (async () => {
-          for (const item of items) {
-            try {
-              await (app as unknown as {
-                respondApproval: (
-                  task: TeamTask,
-                  decision: "allow" | "deny",
-                  opener?: HTMLButtonElement,
-                  command?: string,
-                  approvalId?: string,
-                ) => Promise<boolean>
-              }).respondApproval(item.task, decision, undefined, undefined, item.id)
-            } catch {
-              // 单条失败不阻断后续请求，失败原因由 App 侧提示。
-            }
-          }
-        })().finally(settle)
-      })
-    }
-    const allowAll = approvalActionButton("批量允许全部", "btn btn-primary btn-small", () => runBatch("allow"))
-    const denyAll = approvalActionButton("批量拒绝全部", "btn btn-danger-quiet btn-small", () => runBatch("deny"))
-    allowAll.dataset.batchDecision = "allow"
-    denyAll.dataset.batchDecision = "deny"
-    if (readOnly) {
-      allowAll.disabled = true
-      denyAll.disabled = true
-    }
-    batch.append(digestText, allowAll, denyAll)
-    bar.appendChild(batch)
-  }
-
-  if (readOnly) {
-    const note = el("p", "sticky-approval-readonly", "只读模式：审批已禁用，请由终端恢复可写后再处理。")
-    note.dataset.readonlyApproval = ""
-    bar.appendChild(note)
-  }
-
-  return bar
-}
-
-export function renderFlow(app: App, snapshot: TeamSnapshot, container: HTMLElement): void {
-  const head = el("div", "flow-head")
-  const titles = document.createElement("div")
-  const eyebrow = el("span", "eyebrow")
-  eyebrow.textContent = "HOST → CLI · REALTIME FLOW"
-  const title = document.createElement("h1")
-  title.textContent = "任务流程"
-  const sub = el("p", "is-tabular")
-  const scope = sessionScope(snapshot)
-  const runId = scope.latestRunTasks[0]?.runId
-  const run = snapshot.runs.find((item) => item.id === runId)
-  // Order comes from run.taskIds / order / dependsOn — never from task status.
-  // With `flow.dataSource` off the read path falls back to the legacy status
-  // projection; the stored task facts and the single write path are untouched.
-  const useDag = true
-  const useCanvas = true
-  const projection = selectFlowProjection(scope.latestRunTasks, run?.taskIds, useDag)
-  const byId = new Map(scope.latestRunTasks.map((task) => [task.id, task]))
-  const runTasks = projection.order
-    .map((id) => byId.get(id))
-    .filter((task): task is TeamTask => !!task)
-  const active = runTasks.filter((task) => task.status === "running").length
-  const waiting = runTasks.filter((task) => task.status === "waiting_approval").length
-  sub.textContent = scope.fallback
-    ? "当前主控会话还没有任务，显示上一次任务的结束状态。"
-    : `仅显示当前主控会话的最近一批任务。${active ? `${active} 个执行中。` : ""}${waiting ? `${waiting} 个等待授权。` : ""}`
-  titles.append(eyebrow, title, sub)
-  head.appendChild(titles)
-  const tools = el("div", "flow-head-tools")
-  tools.append(buildExecutionIndicator(snapshot, runTasks), buildLegend())
-  if (!useDag) {
-    const note = el("p", "flow-projection-note")
-    note.dataset.flowProjection = "legacy_status"
-    note.textContent = "流程读投影已回退为旧的状态排序（flow.dataSource 关闭）；任务事实与写路径不变。"
-    tools.appendChild(note)
-  }
-  head.appendChild(tools)
-  container.appendChild(head)
-
-  // 置顶吸顶审批条：head 之后、flow-board 之前，保证授权请求永远在视野顶端。
-  const pendingApprovals = collectStickyApprovalItems(scope.tasks)
-  if (pendingApprovals.length > 0) {
-    container.appendChild(buildStickyApprovalBar(app, pendingApprovals))
-  }
-  for (const task of scope.tasks) {
-    if (!task.watchdogPrompt) continue
-    const bar = buildWatchdogPromptBar(app, task)
-    if (bar) container.appendChild(bar)
-  }
-
-  if (scope.tasks.length === 0) {
-    container.appendChild(
-      emptyState({
-        icon: "branch",
-        title: "当前会话还没有任务",
-        body: "通过主控 Agent 派发 CLI 任务后，这里只显示当前会话的主控节点、CLI 节点、实时阶段与授权请求。",
-        actions: [
-          { label: "打开设置", kind: "primary", onClick: () => app.openSettings() },
-          { label: "刷新快照", onClick: () => void app.manualRefresh() },
-        ],
-      }),
-    )
-  } else if (runTasks.length > 0) {
-    const selectedTaskId =
-      app.selectedTaskId && runTasks.some((task) => task.id === app.selectedTaskId)
-        ? app.selectedTaskId
-        : undefined
-    const board = el("div", "flow-board")
-    const flowRun: FlowRun = {
-      id: runId ?? runTasks[0].runId,
-      title: run?.title || runTasks[0].providerName || "最近任务",
-      tasks: runTasks,
-      createdAt: run?.createdAt ?? runTasks[0].createdAt,
-      lanes: buildLanes(runTasks, projection),
-    }
-    if (useCanvas) {
-      const canvas = ensureFlowCanvas(app)
-      board.appendChild(buildCanvasRun(app, flowRun))
-      // Attach first: node sizes are measured from the live layout.
-      container.appendChild(board)
-      syncCanvas(app, canvas, flowRun, projection, selectedTaskId)
-    } else {
-      board.appendChild(buildRun(app, flowRun, selectedTaskId))
-      container.appendChild(board)
-    }
-  }
-
-  container.appendChild(buildProviderStrip(app, scope.tasks))
-  const foot = el("p", "flow-footnote")
-  foot.textContent =
-    "流程图只追踪通过本插件派发的任务。授权回传仅在 CLI 保持标准输入且输出可识别授权提示时生效；否则请回到 CLI 原终端完成授权。"
-  container.appendChild(foot)
+ container.append(...out)
 }

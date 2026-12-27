@@ -4,17 +4,17 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.25.0`.
+Current version: `0.26.0`.
 
 ## Core Features
 
-- **Task Flow Orchestration & Playbooks**: Dispatch serial, parallel, and DAG-dependent tasks on a pan/zoom flow canvas, or launch built-in multi-CLI Playbook templates (Code Review Panel, Plan PK, Pipeline) with a shared Conclusion Card.
-- **Adaptive Streaming Chat**: One adaptive layout with active-value chips (model/context/mode), first-time edit confirmation, a `/` slash palette (console built-ins, pass-through CLI commands, skill attach), and auto-collapsed system/tool logs.
-- **Worktree Diff Review & Safe Local Merge**: Inspect read-only file-level Unified Diffs and conflict preflight (`merge-tree`) for edit worktrees; when opted in, supports guarded local `--no-ff` merge with backup refs, 24h revert undo, and confirmed worktree cleanup.
-- **Strict Windows & WSL Isolation**: Enable and scan CLIs inside a WSL distro directly from Settings. Windows and WSL tools are grouped separately across Settings and Chat, with automatic working-directory pairing and cross-environment guards.
-- **Conductor Shell & 1-Click Team Meetings**: The Chat header includes a Conductor Bar to pick a Conductor CLI and launch parallel or roundtable multi-CLI meetings; downstream workers and the synthesis task automatically receive redacted, escaped, budgeted read-only upstream summaries (decoupled from member views).
-- **Unified Settings Center & Diagnostics**: A single Master-Detail settings hub (full ARIA `tablist/tab/tabpanel` single-panel switching + arrow-key navigation + cross-section instant search) with switches converged to 5 user-facing options (plus 1 internal env-only flag); includes `team_doctor` strict PII/credential redaction, preflighted updates, avatars, concurrency limits, custom CLIs, and OpenCode verifiable billing/context tiers.
-- **Command Palette & Redacted Export**: A `Ctrl/Cmd+K` command palette fuzzy-switches views and themes (including four new material themes: liquid glass, frosted glass, parchment, prism), refreshes, opens settings sections and Diff; Chat/Task views add event-category filtering, per-file collapsible Diff, and a context water-level bar; one-click redacted session export (Markdown/JSON, generated entirely client-side).
+- **Task Flow Orchestration & Playbooks**: Dispatch serial, parallel, and DAG-dependent tasks on a pan/zoom flow canvas, or launch built-in multi-CLI Playbook templates.
+- **Adaptive Streaming Chat**: Two-column workbench (44px top bar, auto drawer on narrow windows, 780px centered stream, sticky pill composer), active-value chips, `/` slash palette, and auto-collapsed logs.
+- **Serialized Same-Directory Write Guard**: Zero built-in worktree management (delegated to host or CLI); `WorkspaceEditQueue` strictly serializes concurrent edits on identical or ancestor/descendant directories without blocking reads.
+- **Conductor Shell & 1-Click Team Meetings**: Launch parallel or roundtable multi-CLI meetings with redacted, escaped, budgeted upstream summaries.
+- **Minimal 3-Group Settings & 3+System Solid Themes**: Three ARIA APG tabs (`CLI Teams` / `Appearance & Behavior` / `Safety & Diagnostics`), 3 solid themes (`graphite` / `paper` / `mist`) + `system` (zero `backdrop-filter`, `forced-colors` support), and 3 user-facing switches plus 1 internal env-only flag.
+- **Named-Pipe Writer Lock & Self-Healing Exit**: Per-dataDir named-pipe/Unix-socket exclusive lock (kernel-released on crash), `ppid` liveness watch, and 1800ms hard shutdown timeout.
+- **Standalone Caching & SSE Resume**: Content-hashed immutable assets, `ETag`/`304`, in-memory `br`/`gzip`, SSE `Last-Event-ID` ring-buffer replay, 15s heartbeat (never extends idle timeout), and `BroadcastChannel` tab sync.
 - **Notify-only Watchdog**: On idle thresholds it records signal snapshots and prompts Continue / Extend / Terminate (thresholds configurable, auto hard cap off by default) while preserving logs and scene; multi-signal liveness starts in shadow mode.
 - **Relay Preview & Plain-Language Receipt**: Taking over a task with another CLI supports a read-only preview of the relayed context (redacted, escaped, truncated, and digest-bound to prevent tampering), paired with a collapsible receipt bar and session-isolation notice.
 - **Tiered Approvals & Safety**: Pinned approval bar and sensitive console actions protected by a runtime session nonce, rotating independent write-ahead audit logs, and isolated Git worktrees by default (never auto-stashes, commits, or pushes).

@@ -3,6 +3,12 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
+/** Compact event literal builder; `data` key is present iff 4th argument is passed. */
+export function ev<T extends string, R extends string>(type: T, role: R, text: string, data?: Record<string, unknown>): { type: T; role: R; text: string; data?: Record<string, unknown> } {
+  // eslint-disable-next-line prefer-rest-params
+  return arguments.length > 3 ? { type, role, text, data } : { type, role, text }
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }

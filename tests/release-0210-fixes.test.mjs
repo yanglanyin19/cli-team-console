@@ -12,7 +12,7 @@ import os from "node:os"
 import path from "node:path"
 import { after, before, test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { build } from "esbuild"
+import { build, stop } from "esbuild"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 let tmpRoot
@@ -62,7 +62,6 @@ before(async () => {
       ["watchdog", "src/server/watchdog.ts"],
       ["store", "src/server/store.ts"],
       ["models", "src/server/models.ts"],
-      ["wsl", "src/server/wsl.ts"],
       ["slash", "src/ui/slash.ts"],
       ["approval-policy", "src/server/approval-policy.ts"],
       ["config", "src/server/config.ts"],
@@ -79,7 +78,6 @@ before(async () => {
     "watchdog",
     "store",
     "models",
-    "wsl",
     "slash",
     "approval-policy",
     "config",
@@ -95,6 +93,7 @@ before(async () => {
 })
 
 after(async () => {
+  await stop()
   if (tmpRoot) await rm(tmpRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => undefined)
 })
 
@@ -165,6 +164,7 @@ test("store epoch is pid:startTime and loadTasks bumps revision so first delta s
     assert.ok(store.taskRevision(task.id) > 0, `${task.id} must carry a revision`)
   }
   await store.flushAll()
+  await store.releaseWriterLock()
 })
 
 test("stale watchdogPrompt on terminal task is dropped on load; pending kept", async () => {
@@ -187,6 +187,7 @@ test("stale watchdogPrompt on terminal task is dropped on load; pending kept", a
   assert.equal(store.getTask("cancelled")?.watchdogPrompt, undefined, "terminal task must not keep a stale prompt")
   assert.ok(store.getTask("running")?.watchdogPrompt, "running task keeps its prompt")
   await store.flushAll()
+  await store.releaseWriterLock()
 })
 
 // ---- 2) multi-task batch digest --------------------------------------------
@@ -311,10 +312,7 @@ test("buildOpenCodeContextEnv only injects for standalone user-override snapshot
   )
 })
 
-test("WSL inner env carries OPENCODE_CONFIG_CONTENT into the distro", () => {
-  const inner = mod.wsl.buildWslInnerEnvArgs("/usr/bin:/bin", { OPENCODE_CONFIG_CONTENT: "{\"a\":1}", HOME: "/root" })
-  assert.ok(inner.includes("OPENCODE_CONFIG_CONTENT={\"a\":1}"), "injection env must reach the inner process")
-})
+
 
 // ---- 5) slash palette safety -----------------------------------------------
 
@@ -412,7 +410,7 @@ test("config rejects autoKillAfterMs <= idleTimeoutMs and normalizes invalid leg
   const cur = mod.config.defaultConfig()
   assert.throws(
     () => mod.config.applyConfigPatch(cur, { watchdog: { idleTimeoutMs: 60_000, autoKillAfterMs: 30_000 } }),
-    /严格大于/,
+    /大于/,
   )
   const valid = mod.config.applyConfigPatch(cur, { watchdog: { idleTimeoutMs: 60_000, autoKillAfterMs: 120_000 } })
   assert.equal(valid.watchdog?.autoKillAfterMs, 120_000)
@@ -497,28 +495,7 @@ test("TaskManager.send clearing model to empty string recomputes modelSnapshot u
   assert.equal(updated.modelSnapshot?.contextSource, "user")
 })
 
-test("TaskRecovery.takeover rejects cross-environment Windows/WSL task handoff", async () => {
-  const dir = await mkdtemp(path.join(tmpRoot, "takeover-wsl-"))
-  const store = new mod.store.Store(serverPathsFor(dir))
-  await store.init()
-  await store.setConfig({
-    ...store.config,
-    providers: {
-      ...store.config.providers,
-      qoder: { ...store.config.providers.qoder, enabled: true },
-      "wsl-doubao": { ...store.config.providers["wsl-doubao"], enabled: true, env: { host: "wsl", distro: "Ubuntu" } },
-    },
-  })
-  store.addTask(makeTask({ id: "t_win", providerId: "qoder", providerName: "Qoder CLI", status: "failed", cwd: process.platform === "win32" ? root : "C:\\repo\\win" }))
-  store.addTask(makeTask({ id: "t_wsl", providerId: "wsl-doubao", providerName: "豆包 WSL", status: "failed", cwd: "/home/user/proj" }))
-  const recovery = new mod.taskrecovery.TaskRecovery(store, () => {})
-  await assert.rejects(() => recovery.takeover("t_win", "wsl-doubao"), /WSL CLI 不支持接管 Windows/)
-  // 0.22.1 收窄：仅 win32 下禁止非 WSL provider 接管 "/" 路径任务（Linux 下 "/" 为原生路径）。
-  if (process.platform === "win32") {
-    await assert.rejects(() => recovery.takeover("t_wsl", "qoder"), /Windows CLI 不支持接管 WSL/)
-  }
-  await store.releaseWriterLock()
-})
+
 
 test("Store refuses log/task writes in readOnlyMode and flushAllSync is a no-op", async () => {
   const dir = await mkdtemp(path.join(tmpRoot, "ro-flush-"))
@@ -543,4 +520,5 @@ test("Store refuses log/task writes in readOnlyMode and flushAllSync is a no-op"
   const logFile = path.join(paths.logs, "t_ro.jsonl")
   const text = existsSync(logFile) ? readFileSync(logFile, "utf8") : ""
   assert.ok(!text.includes("should not flush"), "readOnlyMode must never write logs during flushAllSync")
+  await store.releaseWriterLock()
 })

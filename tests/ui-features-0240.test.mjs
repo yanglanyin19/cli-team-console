@@ -18,7 +18,6 @@ import { build } from "esbuild"
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 let tmpDir
 let taskSession
-let diffDrawer
 let chat
 
 async function loadModule(relPath, outName) {
@@ -37,9 +36,8 @@ async function loadModule(relPath, outName) {
 
 before(async () => {
   tmpDir = await mkdtemp(path.join(os.tmpdir(), "ui-features-0240-"))
-  ;[taskSession, diffDrawer, chat] = await Promise.all([
+  ;[taskSession, chat] = await Promise.all([
     loadModule("src/ui/components/task-session.ts", "task-session.mjs"),
-    loadModule("src/ui/components/diff-drawer.ts", "diff-drawer.mjs"),
     loadModule("src/ui/components/chat.ts", "chat.mjs"),
   ])
 })
@@ -89,62 +87,11 @@ test("matchesEventFilter: all filter matches every event type", () => {
   }
 })
 
-// ---- splitUnifiedDiffByFile ----------------------------------------------
+// ---- diff-drawer removed in 0.26.0 ----------------------------------------
 
-const MULTI_FILE_DIFF = [
-  "diff --git a/src/a.ts b/src/a.ts",
-  "index 1111111..2222222 100644",
-  "--- a/src/a.ts",
-  "+++ b/src/a.ts",
-  "@@ -1,2 +1,3 @@",
-  " line1",
-  "-old line",
-  "+new line",
-  "+added line",
-  "diff --git a/src/new.ts b/src/new.ts",
-  "new file mode 100644",
-  "index 0000000..3333333",
-  "--- /dev/null",
-  "+++ b/src/new.ts",
-  "@@ -0,0 +1,2 @@",
-  "+hello",
-  "+world",
-  "diff --git a/src/del.ts b/src/del.ts",
-  "deleted file mode 100644",
-  "index 4444444..0000000",
-  "--- a/src/del.ts",
-  "+++ /dev/null",
-  "@@ -1,2 +0,0 @@",
-  "-bye",
-  "-gone",
-].join("\n")
-
-test("splitUnifiedDiffByFile: groups multiple files with status and +/- stats", () => {
-  const groups = diffDrawer.splitUnifiedDiffByFile(MULTI_FILE_DIFF)
-  assert.equal(groups.length, 3)
-
-  const a = groups.find((g) => g.path === "src/a.ts")
-  assert.ok(a, "src/a.ts group should exist")
-  assert.equal(a.status, "modified")
-  assert.equal(a.added, 2)
-  assert.equal(a.deleted, 1)
-
-  const added = groups.find((g) => g.path === "src/new.ts")
-  assert.ok(added, "src/new.ts group should exist")
-  assert.equal(added.status, "added")
-  assert.equal(added.added, 2)
-  assert.equal(added.deleted, 0)
-
-  const deleted = groups.find((g) => g.path === "src/del.ts")
-  assert.ok(deleted, "src/del.ts group should exist")
-  assert.equal(deleted.status, "deleted")
-  assert.equal(deleted.added, 0)
-  assert.equal(deleted.deleted, 2)
-})
-
-test("splitUnifiedDiffByFile: empty / whitespace input yields empty array (never fabricates)", () => {
-  assert.deepEqual(diffDrawer.splitUnifiedDiffByFile(""), [])
-  assert.deepEqual(diffDrawer.splitUnifiedDiffByFile("   \n\t  \n"), [])
+test("diff-drawer.ts is physically removed in 0.26.0", async () => {
+  const { existsSync } = await import("node:fs")
+  assert.equal(existsSync(path.join(root, "src/ui/components/diff-drawer.ts")), false)
 })
 
 // ---- computeContextBudgetBar ---------------------------------------------
@@ -214,16 +161,13 @@ test("computeContextBudgetBar: high-water marks map to warn/danger and percent c
 
 // ---- 轻量静态契约：DOM 钩子存在（保证 UI 接线不被误删） -------------------
 
-test("UI hooks: filter bar / foldable diff / progress bar DOM contracts exist in source", async () => {
-  const [taskSessionSrc, diffSrc, chatSrc] = await Promise.all([
+test("UI hooks: filter bar / progress bar DOM contracts exist in source", async () => {
+  const [taskSessionSrc, chatSrc] = await Promise.all([
     readFile(path.join(root, "src/ui/components/task-session.ts"), "utf8"),
-    readFile(path.join(root, "src/ui/components/diff-drawer.ts"), "utf8"),
     readFile(path.join(root, "src/ui/components/chat.ts"), "utf8"),
   ])
   assert.match(taskSessionSrc, /dataset\.eventFilter/)
   assert.match(taskSessionSrc, /aria-pressed/)
-  assert.match(diffSrc, /diff-file-group/)
-  assert.match(diffSrc, /scrollIntoView/)
   assert.match(chatSrc, /ctx-budget-bar/)
-  assert.match(chatSrc, /setAttribute\("role",\s*"progressbar"\)/)
+  assert.match(chatSrc, /progressbar/)
 })

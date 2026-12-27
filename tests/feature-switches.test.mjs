@@ -137,14 +137,10 @@ test("every switch is declared with an env var, a default and a label", async (t
     "antigravityAcpTransport",
     "doubaoAcpTransport",
     "taskWatchdog",
-    "wslCliBridge",
-    "mergeWorktreeReview",
     "opencodeDaemonPool",
   ])
   assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityAcpTransport, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.doubaoAcpTransport, false)
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.wslCliBridge, false)
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.mergeWorktreeReview, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.taskWatchdog, true)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.opencodeDaemonPool, false)
   assert.equal(features.featureSwitch("opencodeDaemonPool").tier, "internal")
@@ -163,12 +159,12 @@ test("every switch is declared with an env var, a default and a label", async (t
   // An unknown or missing flag never flips a switch silently.
   const defaults = features.normalizeFeatureFlags(undefined)
   assert.equal(defaults.taskWatchdog, true)
-  assert.equal(defaults.mergeWorktreeReview, false)
+  assert.equal(defaults.doubaoAcpTransport, false)
   const partial = features.normalizeFeatureFlags({ taskWatchdog: false, nonsense: true })
   assert.equal(partial.taskWatchdog, false)
   assert.equal("nonsense" in partial, false)
-  assert.equal(features.normalizeFeatureFlags({ mergeWorktreeReview: "0" }).mergeWorktreeReview, false)
-  assert.equal(features.normalizeFeatureFlags({ mergeWorktreeReview: "1" }).mergeWorktreeReview, true)
+  assert.equal(features.normalizeFeatureFlags({ doubaoAcpTransport: "0" }).doubaoAcpTransport, false)
+  assert.equal(features.normalizeFeatureFlags({ doubaoAcpTransport: "1" }).doubaoAcpTransport, true)
 })
 
 test("structured CLI errors stay permanently enabled in v0.25.0", async (t) => {
@@ -244,7 +240,7 @@ test("flow.dataSource keeps both read projections available without touching tas
 
 // ---- integration: switch-off degradation ----
 
-test("the snapshot exposes the 6 converged switches and rejects persisting internal switches", async (t) => {
+test("the snapshot exposes the 4 converged switches and rejects persisting internal switches", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-snapshot-"))
   const client = createClient(temp)
   t.after(async () => {
@@ -257,10 +253,8 @@ test("the snapshot exposes the 6 converged switches and rejects persisting inter
   assert.deepEqual(Object.keys(features).sort(), [
     "antigravityAcpTransport",
     "doubaoAcpTransport",
-    "mergeWorktreeReview",
     "opencodeDaemonPool",
     "taskWatchdog",
-    "wslCliBridge",
   ])
   assert.equal(features.taskWatchdog, true)
   assert.equal(features.opencodeDaemonPool, false)

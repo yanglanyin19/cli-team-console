@@ -15,8 +15,7 @@ import { escapeDataAngles } from "../shared/team-members.js"
 import type { ProviderId, TakeoverRelaySnapshot, TeamContextScope, TeamTask } from "../shared/types.js"
 import { featureEnabled } from "./features.js"
 import type { Store } from "./store.js"
-import { resolveProviderEnv } from "./task-worktree.js"
-import { isPathInside, isValidId, nowIso } from "./util.js"
+import { ev, isPathInside, isValidId, nowIso } from "./util.js"
 
 export interface TakeoverRelayResult {
   text: string
@@ -273,18 +272,6 @@ export function validateTakeoverTarget(
   const target = store.config.providers[providerId]
   if (!target || !target.enabled) return { canTakeover: false, reason: `目标 provider 不存在或未启用: ${providerId}` }
   if (target.id === task.providerId) return { canTakeover: false, reason: "换人接盘必须选择不同的 provider" }
-  const targetEnv = resolveProviderEnv(target, store.config.wsl?.distro ?? "")
-  const isPosixCwd = task.cwd.startsWith("/")
-  if (targetEnv.host === "wsl") {
-    if (!isPosixCwd || /^\/mnt(?:\/|$)/.test(task.cwd)) {
-      return { canTakeover: false, reason: `WSL CLI 不支持接管 Windows 或 /mnt 路径任务: ${task.cwd}` }
-    }
-    if (task.worktreePath) {
-      return { canTakeover: false, reason: "WSL CLI 不支持接管带 worktree 的任务" }
-    }
-  } else if (process.platform === "win32" && isPosixCwd) {
-    return { canTakeover: false, reason: `Windows CLI 不支持接管 WSL Linux 路径任务: ${task.cwd}` }
-  }
   return { canTakeover: true }
 }
 
@@ -301,7 +288,7 @@ export class TaskRecovery {
     return consumePersistedRelaySync(this.store.paths.data, taskId)
   }
 
-  private assertRecoverable(task: TeamTask): void {
+  private aR(task: TeamTask): void {
     if (!featureEnabled("taskWatchdog")) throw new Error("taskWatchdog 未开启；恢复工具仅用于开发隔离与故障回退。")
     if (task.status !== "failed" && task.status !== "interrupted") {
       throw new Error(`仅失败或中断任务可恢复，当前状态=${task.status}`)
@@ -328,7 +315,7 @@ export class TaskRecovery {
   async retry(taskId: string, reason = "用户原地重试"): Promise<TeamTask> {
     const task = this.store.getTask(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
-    this.assertRecoverable(task)
+    this.aR(task)
     await this.store.updateTask(taskId, (current) => {
       current.status = "queued"
       current.attempt += 1
@@ -341,12 +328,7 @@ export class TaskRecovery {
       current.progress = { phase: "queued", label: "等待原地重试" }
     }, true)
     const updated = this.store.getTask(taskId)!
-    this.store.appendEvent(taskId, {
-      type: "status",
-      role: "system",
-      text: `原地重试已排队（attempt=${updated.attempt}）；未更换模型、未扩大权限。`,
-      data: { kind: "task_retry", reason, attempt: updated.attempt },
-    })
+    this.store.appendEvent(taskId, ev("status", "system", `原地重试已排队（attempt=${updated.attempt}）；未更换模型、未扩大权限。`, { kind: "task_retry", reason, attempt: updated.attempt }))
     this.onReset?.(taskId)
     this.pump()
     return updated
@@ -360,7 +342,7 @@ export class TaskRecovery {
   ): Promise<TaskRecoveryResult> {
     const task = this.store.getTask(taskId)
     if (!task) throw new Error(`任务不存在: ${taskId}`)
-    this.assertRecoverable(task)
+    this.aR(task)
     const targetCheck = validateTakeoverTarget(this.store, task, providerId)
     if (!targetCheck.canTakeover) throw new Error(targetCheck.reason ?? "目标 provider 不可接管")
     const target = this.store.config.providers[providerId]!
@@ -398,11 +380,7 @@ export class TaskRecovery {
       current.progress = { phase: "queued", label: `等待 ${target.name} 接盘` }
     }, true)
     const updated = this.store.getTask(taskId)!
-    this.store.appendEvent(taskId, {
-      type: "status",
-      role: "system",
-      text: `换人接盘已排队：${task.providerName} → ${target.name}（attempt=${updated.attempt}）；模型与权限保持不变。`,
-      data: {
+    this.store.appendEvent(taskId, ev("status", "system", `换人接盘已排队：${task.providerName} → ${target.name}（attempt=${updated.attempt}）；模型与权限保持不变。`, {
         kind: "task_takeover",
         reason,
         fromProviderId: task.providerId,
@@ -413,8 +391,7 @@ export class TaskRecovery {
         contextDigest: context.contextDigest,
         contextTruncated: context.truncated,
         strippedEnvKeys: context.strippedEnvKeys,
-      },
-    })
+      }))
     this.onReset?.(taskId)
     this.pump()
     return { task: updated, context }

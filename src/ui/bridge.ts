@@ -111,11 +111,60 @@ export class HostBridge {
   private expired = false
   /** 记录转发 tools/call 时剥离 _meta 的 appOnlyWrite 工具，避免影响非 appOnlyWrite 工具的严格参数校验。 */
   private readonly argNonceTools = new Set<string>()
+  /** 最近一次已处理 SSE 事件 id；断线重连时作为 `?lastEventId=` 续传锚点。 */
+  private lastEventId = 0
+  /** 非数字 SSE 事件 id 的去重集合（数字 id 用单调的 lastEventId 比较即可去重）。 */
+  private readonly seenSseIds = new Set<string>()
+  /** 事件流断线后带 `?lastEventId` 的手动续传定时器。 */
+  private reconnectTimer: number | null = null
+  /** 跨标签页广播通道；能力探测失败时为 null，单标签页行为完全不变。 */
+  private channel: BroadcastChannel | null = null
+  private readonly channelName = "cli-team-console"
 
   constructor(callbacks: BridgeCallbacks) {
     this.callbacks = callbacks
     this.listener = (event: MessageEvent) => this.receive(event)
     if (!this.isStandalone) window.addEventListener("message", this.listener)
+    this.openChannel()
+  }
+
+  /** 能力探测式接入 BroadcastChannel：缺失或构造失败时静默降级（停止多标签页同步）。 */
+  private openChannel(): void {
+    if (typeof BroadcastChannel === "undefined") return
+    try {
+      const channel = new BroadcastChannel(this.channelName)
+      channel.onmessage = (event: MessageEvent) => this.onChannelMessage(event)
+      // 浏览器没有 unref；Node（测试环境）里 BroadcastChannel 会阻止事件循环退出。
+      ;(channel as { unref?: () => void }).unref?.()
+      this.channel = channel
+    } catch {
+      this.channel = null
+    }
+  }
+
+  /** 收到其它标签页广播：只同步信号，不再二次广播（避免回环放大）。 */
+  private onChannelMessage(event: MessageEvent): void {
+    if (this.disposed) return
+    const data: unknown = event.data
+    if (!isRecord(data)) return
+    const type = asString(data.type)
+    if (type === "cli-team-revision") {
+      const revision = typeof data.revision === "number" ? data.revision : 0
+      this.callbacks.onTeamChanged?.(revision)
+      return
+    }
+    if (type === "cli-team-session-expired") {
+      this.expireSession(asString(data.detail) || "会话已过期，请从终端重新打开控制台链接", false)
+    }
+  }
+
+  private broadcast(payload: Record<string, unknown>): void {
+    if (!this.channel) return
+    try {
+      this.channel.postMessage(payload)
+    } catch {
+      /* cross-tab sync is best-effort */
+    }
   }
 
   get isStandalone(): boolean {
@@ -181,7 +230,7 @@ export class HostBridge {
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.25.0" },
+        appInfo: { name: "cli-team-console", version: "0.26.0" },
         appCapabilities: {
           tools: { listChanged: false },
         },
@@ -334,26 +383,32 @@ export class HostBridge {
   }
 
   /** Enter the terminal expired state: stop SSE, reject in-flight, notify the app. */
-  private expireSession(detail = "会话已过期，请从终端重新打开控制台链接"): void {
+  private expireSession(detail = "会话已过期，请从终端重新打开控制台链接", broadcast = true): void {
     if (this.expired) return
     this.expired = true
-    this.events?.close()
-    this.events = null
-    this.eventsHealthy = false
+    this.closeEvents()
     this.setConnection("disconnected", detail)
     for (const [id, pending] of this.pending) {
       window.clearTimeout(pending.timer)
       pending.reject(new BridgeError(detail, "session_expired"))
       this.pending.delete(id)
     }
+    // 让其它标签页一起进入过期态，避免它们继续无谓轮询。
+    if (broadcast) this.broadcast({ type: "cli-team-session-expired", detail })
     this.callbacks.onSessionExpired?.(detail)
   }
 
   dispose(): void {
-    this.events?.close();this.events = null;this.eventsHealthy = false
+    this.closeEvents()
     if (this.disposed) return
     this.disposed = true
     window.removeEventListener("message", this.listener)
+    try {
+      this.channel?.close()
+    } catch {
+      /* already closed */
+    }
+    this.channel = null
     for (const [id, pending] of this.pending) {
       window.clearTimeout(pending.timer)
       pending.reject(new BridgeError("页面已拆除，调用已取消", "teardown"))
@@ -404,8 +459,8 @@ export class HostBridge {
   }
 
   private startEvents(): void {
-    if (this.disposed || this.events) return
-    const source = new EventSource(`${window.location.origin}/events`)
+    if (this.disposed || this.expired || this.events) return
+    const source = new EventSource(this.eventsUrl())
     source.onopen = () => {
       // 重连成功即恢复事件驱动；失败时回退到 1s/4s 轮询。
       this.eventsHealthy = true
@@ -413,6 +468,23 @@ export class HostBridge {
     }
     source.onmessage = (event) => {
       this.eventsHealthy = true
+      const rawId = typeof event.lastEventId === "string" ? event.lastEventId.trim() : ""
+      if (rawId) {
+        const numeric = Number(rawId)
+        if (Number.isFinite(numeric)) {
+          // 断线续传时服务端可能重放已处理帧：数字 id 单调比较即可去重。
+          if (numeric <= this.lastEventId) return
+          this.lastEventId = numeric
+        } else if (this.seenSseIds.has(rawId)) {
+          return
+        } else {
+          this.seenSseIds.add(rawId)
+          if (this.seenSseIds.size > 4096) {
+            const oldest = this.seenSseIds.values().next().value
+            if (oldest !== undefined) this.seenSseIds.delete(oldest)
+          }
+        }
+      }
       try {
         const data: unknown = JSON.parse(event.data as string)
         if (isRecord(data)) this.handleIncoming(data, typeof data.id === "string" || typeof data.id === "number" ? data.id : null)
@@ -421,12 +493,46 @@ export class HostBridge {
       }
     }
     source.onerror = () => {
-      // EventSource 会自动重连，但断线期间必须显式回退到轮询，否则首屏后
-      // 一直等事件、不再刷新。onopen 重连成功后再恢复事件驱动。
+      // 主动关闭原生自动重连，改为带 ?lastEventId 的手动续传，保证断线期间
+      // 回退轮询、重连时从上次处理位置继续，做到不重不漏。
       this.eventsHealthy = false
-      this.markDegraded("standalone 事件流中断，已回退 1s/4s 轮询")
+      this.markDegraded("standalone 事件流中断，已回退 1s/4s 轮询，并按 lastEventId 续传")
+      this.closeEvents()
+      this.scheduleReconnect()
     }
     this.events = source
+  }
+
+  /** SSE 地址：续传锚点存在时透传 `?lastEventId=`。 */
+  private eventsUrl(): string {
+    const base = `${window.location.origin}/events`
+    return this.lastEventId > 0 ? `${base}?lastEventId=${this.lastEventId}` : base
+  }
+
+  /** 带退避的手动重连（原生 EventSource 自动重连已被 onerror 主动关闭）。 */
+  private scheduleReconnect(): void {
+    if (this.disposed || this.expired || this.reconnectTimer !== null) return
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null
+      if (this.disposed || this.expired) return
+      this.startEvents()
+    }, 2000)
+  }
+
+  /** 关闭事件源并取消挂起的重连定时器。 */
+  private closeEvents(): void {
+    const source = this.events
+    this.events = null
+    this.eventsHealthy = false
+    try {
+      source?.close()
+    } catch {
+      /* already closed */
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
   }
 
   private setConnection(state: ConnectionState, detail = ""): void {
@@ -495,6 +601,8 @@ export class HostBridge {
       case "ui/notifications/cli-team-changed": {
         const revision = isRecord(params) && typeof params.revision === "number" ? params.revision : 0
         this.callbacks.onTeamChanged?.(revision)
+        // 同步到其它标签页，减少多标签页重复轮询。
+        this.broadcast({ type: "cli-team-revision", revision })
         return
       }
       case "ui/notifications/host-context-changed": {

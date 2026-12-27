@@ -4,6 +4,22 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.26.0] - 2026-12-26
+
+### 架构与减重（四层解耦 + 硬预算大幅收紧）
+- **四层强边界解耦**：拆分 Layer 1 `src/shared/types/*`、Layer 2 `src/server/core/{config-store,session-store,dir-watcher,event-bus,task-persistence}.ts`（单文件 `< 500` 行）、Layer 3 `src/providers/<id>/{index,adapter,parser,health}.ts` + `registry.ts`（零互引）、Layer 4 `src/server/runtime/{executor,conductor,workspace-guard,hooks/*}.ts`；`scripts/check.mjs` 新增四层导入矩阵校验与服务端 `charset: "utf8"` 构建。
+- **彻底裁剪 WSL 与内置 Worktree**：移除 `wsl.ts`、`wsl-cache.ts`、`worktree*.ts`、`task-worktree.ts`、`checkpoints.ts`、`diff-drawer.ts`、`playbooks.ts`、`tools/review.ts`（仅在 `config.ts` 静默剥离旧 `wsl`/`wslCliBridge` 字段）；保留审批工具（`team_approve`/`team_approve_batch`/`team_host_review_approval`）迁入 `tools/dispatch.ts`；MCP 工具 41→36、`appOnlyWrite` 17→15、开关 6→4；新增分层 `WorkspaceEditQueue` 串行化同目录及父子目录并发写任务。
+- **硬预算大幅下降**：`dist` `1,000,745 B → 715,437 B`（≤720 KiB）、`app.js` `357,806 B → 228,037 B`（≤230 KiB）、`app.css` `103,434 B → 43,003 B`（≤60 KiB）、`settings.ts` `3,333 → ~300` 行。
+
+### 修复与可靠性
+- **OpenCode 2.6.7 错误帧与参数重试门禁**：`cli-error.ts` 扩展白名单读取 `error.name`、`error.data.{message,ref<=64,statusCode,isRetryable}`，5xx 优先归类 `unknown` 且 401/403/429/5xx 绝不重试；新增 `CLI_TEAM_ERROR_RETRY=0` 回退与 2.6.7 脱敏真实夹具。
+- **DirWatcher 热路径与 10MB JSONL 防 OOM**：接入 `DirWatcher`（`CLI_TEAM_STORE_WATCH=poll` 回退），`LineSplitter` 上限 256KB 且溢出零 O(n²) 拼接，`store-task-log.ts` 防护超长与二进制垃圾行。
+- **命名管道写锁与自愈退出**：`store-writer-lock.ts` 改用 per-dataDir 命名管道/Unix Socket 独占锁（`SIGKILL` 后毫秒级自动释放，`CLI_TEAM_LOCK_BACKEND=legacy` 回退）；`index.ts` 新增 stdio `ppid` 2s 存活巡检与 `shutdown()` 1800ms 硬超时强退。
+
+### UI 与 Standalone 升级
+- **3+system 实色主题与两栏工作台**：删除 8 套旧主题与全部 `backdrop-filter`/毛玻璃光晕，收敛为 `graphite` / `paper` / `mist` + `system`（含旧主题无损迁移与 `forced-colors` 高对比）；CSS 重构为 `src/ui/styles/` 五文件分层；设置页重写为 3 分组极简 ARIA APG 导航（`CLI 团队` / `外观与行为` / `安全与诊断`）。
+- **Standalone 缓存与 SSE 续传**：支持内容哈希 `immutable` 资源、`ETag`/`304`、内存预压缩 `br`/`gzip`、`CLI_TEAM_STANDALONE_CACHE=off` 回退（完整返回正文 + `no-store`）、SSE `Last-Event-ID` 256 条环形缓冲续传、15s 心跳（不续命空闲超时）与前端 `BroadcastChannel` 同步。
+
 ## [0.25.0] - 2026-12-26
 
 ### 新增

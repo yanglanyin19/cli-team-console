@@ -353,7 +353,7 @@ test("transport matrix rejects invalid --mode, keeps --mode=mcp on stdio, and ex
   assert.equal(healthJson.ok, true)
   assert.equal(healthJson.ready, true)
   assert.equal(healthJson.mode, "standalone")
-  assert.equal(healthJson.version, "0.25.0")
+  assert.equal(healthJson.version, "0.26.0")
   assert.equal(typeof healthJson.uptimeMs, "number")
   assert.equal("sessionActive" in healthJson, false, "must not expose sessionActive unauthenticated")
 

@@ -485,11 +485,11 @@ test("round-trip store normalization keeps valid usage summary fields", () => {
 test("usage modules contain no history-log scanning or char/byte estimation logic", async () => {
   const files = [
     "src/shared/usage.ts",
-    "src/server/adapters/common.ts",
-    "src/server/adapters/qoder.ts",
-    "src/server/adapters/codebuddy.ts",
-    "src/server/adapters/opencode.ts",
-    "src/server/adapters/doubao.ts",
+    "src/providers/common.ts",
+    "src/providers/qoder/parser.ts",
+    "src/providers/codebuddy/parser.ts",
+    "src/providers/opencode/parser.ts",
+    "src/providers/doubao/parser.ts",
     "src/server/task-headless.ts",
     "src/server/task-acp.ts",
     "src/server/task-execution.ts",

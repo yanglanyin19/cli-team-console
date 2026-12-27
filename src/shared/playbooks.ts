@@ -34,11 +34,11 @@ export const PLAYBOOKS: readonly PlaybookSpec[] = [
   {
     id: "pipeline",
     title: "串行流水线：规划 → 实现 → 审查",
-    description: "基于 DAG 依赖串联三步：先只读规划、再隔离 worktree 可写实现、最后只读复核。",
+    description: "基于 DAG 依赖串联三步：先只读规划、再可写实现、最后只读复核。",
     executionMode: "serial",
     mode: "edit",
     recommendedCount: 3,
-    stepLabels: ["1/3 方案规划 (read)", "2/3 隔离实现 (worktree)", "3/3 验收审查 (read)"],
+    stepLabels: ["1/3 方案规划 (read)", "2/3 实现 (edit)", "3/3 验收审查 (read)"],
   },
 ]
 
@@ -123,7 +123,7 @@ export function buildPlaybookDelegateInput(
     }
   }
 
-  // pipeline: 规划 (read) -> 实现 (edit + worktree) -> 审查 (read)
+  // pipeline: 规划 (read) -> 实现 (edit) -> 审查 (read)
   const p0 = pickProvider(0)
   const p1 = pickProvider(1)
   const p2 = pickProvider(2)
@@ -138,13 +138,12 @@ export function buildPlaybookDelegateInput(
     },
     {
       providerId: p1,
-      title: "流水线 2/3 · 隔离实现",
+      title: "流水线 2/3 · 实现",
       mode: "edit",
-      worktree: true,
       dependsOnIndexes: [0],
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...optionalModel(p1),
-      prompt: `[Playbook: pipeline | Step 2/3 实现]\n目标：${cleanPrompt}\n\n请基于上游规划在隔离 worktree 内完成最小改动实现并运行相关检查，汇报改动文件与结果。`,
+      prompt: `[Playbook: pipeline | Step 2/3 实现]\n目标：${cleanPrompt}\n\n请基于上游规划完成最小改动实现并运行相关检查，汇报改动文件与结果。`,
     },
     {
       providerId: p2,
@@ -153,7 +152,7 @@ export function buildPlaybookDelegateInput(
       dependsOnIndexes: [1],
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...optionalModel(p2),
-      prompt: `[Playbook: pipeline | Step 3/3 审查]\n目标：${cleanPrompt}\n\n注意：Step 2 的改动位于其隔离 Git worktree（请结合上游摘要与 worktree Diff / team_review_changes 核查），不要误判未合并的主工作区为空改动。请只读核查前面步骤的产出、测试结论与潜在遗漏风险，给出最终验收意见。`,
+      prompt: `[Playbook: pipeline | Step 3/3 审查]\n目标：${cleanPrompt}\n\n请结合上游摘要与 Step 2 汇报的改动文件与结果，只读核查前面步骤的产出、测试结论与潜在遗漏风险，给出最终验收意见。`,
     },
   ]
   return {

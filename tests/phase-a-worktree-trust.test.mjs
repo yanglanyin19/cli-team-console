@@ -62,7 +62,7 @@ before(async () => {
   storeMod = await bundle("src/server/store.ts", "store")
   healthMod = await bundle("src/server/health.ts", "health")
   tasksMod = await bundle("src/server/tasks.ts", "tasks")
-  worktreeMod = await bundle("src/server/task-worktree.ts", "task-worktree")
+  worktreeMod = await bundle("src/server/runtime/workspace-guard.ts", "workspace-guard")
   headlessMod = await bundle("src/server/task-headless.ts", "task-headless")
 })
 
@@ -211,18 +211,7 @@ test("team_task_detail detailPage paginates result and events with explicit trun
   assert.equal(utf8Page.task.result.includes("\uFFFD"), false)
 })
 
-test("resolveProviderEnv and assertRealpathInside enforce WSL model and symlink/junction boundaries", async (t) => {
-  assert.deepEqual(worktreeMod.resolveProviderEnv({ executable: "qodercli" }), { host: "windows" })
-  // 0.22.1 收窄：仅 win32 下将 "/" 前缀可执行路径推断为 WSL，POSIX 下保持本机默认。
-  assert.deepEqual(
-    worktreeMod.resolveProviderEnv({ executable: "/usr/bin/qodercli" }, "Ubuntu-24.04"),
-    process.platform === "win32" ? { host: "wsl", distro: "Ubuntu-24.04" } : { host: "windows" },
-  )
-  assert.deepEqual(
-    worktreeMod.resolveProviderEnv({ executable: "qodercli", env: { host: "wsl", distro: "Debian" } }),
-    { host: "wsl", distro: "Debian" },
-  )
-
+test("assertRealpathInside enforces symlink/junction boundaries", async (t) => {
   const rootDir = path.join(tmpDir, "rp-root")
   const outsideDir = path.join(tmpDir, "rp-outside")
   await mkdir(rootDir, { recursive: true })
@@ -240,114 +229,8 @@ test("resolveProviderEnv and assertRealpathInside enforce WSL model and symlink/
   )
 })
 
-test("reviewWorktreeChanges and previewWorktreeMerge inspect uncommitted worktree, dirty workspace, and conflicts without side effects", async (t) => {
-  const repo = path.join(tmpDir, "git-repo")
-  const dataDir = path.join(tmpDir, "git-data")
-  await mkdir(repo, { recursive: true })
-  await mkdir(dataDir, { recursive: true })
-  await git(repo, "init")
-  await git(repo, "config", "user.email", "test@example.com")
-  await git(repo, "config", "user.name", "Test User")
-  await writeFile(path.join(repo, "app.txt"), "line1\nline2\n", "utf8")
-  await git(repo, "add", "app.txt")
-  await git(repo, "commit", "-m", "init")
-
-  const store = new storeMod.Store(makePaths(dataDir))
-  await store.init()
-  t.after(() => store.releaseWriterLock())
-
-  const wtPath = path.join(dataDir, "worktrees", "task_wt_1")
-  await mkdir(path.dirname(wtPath), { recursive: true })
-  await git(repo, "worktree", "add", "-b", "cli-team/task_wt_1", wtPath, "HEAD")
-
-  // Uncommitted edit + untracked file in worktree
-  await writeFile(path.join(wtPath, "app.txt"), "line1\nline2-from-wt\n", "utf8")
-  await writeFile(path.join(wtPath, "extra.txt"), "hello extra\n", "utf8")
-
-  store.addRun({ id: "run_wt", title: "wt", createdAt: new Date().toISOString(), taskIds: ["task_wt_1"], status: "completed", executionMode: "standalone" })
-  store.addTask({
-    id: "task_wt_1",
-    runId: "run_wt",
-    providerId: "qoder",
-    providerName: "Qoder CLI",
-    title: "wt-edit",
-    prompt: "edit",
-    mode: "edit",
-    model: "",
-    status: "succeeded",
-    createdAt: new Date().toISOString(),
-    cwd: repo,
-    worktreePath: wtPath,
-    branch: "cli-team/task_wt_1",
-    resumeMode: "none",
-    skillIds: [],
-    injectedSkills: [],
-    events: [],
-    progress: { phase: "done", label: "已完成" },
-    dependsOn: [],
-    executionMode: "standalone",
-    attempt: 1,
-  })
-
-  const review = await worktreeMod.reviewWorktreeChanges(store, { taskId: "task_wt_1" })
-  assert.ok(review.files.some((f) => f.path === "app.txt"))
-  assert.ok(review.files.some((f) => f.path === "extra.txt" && f.status === "U"))
-  assert.match(review.diff, /line2-from-wt/)
-  assert.match(review.diff, /hello extra/)
-
-  const cleanPreview = await worktreeMod.previewWorktreeMerge(store, { taskId: "task_wt_1" })
-  assert.equal(cleanPreview.hasUncommittedChanges, true)
-  assert.equal(cleanPreview.dirtyWorkspace, false)
-  assert.equal(cleanPreview.hasConflicts, false)
-  assert.equal(cleanPreview.canMerge, true)
-
-  // Dirty main workspace blocks merge without auto-stashing
-  await writeFile(path.join(repo, "dirty.txt"), "uncommitted main\n", "utf8")
-  const dirtyPreview = await worktreeMod.previewWorktreeMerge(store, { taskId: "task_wt_1" })
-  assert.equal(dirtyPreview.dirtyWorkspace, true)
-  assert.equal(dirtyPreview.canMerge, false)
-  assert.ok(dirtyPreview.dirtyFiles.includes("dirty.txt"))
-  await rm(path.join(repo, "dirty.txt"))
-
-  // Conflicting commit on main triggers conflict detection via git merge-tree --write-tree
-  await writeFile(path.join(repo, "app.txt"), "line1\nline2-from-main\n", "utf8")
-  await git(repo, "add", "app.txt")
-  await git(repo, "commit", "-m", "main edit")
-  const conflictPreview = await worktreeMod.previewWorktreeMerge(store, { taskId: "task_wt_1" })
-  assert.equal(conflictPreview.hasConflicts, true)
-  assert.equal(conflictPreview.canMerge, false)
-  assert.ok(conflictPreview.conflictFiles.includes("app.txt"))
-
-  // Committed change on worktree branch MUST appear in reviewWorktreeChanges
-  const wtCommittedPath = path.join(dataDir, "worktrees", "task_wt_committed")
-  await git(repo, "worktree", "add", "-b", "cli-team/task_wt_committed", wtCommittedPath, "HEAD")
-  await writeFile(path.join(wtCommittedPath, "committed.txt"), "committed change\n", "utf8")
-  await git(wtCommittedPath, "add", "committed.txt")
-  await git(wtCommittedPath, "commit", "-m", "committed in worktree")
-  store.addTask({
-    id: "task_wt_committed",
-    runId: "run_wt",
-    providerId: "qoder",
-    providerName: "Qoder CLI",
-    title: "wt-committed",
-    prompt: "edit",
-    mode: "edit",
-    model: "",
-    status: "succeeded",
-    createdAt: new Date().toISOString(),
-    cwd: repo,
-    worktreePath: wtCommittedPath,
-    branch: "cli-team/task_wt_committed",
-    resumeMode: "none",
-    skillIds: [],
-    injectedSkills: [],
-    events: [],
-    progress: { phase: "done", label: "已完成" },
-    dependsOn: [],
-    executionMode: "standalone",
-    attempt: 1,
-  })
-  const committedRev = await worktreeMod.reviewWorktreeChanges(store, { taskId: "task_wt_committed" })
-  assert.ok(committedRev.files.some((f) => f.path === "committed.txt"))
-  assert.match(committedRev.diff, /\+committed change/)
+test("0.26.0 removes built-in worktree review/merge modules", async () => {
+  const { existsSync } = await import("node:fs")
+  assert.equal(existsSync(path.join(root, "src/server/task-worktree.ts")), false)
+  assert.equal(existsSync(path.join(root, "src/server/worktree-merge.ts")), false)
 })

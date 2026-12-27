@@ -304,6 +304,7 @@ test("1. audit failure blocks approval: 独立审计写盘失败时绝不向外�
   await mkdir(paths.approvalAudit, { recursive: true })
   const store = new mod.Store(paths)
   await store.init()
+  t.after(() => store.releaseWriterLock())
   const health = new mod.HealthService(store)
   const manager = new mod.TaskManager(store, health)
   managerRef = manager

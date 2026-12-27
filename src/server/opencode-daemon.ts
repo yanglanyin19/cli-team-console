@@ -279,25 +279,25 @@ function killChildTreeSync(child: ChildProcess): void {
 export class OpenCodeDaemonPool {
   private readonly executable: string
   private readonly idleTimeoutMs: number
-  private readonly startupTimeoutMs: number
-  private readonly maxDaemons: number
+  private readonly bM: number
+  private readonly mD: number
   private readonly spawnFn: OpenCodeDaemonSpawnFn
   private readonly slots = new Map<string, DaemonSlot>()
-  private readonly startingSlots = new Map<string, Promise<EnsureResult>>()
+  private readonly sQ = new Map<string, Promise<EnsureResult>>()
   private closed = false
-  private readonly exitHook: () => void
+  private readonly oE: () => void
 
   constructor(options: OpenCodeDaemonPoolOptions = {}) {
     this.executable = options.executable?.trim() || "opencode"
     this.idleTimeoutMs = clamp(options.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS, 50, 60 * 60_000)
-    this.startupTimeoutMs = clamp(options.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS, 100, 60_000)
-    this.maxDaemons = Math.max(1, Math.floor(options.maxDaemons ?? DEFAULT_MAX_DAEMONS))
+    this.bM = clamp(options.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS, 100, 60_000)
+    this.mD = Math.max(1, Math.floor(options.maxDaemons ?? DEFAULT_MAX_DAEMONS))
     this.spawnFn = options.spawnFn ?? defaultSpawn
-    this.exitHook = () => {
+    this.oE = () => {
       this.closed = true
-      this.killAllSync()
+      this.kA()
     }
-    process.once("exit", this.exitHook)
+    process.once("exit", this.oE)
   }
 
   /**
@@ -309,7 +309,7 @@ export class OpenCodeDaemonPool {
   async acquire(cwd: string): Promise<OpenCodeDaemonLease | null> {
     if (this.closed) return null
     const key = pathKey(cwd)
-    const result = await this.ensureSlot(key, cwd)
+    const result = await this.sF(key, cwd)
     if ("fallbackReason" in result) {
       return { url: "", reused: false, fallbackReason: result.fallbackReason }
     }
@@ -329,20 +329,20 @@ export class OpenCodeDaemonPool {
     if (slot.inUse > 0) slot.inUse -= 1
     if (slot.inUse > 0) return
     slot.lastUsedAt = Date.now()
-    this.scheduleIdle(slot)
+    this.sI(slot)
   }
 
   /** Force-remove a slot for `cwd` (e.g. a corrupted daemon). */
-  async dispose(cwd: string): Promise<void> {
+  async d(cwd: string): Promise<void> {
     const slot = this.slots.get(pathKey(cwd))
     if (!slot) return
-    await this.disposeSlot(slot)
+    await this.dS(slot)
   }
 
   /** Mark closed, stop the reaper and kill every daemon process tree. */
   async shutdown(): Promise<void> {
     this.closed = true
-    process.removeListener("exit", this.exitHook)
+    process.removeListener("exit", this.oE)
     const slots = [...this.slots.values()]
     this.slots.clear()
     await Promise.all(
@@ -363,10 +363,10 @@ export class OpenCodeDaemonPool {
 
   // ---- internals ---------------------------------------------------------
 
-  private async ensureSlot(key: string, cwd: string): Promise<EnsureResult> {
+  private async sF(key: string, cwd: string): Promise<EnsureResult> {
     const existing = this.slots.get(key)
     if (existing && !existing.exited) {
-      const healthy = await probeHealth(existing.port, Math.min(1000, this.startupTimeoutMs))
+      const healthy = await probeHealth(existing.port, Math.min(1000, this.bM))
       if (healthy && !this.closed && !existing.exited && this.slots.get(key) === existing) {
         return { slot: existing, reused: true }
       }
@@ -378,22 +378,22 @@ export class OpenCodeDaemonPool {
         }
       }
       // Stale or dead idle warm slot: drop it before spawning a replacement.
-      await this.disposeSlot(existing)
+      await this.dS(existing)
     }
-    const pending = this.startingSlots.get(key)
+    const pending = this.sQ.get(key)
     if (pending) return await pending
-    const startPromise = this.spawnSlot(key, cwd).finally(() => {
-      if (this.startingSlots.get(key) === startPromise) this.startingSlots.delete(key)
+    const startPromise = this.mS(key, cwd).finally(() => {
+      if (this.sQ.get(key) === startPromise) this.sQ.delete(key)
     })
-    this.startingSlots.set(key, startPromise)
+    this.sQ.set(key, startPromise)
     return await startPromise
   }
 
-  private async spawnSlot(key: string, cwd: string): Promise<EnsureResult> {
+  private async mS(key: string, cwd: string): Promise<EnsureResult> {
     if (this.closed) return { fallbackReason: "daemon pool closed" }
-    if (this.slots.size >= this.maxDaemons) {
-      if (!this.evictIdleLru()) {
-        return { fallbackReason: `daemon pool at capacity (maxDaemons=${this.maxDaemons})` }
+    if (this.slots.size >= this.mD) {
+      if (!this.eL()) {
+        return { fallbackReason: `daemon pool at capacity (maxDaemons=${this.mD})` }
       }
     }
     let port: number
@@ -435,7 +435,7 @@ export class OpenCodeDaemonPool {
     child.stdout?.resume?.()
     child.stderr?.resume?.()
 
-    const healthy = await this.waitHealthy(slot)
+    const healthy = await this.wO(slot)
     if (!healthy) {
       if (!slot.exited && child.exitCode === null && child.signalCode === null) {
         await killChildTree(child)
@@ -452,8 +452,8 @@ export class OpenCodeDaemonPool {
     return { slot, reused: false }
   }
 
-  private async waitHealthy(slot: DaemonSlot): Promise<boolean> {
-    const deadline = Date.now() + this.startupTimeoutMs
+  private async wO(slot: DaemonSlot): Promise<boolean> {
+    const deadline = Date.now() + this.bM
     while (Date.now() < deadline) {
       if (slot.exited || slot.child.exitCode !== null || slot.child.signalCode !== null || this.closed) return false
       const remaining = deadline - Date.now()
@@ -465,14 +465,14 @@ export class OpenCodeDaemonPool {
   }
 
   /** Evict the least-recently-used slot that currently has no leases. */
-  private evictIdleLru(): boolean {
+  private eL(): boolean {
     let candidate: DaemonSlot | null = null
     for (const slot of this.slots.values()) {
       if (slot.inUse > 0 || slot.exited) continue
       if (!candidate || slot.lastUsedAt < candidate.lastUsedAt) candidate = slot
     }
     if (!candidate) return false
-    void this.disposeSlot(candidate)
+    void this.dS(candidate)
     return true
   }
 
@@ -484,21 +484,21 @@ export class OpenCodeDaemonPool {
     }
   }
 
-  private scheduleIdle(slot: DaemonSlot): void {
+  private sI(slot: DaemonSlot): void {
     if (this.closed) return
     if (slot.idleTimer) clearTimeout(slot.idleTimer)
     const timer = setTimeout(() => {
       slot.idleTimer = null
       if (this.slots.get(slot.key) !== slot) return
       if (slot.inUse > 0) return
-      void this.disposeSlot(slot)
+      void this.dS(slot)
     }, this.idleTimeoutMs)
     // Required: the idle TTL reaper must never keep the process alive.
     timer.unref?.()
     slot.idleTimer = timer
   }
 
-  private disposeSlot(slot: DaemonSlot): Promise<void> {
+  private dS(slot: DaemonSlot): Promise<void> {
     if (this.slots.get(slot.key) === slot) this.slots.delete(slot.key)
     if (slot.idleTimer) {
       clearTimeout(slot.idleTimer)
@@ -508,7 +508,7 @@ export class OpenCodeDaemonPool {
     return killChildTree(slot.child)
   }
 
-  private killAllSync(): void {
+  private kA(): void {
     for (const slot of this.slots.values()) {
       if (slot.idleTimer) {
         clearTimeout(slot.idleTimer)

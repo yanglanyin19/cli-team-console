@@ -1,6 +1,6 @@
 /**
- * 0.19.4 config & MCP protocol tests: chatSendKey default/validation,
- * wsl bridge config persistence/rejection and team_wsl_discover schema/result.
+ * 0.26.0 config & MCP protocol tests: chatSendKey default/validation,
+ * silent stripping of legacy wsl / wslCliBridge fields, and removal of team_wsl_discover.
  */
 import assert from "node:assert/strict"
 import { mkdtemp, rm } from "node:fs/promises"
@@ -54,37 +54,37 @@ after(async () => {
   await rm(tmpRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
 })
 
-test("defaultConfig sets chatSendKey=enter and wsl={enabled:false,distro:'',defaultCwd:''}", () => {
+test("defaultConfig sets chatSendKey=enter and omits removed wsl field", () => {
   const cfg = configMod.defaultConfig()
   assert.equal(cfg.chatSendKey, "enter")
-  assert.deepEqual(cfg.wsl, { enabled: false, distro: "", defaultCwd: "" })
+  assert.equal("wsl" in cfg, false)
 })
 
-test("applyConfigPatch validates chatSendKey and wsl fields", () => {
+test("applyConfigPatch validates chatSendKey and silently strips legacy wsl/wslCliBridge fields", () => {
   const base = configMod.defaultConfig()
   const updated = configMod.applyConfigPatch(base, {
     chatSendKey: "mod-enter",
     wsl: { enabled: true, distro: "Ubuntu-24.04", defaultCwd: "/home/dev/work" },
+    featureOverrides: { wslCliBridge: true, taskWatchdog: false },
   })
   assert.equal(updated.chatSendKey, "mod-enter")
-  assert.deepEqual(updated.wsl, { enabled: true, distro: "Ubuntu-24.04", defaultCwd: "/home/dev/work" })
+  assert.equal("wsl" in updated, false)
+  assert.equal(updated.featureOverrides?.taskWatchdog, false)
+  assert.equal("wslCliBridge" in (updated.featureOverrides ?? {}), false)
 
   assert.throws(() => configMod.applyConfigPatch(base, { chatSendKey: "tab" }), /chatSendKey/)
-  assert.throws(() => configMod.applyConfigPatch(base, { wsl: { distro: "bad; rm -rf /" } }), /wsl\.distro/)
-  assert.throws(() => configMod.applyConfigPatch(base, { wsl: { defaultCwd: "D:\\work" } }), /wsl\.defaultCwd/)
-  assert.throws(() => configMod.applyConfigPatch(base, { wsl: { defaultCwd: "/mnt/d/work" } }), /wsl\.defaultCwd/)
-  assert.throws(() => configMod.applyConfigPatch(base, { wsl: { defaultCwd: "/home/../etc" } }), /wsl\.defaultCwd/)
 })
 
-test("Store + team_config_set persists chatSendKey and discovers WSL", async () => {
+test("Store + team_config_set persists chatSendKey, strips legacy wsl and drops team_wsl_discover", async (t) => {
   delete process.env.CLI_TEAM_WSL_CLI_BRIDGE
   delete process.env.CLI_TEAM_WSL_DISTRO
   const dataDir = path.join(tmpRoot, "store-case")
   const store = new storeMod.Store(makePaths(dataDir))
   await store.init()
+  t.after(() => store.releaseWriterLock())
 
   const defs = toolsMod.toolDefinitions()
-  assert.ok(defs.some((d) => d.name === "team_wsl_discover"))
+  assert.equal(defs.some((d) => d.name === "team_wsl_discover"), false)
 
   const deps = {
     store,
@@ -103,27 +103,9 @@ test("Store + team_config_set persists chatSendKey and discovers WSL", async () 
   )
   assert.equal(res.isError, undefined)
   assert.equal(res.structuredContent.config.chatSendKey, "mod-enter")
-  assert.deepEqual(res.structuredContent.config.wsl, { enabled: true, distro: "Ubuntu-24.04", defaultCwd: "" })
-
-  if (process.platform === "win32") {
-    const blocked = await toolsMod.callTool(
-      "team_delegate",
-      { tasks: [{ providerId: "claude", title: "isolation check", prompt: "test", cwd: "/root/project" }] },
-      context,
-      deps,
-    )
-    assert.equal(blocked.isError, true)
-    assert.match(blocked.content[0].text, /彻底隔离/)
-  }
-
-  // Same-bundle check on featuresMod runtime state
-  featuresMod.setWslRuntimeConfig(res.structuredContent.config.wsl)
-  assert.equal(featuresMod.featureEnabled("wslCliBridge"), true)
-  assert.equal(featuresMod.getWslDistroConfig(), "Ubuntu-24.04")
+  assert.equal("wsl" in res.structuredContent.config, false)
 
   const discoverRes = await toolsMod.callTool("team_wsl_discover", { distro: "Ubuntu-24.04" }, context, deps)
-  assert.equal(discoverRes.isError, undefined)
-  assert.equal(typeof discoverRes.structuredContent.available, "boolean")
-  assert.ok(Array.isArray(discoverRes.structuredContent.distros))
-  assert.ok(Array.isArray(discoverRes.structuredContent.commands))
+  assert.equal(discoverRes.isError, true)
+  assert.equal(featuresMod.FEATURE_SWITCHES?.some?.((s) => s.name === "wslCliBridge") ?? false, false)
 })

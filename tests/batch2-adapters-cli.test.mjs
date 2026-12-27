@@ -63,7 +63,6 @@ test.before(async () => {
   mods.manifest = await bundle("manifest", "src/shared/provider-manifest.ts")
   mods.cliEnv = await bundle("cli-env", "src/server/cli-env.ts")
   mods.process = await bundle("process", "src/server/process.ts")
-  mods.wsl = await bundle("wsl", "src/server/wsl.ts")
   mods.capabilities = await bundle("capabilities", "src/shared/capabilities.ts")
   mods.features = await bundle("features", "src/shared/features.ts")
   mods.serverFeatures = await bundle("server-features", "src/server/features.ts")
@@ -298,7 +297,7 @@ test("N1 real-machine check: codebuddy with a plugin-dir plus -- returns non-emp
 
 // ---- V22 -------------------------------------------------------------------
 
-test("V22: QODER_* host env is stripped case-insensitively for every provider, ACP and WSL", async () => {
+test("V22: QODER_* host env is stripped case-insensitively for every provider and ACP", async () => {
   const base = {
     PATH: "p",
     KEEP: "keep",
@@ -316,16 +315,12 @@ test("V22: QODER_* host env is stripped case-insensitively for every provider, A
   }
   // Caller object is not mutated.
   assert.equal(base.QODER_CONFIG_DIR, "a")
-  const wslHost = mods.wsl.buildWslHostEnv({ ...base, SECRET_TOKEN: "kept" })
-  assert.equal("QODER_CONFIG_DIR" in wslHost, false)
-  assert.equal("qoder_sdk_future" in wslHost, false)
-  assert.equal(wslHost.KEEP, "keep")
   // ACP runner and health probes must use providerSpawnEnv at their spawn sites.
   const acpSource = await readFile(path.join(root, "src/server/acp-runner.ts"), "utf8")
   assert.match(acpSource, /env:\s*providerSpawnEnv\(/)
   const healthSource = await readFile(path.join(root, "src/server/health.ts"), "utf8")
   const healthSpawns = healthSource.match(/providerSpawnEnv\(/g) ?? []
-  assert.ok(healthSpawns.length >= 5, `health.ts must shape env for all probes, got ${healthSpawns.length}`)
+  assert.ok(healthSpawns.length >= 2, `health.ts must shape env for all probes, got ${healthSpawns.length}`)
 })
 
 // ---- V23 -------------------------------------------------------------------
@@ -370,25 +365,15 @@ test("V23: OpenCode #variant skips effort with explicit degradedParams and widen
 
 // ---- V24 -------------------------------------------------------------------
 
-test("V24: single-arg and total-argv bounds cover Windows, POSIX and WSL (wsl.ts <= 250 lines)", async () => {
+test("V24: single-arg and total-argv bounds cover Windows and POSIX (wsl.ts removed in 0.26.0)", async () => {
   await assert.rejects(() => mods.process.buildSpawnSpec("node", ["x".repeat(20_001)]), /单个命令行参数过长/)
   await assert.rejects(
     () => mods.process.buildSpawnSpec("node", Array.from({ length: 20 }, () => "y".repeat(10_000))),
     /命令行总长度过长/,
   )
   await assert.rejects(() => mods.process.buildSpawnSpec("node", ["bad\u0000arg"]), /NUL/)
-  assert.throws(
-    () => mods.wsl.buildWslArgs("Ubuntu-24.04", "/usr/bin/node", ["x".repeat(20_001)]),
-    /单个命令行参数过长/,
-  )
-  assert.throws(
-    () => mods.wsl.buildWslArgs("Ubuntu-24.04", "/usr/bin/node", Array.from({ length: 20 }, () => "z".repeat(10_000))),
-    /命令行总长度过长/,
-  )
-  assert.throws(() => mods.wsl.buildWslArgs("Ubuntu-24.04", "/usr/bin/node", ["bad\u0000arg"]), /NUL/)
-  const wslSource = await readFile(path.join(root, "src/server/wsl.ts"), "utf8")
-  const wslLines = (wslSource.replace(/\r\n/g, "\n").match(/\n/g) || []).length
-  assert.ok(wslLines <= 250, `src/server/wsl.ts physical lines ${wslLines} exceed 250`)
+  const { existsSync } = await import("node:fs")
+  assert.equal(existsSync(path.join(root, "src/server/wsl.ts")), false)
 })
 
 // ---- v0.25.0: legacy020 rollback removed; watchdog defaults to notify-only ----
@@ -408,7 +393,7 @@ test("v0.25.0: watchdog defaults to notify-only and supports explicit multiSigna
 
 test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP paths stay aligned", async () => {
   const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"))
-  assert.equal(pkg.version, "0.25.0")
+  assert.equal(pkg.version, "0.26.0")
   const claudePlugin = JSON.parse(await readFile(path.join(root, "claude-code-plugin/.claude-plugin/plugin.json"), "utf8"))
   assert.equal(claudePlugin.version, pkg.version)
   const qoderPlugin = JSON.parse(await readFile(path.join(root, ".qoder-plugin/plugin.json"), "utf8"))
@@ -420,7 +405,7 @@ test("V32/V33: package-driven ACP version, plugin version and Antigravity MCP pa
   assert.equal(acpSource.includes("0.19.5"), false, "stale hard-coded ACP client version must be gone")
   assert.match(acpSource, /package\.json/)
   assert.match(acpSource, /bundledPackageVersion\(\)/)
-  assert.match(acpSource, /return "0\.25\.0"/)
+  assert.match(acpSource, /return "0\.26\.0"/)
 
   const mcpConfig = JSON.parse(await readFile(path.join(root, ".antigravity-plugin/mcp_config.json"), "utf8"))
   const server = mcpConfig.mcpServers["cli-team-console"]

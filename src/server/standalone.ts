@@ -9,10 +9,11 @@
  *   - HttpOnly + SameSite=Strict session with an idle timeout
  *   - static files are served from a fixed dist whitelist, never from disk paths
  */
-import { randomBytes, timingSafeEqual } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+import { readdir, readFile } from "node:fs/promises"
 import http from "node:http"
 import path from "node:path"
+import { brotliCompressSync, gzipSync } from "node:zlib"
 import { markUiNonceIssued, runtimeSessionNonce } from "./runtime-auth.js"
 
 export interface StandaloneOptions {
@@ -47,10 +48,30 @@ const MIME: Record<string, string> = {
   svg: "image/svg+xml",
 }
 const CSP = "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+const SSE_HEARTBEAT_MS = 15_000
+const SSE_RING_SIZE = 256
+const IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+const REVALIDATE_CACHE = "public, max-age=0, must-revalidate"
+const HASHED_APP_ROUTE = /^\/app\.[a-f0-9]{12}\.(?:js|css)$/
+const CONTENT_HASH_TOKEN = /(?:^|[._-])(?:[a-f0-9]{8,}|[A-Z0-9]{8,})(?=[._-]|$)/
+
+function hasContentHash(route: string): boolean {
+  return CONTENT_HASH_TOKEN.test(path.posix.basename(route))
+}
 
 /** SSE frame telling the client its idle session has expired (D3 / V17). */
 const SESSION_EXPIRED_FRAME =
   `data: ${JSON.stringify({ jsonrpc: "2.0", method: "ui/notifications/session-expired", params: { reason: "idle_timeout" } })}\n\n`
+
+interface CachedAsset {
+  bytes: Buffer
+  hash: string
+  etag: string
+  mime: string
+  immutable: boolean
+  br?: Buffer
+  gzip?: Buffer
+}
 
 function safeEqual(a: string, b: string): boolean {
   const x = Buffer.from(a)
@@ -71,15 +92,126 @@ function deny(response: http.ServerResponse, code = 403): void {
   response.end(code === 404 ? "not found" : "forbidden")
 }
 
+/** Build the in-memory asset cache with 12-hex SHA-256 hashes and br/gzip variants. */
+async function buildAssetCache(distDir: string, assetsRoot: string, cacheEnabled: boolean): Promise<Map<string, CachedAsset>> {
+  const assets = new Map<string, CachedAsset>()
+  const add = (route: string, bytes: Buffer, mime: string, immutable: boolean, hashedAlias = false): void => {
+    const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 12)
+    const asset: CachedAsset = {
+      bytes, hash, etag: `"${hash}"`, mime, immutable,
+      ...(cacheEnabled ? { br: brotliCompressSync(bytes), gzip: gzipSync(bytes) } : {}),
+    }
+    assets.set(route, asset)
+    if (hashedAlias) {
+      const ext = path.extname(route)
+      const hashedRoute = ext
+        ? `${route.slice(0, -ext.length)}.${hash}${ext}`
+        : `${route}.${hash}`
+      assets.set(hashedRoute, { ...asset, immutable: true })
+    }
+  }
+  const readOptional = async (name: string): Promise<Buffer | null> => {
+    try { return await readFile(path.join(distDir, name)) } catch { return null }
+  }
+  const css = await readOptional("app.css")
+  const js = await readOptional("app.js")
+  // Unhashed routes revalidate via ETag/304; their content-hashed aliases are immutable.
+  if (css) add("/app.css", css, MIME["app.css"], false, true)
+  if (js) add("/app.js", js, MIME["app.js"], false, true)
+  const cssHash = assets.get("/app.css")?.hash ?? "none"
+  const jsHash = assets.get("/app.js")?.hash ?? "none"
+  // app.html is not immutable: its nonce/meta placeholders are process-bound.
+  markUiNonceIssued()
+  const html = await readOptional("app.html")
+  if (html) {
+    const shell = html.toString("utf8")
+      .replace("/* APP_STYLE */", () =>
+        `<meta name="cli-team-standalone" content="1">\n  <meta name="cli-team-nonce" content="${runtimeSessionNonce()}">\n  <link rel="stylesheet" href="/app.${cssHash}.css">`)
+      .replace("/* APP_SCRIPT */", () => `<script defer src="/app.${jsHash}.js"></script>`)
+    add("/app.html", Buffer.from(shell, "utf8"), MIME["app.html"], false)
+  }
+  const files: string[] = []
+  const walk = async (dir: string): Promise<void> => {
+    let entries: import("node:fs").Dirent[] = []
+    try { entries = await readdir(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (entry.isDirectory()) await walk(path.join(dir, entry.name))
+      else if (entry.isFile()) files.push(path.relative(assetsRoot, path.join(dir, entry.name)).split(path.sep).join("/"))
+    }
+  }
+  await walk(assetsRoot)
+  for (const relative of files) {
+    try {
+      const bytes = await readFile(path.join(assetsRoot, relative))
+      const route = `/assets/${relative}`
+      add(route, bytes, MIME[path.extname(relative).slice(1)] ?? "application/octet-stream", hasContentHash(route))
+    } catch { /* skip unreadable asset */ }
+  }
+  return assets
+}
+
+function notModified(request: http.IncomingMessage, asset: CachedAsset, cacheEnabled: boolean): boolean {
+  if (!cacheEnabled) return false
+  const header = request.headers["if-none-match"]
+  if (!header) return false
+  return header.split(",").some((token) => {
+    const value = token.trim()
+    return value === "*" || value === asset.etag || value === `W/${asset.etag}`
+  })
+}
+
+function sendAsset(request: http.IncomingMessage, response: http.ServerResponse, asset: CachedAsset, cacheEnabled: boolean): void {
+  const headers: Record<string, string> = {
+    "content-type": asset.mime,
+    "content-security-policy": CSP,
+    "cache-control": cacheEnabled ? (asset.immutable ? IMMUTABLE_CACHE : REVALIDATE_CACHE) : "no-store",
+  }
+  if (cacheEnabled) {
+    headers.etag = asset.etag
+    headers.vary = "Accept-Encoding"
+  }
+  const fresh = notModified(request, asset, cacheEnabled)
+  if (fresh) {
+    response.writeHead(304, headers)
+    response.end()
+    return
+  }
+  if (request.method === "HEAD") {
+    response.writeHead(200, headers)
+    response.end()
+    return
+  }
+  if (!cacheEnabled) {
+    response.writeHead(200, headers)
+    response.end(asset.bytes)
+    return
+  }
+  const encodings = String(request.headers["accept-encoding"] ?? "").toLowerCase()
+  let body = asset.bytes
+  if (asset.br && /\bbr\b/.test(encodings)) {
+    headers["content-encoding"] = "br"
+    body = asset.br
+  } else if (asset.gzip && /\bgzip\b/.test(encodings)) {
+    headers["content-encoding"] = "gzip"
+    body = asset.gzip
+  }
+  response.writeHead(200, headers)
+  response.end(body)
+}
+
 export async function startStandalone(options: StandaloneOptions): Promise<StandaloneHandle> {
   const distDir = path.resolve(options.distDir)
   const assetsRoot = path.join(distDir, "assets")
   const idle = options.idleTimeoutMs ?? 30 * 60_000
   const sweepMs = options.idleSweepIntervalMs ?? 60_000
+  const cacheEnabled = (process.env.CLI_TEAM_STANDALONE_CACHE ?? "").trim().toLowerCase() !== "off"
+  const assets = await buildAssetCache(distDir, assetsRoot, cacheEnabled)
   const startedAtMs = Date.now()
   let token = randomBytes(32).toString("hex")
   let session = ""
   let lastActivity = Date.now()
+  let sseSeq = 0
+  const sseRing: Array<{ id: number; frame: string }> = []
   const clients = new Set<http.ServerResponse>()
 
   function broadcast(message: Record<string, unknown>): void {
@@ -87,8 +219,11 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
     // activity and keeps the idle session alive. Pure SSE (re)connect frames do
     // not, so an idle tab cannot pin the session open forever (V17).
     lastActivity = Date.now()
-    const payload = `data: ${JSON.stringify(message)}\n\n`
-    for (const client of clients) client.write(payload)
+    sseSeq += 1
+    const frame = `id: ${sseSeq}\ndata: ${JSON.stringify(message)}\n\n`
+    sseRing.push({ id: sseSeq, frame })
+    if (sseRing.length > SSE_RING_SIZE) sseRing.shift()
+    for (const client of clients) client.write(frame)
   }
 
   const server = http.createServer((request, response) => {
@@ -117,7 +252,7 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
         ok: ready,
         ready,
         mode: "standalone",
-        version: options.version ?? "0.25.0",
+        version: options.version ?? "0.26.0",
         uptimeMs: Math.max(0, Date.now() - startedAtMs),
         host: `127.0.0.1:${port}`,
       })
@@ -167,6 +302,14 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
       if (!session || sessionOf(request) !== session) return deny(response)
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" })
       response.write(": connected\n\n")
+      // Replay only events after the client's last received id (no duplicates).
+      const rawId = request.headers["last-event-id"] ?? url.searchParams.get("lastEventId") ?? url.searchParams.get("last-event-id")
+      const lastId = typeof rawId === "string" && /^\d+$/.test(rawId.trim()) ? Number(rawId.trim()) : -1
+      if (lastId >= 0) {
+        for (const item of sseRing) {
+          if (item.id > lastId) response.write(item.frame)
+        }
+      }
       clients.add(response)
       request.on("close", () => clients.delete(response))
       return
@@ -196,36 +339,18 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
       return
     }
 
-    if (request.method !== "GET") return deny(response, 405)
+    if (request.method !== "GET" && request.method !== "HEAD") return deny(response, 405)
     const staticName = STATIC_FILES[url.pathname]
-    let file = ""
-    if (staticName) file = path.join(distDir, staticName)
+    let asset: CachedAsset | undefined
+    if (staticName) asset = assets.get(`/${staticName}`)
+    else if (HASHED_APP_ROUTE.test(url.pathname)) asset = assets.get(url.pathname)
     else if (url.pathname.startsWith("/assets/")) {
       const relative = url.pathname.slice("/assets/".length)
       if (!relative || relative.includes("..") || relative.includes(String.fromCharCode(92))) return deny(response)
-      const candidate = path.join(assetsRoot, relative)
-      if (candidate !== assetsRoot && !candidate.startsWith(assetsRoot + path.sep)) return deny(response)
-      file = candidate
+      asset = assets.get(url.pathname)
     }
-    if (!file) return deny(response, 404)
-    let body: Buffer
-    try {
-      if (staticName === "app.html") {
-        // The MCP host inlines the placeholders itself; standalone references the
-        // same two dist files instead, so script-src 'self' stays strict.
-        markUiNonceIssued()
-        body = Buffer.from((await readFile(file, "utf8"))
-          .replace("/* APP_STYLE */", () => `<meta name="cli-team-standalone" content="1">\n  <meta name="cli-team-nonce" content="${runtimeSessionNonce()}">\n  <link rel="stylesheet" href="/app.css">`)
-          .replace("/* APP_SCRIPT */", () => '<script defer src="/app.js"></script>'), "utf8")
-      } else {
-        body = await readFile(file)
-      }
-    } catch {
-      return deny(response, 404)
-    }
-    const type = MIME[path.extname(file).slice(1)] ?? MIME[path.basename(file)] ?? "application/octet-stream"
-    response.writeHead(200, { "content-type": type, "content-security-policy": CSP, "cache-control": "no-store" })
-    response.end(body)
+    if (!asset) return deny(response, 404)
+    sendAsset(request, response, asset, cacheEnabled)
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -238,6 +363,13 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
     throw new Error("standalone 必须绑定 127.0.0.1")
   }
   const port = address.port
+  // Heartbeat keeps idle Proxy/TCP links alive without refreshing `lastActivity`.
+  const heartbeatTimer = setInterval(() => {
+    for (const client of clients) {
+      try { client.write(": heartbeat\n\n") } catch { /* client already gone */ }
+    }
+  }, SSE_HEARTBEAT_MS)
+  heartbeatTimer.unref()
   const timer = setInterval(() => {
     if (Date.now() - lastActivity <= idle) return
     // Notify connected clients before tearing the session down so the UI can
@@ -262,6 +394,7 @@ export async function startStandalone(options: StandaloneOptions): Promise<Stand
     close: () =>
       new Promise<void>((resolve) => {
         clearInterval(timer)
+        clearInterval(heartbeatTimer)
         for (const client of clients) client.end()
         clients.clear()
         server.close(() => resolve())

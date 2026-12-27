@@ -30,15 +30,10 @@ const optionalProviders = {
 }
 
 const DEFAULT_FEATURES = {
-  avatarCustomUpload: true,
-  adapterStructuredErrors: true,
-  flowDataSource: true,
-  flowCanvas: true,
-  memberView: true,
-  antigravityScopedHeadless: true,
   antigravityAcpTransport: false,
-  sessionT3Layout: false,
-  mergeWorktreeReview: false,
+  doubaoAcpTransport: false,
+  taskWatchdog: true,
+  opencodeDaemonPool: false,
 }
 
 /** `?switches=flowDataSource:0,memberView:0` renders the degraded views. */
@@ -51,7 +46,7 @@ function featuresFromQuery(raw) {
   return features
 }
 
-function mockSnapshot(defaultView = "flow", preset = "dark", features = DEFAULT_FEATURES) {
+function mockSnapshot(defaultView = "flow", preset = "graphite", features = DEFAULT_FEATURES) {
   const providers = Object.fromEntries(providerSeed.map(([id, name, executable, color]) => [id, {
     id, name, executable, enabled: true, model: id === "qwen" ? "qwen3-coder-plus" : id === "codebuddy" ? "glm-5.3-flash" : "",
     reasoningEffort: id === "codebuddy" ? "high" : "", contextWindow: id === "codebuddy" ? "400k" : "", color,
@@ -229,7 +224,7 @@ export async function startPreview(port = 0) {
     const theme = url.searchParams.get("theme") === "light" ? "light" : "dark"
     const view = url.searchParams.get("view") === "chat" ? "chat" : "flow"
     const screen = url.searchParams.get("screen") ?? ""
-    const preset = url.searchParams.get("preset") ?? (theme === "light" ? "light" : "dark")
+    const preset = url.searchParams.get("preset") ?? (theme === "light" ? "paper" : "graphite")
     const features = featuresFromQuery(url.searchParams.get("switches"))
     const failConfigSave = url.searchParams.get("failConfigSave") === "1"
     const readOnly = url.searchParams.get("readOnly") === "1"
@@ -336,6 +331,15 @@ window.addEventListener('message',async event=>{
     let result={content:[],structuredContent:{}};
     if(name==='team_snapshot'){window.__snapshotCalls+=1;result.structuredContent=snapshot;}
     else if(name==='team_config_set'){
+      const badKey=Object.keys(args).find(k=>k!=='patch');
+      if(badKey){
+        send({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'team_config_set 包含不支持的字段: '+badKey}]}});
+        return;
+      }
+      if(!args.patch||typeof args.patch!=='object'||Array.isArray(args.patch)){
+        send({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'team_config_set.patch 必须是对象'}]}});
+        return;
+      }
       if(failConfigSave){
         send({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'模拟保存失败'}]}});
         return;
@@ -436,7 +440,14 @@ window.addEventListener('message',async event=>{
       if(task){task.acpWarmActive=false;task.status='cancelled';task.progress={phase:'done',label:'会话已关闭'};task.events.push({seq:task.events.length+1,at:new Date().toISOString(),type:'status',role:'system',text:'对话会话已在控制台关闭'});snapshot.revision++;}
       result.structuredContent={closed:true,task};
     } else if(name==='team_delegate'){
-      const item=Array.isArray(args.tasks)&&args.tasks[0]?args.tasks[0]:args;
+      const rawTasks=Array.isArray(args.tasks)?args.tasks:[];
+      for(let i=0;i<rawTasks.length;i++){
+        if(rawTasks[i]&&typeof rawTasks[i]==='object'&&Object.prototype.hasOwnProperty.call(rawTasks[i],'worktree')){
+          send({jsonrpc:'2.0',id:message.id,result:{isError:true,content:[{type:'text',text:'tasks['+i+'] 包含不支持的字段: worktree'}]}});
+          return;
+        }
+      }
+      const item=rawTasks[0]??args;
       const providerId=item.providerId??Object.keys(snapshot.config.providers)[0];
       const provider=snapshot.config.providers[providerId]??{};
       const nowIso=new Date().toISOString();
@@ -452,6 +463,22 @@ window.addEventListener('message',async event=>{
       const run={id:task.runId,title:args.title??task.title,createdAt:nowIso,taskIds:[task.id],status:'completed',executionMode:'standalone'};
       snapshot={...snapshot,runs:[...snapshot.runs,run],tasks:[...snapshot.tasks,task]};snapshot.revision++;
       result.structuredContent={run,tasks:[task],task};
+    } else if(name==='team_conductor_meeting'){
+      const workers=Array.isArray(args.workerProviderIds)?args.workerProviderIds:[];
+      const nowIso=new Date().toISOString();
+      const runId='run_meeting_'+Date.now();
+      const mTasks=workers.map((pid,i)=>({
+        id:'task_meeting_'+Date.now()+'_'+i,runId,sessionId:snapshot.currentSessionId??'session_demo',
+        providerId:pid,providerName:snapshot.config.providers[pid]?.name??pid,
+        title:String(args.topic??'团队会议').slice(0,40),prompt:String(args.topic??''),mode:'read',
+        model:snapshot.config.providers[pid]?.model??'',status:'succeeded',createdAt:nowIso,startedAt:nowIso,finishedAt:nowIso,
+        cwd:args.cwd??'D:/workspace/demo',dependsOn:[],executionMode:'parallel',attempt:1,resumeMode:'none',origin:'delegate',
+        skillIds:[],injectedSkills:[],events:[{seq:1,at:nowIso,type:'message',role:'assistant',text:'参会意见（预览）'}],
+        progress:{phase:'done',label:'已完成'},
+      }));
+      const run={id:runId,title:String(args.topic??'团队会议').slice(0,40),createdAt:nowIso,taskIds:mTasks.map(t=>t.id),status:'completed',executionMode:'parallel'};
+      snapshot={...snapshot,runs:[...snapshot.runs,run],tasks:[...snapshot.tasks,...mTasks]};snapshot.revision++;
+      result.structuredContent={meeting:{title:run.title,mode:args.mode??'parallel',conductorProviderId:args.conductorProviderId,workerProviderIds:workers},run,tasks:mTasks};
     } else if(name==='team_provider_add'){
       const provider=optionalCatalog[args.providerId];
       if(provider){snapshot={...snapshot,config:{...snapshot.config,providers:{...snapshot.config.providers,[args.providerId]:provider}}};snapshot.revision++;}

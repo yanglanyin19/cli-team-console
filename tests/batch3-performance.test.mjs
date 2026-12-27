@@ -29,8 +29,6 @@ let outDir
 let modelsModule
 let modelsFreshModule
 let metricsModule
-let wslCacheModule
-let wslCombined
 let storeModule
 
 function percentile(values, p) {
@@ -255,36 +253,13 @@ before(async () => {
   }
   await bundleEntry("src/server/models.ts", "models.mjs")
   await bundleEntry("src/server/metrics.ts", "metrics.mjs")
-  await bundleEntry("src/server/wsl-cache.ts", "wsl-cache.mjs")
   await bundleEntry("src/server/store.ts", "store.mjs")
   modelsModule = await import(pathToFileURL(path.join(outDir, "models.mjs")).href)
   const freshCopy = path.join(outDir, "models-fresh.mjs")
   await writeFile(freshCopy, await readFile(path.join(outDir, "models.mjs"), "utf8"))
   modelsFreshModule = await import(pathToFileURL(freshCopy).href)
   metricsModule = await import(pathToFileURL(path.join(outDir, "metrics.mjs")).href)
-  wslCacheModule = await import(pathToFileURL(path.join(outDir, "wsl-cache.mjs")).href)
   storeModule = await import(pathToFileURL(path.join(outDir, "store.mjs")).href)
-
-  const wslEntry = path.join(tmpRoot, "wsl-combined-entry.mjs")
-  const toImport = (relative) => path.join(root, relative).replace(/\\/g, "/")
-  await writeFile(
-    wslEntry,
-    [
-      `export * as wsl from ${JSON.stringify(toImport("src/server/wsl.ts"))}`,
-      `export * as cache from ${JSON.stringify(toImport("src/server/wsl-cache.ts"))}`,
-    ].join("\n"),
-  )
-  const combinedOut = path.join(tmpRoot, "wsl-combined.mjs")
-  await build({
-    entryPoints: [wslEntry],
-    outfile: combinedOut,
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    target: "node22",
-    logLevel: "silent",
-  })
-  wslCombined = await import(pathToFileURL(combinedOut).href)
 })
 
 after(async () => {
@@ -649,54 +624,10 @@ describe("models.ts single-flight, cooldown and SWR", () => {
   })
 })
 
-describe("WSL 5-minute discovery/path cache", () => {
-  test("TtlSingleFlightCache caches for 5min, dedupes in-flight loads and clears on invalidate", async () => {
-    assert.equal(wslCacheModule.WSL_CACHE_TTL_MS, 5 * 60_000)
-    let now = 1_000_000
-    const cache = new wslCacheModule.TtlSingleFlightCache(300_000, () => now)
-    let loads = 0
-    let release
-    const gate = new Promise((resolve) => { release = resolve })
-    const loader = async () => {
-      loads += 1
-      await gate
-      return { value: loads }
-    }
-    const first = cache.getOrLoad("distro-list", loader)
-    const second = cache.getOrLoad("distro-list", loader)
-    assert.equal(first, second, "concurrent loads must be single-flight")
-    release()
-    const [a, b] = await Promise.all([first, second])
-    assert.equal(a.value, 1)
-    assert.equal(b.value, 1)
-    assert.equal(loads, 1)
-    now += 5 * 60_000 - 1
-    const stillCached = await cache.getOrLoad("distro-list", loader)
-    assert.equal(stillCached.value, 1)
-    assert.equal(loads, 1, "entry stays fresh inside the 5-minute TTL")
-    now += 1
-    const expired = await cache.getOrLoad("distro-list", loader)
-    assert.equal(expired.value, 2)
-    assert.equal(loads, 2, "entry expires at the 5-minute boundary")
-    cache.clear()
-    assert.equal(cache.info().size, 0)
-    assert.equal(cache.peek("distro-list"), undefined)
-  })
-
-  test("wsl.ts routes executable/discovery/path resolution through the shared cache and invalidates", async () => {
-    const { wsl, cache } = wslCombined
-    assert.equal(typeof wsl.clearWslCache, "function")
-    cache.clearWslCache()
-    const before = cache.wslCacheInfo().size
-    const first = await wsl.resolveWslExecutable()
-    const second = await wsl.resolveWslExecutable()
-    assert.equal(second, first, "cached resolution must return the same value")
-    const afterFirstUse = cache.wslCacheInfo().size
-    assert.ok(afterFirstUse > before, "resolveWslExecutable must populate the WSL cache")
-    await wsl.resolveWslExecutable()
-    assert.equal(cache.wslCacheInfo().size, afterFirstUse, "second lookup must reuse the cache entry")
-    wsl.clearWslCache()
-    assert.equal(cache.wslCacheInfo().size, 0, "clearWslCache must invalidate entries")
+describe("WSL removed in 0.26.0", () => {
+  test("wsl.ts and wsl-cache.ts are physically removed", () => {
+    assert.equal(existsSync(path.join(root, "src/server/wsl.ts")), false)
+    assert.equal(existsSync(path.join(root, "src/server/wsl-cache.ts")), false)
   })
 })
 
@@ -772,7 +703,7 @@ describe("dispatch stage metrics and store guard", () => {
     const stages = parseJsonLines(metricText).filter((item) => item.name === "dispatch_stages")
     assert.ok(stages.length > 0, "dispatch_stages metric missing")
     const stage = stages[stages.length - 1]
-    for (const key of ["validateMs", "modelCheckMs", "skillsMs", "worktreeMs", "spawnMs", "firstParsedEventMs", "createdAtToSpawnMs", "totalMs"]) {
+    for (const key of ["validateMs", "modelCheckMs", "skillsMs", "spawnMs", "firstParsedEventMs", "createdAtToSpawnMs", "totalMs"]) {
       assert.equal(typeof stage[key], "number", `dispatch_stages.${key} must be numeric`)
       assert.ok(Number.isFinite(stage[key]) && stage[key] >= 0, `dispatch_stages.${key} must be non-negative`)
     }

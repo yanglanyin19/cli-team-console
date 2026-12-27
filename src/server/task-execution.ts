@@ -2,10 +2,9 @@
  * Task execution pipeline extracted from tasks.ts (0.22.0) to keep the
  * TaskManager facade under its 800-line budget. Public API stays on
  * TaskManager; this module owns the run pipeline, terminal finalizers and
- * per-task cleanup (worktree/orphan/resource).
+ * per-task cleanup (orphan/resource).
  */
 import { unlink } from "node:fs/promises"
-import path from "node:path"
 import type { ParamDegradation } from "../shared/capabilities.js"
 import type { ProviderConfig, TeamTask } from "../shared/types.js"
 import { UsageAccumulator } from "../shared/usage.js"
@@ -18,7 +17,6 @@ import {
   buildContextBlock,
   buildMemberBlocks,
   buildUpstreamContextBlocks,
-  CwdLockQueue,
   environmentBlock,
   hasConcurrentSameProvider,
   isTerminal,
@@ -36,11 +34,9 @@ import {
   tryRunAntigravityAcp,
   tryRunDoubaoAcp,
 } from "./task-deps.js"
-import { prepareExecutionWorktree } from "./task-worktree.js"
-import { formatError, nowIso, truncateBytes } from "./util.js"
-import { isGitRepository } from "./worktree.js"
 import { OpenCodeDaemonPool } from "./opencode-daemon.js"
-import { WorktreeWarmPool } from "./worktree-pool.js"
+import type { WorkspaceEditQueue } from "./runtime/workspace-guard.js"
+import { ev, formatError, nowIso, truncateBytes } from "./util.js"
 
 /**
  * Module-level pooled `opencode serve` daemon manager (Phase 2B). Only consulted
@@ -54,30 +50,12 @@ process.once("exit", () => {
   void openCodeDaemonPool.shutdown().catch(() => undefined)
 })
 
-/**
- * Module-level warm worktree pool. Claimed slots live under the store's
- * `worktrees/.warm` so they stay inside the store's validated worktree root.
- * Warming is opt-in (`pool.warm()`); until a repo is warmed `claim()` returns
- * null and execution falls back to the normal on-demand worktree path.
- */
-let sharedWorktreeWarmPool: WorktreeWarmPool | null = null
-function worktreeWarmPoolFor(store: Store): WorktreeWarmPool {
-  if (!sharedWorktreeWarmPool) {
-    sharedWorktreeWarmPool = new WorktreeWarmPool({ baseDir: path.join(store.paths.worktrees, ".warm") })
-    process.once("exit", () => {
-      void sharedWorktreeWarmPool?.shutdown().catch(() => undefined)
-    })
-  }
-  return sharedWorktreeWarmPool
-}
-
-
 export interface TaskExecutionHost {
   store: Store
   health: HealthService
   runtimes: Map<string, TaskRuntime>
   active: Set<string>
-  cwdLockQueue: CwdLockQueue
+  editQueue: WorkspaceEditQueue
   isShuttingDown: () => boolean
   runtimeFor: (taskId: string) => TaskRuntime
   consumeContext: (taskId: string) => string
@@ -108,11 +86,11 @@ export async function sweepProviderOrphanPids(
 export class TaskExecutor {
   constructor(private readonly host: TaskExecutionHost) {}
 
-  throwIfCancelled(runtime: TaskRuntime): void {
+  tIC(runtime: TaskRuntime): void {
     if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
   }
 
-  throwIfStopping(runtime: TaskRuntime): void {
+  tIS(runtime: TaskRuntime): void {
     if (this.host.isShuttingDown() || runtime.interruptReason) {
       throw new TaskCancelledError(runtime.interruptReason ?? "MCP Server 正在停止")
     }
@@ -125,7 +103,7 @@ export class TaskExecutor {
     exitCode?: number | null,
   ): Promise<void> {
     if (isTerminal(task.status) && task.status !== "running") return
-    this.host.store.appendEvent(task.id, { type: "status", role: "system", text: `任务已取消：${reason ?? runtime.cancelReason ?? ""}` })
+    this.host.store.appendEvent(task.id, ev("status", "system", `任务已取消：${reason ?? runtime.cancelReason ?? ""}`))
     await this.host.store.updateTask(
       task.id,
       (current) => {
@@ -146,7 +124,7 @@ export class TaskExecutor {
   async finalizeInterrupted(task: TeamTask, runtime: TaskRuntime): Promise<void> {
     if (isTerminal(task.status)) return
     const reason = runtime.interruptReason ?? "MCP Server 已停止，任务中断（不会自动恢复）"
-    this.host.store.appendEvent(task.id, { type: "error", role: "system", text: reason, data: { serverStopped: true } })
+    this.host.store.appendEvent(task.id, ev("error", "system", reason, { serverStopped: true }))
     await this.host.store.updateTask(
       task.id,
       (current) => {
@@ -165,7 +143,7 @@ export class TaskExecutor {
 
   async failTask(task: TeamTask, message: string): Promise<void> {
     if (isTerminal(task.status)) return
-    this.host.store.appendEvent(task.id, { type: "error", role: "system", text: truncateBytes(message, 8000) })
+    this.host.store.appendEvent(task.id, ev("error", "system", truncateBytes(message, 8000)))
     await this.host.store.updateTask(
       task.id,
       (current) => {
@@ -202,7 +180,6 @@ export class TaskExecutor {
     let validateMs = 0
     let modelCheckMs = 0
     let skillsMs = 0
-    let worktreeMs = 0
     let spawnMs = 0
     let spawnStageStartedAt = 0
     let spawnObservedAtPerf = 0
@@ -225,7 +202,6 @@ export class TaskExecutor {
         validateMs,
         modelCheckMs,
         skillsMs,
-        worktreeMs,
         spawnMs: spawnObservedAtPerf && spawnStageStartedAt ? spawnObservedAtPerf - spawnStageStartedAt : 0,
         firstParsedEventMs,
         createdAtToSpawnMs,
@@ -234,7 +210,7 @@ export class TaskExecutor {
     }
     try {
       if (runtime.cancelRequested) throw new TaskCancelledError(runtime.cancelReason ?? "任务已取消")
-      this.throwIfStopping(runtime)
+      this.tIS(runtime)
       validateStartedAt = performance.now()
       await store.updateTask(
         taskId,
@@ -245,9 +221,9 @@ export class TaskExecutor {
         },
         true,
       )
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      store.appendEvent(taskId, { type: "status", role: "system", text: "任务开始执行" })
+      this.tIC(runtime)
+      this.tIS(runtime)
+      store.appendEvent(taskId, ev("status", "system", "任务开始执行"))
       store.recomputeRunStatus(task.runId)
 
       const provider = store.config.providers[task.providerId]
@@ -255,11 +231,9 @@ export class TaskExecutor {
       if (!provider.enabled) throw new Error(`provider 已禁用: ${task.providerId}`)
       providerForSweep = provider
       const effectiveModel = task.model || provider.model
-      // 无数据依赖的 spawn 前准备并行启动：适配器解析、Git 仓库探测、技能解析、
-      // OpenCode 上下文 env 计算互不依赖，统一进入并发，减少串行等待。
+      // 无数据依赖的 spawn 前准备并行启动：适配器解析、技能解析、OpenCode 上下文 env
+      // 计算互不依赖，统一进入并发，减少串行等待。
       const adapterPromise = adapterFor(provider)
-      const needsWorktree = task.mode === "edit" && !task.worktreePath && !!runtime.worktreeRequested
-      const gitRepoPromise = needsWorktree ? isGitRepository(task.cwd) : Promise.resolve(false)
       const skillsStartedAt = performance.now()
       let skillsResolveMs = 0
       const skillsPromise: Promise<import("./skills.js").SelectedSkill[]> = (
@@ -289,52 +263,13 @@ export class TaskExecutor {
       const adapter = await adapterPromise
       validateMs = performance.now() - validateStartedAt
 
-      const worktreeStartedAt = performance.now()
-      let wt: { effectiveCwd: string; worktreePath?: string }
-      const gitIsRepo = needsWorktree ? await gitRepoPromise : false
-      const warmClaim = needsWorktree && gitIsRepo
-        ? await worktreeWarmPoolFor(store).claim(task.cwd, `cli-team/${task.id}`).catch(() => null)
-        : null
-      if (warmClaim) {
-        // 预热槽命中：直接复用，跳过 `git worktree add` 冷启动。
-        runtime.effectiveCwd = warmClaim.worktreePath
-        await store.updateTask(
-          taskId,
-          (current) => {
-            current.worktreePath = warmClaim.worktreePath
-            current.branch = warmClaim.branch
-          },
-          true,
-        )
-        store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: `已复用预热 worktree：${warmClaim.worktreePath}（分支 ${warmClaim.branch}，不会自动提交或合并）`,
-          data: { worktreePath: warmClaim.worktreePath, branch: warmClaim.branch, warmPool: true },
-        })
-        wt = { effectiveCwd: warmClaim.worktreePath, worktreePath: warmClaim.worktreePath }
-      } else {
-        wt = await prepareExecutionWorktree({
-          store,
-          task,
-          runtime,
-          provider,
-          gitRepoPromise: Promise.resolve(gitIsRepo),
-          throwIfCancelled: () => this.throwIfCancelled(runtime),
-          throwIfStopping: () => this.throwIfStopping(runtime),
-        })
-      }
-      const effectiveCwd = wt.effectiveCwd
-      const worktreePath = wt.worktreePath
-      runtime.effectiveCwd = effectiveCwd
-      worktreeMs = performance.now() - worktreeStartedAt
-
-      if (task.mode === "edit" && !worktreePath) {
-        releaseLock = await this.host.cwdLockQueue.acquire(
-          process.platform === "win32" ? effectiveCwd.toLowerCase() : effectiveCwd,
-        )
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
+      const effectiveCwd = task.cwd
+      // 所有 edit 任务统一经分层写锁队列保护：同目录与父子目录强制串行，
+      // 互不相交目录允许真并行；read 任务不进队列。
+      if (task.mode === "edit") {
+        releaseLock = await this.host.editQueue.acquire(effectiveCwd)
+        this.tIC(runtime)
+        this.tIS(runtime)
       }
 
       let skills = runtime.skills
@@ -342,33 +277,27 @@ export class TaskExecutor {
         skills = await skillsPromise
         runtime.skills = skills
       }
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
+      this.tIC(runtime)
+      this.tIS(runtime)
       const planStartedAt = performance.now()
       const plan = await prepareSkillPlan({
         taskId: task.id,
         providerId: task.providerId,
         skills,
-        projectRoot: task.mode === "edit" ? worktreePath : undefined,
         dataDir: store.paths.data,
       })
       skillsMs = skillsResolveMs + (performance.now() - planStartedAt)
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
+      this.tIC(runtime)
+      this.tIS(runtime)
       // 合并落盘：技能注入与模型快照一次 updateTask 写入（原两次串行）。
       await store.updateTask(taskId, (current) => {
         current.injectedSkills = plan.injectedIds
         if (!task.model && effectiveModel) current.model = effectiveModel
       })
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
+      this.tIC(runtime)
+      this.tIS(runtime)
       if (plan.records.length) {
-        store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: `技能注入：${plan.records.map((record) => `${record.id}(${record.mode})`).join(", ")}`,
-          data: { records: plan.records },
-        })
+        store.appendEvent(taskId, ev("status", "system", `技能注入：${plan.records.map((record) => `${record.id}(${record.mode})`).join(", ")}`, { records: plan.records }))
       }
 
       const followUp = !!runtime.followUpPrompt
@@ -388,20 +317,15 @@ export class TaskExecutor {
           resumeMode = "context"
           contextBlock = buildContextBlock(task)
           if (concurrent) {
-            store.appendEvent(taskId, {
-              type: "status",
-              role: "system",
-              text: adapter.supportsResume || adapter.supportsContinue
+            store.appendEvent(taskId, ev("status", "system", adapter.supportsResume || adapter.supportsContinue
                 ? "同 CLI 存在并发活跃任务，已禁用原生续接（--resume/-c/--continue），改为上下文续接"
-                : "同 CLI 存在并发活跃任务，改为上下文续接（该 CLI 无原生续接）",
-              data: { kind: "continue_disabled_concurrent", providerId: task.providerId },
-            })
+                : "同 CLI 存在并发活跃任务，改为上下文续接（该 CLI 无原生续接）", { kind: "continue_disabled_concurrent", providerId: task.providerId }))
           }
         }
       }
 
       const userPrompt = runtime.followUpPrompt ?? task.prompt
-      const env = environmentBlock(task, effectiveCwd, worktreePath, task.branch)
+      const env = environmentBlock(task, effectiveCwd)
       const memberBlocks = buildMemberBlocks(store, task)
       const hasReadonlyContext = memberBlocks.some((block) => block.includes("<team-readonly-context"))
       const upstreamBlocks = hasReadonlyContext ? [] : buildUpstreamContextBlocks(store, task)
@@ -427,7 +351,6 @@ export class TaskExecutor {
           effectiveCwd,
           addDirs: [...plan.pluginDirs, ...plan.addDirs],
           resumeSessionId,
-          worktreePath,
         })
         if (acpOutcome === "handled") return
       } else if (task.providerId === "doubao" && featureEnabled("doubaoAcpTransport")) {
@@ -444,7 +367,6 @@ export class TaskExecutor {
           effectiveCwd,
           addDirs: [...plan.pluginDirs, ...plan.addDirs],
           resumeSessionId,
-          worktreePath,
         })
         if (acpOutcome === "handled") return
       }
@@ -460,8 +382,8 @@ export class TaskExecutor {
         : undefined
       agySettingsPath = agy?.sessionSettingsPath
       agyUnrestricted = agy?.unrestricted === true
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
+      this.tIC(runtime)
+      this.tIS(runtime)
       if (task.providerId === "antigravity" && !agy) return
       const appendStartupEvent = (event: {
         type: "status" | "message" | "tool" | "result" | "error" | "raw"
@@ -482,12 +404,7 @@ export class TaskExecutor {
       // OpenCode 守护进程池（v0.25.0 已解绑生产 acquire）：OpenCode 2.6.6 serve 的随机密码认证
       // 与端口 TOCTOU 重构排期 v0.26，此处即便 env 显式开启也仅记录说明并确定性走 headless。
       if (provider.id === "opencode" && featureEnabled("opencodeDaemonPool") && provider.opencodeStandalone !== true) {
-        store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: "OpenCode 守护进程池在 v0.25.0 已解绑（认证模型与 TOCTOU 重构排期 v0.26），继续使用普通 headless",
-          data: { kind: "opencode_daemon_disabled_v025" },
-        })
+        store.appendEvent(taskId, ev("status", "system", "OpenCode 守护进程池在 v0.25.0 已解绑（认证模型与 TOCTOU 重构排期 v0.26），继续使用普通 headless", { kind: "opencode_daemon_disabled_v025" }))
       }
       const invocation = adapter.build({
         provider,
@@ -516,47 +433,30 @@ export class TaskExecutor {
         }
         current.progress = { phase: "working", label: "执行中" }
       })
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
+      this.tIC(runtime)
+      this.tIS(runtime)
       if (invocation.degradedParams?.length) {
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: invocation.degradedParams.map((item) => item.reason).join("；"),
-          data: { kind: "param_degraded", degraded: invocation.degradedParams },
-        })
+        appendStartupEvent(ev("status", "system", invocation.degradedParams.map((item) => item.reason).join("；"), { kind: "param_degraded", degraded: invocation.degradedParams }))
       }
 
       spawnStageStartedAt = performance.now()
-      const spec = await resolveSpawnSpec(invocation.command, invocation.args, effectiveCwd, opencodeInjectedEnv)
-      this.throwIfCancelled(runtime)
-      this.throwIfStopping(runtime)
-      appendStartupEvent({
-        type: "status",
-        role: "system",
-        text: `已启动 ${provider.name}`,
-        data: {
+      const spec = await resolveSpawnSpec(invocation.command, invocation.args)
+      this.tIC(runtime)
+      this.tIS(runtime)
+      appendStartupEvent(ev("status", "system", `已启动 ${provider.name}`, {
           resumeMode,
           shim: !!spec.shim,
           model: effectiveModel || "(CLI 默认)",
           reasoningEffort: task.reasoningEffort || provider.reasoningEffort || undefined,
           contextWindow: task.contextWindow || provider.contextWindow || undefined,
-        },
-      })
+        }))
       if (agy?.unrestricted) {
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: "Antigravity 高权限免审已启用",
-          data: {
+        appendStartupEvent(ev("status", "system", "Antigravity 高权限免审已启用", {
             kind: "unrestricted_enabled",
-            worktreePath,
-            branch: task.branch,
             confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
             platform: process.platform,
             sandboxAvailable: agy.sandboxAvailable,
-          },
-        })
+          }))
       }
       const hadOptionalParams = Boolean(
         (task.reasoningEffort || provider.reasoningEffort)?.trim() ||
@@ -625,22 +525,12 @@ export class TaskExecutor {
           })
         }
         // 首轮被拒原因单独留痕（不带终态结论），保证用户仍能追到 CLI 原始报错。
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: `CLI 启动拒绝可选参数，准备单次降级重试：${firstOutcome.rejectionText ?? firstOutcome.failureText}`,
-          data: { kind: "startup_arg_rejected", reason: firstOutcome.rejectionText ?? firstOutcome.failureText },
-        })
-        appendStartupEvent({
-          type: "status",
-          role: "system",
-          text: "检测到无副作用启动参数被 CLI 拒绝，已剥离思考强度与上下文参数单次重试（未更换模型）",
-          data: {
+        appendStartupEvent(ev("status", "system", `CLI 启动拒绝可选参数，准备单次降级重试：${firstOutcome.rejectionText ?? firstOutcome.failureText}`, { kind: "startup_arg_rejected", reason: firstOutcome.rejectionText ?? firstOutcome.failureText }))
+        appendStartupEvent(ev("status", "system", "检测到无副作用启动参数被 CLI 拒绝，已剥离思考强度与上下文参数单次重试（未更换模型）", {
             kind: "startup_arg_retry",
             reason: firstOutcome.rejectionText ?? firstOutcome.failureText,
             ...(strippedDegradations.length ? { degraded: strippedDegradations } : {}),
-          },
-        })
+          }))
         const retryInvocation = adapter.build({
           provider,
           prompt,
@@ -658,9 +548,9 @@ export class TaskExecutor {
           pluginDirs: plan.pluginDirs,
           antigravity: agy,
         })
-        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args, effectiveCwd, opencodeInjectedEnv)
-        this.throwIfCancelled(runtime)
-        this.throwIfStopping(runtime)
+        const retrySpec = await resolveSpawnSpec(retryInvocation.command, retryInvocation.args)
+        this.tIC(runtime)
+        this.tIS(runtime)
         await runHeadlessProcess({
           store,
           health,
@@ -697,12 +587,7 @@ export class TaskExecutor {
       // 释放 OpenCode 守护进程租约（无租约时为空操作）。
       if (daemonLeaseCwd) openCodeDaemonPool.release(daemonLeaseCwd)
       if (agyUnrestricted) {
-        store.appendEvent(taskId, {
-          type: "status",
-          role: "system",
-          text: "Antigravity 高权限免审会话结束",
-          data: { kind: "unrestricted_finished", unrestricted: true },
-        })
+        store.appendEvent(taskId, ev("status", "system", "Antigravity 高权限免审会话结束", { kind: "unrestricted_finished", unrestricted: true }))
       }
       if (agySettingsPath) await unlink(agySettingsPath).catch(() => undefined)
       // V14: a cancel raced with normal completion must not leave a sticky flag

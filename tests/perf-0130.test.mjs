@@ -167,6 +167,10 @@ describe("Store log batching and listing cache", () => {
     await store.init()
   })
 
+  after(async () => {
+    await store?.releaseWriterLock()
+  })
+
   test("listTasks caches the sorted array and invalidates on writes", async () => {
     const first = store.listTasks()
     assert.equal(store.listTasks(), first)
@@ -227,10 +231,11 @@ describe("Store log batching and listing cache", () => {
 })
 
 describe("Store refreshFromDisk debounce", () => {
-  test("repeated polls within 250ms are coalesced unless forced", async () => {
-    const dataDir = path.join(tmpRoot, "store-refresh")
+  test("repeated polls within 250ms are coalesced unless forced", async (t) => {
+    const dataDir = await mkdtemp(path.join(tmpRoot, "store-refresh-"))
     const store = new storeModule.Store(serverPathsFor(dataDir))
     await store.init()
+    t.after(() => store.releaseWriterLock())
     await store.refreshFromDisk(true)
 
     const before = store.getConfig().maxParallel
@@ -246,10 +251,11 @@ describe("Store refreshFromDisk debounce", () => {
     assert.equal(store.getConfig().maxParallel, next, "forced refresh reloads the config")
   })
 
-  test("accepts { force: true } as a forced refresh", async () => {
-    const dataDir = path.join(tmpRoot, "store-refresh-options")
+  test("accepts { force: true } as a forced refresh", async (t) => {
+    const dataDir = await mkdtemp(path.join(tmpRoot, "store-refresh-opt-"))
     const store = new storeModule.Store(serverPathsFor(dataDir))
     await store.init()
+    t.after(() => store.releaseWriterLock())
     await store.refreshFromDisk({ force: true })
 
     const before = store.getConfig().maxParallel
@@ -282,9 +288,10 @@ describe("cat asset resources", () => {
     assert.equal(parseCatAssetResourceUri("cli-team://asset/avatar/x"), null)
   })
 
-  test("readCatAssetResource returns bytes and enforces the data boundary", async () => {
+  test("readCatAssetResource returns bytes and enforces the data boundary", async (t) => {
     const store = new storeModule.Store(serverPathsFor(path.join(tmpRoot, "assets-store")))
     await store.init()
+    t.after(() => store.releaseWriterLock())
     await mkdir(store.paths.assets, { recursive: true })
     await writeFile(path.join(store.paths.assets, "cat.png"), png)
 
@@ -309,9 +316,10 @@ describe("cat asset resources", () => {
     assert.equal(await assetsModule.readCatAssetResource(store, "missing"), null)
   })
 
-  test("buildSnapshotAssets only inlines data when explicitly asked", async () => {
+  test("buildSnapshotAssets only inlines data when explicitly asked", async (t) => {
     const store = new storeModule.Store(serverPathsFor(path.join(tmpRoot, "assets-inline")))
     await store.init()
+    t.after(() => store.releaseWriterLock())
     await mkdir(store.paths.assets, { recursive: true })
     await writeFile(path.join(store.paths.assets, "cat.png"), png)
     store.config.appearance.catAssets.qoder = "assets/cat.png"

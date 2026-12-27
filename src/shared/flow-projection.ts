@@ -35,13 +35,10 @@ export interface ProjectionTask {
 }
 
 /** Rank used by the legacy flow view to fake a causal order out of statuses. */
+const LEGACY_RANK: Record<string, number> = { running: 0, waiting_approval: 1, queued: 2, succeeded: 3, failed: 4, interrupted: 4, blocked_by_upstream: 4 }
+
 export function legacyStatusRank(status: TaskStatus): number {
-  if (status === "running") return 0
-  if (status === "waiting_approval") return 1
-  if (status === "queued") return 2
-  if (status === "succeeded") return 3
-  if (status === "failed" || status === "interrupted" || status === "blocked_by_upstream") return 4
-  return 5
+  return LEGACY_RANK[status] ?? 5
 }
 
 function node(

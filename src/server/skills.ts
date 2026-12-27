@@ -29,7 +29,7 @@ function pluginBundleVersion(): string {
       // Try next source.
     }
   }
-  cachedPluginVersion = "0.25.0"
+  cachedPluginVersion = "0.26.0"
   return cachedPluginVersion
 }
 const FORBIDDEN_FRONTMATTER_KEYS = new Set([
@@ -574,7 +574,7 @@ export interface PrepareSkillsOptions {
   taskId: string
   providerId: string
   skills: SelectedSkill[]
-  /** Set only when the task runs in an isolated worktree / copy. */
+  /** 宿主/CLI 管理的工作区根目录（可选）。 */
   projectRoot?: string
   dataDir: string
 }
@@ -590,14 +590,11 @@ const PROJECT_SKILL_DIRS: Record<string, string> = {
 
 export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<SkillPlan> {
   const { skills, providerId, projectRoot, dataDir, taskId } = options
-  const plan: SkillPlan = {
-    records: [],
-    injectedIds: skills.map((skill) => skill.id),
-    addDirs: [],
-    pluginDirs: [],
-    promptAppendix: "",
-  }
+  const plan: SkillPlan = { records: [], injectedIds: skills.map((skill) => skill.id), addDirs: [], pluginDirs: [], promptAppendix: "" }
   if (!skills.length) return plan
+  const pushRec = (skill: SelectedSkill, mode: "inline" | "project" | "bundle", detail: string): void => {
+    plan.records.push({ id: skill.id, name: skill.name, mode, detail })
+  }
 
   const needsPromptNote = providerId === "qwen" || providerId === "codebuddy" || providerId === "antigravity"
   const promptNote = needsPromptNote
@@ -612,28 +609,13 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
         try {
           const result = await writeSkillFile(path.join(projectRoot, projectDir), skill)
           if (result === "conflict") {
-            plan.records.push({
-              id: skill.id,
-              name: skill.name,
-              mode: "inline",
-              detail: `项目内已存在同名技能 ${projectDir}/${skill.id}/SKILL.md，未覆盖，降级为内联提示词`,
-            })
+            pushRec(skill, "inline", `项目内已存在同名技能 ${projectDir}/${skill.id}/SKILL.md，未覆盖，降级为内联提示词`)
           } else {
             projectSkills.push(skill)
-            plan.records.push({
-              id: skill.id,
-              name: skill.name,
-              mode: "project",
-              detail: `${projectDir}/${skill.id}/SKILL.md`,
-            })
+            pushRec(skill, "project", `${projectDir}/${skill.id}/SKILL.md`)
           }
         } catch (error) {
-          plan.records.push({
-            id: skill.id,
-            name: skill.name,
-            mode: "inline",
-            detail: `写入项目技能目录失败，降级为内联：${formatError(error)}`,
-          })
+          pushRec(skill, "inline", `写入项目技能目录失败，降级为内联：${formatError(error)}`)
         }
       }
       if (projectSkills.length && (providerId === "codex" || providerId === "antigravity")) {
@@ -649,14 +631,7 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
         plan.addDirs.push(projectRoot)
       }
     } else {
-      for (const skill of skills) {
-        plan.records.push({
-          id: skill.id,
-          name: skill.name,
-          mode: "inline",
-          detail: `provider ${providerId} 没有已配置的项目技能目录，使用内联提示词`,
-        })
-      }
+      for (const skill of skills) pushRec(skill, "inline", `provider ${providerId} 没有已配置的项目技能目录，使用内联提示词`)
     }
     const inlineSkills = skills.filter((skill) => plan.records.some((record) => record.id === skill.id && record.mode === "inline"))
     plan.promptAppendix = [inlineAppendix(inlineSkills), promptNote].filter(Boolean).join("\n\n")
@@ -669,27 +644,13 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
       for (const skill of skills) {
         const result = await writeSkillFile(path.join(bundleRoot, ".claude", "skills"), skill)
         if (result === "conflict") throw new Error(`bundle 中已有同名技能 ${skill.id}`)
-        plan.records.push({
-          id: skill.id,
-          name: skill.name,
-          mode: "bundle",
-          detail: `${path.join(bundleRoot, ".claude", "skills", skill.id, "SKILL.md")}（--add-dir）`,
-        })
+        pushRec(skill, "bundle", `${path.join(bundleRoot, ".claude", "skills", skill.id, "SKILL.md")}（--add-dir）`)
       }
       plan.addDirs.push(bundleRoot)
       plan.promptAppendix = promptNote
       return plan
     } catch (error) {
-      for (const record of plan.records) {
-        record.mode = "inline"
-        record.detail = `独立技能 bundle 写入失败，降级为内联：${formatError(error)}`
-      }
-      plan.records = skills.map((skill) => ({
-        id: skill.id,
-        name: skill.name,
-        mode: "inline",
-        detail: `独立技能 bundle 写入失败，降级为内联：${formatError(error)}`,
-      }))
+      plan.records = skills.map((skill) => ({ id: skill.id, name: skill.name, mode: "inline", detail: `独立技能 bundle 写入失败，降级为内联：${formatError(error)}` }))
       plan.addDirs = []
       plan.promptAppendix = inlineAppendix(skills)
       return plan
@@ -708,37 +669,20 @@ export async function prepareSkillPlan(options: PrepareSkillsOptions): Promise<S
       for (const skill of skills) {
         const result = await writeSkillFile(path.join(pluginRoot, "skills"), skill)
         if (result === "conflict") throw new Error(`plugin bundle 中已有同名技能 ${skill.id}`)
-        plan.records.push({
-          id: skill.id,
-          name: skill.name,
-          mode: "bundle",
-          detail: `${path.join(pluginRoot, "skills", skill.id, "SKILL.md")}（--plugin-dir，CodeBuddy 插件结构未验证）`,
-        })
+        pushRec(skill, "bundle", `${path.join(pluginRoot, "skills", skill.id, "SKILL.md")}（--plugin-dir，CodeBuddy 插件结构未验证）`)
       }
       plan.pluginDirs.push(pluginRoot)
       plan.promptAppendix = promptNote
       return plan
     } catch (error) {
-      plan.records = skills.map((skill) => ({
-        id: skill.id,
-        name: skill.name,
-        mode: "inline",
-        detail: `外置 plugin 目录写入失败，降级为内联：${formatError(error)}`,
-      }))
+      plan.records = skills.map((skill) => ({ id: skill.id, name: skill.name, mode: "inline", detail: `外置 plugin 目录写入失败，降级为内联：${formatError(error)}` }))
       plan.pluginDirs = []
       plan.promptAppendix = inlineAppendix(skills) + (promptNote ? `\n\n${promptNote}` : "")
       return plan
     }
   }
 
-  for (const skill of skills) {
-    plan.records.push({
-      id: skill.id,
-      name: skill.name,
-      mode: "inline",
-      detail: `当前任务没有独立 worktree，为避免写入项目目录，使用内联提示词`,
-    })
-  }
+  for (const skill of skills) pushRec(skill, "inline", "当前任务未指定独立技能目录，为避免写入项目目录，使用内联提示词")
   plan.promptAppendix = inlineAppendix(skills) + (promptNote ? `\n\n${promptNote}` : "")
   return plan
 }

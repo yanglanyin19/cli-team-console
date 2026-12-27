@@ -327,7 +327,6 @@ export function buildReceiptBar(
   const input = {
     resumeMode: task.resumeMode,
     mode: task.mode,
-    hasWorktree: Boolean(task.worktreePath),
     acpWarmActive: (task as { acpWarmActive?: boolean }).acpWarmActive === true,
     degradedCount: degraded.length,
     redactionCount: opts?.redactionCount ?? 0,

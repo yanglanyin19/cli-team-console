@@ -1,0 +1,5 @@
+{"type":"step_start","timestamp":1798300426335,"sessionID":"[REDACTED]","part":{"id":"[REDACTED]","sessionID":"[REDACTED]","messageID":"[REDACTED]","type":"step-start","snapshot":"[REDACTED]"}}
+{"type":"text","timestamp":1798300427080,"sessionID":"[REDACTED]","part":{"id":"[REDACTED]","sessionID":"[REDACTED]","messageID":"[REDACTED]","type":"text","text":"OK","time":{"start":1798300427078,"end":1798300427080}}}
+{"type":"step_finish","timestamp":1798300427818,"sessionID":"[REDACTED]","part":{"id":"[REDACTED]","sessionID":"[REDACTED]","messageID":"[REDACTED]","type":"step-finish","reason":"stop","snapshot":"[REDACTED]","cost":0,"tokens":{"input":9453,"output":3,"reasoning":39,"cache":{"read":2560,"write":0}}}}
+{"type":"error","timestamp":1798300415766,"sessionID":"[REDACTED]","error":{"type":"unknown","message":"Invalid model reference: definitely-not-a-real-model-xyz-000"}}
+{"type":"error","timestamp":1798300449665,"sessionID":"[REDACTED]","error":{"type":"provider.no-route","message":"Variant unavailable for opencode/deepseek-v4.1-flash-free: notarealvariant"}}

@@ -38,8 +38,6 @@ export interface DoctorReport {
     arch: string
     dataDirSource: string
     readOnlyMode: boolean
-    wslEnabled: boolean
-    wslDistro?: string
   }
   providers: DoctorProviderSummary[]
   issues: DoctorIssue[]
@@ -100,7 +98,7 @@ export async function runDoctorDiagnostics(input: {
       severity: "warn",
       code: "git_missing",
       title: "未检测到 git 命令",
-      suggestion: "请安装 Git 并加入 PATH，以支持 worktree 隔离与 Diff 审查。",
+      suggestion: "请安装 Git 并加入 PATH，以支持宿主或 CLI 自身的版本控制操作。",
     })
   }
   if (store.isReadOnly()) {
@@ -166,8 +164,6 @@ export async function runDoctorDiagnostics(input: {
       arch: process.arch,
       dataDirSource: serverIdentity().dataDirSource,
       readOnlyMode: store.isReadOnly() === true,
-      wslEnabled: store.config.wsl?.enabled === true,
-      ...(store.config.wsl?.enabled && store.config.wsl.distro ? { wslDistro: store.config.wsl.distro } : {}),
     },
     providers,
     issues,

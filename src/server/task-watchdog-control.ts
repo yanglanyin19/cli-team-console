@@ -1,3 +1,4 @@
+import { ev } from "./util.js"
 import type { TeamTask } from "../shared/types.js"
 import { killProcessTree } from "./process.js"
 import { isTerminal } from "./task-scheduler.js"
@@ -26,12 +27,7 @@ export async function decideTaskWatchdog(
   if (action === "terminate") {
     const promptId = task.watchdogPrompt?.id
     await store.updateTask(taskId, (current) => { current.watchdogPrompt = undefined }, true)
-    store.appendEvent(taskId, {
-      type: "status",
-      role: "system",
-      text: "看门狗：用户确认终止；已保留完整日志与现场（不承诺 checkpoint/resume）。",
-      data: { kind: "watchdog_user_terminate", promptId },
-    })
+    store.appendEvent(taskId, ev("status", "system", "看门狗：用户确认终止；已保留完整日志与现场（不承诺 checkpoint/resume）。", { kind: "watchdog_user_terminate", promptId }))
     if (watchdog) await watchdog.terminate()
     else if (runtime.child) await killProcessTree(runtime.child, 6000)
     return (store.getTask(taskId) ?? task) as TeamTask
@@ -39,13 +35,8 @@ export async function decideTaskWatchdog(
   if (action === "continue") watchdog?.continueWaiting()
   else watchdog?.extend(ms)
   await store.updateTask(taskId, (current) => { current.watchdogPrompt = undefined }, true)
-  store.appendEvent(taskId, {
-    type: "status",
-    role: "system",
-    text: action === "continue"
+  store.appendEvent(taskId, ev("status", "system", action === "continue"
       ? "看门狗：用户选择继续等待，已重置空闲计时。"
-      : `看门狗：用户选择延长 ${Math.round(ms / 1000)} 秒并重置空闲计时。`,
-    data: { kind: "watchdog_decision", action, extendMs: action === "extend" ? ms : undefined },
-  })
+      : `看门狗：用户选择延长 ${Math.round(ms / 1000)} 秒并重置空闲计时。`, { kind: "watchdog_decision", action, extendMs: action === "extend" ? ms : undefined }))
   return (store.getTask(taskId) ?? task) as TeamTask
 }

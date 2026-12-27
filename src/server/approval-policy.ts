@@ -197,7 +197,6 @@ export function classifyApprovalRequest(input: {
   tool?: string
   target?: string
   taskCwd: string
-  worktreePath?: string
   channel: "acp" | "stdin"
 }): ApprovalClassification {
   const reasons: string[] = []
@@ -210,8 +209,8 @@ export function classifyApprovalRequest(input: {
   const target = typeof input.target === "string" ? input.target.trim() : ""
   const question = typeof input.question === "string" ? input.question.trim() : ""
   const taskCwd = input.taskCwd
-  const primaryRoot = input.worktreePath || taskCwd
-  const allowedRoots = [...new Set([taskCwd, input.worktreePath].filter((item): item is string => !!item))]
+  const primaryRoot = taskCwd
+  const allowedRoots = [taskCwd]
 
   // 只有 command / tool 能证明“明确命令”；question 仅作为文本上下文参与风险扫描。
   const operationText = [command, tool].filter(Boolean).join(" ").trim()

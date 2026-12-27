@@ -10,7 +10,7 @@
 import { readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import type { TeamSnapshot } from "../shared/types.js"
-import { isRecord, nowIso, readJsonFile } from "./util.js"
+import { atomicWriteJson, isRecord, nowIso, readJsonFile } from "./util.js"
 
 export interface CachedSnapshot {
   version: 1
@@ -71,10 +71,7 @@ export async function flushSnapshotCache(paths: { data: string }): Promise<void>
   const previous = saveQueues.get(file) ?? Promise.resolve()
   const next = previous
     .catch(() => undefined)
-    .then(async () => {
-      const { atomicWriteJson } = await import("./util.js")
-      await atomicWriteJson(file, payload)
-    })
+    .then(() => atomicWriteJson(file, payload))
     .catch(() => undefined)
   saveQueues.set(file, next)
   await next

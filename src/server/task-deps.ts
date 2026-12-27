@@ -1,45 +1,30 @@
 /**
- * Lazy module loaders for TaskManager so cold startup does not parse the CLI
- * adapter, model, skills, ACP or headless runner modules until a task runs.
+ * Lazy module loaders for TaskManager so cold startup does not parse model,
+ * ACP or headless runner modules until a task runs. skills/adapters are already
+ * part of the eager core graph and are re-exported directly to avoid facade chunks.
  */
-export async function adapterFor(...args: Parameters<typeof import("./adapters.js").adapterFor>) {
-  return (await import("./adapters.js")).adapterFor(...args)
-}
-export async function assertProviderModelKnown(...args: Parameters<typeof import("./models.js").assertProviderModelKnown>) {
-  return (await import("./models.js")).assertProviderModelKnown(...args)
-}
-export async function discoverProviderModels(...args: Parameters<typeof import("./models.js").discoverProviderModels>) {
-  return (await import("./models.js")).discoverProviderModels(...args)
-}
-export async function prepareSkillPlan(...args: Parameters<typeof import("./skills.js").prepareSkillPlan>) {
-  return (await import("./skills.js")).prepareSkillPlan(...args)
-}
-export async function resolveSelectedSkills(...args: Parameters<typeof import("./skills.js").resolveSelectedSkills>) {
-  return (await import("./skills.js")).resolveSelectedSkills(...args)
-}
-export async function skillRootsForRequest(...args: Parameters<typeof import("./skills.js").skillRootsForRequest>) {
-  return (await import("./skills.js")).skillRootsForRequest(...args)
-}
-export async function closeWarmAcp(...args: Parameters<typeof import("./task-acp.js").closeWarmAcp>) {
-  return (await import("./task-acp.js")).closeWarmAcp(...args)
-}
-export async function tryRunAntigravityAcp(...args: Parameters<typeof import("./task-acp.js").tryRunAntigravityAcp>) {
-  return (await import("./task-acp.js")).tryRunAntigravityAcp(...args)
-}
-export async function tryRunDoubaoAcp(...args: Parameters<typeof import("./task-acp.js").tryRunDoubaoAcp>) {
-  return (await import("./task-acp.js")).tryRunDoubaoAcp(...args)
-}
-export async function buildAntigravitySession(...args: Parameters<typeof import("./task-acp.js").buildAntigravitySession>) {
-  return (await import("./task-acp.js")).buildAntigravitySession(...args)
-}
-export async function runHeadlessProcess(...args: Parameters<typeof import("./task-headless.js").runHeadlessProcess>) {
-  return (await import("./task-headless.js")).runHeadlessProcess(...args)
-}
+import { adapterFor } from "./adapters.js"
+import { prepareSkillPlan, resolveSelectedSkills, skillRootsForRequest } from "./skills.js"
 
-export async function resolveModelSnapshot(...args: Parameters<typeof import("./models.js").resolveModelSnapshot>) {
-  return (await import("./models.js")).resolveModelSnapshot(...args)
-}
+export { adapterFor, prepareSkillPlan, resolveSelectedSkills, skillRootsForRequest }
 
-export async function buildOpenCodeContextEnv(...args: Parameters<typeof import("./models.js").buildOpenCodeContextEnv>) {
-  return (await import("./models.js")).buildOpenCodeContextEnv(...args)
+type Mod = Record<string, any>
+type Load = () => Promise<Mod>
+const memo = (load: Load): Load => {
+  let p: Promise<Mod> | undefined
+  return () => (p ??= load())
 }
+const mModels = memo(() => import("./models.js"))
+const mAcp = memo(() => import("./task-acp.js"))
+const mHead = memo(() => import("./task-headless.js"))
+const call = (load: Load, key: string): any => (...args: any[]) => load().then((m) => m[key](...args))
+
+export const assertProviderModelKnown: typeof import("./models.js").assertProviderModelKnown = call(mModels, "assertProviderModelKnown")
+export const discoverProviderModels: typeof import("./models.js").discoverProviderModels = call(mModels, "discoverProviderModels")
+export const resolveModelSnapshot: typeof import("./models.js").resolveModelSnapshot = call(mModels, "resolveModelSnapshot")
+export const buildOpenCodeContextEnv: (...args: Parameters<typeof import("./models.js").buildOpenCodeContextEnv>) => Promise<ReturnType<typeof import("./models.js").buildOpenCodeContextEnv>> = call(mModels, "buildOpenCodeContextEnv")
+export const closeWarmAcp: typeof import("./task-acp.js").closeWarmAcp = call(mAcp, "closeWarmAcp")
+export const tryRunAntigravityAcp: typeof import("./task-acp.js").tryRunAntigravityAcp = call(mAcp, "tryRunAntigravityAcp")
+export const tryRunDoubaoAcp: typeof import("./task-acp.js").tryRunDoubaoAcp = call(mAcp, "tryRunDoubaoAcp")
+export const buildAntigravitySession: typeof import("./task-acp.js").buildAntigravitySession = call(mAcp, "buildAntigravitySession")
+export const runHeadlessProcess: typeof import("./task-headless.js").runHeadlessProcess = call(mHead, "runHeadlessProcess")

@@ -359,3 +359,14 @@ export function prefersReducedMotion(): boolean {
 export function setText(node: Element, value: string): void {
   if (node.textContent !== value) node.textContent = value
 }
+
+export function mkDiv(cls: string, ...children: Node[]): HTMLDivElement {
+  const node = el("div", cls)
+  node.append(...children)
+  return node
+}
+
+export function onEvt<T extends HTMLElement>(target: T, type: string, listener: (event: never) => void, options?: boolean | AddEventListenerOptions): T {
+  target.addEventListener(type, listener as EventListener, options)
+  return target
+}

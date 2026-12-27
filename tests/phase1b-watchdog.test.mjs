@@ -223,7 +223,7 @@ test("idle watchdog pauses while an approval is pending and kills again after it
   assert.deepEqual(kills, [654], "the hard kill must resume after the approval clears")
 })
 
-test("watchdog default path sweeps a wsl.exe child before the host tree kill", async () => {
+test("watchdog default path does not include removed WSL cleanup (0.26.0)", async () => {
   const clock = manualClock()
   const swept = []
   const fake = {
@@ -236,14 +236,13 @@ test("watchdog default path sweeps a wsl.exe child before the host tree kill", a
     platform: "win32",
     clock,
     wslCleanup: async (child) => {
-      assert.equal(child, fake)
       swept.push(child.spawnargs[child.spawnargs.length - 1])
     },
   })
   const outcome = await watchdog.wait(Promise.resolve({ code: 1, signal: null }))
   assert.equal(outcome.code, 1)
-  assert.deepEqual(swept, ["/usr/bin/node"], "the WSL inner-process sweep must run on the default Windows path")
-  assert.ok(outcome.cleanupError, "the host tree kill still runs (and reports its failure) after the sweep")
+  assert.deepEqual(swept, [], "0.26.0 removes built-in WSL cleanup path")
+  assert.ok(outcome.cleanupError, "the host tree kill still runs (and reports its failure)")
 })
 
 test("a custom options.kill keeps the legacy path and never triggers the WSL sweep", async () => {

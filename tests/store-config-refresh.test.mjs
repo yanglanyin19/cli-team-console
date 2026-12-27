@@ -69,6 +69,7 @@ test("reader reloads a config replaced while Store.init is still loading tasks",
   }
 
   const reader = new PausedStore(paths)
+  t.after(() => reader.releaseWriterLock())
   const readerInit = reader.init()
   await paused
 

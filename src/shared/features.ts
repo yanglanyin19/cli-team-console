@@ -1,9 +1,9 @@
 /**
  * Orthogonal runtime switches shared by the server, the UI and the tests.
  *
- * v0.25.0 convergence: the 20 legacy/already-stabilized switches were folded
- * into their permanent code paths (or explicit WatchdogConfig.multiSignalMode),
- * leaving 5 user-facing switches plus 1 internal env-only switch.
+ * v0.26.0 convergence: legacy bridge and merge switches were removed with
+ * their features, leaving 3 user-facing switches plus 1 internal env-only
+ * switch (opencodeDaemonPool).
  */
 import type { FeatureFlags } from "./types.js"
 
@@ -50,22 +50,6 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     tier: "user",
   },
   {
-    name: "wslCliBridge",
-    env: "CLI_TEAM_WSL_CLI_BRIDGE",
-    label: "WSL CLI 桥接",
-    description: "开启后允许探测并执行 WSL 发行版内的 CLI（仅发行版本地路径，拒绝 /mnt 落点）；关闭时只走宿主链路。",
-    defaultEnabled: false,
-    tier: "user",
-  },
-  {
-    name: "mergeWorktreeReview",
-    env: "CLI_TEAM_MERGE_WORKTREE_REVIEW",
-    label: "Worktree Diff 审查与合并",
-    description: "开启后展示 Worktree Unified Diff 抽屉、merge-tree 冲突预检与安全本地合并闭环；关闭时保持只读隔离。",
-    defaultEnabled: false,
-    tier: "user",
-  },
-  {
     name: "opencodeDaemonPool",
     env: "CLI_TEAM_OPENCODE_DAEMON_POOL",
     label: "OpenCode 守护进程池",
@@ -76,14 +60,12 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
 ]
 
 export const USER_FACING_SWITCH_NAMES = [
-  "mergeWorktreeReview",
-  "wslCliBridge",
   "antigravityAcpTransport",
   "doubaoAcpTransport",
   "taskWatchdog",
 ] as const satisfies readonly FeatureSwitchName[]
 
-/** Settings UI exposes at most 5 user-facing switches. */
+/** Settings UI exposes at most 3 user-facing switches. */
 export function userFacingFeatureSwitches(): FeatureSwitchDescriptor[] {
   return USER_FACING_SWITCH_NAMES.map((name) => featureSwitch(name))
 }

@@ -1,10 +1,7 @@
 /**
- * 0.24.0 Phase 3A: four restrained sci-fi premium themes + light-theme mix
- * direction fix. Pure-Node color math validates WCAG contrast; source parsing
- * keeps the theme preset lists in config / model / theme.ts consistent.
- *
- * No browser, no external assets: only reads src/ui/styles.css and bundles
- * src/ui/theme.ts with esbuild (mirrors the other narrow UI tests).
+ * 0.26.0 Phase 5: 3 solid themes (graphite / paper / mist) + system,
+ * legacy 8-theme + dark/light migration, WCAG 4.5:1 contrast, and zero
+ * backdrop-filter / glow residue.
  */
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
@@ -16,12 +13,12 @@ import { build, stop } from "esbuild"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
-const NEW_THEMES = ["liquid-glass", "frosted-glass", "parchment", "prism"]
-const LIGHT_THEMES = ["light", "sand", "sakura", "parchment"]
-const ALL_THEMES = ["system", "dark", "light", "midnight", "forest", "sand", "sakura", ...NEW_THEMES]
+const SOLID_THEMES = ["graphite", "paper", "mist"]
+const LIGHT_THEMES = ["paper", "mist"]
+const ALL_THEMES = ["system", ...SOLID_THEMES]
 
 const REQUIRED_TOKENS = [
-  "--bg", "--bg-raised", "--surface", "--surface-2", "--surface-3",
+  "--bg", "--surface", "--surface-2", "--surface-3",
   "--line", "--line-strong",
   "--text", "--text-2", "--text-3", "--text-4",
   "--accent", "--accent-strong", "--accent-ink", "--accent-soft", "--accent-line",
@@ -109,7 +106,7 @@ before(async () => {
     logLevel: "error",
   })
   themeMod = await import(pathToFileURL(outfile).href)
-  cssText = await readFile(path.join(root, "src/ui/styles.css"), "utf8")
+  cssText = await readFile(path.join(root, "src/ui/styles/tokens.css"), "utf8")
 })
 
 after(async () => {
@@ -119,8 +116,8 @@ after(async () => {
 
 // ---- tests -----------------------------------------------------------------
 
-test("styles.css defines a complete token block for each new theme", () => {
-  for (const name of NEW_THEMES) {
+test("tokens.css defines a complete token block for each solid theme", () => {
+  for (const name of SOLID_THEMES) {
     const block = themeBlock(cssText, name)
     assert.ok(block, `missing [data-theme="${name}"] block`)
     assert.match(block, /color-scheme\s*:\s*(light|dark)/, `${name} must declare color-scheme`)
@@ -131,8 +128,8 @@ test("styles.css defines a complete token block for each new theme", () => {
   }
 })
 
-test("new themes meet WCAG 4.5:1 for text / text-2 / accent-ink", () => {
-  for (const name of NEW_THEMES) {
+test("solid themes meet WCAG 4.5:1 for text / text-2 / accent-ink", () => {
+  for (const name of SOLID_THEMES) {
     const tokens = parseTokens(themeBlock(cssText, name))
     const bg = parseColor(tokens["--bg"])
     const surface = compositeOver(parseColor(tokens["--surface"]), bg.rgb)
@@ -151,8 +148,8 @@ test("new themes meet WCAG 4.5:1 for text / text-2 / accent-ink", () => {
   }
 })
 
-test("new themes meet WCAG 4.5:1 for --text-3 / --text-4 secondary text", () => {
-  for (const name of NEW_THEMES) {
+test("solid themes meet WCAG 4.5:1 for --text-3 / --text-4 secondary text", () => {
+  for (const name of SOLID_THEMES) {
     const tokens = parseTokens(themeBlock(cssText, name))
     const bg = parseColor(tokens["--bg"])
     const surface = compositeOver(parseColor(tokens["--surface"]), bg.rgb)
@@ -169,20 +166,12 @@ test("new themes meet WCAG 4.5:1 for --text-3 / --text-4 secondary text", () => 
 
 test("app.ts brand icon decisions use isLightTheme in both renderHeader and applyTheme", async () => {
   const appSrc = await readFile(path.join(root, "src/ui/app.ts"), "utf8")
-  const headerBody = (appSrc.match(/private renderHeader\(\): void \{([\s\S]*?)\r?\n  \}/) || [])[1] || ""
-  const themeBody = (appSrc.match(/private applyTheme\(\): void \{([\s\S]*?)\r?\n  \}/) || [])[1] || ""
-  assert.ok(headerBody, "renderHeader body must be found")
-  assert.ok(themeBody, "applyTheme body must be found")
-  assert.ok(headerBody.includes("isLightTheme"), "renderHeader must resolve the light theme via isLightTheme")
-  assert.ok(themeBody.includes("isLightTheme"), "applyTheme must resolve the light theme via isLightTheme")
-  assert.equal(
-    /dataset\.theme\s*===\s*["']light["']/.test(headerBody),
-    false,
-    "renderHeader must not compare dataset.theme to a bare literal 'light' (use isLightTheme)",
-  )
+  assert.match(appSrc, /private renderHeader\(\): void \{[\s\S]*isLightTheme/)
+  assert.match(appSrc, /private applyTheme\(\): void \{[\s\S]*isLightTheme/)
+  assert.equal(/dataset\.theme\s*===\s*["']light["']/.test(appSrc), false)
 })
 
-test("isLightTheme covers exactly the four light base presets", () => {
+test("isLightTheme covers exactly the two light solid presets", () => {
   assert.deepEqual(sorted(themeMod.LIGHT_THEME_PRESETS), sorted(LIGHT_THEMES))
   for (const preset of LIGHT_THEMES) {
     assert.equal(themeMod.isLightTheme(preset), true, `${preset} should be a light theme`)
@@ -192,22 +181,25 @@ test("isLightTheme covers exactly the four light base presets", () => {
   }
 })
 
-test("THEME_PRESETS, model.themeValues and THEME_OPTIONS stay in sync", async () => {
+test("THEME_PRESETS and THEME_OPTIONS stay in sync and migrate legacy themes", async () => {
   const configSrc = await readFile(path.join(root, "src/server/config.ts"), "utf8")
-  const modelSrc = await readFile(path.join(root, "src/ui/model.ts"), "utf8")
-
   const configIds = extractPresetList(configSrc, /const THEME_PRESETS:\s*ThemePreset\[\]\s*=\s*\[([^\]]*)\]/)
-  const modelIds = extractPresetList(modelSrc, /const themeValues\s*=\s*\[([^\]]*)\]/)
   const optionIds = themeMod.THEME_OPTIONS.map((option) => option.id)
 
   assert.deepEqual(sorted(configIds), sorted(ALL_THEMES), "config THEME_PRESETS mismatch")
-  assert.deepEqual(sorted(modelIds), sorted(ALL_THEMES), "model themeValues mismatch")
   assert.deepEqual(sorted(optionIds), sorted(ALL_THEMES), "theme THEME_OPTIONS mismatch")
+
+  for (const legacyLight of ["light", "sand", "sakura", "parchment"]) {
+    assert.equal(themeMod.migrateThemePreset(legacyLight), "paper", legacyLight)
+  }
+  for (const legacyDark of ["dark", "midnight", "forest", "liquid-glass", "frosted-glass", "prism"]) {
+    assert.equal(themeMod.migrateThemePreset(legacyDark), "graphite", legacyDark)
+  }
+  assert.equal(themeMod.migrateThemePreset("unknown-theme"), "system")
 })
 
-test("glass themes degrade smoothly under reduced transparency / reduced effects", () => {
-  assert.match(cssText, /prefers-reduced-transparency:\s*reduce/, "missing prefers-reduced-transparency fallback")
-  assert.match(cssText, /data-reduced-effects="true"/, "missing data-reduced-effects fallback")
-  assert.match(cssText, /backdrop-filter:\s*blur\(/, "glass themes must set backdrop-filter blur")
-  assert.match(cssText, /backdrop-filter:\s*none/, "fallback must reset backdrop-filter to none")
+test("0.26.0 themes ship zero backdrop-filter and include forced-colors / high-contrast hooks", () => {
+  assert.equal(/backdrop-filter/i.test(cssText), false, "solid themes must not use backdrop-filter")
+  assert.match(cssText, /@media\s*\(forced-colors:\s*active\)/, "missing forced-colors support")
+  assert.match(cssText, /\[data-contrast="high"\]/, "missing high-contrast override")
 })

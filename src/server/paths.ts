@@ -135,7 +135,6 @@ export interface ServerPaths {
   modelsCache: string
   tasks: string
   logs: string
-  worktrees: string
   bundles: string
   assets: string
   /** Controlled directory for validated custom avatars. */
@@ -144,8 +143,6 @@ export interface ServerPaths {
   auditDir: string
   /** 审批决定落盘的 JSONL 文件。 */
   approvalAudit: string
-  /** 本地 worktree 合并与撤销审计 JSONL 文件。 */
-  mergeAudit: string
   /** 进程归属写锁：防止另一活跃实例误抢写或误杀在跑任务。 */
   writerLock: string
   tmp: string
@@ -162,13 +159,11 @@ export function serverPaths(): ServerPaths {
     modelsCache: path.join(data, "models-cache.json"),
     tasks: path.join(data, "tasks"),
     logs: path.join(data, "logs"),
-    worktrees: path.join(data, "worktrees"),
     bundles: path.join(data, "bundles"),
     assets: path.join(data, "assets"),
     avatars: path.join(data, "avatars"),
     auditDir: path.join(data, "audit"),
     approvalAudit: path.join(data, "audit", "approvals.jsonl"),
-    mergeAudit: path.join(data, "audit", "merges.jsonl"),
     writerLock: path.join(data, "writer.lock.json"),
     tmp: path.join(data, "tmp"),
   }
@@ -181,7 +176,6 @@ export async function ensureServerDirs(paths: ServerPaths): Promise<void> {
     ensureDir(paths.data),
     ensureDir(paths.tasks),
     ensureDir(paths.logs),
-    ensureDir(paths.worktrees),
     ensureDir(paths.bundles),
     ensureDir(paths.assets),
     ensureDir(paths.avatars),

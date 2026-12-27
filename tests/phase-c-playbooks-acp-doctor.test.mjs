@@ -101,7 +101,7 @@ test("3 套内置 Playbook 模板能装配正确拓扑与权限", () => {
   assert.equal(pipeline.tasks.length, 3)
   assert.equal(pipeline.tasks[0].mode, "read")
   assert.equal(pipeline.tasks[1].mode, "edit")
-  assert.equal(pipeline.tasks[1].worktree, true)
+  assert.equal("worktree" in pipeline.tasks[1], false)
   assert.deepEqual(pipeline.tasks[1].dependsOnIndexes, [0])
   assert.equal(pipeline.tasks[2].mode, "read")
   assert.deepEqual(pipeline.tasks[2].dependsOnIndexes, [1])

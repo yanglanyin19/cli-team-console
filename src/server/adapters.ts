@@ -1,6 +1,8 @@
 /**
- * Compatibility barrel (0.22.0): provider adapters are split by vendor under
- * src/server/adapters/*. Existing callers and tests keep importing this file.
+ * Compatibility barrel (0.26.0 Stage 3 Layer 3): provider adapters now live
+ * under `src/providers/<id>/` with a central `registry`. This file is a thin
+ * forwarder so every existing `./adapters.js` / `../server/adapters.js`
+ * import keeps resolving.
  */
-export * from "./adapters/common.js"
-export { adapterFor } from "./adapters/catalog.js"
+export * from "../providers/common.js"
+export { adapterFor } from "../providers/registry.js"

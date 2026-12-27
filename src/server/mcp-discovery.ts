@@ -91,8 +91,7 @@ function sanitizeArgs(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const sanitized: string[] = []
   let redactNext = false
-  for (let index = 0; index < value.length; index += 1) {
-    const item = value[index]
+  for (const item of value) {
     if (redactNext) {
       sanitized.push(REDACTED)
       redactNext = false

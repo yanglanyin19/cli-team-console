@@ -17,7 +17,6 @@ import type { AcpPermissionOption, AcpSessionInfo, AcpSessionRunner } from "./ac
 import type { ProcessWatchdog } from "./watchdog.js"
 import type { ApprovalClassification } from "./approval-policy.js"
 import { detectScopeOverlaps } from "./concurrency-guard.js"
-import { isWslCommand } from "./process.js"
 import { processStartTime } from "./process-identity.js"
 import type { SelectedSkill } from "./skills.js"
 import {
@@ -28,7 +27,7 @@ import {
   skillRootsForRequest,
 } from "./task-deps.js"
 import { isTerminalStatus, type Store } from "./store.js"
-import { assertPlainText, isValidId, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
+import { ev, assertPlainText, isValidId, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 export interface RequestContext {
   cwd?: string
@@ -118,8 +117,6 @@ export interface TaskRuntime {
   watchdog?: ProcessWatchdog
   skills?: SelectedSkill[]
   allowedRoots: string[]
-  worktreeRequested: boolean
-  effectiveCwd?: string
   pendingApprovals: PendingApprovalEntry[]
 }
 
@@ -174,8 +171,6 @@ export function taskSummary(task: TeamTask): Record<string, unknown> {
     startedAt: task.startedAt,
     finishedAt: task.finishedAt,
     cwd: task.cwd,
-    worktreePath: task.worktreePath,
-    branch: task.branch,
     providerSessionId: task.providerSessionId,
     resumeMode: task.resumeMode,
     skillIds: task.skillIds,
@@ -199,9 +194,9 @@ export function taskSummary(task: TeamTask): Record<string, unknown> {
   }
 }
 
-export function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[], wantWsl = false): ProviderConfig | null {
+export function chooseAutoProvider(providers: Record<string, ProviderConfig>, tasks: TeamTask[]): ProviderConfig | null {
   const order = ["claude", "codex", "opencode", "qwen", "codebuddy"]
-  const enabled = Object.values(providers).filter((p) => p.enabled && isWslCommand(p.custom?.executable?.trim() || p.executable) === wantWsl)
+  const enabled = Object.values(providers).filter((p) => p.enabled)
   if (!enabled.length) return null
   enabled.sort((a, b) => {
     const indexA = order.indexOf(a.id)
@@ -219,15 +214,13 @@ export function chooseAutoProvider(providers: Record<string, ProviderConfig>, ta
   return least[0] ?? enabled[0]
 }
 
-export function environmentBlock(task: Pick<TeamTask, "mode" | "cwd">, effectiveCwd: string, worktreePath?: string, branch?: string): string {
+export function environmentBlock(task: Pick<TeamTask, "mode" | "cwd">, effectiveCwd: string): string {
   const lines = [
     "<task-environment>",
     `工作目录: ${effectiveCwd}`,
-    worktreePath ? `独立 Git worktree: ${worktreePath}` : "Git worktree: 未使用",
-    branch ? `分支: ${branch}` : "",
     task.mode === "read"
       ? "任务模式: 只读。不要修改、创建或删除仓库文件。"
-      : "任务模式: 可写。仅修改验收范围所需文件；不要执行 git commit、git push、git merge、git reset --hard，也不要删除 worktree。保留改动供用户检查。",
+      : "任务模式: 可写。同目录/父子目录写串行；仅改验收所需文件；禁 git commit/push/merge/reset --hard，保留改动供用户检查（worktree 由宿主/CLI 决定）。",
     "不要尝试读取或输出 API Key、OAuth Token、登录缓存等凭证。",
     "</task-environment>",
   ]
@@ -296,12 +289,7 @@ export function serialSlotFree(store: Store, active: ReadonlySet<string>, task: 
 
 function blockTask(store: Store, task: TeamTask, upstreamIds: string[]): void {
   const reason = `上游任务未成功，已跳过：${upstreamIds.join(", ")}`
-  store.appendEvent(task.id, {
-    type: "status",
-    role: "system",
-    text: reason,
-    data: { blockedByUpstream: upstreamIds },
-  })
+  store.appendEvent(task.id, ev("status", "system", reason, { blockedByUpstream: upstreamIds }))
   void store
     .updateTask(
       task.id,
@@ -388,7 +376,6 @@ export interface PreparedDelegateTask {
   task: LocalTask
   skills: SelectedSkill[]
   allowedRoots: string[]
-  worktreeRequested: boolean
 }
 
 export interface PreparedDelegateBatch {
@@ -398,7 +385,7 @@ export interface PreparedDelegateBatch {
 
 /**
  * delegate 的参数校验与任务构建（不写盘、不调度）。
- * `validateCwd` 由调用方注入，避免 task-scheduler 静态依赖 task-worktree（会造成循环导入）。
+ * `validateCwd` 由调用方注入，避免 task-scheduler 静态依赖 runtime/workspace-guard（会造成循环导入）。
  */
 export async function prepareDelegateBatch(input: {
   store: Store
@@ -443,18 +430,15 @@ export async function prepareDelegateBatch(input: {
     const resolvedId = member ? member.providerId : requestedId
     if (!resolvedId || resolvedId === "auto") {
       if (config.selectionMode === "manual") throw new Error("selectionMode=manual 时必须显式指定 providerId")
-      const wantWsl = process.platform === "win32" && (item.cwd || context.cwd || process.cwd()).trim().startsWith("/")
-      provider = chooseAutoProvider(config.providers, allTasks, wantWsl) ?? undefined
-      if (!provider) throw new Error(wantWsl ? "没有已启用的 WSL CLI" : "没有已启用的 Windows/本机 CLI")
+      provider = chooseAutoProvider(config.providers, allTasks) ?? undefined
+      if (!provider) throw new Error("没有已启用的本机 CLI")
     } else {
       provider = config.providers[resolvedId]
       if (!provider) throw new Error(`未知 providerId: ${resolvedId}`)
       if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
     }
 
-    const cwd = isWslCommand(provider.custom?.executable?.trim() || provider.executable)
-      ? await (await import("./wsl.js")).validateWslCwd(item.cwd || context.cwd || process.cwd(), [context.cwd, ...(context.additionalDirectories ?? []), ...(context.workspaceRoots ?? [])])
-      : await validateCwd(item.cwd || context.cwd || process.cwd(), context)
+    const cwd = await validateCwd(item.cwd || context.cwd || process.cwd(), context)
     const requestedModel = typeof item.model === "string"
       ? assertPlainText(item.model, `tasks[${index}].model`, 200).trim()
       : ""
@@ -478,7 +462,6 @@ export async function prepareDelegateBatch(input: {
       : []
     const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
     const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
-    const worktreeRequested = item.worktree !== false
     const taskId = taskIds[index]
     const scopePaths = parseScopePaths(item.scopePaths)
     const modelSnapshot = model
@@ -534,7 +517,7 @@ export async function prepareDelegateBatch(input: {
       origin: item.origin === "chat" ? "chat" : "delegate",
     }
     if (member) task.memberSnapshot = freezeMemberSnapshot(member, nowIso())
-    prepared.push({ task, skills, allowedRoots: roots, worktreeRequested })
+    prepared.push({ task, skills, allowedRoots: roots })
   }
 
   warnScopeOverlaps(store, prepared.map((item) => item.task), allTasks)
@@ -550,41 +533,7 @@ export async function prepareDelegateBatch(input: {
   return { run, prepared }
 }
 
-export class CwdLockQueue {
-  private locks = new Map<string, Promise<void>>()
-  private waiters = new Map<string, number>()
-
-  totalWaiters(): number {
-    return [...this.waiters.values()].reduce((sum, value) => sum + value, 0)
-  }
-
-  async acquire(key: string): Promise<() => void> {
-    const tail = this.locks.get(key) ?? Promise.resolve()
-    let releaseCurrent: () => void = () => undefined
-    const current = new Promise<void>((resolve) => {
-      releaseCurrent = resolve
-    })
-    const chained = tail.then(() => current)
-    this.locks.set(key, chained)
-    this.waiters.set(key, (this.waiters.get(key) ?? 0) + 1)
-    try {
-      await tail
-    } finally {
-      const remaining = (this.waiters.get(key) ?? 1) - 1
-      if (remaining > 0) this.waiters.set(key, remaining)
-      else this.waiters.delete(key)
-    }
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      releaseCurrent()
-      if (this.locks.get(key) === chained) this.locks.delete(key)
-    }
-  }
-}
-
-/** 范围重叠只预警不阻断：Git worktree 仍隔离工作区。 */
+/** 范围重叠只预警不阻断：同目录及父子目录写任务由写锁队列串行执行。 */
 export function warnScopeOverlaps(store: Store, batch: TeamTask[], existing: TeamTask[]): void {
   const batchIds = new Set(batch.map((task) => task.id))
   const runningEdits = existing.filter(

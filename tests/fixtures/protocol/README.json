@@ -28,6 +28,14 @@
       "capabilityVerified": "documented",
       "covers": ["init", "auth", "models", "permission_denials", "error", "usage"],
       "notes": "ACP 1.5.25 permission/update frames are live-captured separately in ../acp-permission-capture.json; these headless NDJSON frames are synthesized/schema-derived for drift testing and do NOT certify headless usage."
+    },
+    "opencode2_6_7": {
+      "file": "opencode-2.6.7.jsonl",
+      "origin": "live-captured",
+      "cliVersionAnchor": "2.6.7",
+      "capabilityVerified": "captured",
+      "covers": ["step_start", "text", "step_finish", "error"],
+      "notes": "Real OpenCode v2.6.7 NDJSON frames captured on this machine (3 success frames from a free model + 2 real error frames: invalid-model and provider.no-route). Session/part/message ids and snapshot hashes are redacted to [REDACTED]. The AI-SDK { error: { name, data: { message, ref, statusCode } } } shape is schema-derived from the 0.26 review and exercised in tests/v026-opencode-error.test.mjs (NOT live-captured)."
     }
   }
 }

@@ -244,12 +244,11 @@ export function createCore(options: CoreInitOptions): CoreApi {
     // dispatch does not pay the lazy module parse cost (does not block startup).
     const preloadTimer = setTimeout(() => {
       if (closing) return
+      // skills/adapters are already in core's static graph; warm only lazy runtime chunks.
       void Promise.all([
         import("./task-headless.js"),
-        import("./adapters.js"),
         import("./models.js"),
         import("./task-acp.js"),
-        import("./skills.js"),
       ]).catch(() => undefined)
     }, 0)
     preloadTimer.unref()

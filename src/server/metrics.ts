@@ -26,7 +26,6 @@ export interface DispatchStageMetrics {
   validateMs: number
   modelCheckMs: number
   skillsMs: number
-  worktreeMs: number
   spawnMs: number
   firstParsedEventMs: number
   /** Time from the task's createdAt timestamp to the observed child spawn. */
@@ -46,7 +45,6 @@ export function recordDispatchStages(paths: MetricsTarget, stages: DispatchStage
     validateMs: roundMs(stages.validateMs),
     modelCheckMs: roundMs(stages.modelCheckMs),
     skillsMs: roundMs(stages.skillsMs),
-    worktreeMs: roundMs(stages.worktreeMs),
     spawnMs: roundMs(stages.spawnMs),
     firstParsedEventMs: roundMs(stages.firstParsedEventMs),
     ...(stages.createdAtToSpawnMs !== undefined ? { createdAtToSpawnMs: roundMs(stages.createdAtToSpawnMs) } : {}),

@@ -20,7 +20,7 @@ import {
   type PendingApprovalEntry,
   type TaskRuntime,
 } from "./task-scheduler.js"
-import { formatError, isRecord, nowIso, randomId } from "./util.js"
+import { ev, formatError, isRecord, nowIso, randomId } from "./util.js"
 
 export function detectApprovalPrompt(
   line: string,
@@ -164,7 +164,6 @@ export async function approveTask(
     tool: entry.tool,
     target: entry.target,
     taskCwd: task.cwd,
-    worktreePath: task.worktreePath,
     channel: entry.channel,
   })
 
@@ -183,18 +182,13 @@ export async function approveTask(
       blockedByGuard: true,
     })
     await store.appendApprovalAudit(blockedRecord as unknown as Record<string, unknown>).catch(() => undefined)
-    store.appendEvent(taskId, {
-      type: "status",
-      role: "system",
-      text: `高危栅栏已拦截宿主放行：${formatError(guardError)}`,
-      data: {
+    store.appendEvent(taskId, ev("status", "system", `高危栅栏已拦截宿主放行：${formatError(guardError)}`, {
         kind: "approval_blocked_by_guard",
         approvalId: entry.id,
         actor,
         riskLevel: classification.riskLevel,
         reasons: classification.reasons,
-      },
-    })
+      }))
     throw guardError
   }
 
@@ -257,14 +251,9 @@ export async function approveTask(
     decision === "allow" ? "授权通过，继续执行" : "已拒绝授权",
   )
   const actorLabel = actor === "host" ? "宿主代理" : "用户"
-  store.appendEvent(taskId, {
-    type: "status",
-    role: "system",
-    text:
-      decision === "allow"
+  store.appendEvent(taskId, ev("status", "system", decision === "allow"
         ? `${actorLabel}允许了一次 CLI 授权请求（${classification.riskLevel}）`
-        : `${actorLabel}拒绝了 CLI 授权请求（${classification.riskLevel}）`,
-    data: {
+        : `${actorLabel}拒绝了 CLI 授权请求（${classification.riskLevel}）`, {
       kind: "approval_resolved",
       approvalId: entry.id,
       approvalDecision: decision,
@@ -274,8 +263,7 @@ export async function approveTask(
       hostAssessment,
       note: note ? clamp(note, 500) : undefined,
       ...(opts.batchDigest ? { batchDigest: opts.batchDigest } : {}),
-    },
-  })
+    }))
   return store.getTask(taskId) as TeamTask
 }
 
@@ -324,18 +312,13 @@ export async function hostReviewApproval(
   entry.escalatedToUser = true
   entry.actor = "host"
   await syncTaskApprovals(store, input.taskId, runtime)
-  store.appendEvent(input.taskId, {
-    type: "status",
-    role: "system",
-    text: `宿主已升级至用户审批：${assessment}`,
-    data: {
+  store.appendEvent(input.taskId, ev("status", "system", `宿主已升级至用户审批：${assessment}`, {
       kind: "approval_escalated",
       approvalId: entry.id,
       actor: "host",
       riskLevel: entry.classification.riskLevel,
       hostAssessment: assessment,
-    },
-  })
+    }))
   return store.getTask(input.taskId) as TeamTask
 }
 
@@ -455,7 +438,6 @@ export function enqueueApproval(
     tool: spec.tool,
     target: spec.target,
     taskCwd: task.cwd,
-    worktreePath: task.worktreePath,
     channel: spec.channel,
   })
   const entry: PendingApprovalEntry = {
@@ -479,20 +461,14 @@ export function enqueueApproval(
   runtime.pendingApprovals.push(entry)
   void syncTaskApprovals(store, taskId, runtime)
   const publicApproval = toPublicApproval(entry)
-  store.appendEvent(taskId, {
-    type: "status",
-    role: "system",
-    text:
-      spec.suggestedAllowRule
+  store.appendEvent(taskId, ev("status", "system", spec.suggestedAllowRule
         ? `CLI 请求授权（${classification.riskLevel}）：${spec.question}（可在全局 allow 中加入 ${spec.suggestedAllowRule} 以减少弹窗）`
-        : `CLI 请求授权（${classification.riskLevel}）：${spec.question}`,
-    data: {
+        : `CLI 请求授权（${classification.riskLevel}）：${spec.question}`, {
       ...spec.acpEventData,
       approval: publicApproval,
       riskLevel: classification.riskLevel,
       riskReasons: classification.reasons,
-    },
-  })
+    }))
   return entry
 }
 

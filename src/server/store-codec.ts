@@ -7,7 +7,6 @@ import type {
   TeamRun,
   TeamTask,
   WatchdogPrompt,
-  WorktreeMergeState,
 } from "../shared/types.js"
 import { normalizeCliInvocationError } from "../shared/cli-error.js"
 import { normalizeTaskUsage } from "../shared/usage.js"
@@ -33,19 +32,27 @@ export const COMPACT_RESULT_CHARS = 1000
 
 export type PersistedTask = Omit<TeamTask, "events"> & { events?: TaskEvent[] }
 
+const s = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined)
+const n = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined)
+const strArr = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined)
+const one = <T extends string>(v: unknown, a: readonly T[]): T | undefined => (a.includes(v as T) ? (v as T) : undefined)
+const stripU = <T extends Record<string, unknown>>(o: T): T => {
+  for (const k in o) if (o[k] === undefined) delete o[k]
+  return o
+}
+
 export function normalizeTask(raw: unknown): TeamTask | null {
   if (!isRecord(raw)) return null
   if (typeof raw.id !== "string" || typeof raw.runId !== "string" || typeof raw.providerId !== "string") return null
   if (typeof raw.title !== "string" || typeof raw.prompt !== "string" || typeof raw.cwd !== "string") return null
-  const status = raw.status
-  const allowed = new Set(["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"])
+  const allowed = ["queued", "running", "waiting_approval", "succeeded", "failed", "cancelled", "interrupted", "blocked_by_upstream"] as const
   const events = Array.isArray(raw.events)
     ? raw.events.filter(isRecord).map((item) => ({
-        seq: typeof item.seq === "number" ? item.seq : 0,
-        at: typeof item.at === "string" ? item.at : nowIso(),
-        type: (typeof item.type === "string" ? item.type : "raw") as TaskEvent["type"],
-        role: typeof item.role === "string" ? (item.role as TaskEvent["role"]) : undefined,
-        text: typeof item.text === "string" ? item.text : "",
+        seq: n(item.seq) ?? 0,
+        at: s(item.at) ?? nowIso(),
+        type: (s(item.type) ?? "raw") as TaskEvent["type"],
+        role: s(item.role) as TaskEvent["role"] | undefined,
+        text: s(item.text) ?? "",
         data: isRecord(item.data) ? item.data : undefined,
         cliError: normalizeCliInvocationError(item.cliError),
       }))
@@ -57,67 +64,49 @@ export function normalizeTask(raw: unknown): TeamTask | null {
   const task: TeamTask = {
     id: raw.id,
     runId: raw.runId,
-    sessionId: typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId.slice(0, 200) : undefined,
+    sessionId: raw.sessionId ? s(raw.sessionId)?.slice(0, 200) || undefined : undefined,
     providerId: raw.providerId,
-    providerName: typeof raw.providerName === "string" ? raw.providerName : raw.providerId,
-    title: typeof raw.title === "string" ? raw.title : "",
-    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+    providerName: s(raw.providerName) ?? raw.providerId,
+    title: s(raw.title) ?? "",
+    prompt: s(raw.prompt) ?? "",
     mode: raw.mode === "edit" ? "edit" : "read",
-    model: typeof raw.model === "string" ? raw.model : "",
-    reasoningEffort: typeof raw.reasoningEffort === "string" ? raw.reasoningEffort : undefined,
-    contextWindow: typeof raw.contextWindow === "string" ? raw.contextWindow : undefined,
-    status: allowed.has(String(status)) ? (status as TeamTask["status"]) : "interrupted",
-    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
-    startedAt: typeof raw.startedAt === "string" ? raw.startedAt : undefined,
-    finishedAt: typeof raw.finishedAt === "string" ? raw.finishedAt : undefined,
+    model: s(raw.model) ?? "",
+    reasoningEffort: s(raw.reasoningEffort),
+    contextWindow: s(raw.contextWindow),
+    status: one(raw.status, allowed) ?? "interrupted",
+    createdAt: s(raw.createdAt) ?? nowIso(),
+    startedAt: s(raw.startedAt),
+    finishedAt: s(raw.finishedAt),
     cwd: raw.cwd,
-    worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
-    branch: typeof raw.branch === "string" ? raw.branch : undefined,
-    providerSessionId: typeof raw.providerSessionId === "string" ? raw.providerSessionId : undefined,
+    providerSessionId: s(raw.providerSessionId),
     resumeMode: raw.resumeMode === "native" || raw.resumeMode === "context" ? raw.resumeMode : "none",
-    skillIds: Array.isArray(raw.skillIds) ? raw.skillIds.filter((id): id is string => typeof id === "string") : [],
-    injectedSkills: Array.isArray(raw.injectedSkills)
-      ? raw.injectedSkills.filter((id): id is string => typeof id === "string")
-      : [],
+    skillIds: strArr(raw.skillIds) ?? [],
+    injectedSkills: strArr(raw.injectedSkills) ?? [],
     events,
     approval: normalizeApproval(raw.approval),
     pendingApprovals: Array.isArray(raw.pendingApprovals)
       ? raw.pendingApprovals.map(normalizeApproval).filter((item): item is TaskApproval => item !== undefined)
       : undefined,
     degradedParams: normalizeDegradedParams(raw.degradedParams),
-    result: typeof raw.result === "string" ? raw.result : undefined,
-    error: typeof raw.error === "string" ? raw.error : undefined,
-    exitCode: typeof raw.exitCode === "number" ? raw.exitCode : undefined,
-    progress: {
-      phase,
-      label: typeof progress.label === "string" ? progress.label : "",
-    },
+    result: s(raw.result),
+    error: s(raw.error),
+    exitCode: n(raw.exitCode),
+    progress: { phase, label: s(progress.label) ?? "" },
     // Legacy records have no dependency data: empty deps, standalone, first attempt.
     dependsOn: normalizeDependsOn(raw.dependsOn),
-    order: typeof raw.order === "number" && Number.isInteger(raw.order) ? raw.order : undefined,
+    order: n(raw.order) !== undefined && Number.isInteger(raw.order) ? (raw.order as number) : undefined,
     executionMode: normalizeExecutionMode(raw.executionMode),
     attempt: normalizeAttempt(raw.attempt),
-    blockedByUpstream: Array.isArray(raw.blockedByUpstream)
-      ? normalizeDependsOn(raw.blockedByUpstream)
-      : undefined,
+    blockedByUpstream: Array.isArray(raw.blockedByUpstream) ? normalizeDependsOn(raw.blockedByUpstream) : undefined,
     permissionDenials: normalizePermissionDenials(raw.permissionDenials),
-    // Frozen member facts of the dispatch; later member edits never rewrite them.
     memberSnapshot: normalizeMemberSnapshot(raw.memberSnapshot),
   }
-  // 0.14.0：兼容保留尚未进入共享类型的归属/作用域字段。
-  if (typeof raw.ownerPid === "number") task.ownerPid = raw.ownerPid
-  if (typeof raw.ownerStartTime === "string") task.ownerStartTime = raw.ownerStartTime
-  if (typeof raw.instanceNumber === "number") task.instanceNumber = raw.instanceNumber
-  const strings = (value: unknown): string[] | undefined =>
-    Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined
-  const scopePaths = strings(raw.scopePaths)
-  const modifiedFiles = strings(raw.modifiedFiles)
-  const crossModifiedFiles = strings(raw.crossModifiedFiles)
-  if (scopePaths) task.scopePaths = scopePaths
-  if (modifiedFiles) task.modifiedFiles = modifiedFiles
-  if (crossModifiedFiles) task.crossModifiedFiles = crossModifiedFiles
-  if (isRecord(raw.mergeState) && (raw.mergeState.status === "merged" || raw.mergeState.status === "reverted")) {
-    task.mergeState = raw.mergeState as unknown as WorktreeMergeState
+  for (const key of ["ownerPid", "ownerStartTime", "instanceNumber"] as const) {
+    if (typeof raw[key] === (key === "ownerStartTime" ? "string" : "number")) (task as unknown as Record<string, unknown>)[key] = raw[key]
+  }
+  for (const key of ["scopePaths", "modifiedFiles", "crossModifiedFiles"] as const) {
+    const arr = strArr(raw[key])
+    if (arr) task[key] = arr
   }
   // 0.21.0：看门狗提示、终止标记与模型元数据快照；旧 task JSON 缺省时保持未设置。
   // 只有“仍在等待决定”的任务才允许带提示：取消/中断/失败/已完成的任务即使旧
@@ -137,17 +126,15 @@ export function normalizeTask(raw: unknown): TeamTask | null {
   if (raw.watchdogTerminated === true) task.watchdogTerminated = true
   if (isRecord(raw.modelSnapshot) && typeof raw.modelSnapshot.model === "string") {
     const ms = raw.modelSnapshot
-    const billing = ms.billing === "free" || ms.billing === "paid" || ms.billing === "unknown" ? ms.billing : undefined
-    const contextSource = ms.contextSource === "user" || ms.contextSource === "config" || ms.contextSource === "unknown" ? ms.contextSource : undefined
-    const snapshot: TaskModelSnapshot = {
+    const snapshot: TaskModelSnapshot = stripU({
       model: String(ms.model),
-      ...(billing ? { billing } : {}),
-      ...(typeof ms.billingSource === "string" ? { billingSource: ms.billingSource } : {}),
-      ...(typeof ms.contextMax === "number" && Number.isFinite(ms.contextMax) ? { contextMax: ms.contextMax } : {}),
-      ...(contextSource ? { contextSource } : {}),
-      ...(typeof ms.source === "string" ? { source: ms.source } : {}),
-      ...(typeof ms.frozenAt === "string" ? { frozenAt: ms.frozenAt } : {}),
-    }
+      billing: one(ms.billing, ["free", "paid", "unknown"] as const),
+      billingSource: s(ms.billingSource),
+      contextMax: typeof ms.contextMax === "number" && Number.isFinite(ms.contextMax) ? ms.contextMax : undefined,
+      contextSource: one(ms.contextSource, ["user", "config", "unknown"] as const),
+      source: s(ms.source),
+      frozenAt: s(ms.frozenAt),
+    }) as TaskModelSnapshot
     task.modelSnapshot = snapshot
   }
   // S2-3：旧任务没有 usage 字段时保持 undefined，不强填假零。
@@ -164,12 +151,12 @@ export function normalizePermissionDenials(raw: unknown): PermissionDenial[] | u
     denials.push({
       kind: "permission_denied",
       action: item.action,
-      displayName: typeof item.displayName === "string" ? item.displayName : undefined,
-      tool: typeof item.tool === "string" ? item.tool : undefined,
-      target: typeof item.target === "string" ? item.target : undefined,
-      suggestedRule: typeof item.suggestedRule === "string" ? item.suggestedRule : undefined,
+      displayName: s(item.displayName),
+      tool: s(item.tool),
+      target: s(item.target),
+      suggestedRule: s(item.suggestedRule),
       source: item.source === "stderr" ? "stderr" : "result",
-      at: typeof item.at === "string" ? item.at : nowIso(),
+      at: s(item.at) ?? nowIso(),
     })
   }
   return denials.length ? denials : undefined
@@ -185,8 +172,8 @@ export function normalizeDegradedParams(raw: unknown): ParamDegradation[] | unde
     list.push({
       field: item.field,
       from: item.from,
-      to: typeof item.to === "string" ? item.to : "",
-      reason: typeof item.reason === "string" ? item.reason : "",
+      to: s(item.to) ?? "",
+      reason: s(item.reason) ?? "",
     })
   }
   return list.length ? list : undefined
@@ -194,42 +181,35 @@ export function normalizeDegradedParams(raw: unknown): ParamDegradation[] | unde
 
 export function normalizeApproval(raw: unknown): TaskApproval | undefined {
   if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.question !== "string") return undefined
-  const status = raw.status === "approved" || raw.status === "denied" ? raw.status : "pending"
-  const decision = raw.decision === "allow" || raw.decision === "deny" ? raw.decision : undefined
-  const riskLevel = raw.riskLevel === "low_risk" || raw.riskLevel === "high_risk" ? raw.riskLevel : undefined
-  const actor = raw.actor === "host" || raw.actor === "user" ? raw.actor : undefined
-  const riskReasons = Array.isArray(raw.riskReasons)
-    ? raw.riskReasons.filter((item): item is string => typeof item === "string" && item.length > 0)
-    : undefined
+  const status = one(raw.status, ["approved", "denied"] as const) ?? "pending"
+  const riskReasons = strArr(raw.riskReasons)?.filter((x) => x.length > 0)
   return {
+    ...stripU({
+      riskLevel: one(raw.riskLevel, ["low_risk", "high_risk"] as const),
+      riskReasons: riskReasons?.length ? riskReasons : undefined,
+      hostAssessment: s(raw.hostAssessment) || undefined,
+      actor: one(raw.actor, ["host", "user"] as const),
+      escalatedToUser: raw.escalatedToUser === true ? true : undefined,
+      batchDigest: s(raw.batchDigest) || undefined,
+    }),
     id: raw.id,
     question: raw.question,
-    command: typeof raw.command === "string" ? raw.command.slice(0, 4000) : undefined,
+    command: s(raw.command)?.slice(0, 4000),
     status,
-    requestedAt: typeof raw.requestedAt === "string" ? raw.requestedAt : nowIso(),
-    resolvedAt: typeof raw.resolvedAt === "string" ? raw.resolvedAt : undefined,
-    decision,
-    ...(riskLevel ? { riskLevel } : {}),
-    ...(riskReasons?.length ? { riskReasons } : {}),
-    ...(typeof raw.hostAssessment === "string" && raw.hostAssessment ? { hostAssessment: raw.hostAssessment } : {}),
-    ...(actor ? { actor } : {}),
-    ...(raw.escalatedToUser === true ? { escalatedToUser: true } : {}),
-    ...(typeof raw.batchDigest === "string" && raw.batchDigest ? { batchDigest: raw.batchDigest } : {}),
-  }
+    requestedAt: s(raw.requestedAt) ?? nowIso(),
+    resolvedAt: s(raw.resolvedAt),
+    decision: one(raw.decision, ["allow", "deny"] as const),
+  } as TaskApproval
 }
 
 export function normalizeRun(raw: unknown): TeamRun | null {
-  if (!isRecord(raw)) return null
-  if (typeof raw.id !== "string") return null
-  const status = ["running", "completed", "failed", "cancelled"].includes(String(raw.status))
-    ? (raw.status as TeamRun["status"])
-    : "running"
+  if (!isRecord(raw) || typeof raw.id !== "string") return null
   return {
     id: raw.id,
-    title: typeof raw.title === "string" ? raw.title : raw.id,
-    createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso(),
-    taskIds: Array.isArray(raw.taskIds) ? raw.taskIds.filter((id): id is string => typeof id === "string") : [],
-    status,
+    title: s(raw.title) ?? raw.id,
+    createdAt: s(raw.createdAt) ?? nowIso(),
+    taskIds: strArr(raw.taskIds) ?? [],
+    status: one(raw.status, ["running", "completed", "failed", "cancelled"] as const) ?? "running",
     executionMode: normalizeExecutionMode(raw.executionMode),
   }
 }

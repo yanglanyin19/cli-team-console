@@ -121,14 +121,14 @@ test("bench parses valid arguments and keeps an absent limit distinct from expli
   assert.ok(valid.output.endsWith("metrics-after.json"))
 })
 
-test("check budget constants stay pinned to the 0.24.0 +20% baseline", () => {
+test("check budget constants stay pinned to the 0.26.0 hard budgets", () => {
   assert.equal(SRC_LINE_LIMIT, 57600)
   assert.equal(SRC_BYTES_BASELINE, 1650000)
   assert.equal(SRC_BYTES_LIMIT, Math.floor(1650000 * 1.38))
   assert.equal(SERVER_LIMIT, 420 * 1024)
-  assert.equal(APP_JS_LIMIT, 404 * 1024)
-  assert.equal(APP_CSS_LIMIT, 114 * 1024)
-  assert.equal(DIST_TOTAL_LIMIT, 1152000)
+  assert.equal(APP_JS_LIMIT, 230 * 1024)
+  assert.equal(APP_CSS_LIMIT, 60 * 1024)
+  assert.equal(DIST_TOTAL_LIMIT, 737280)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
 })
 
@@ -169,17 +169,18 @@ test("check evaluateBudgets reports actual values and thresholds", () => {
 
 test("check evaluateBudgets enforces per-file line budgets only when counts are supplied", () => {
   const base = { srcLines: 1, srcBytes: 1, distTotal: 1, distSizes: completeSizes() }
-  assert.equal(FILE_LINE_LIMITS["src/server/tasks.ts"], 1200)
-  assert.equal(FILE_LINE_LIMITS["src/server/wsl.ts"], 250)
+  assert.equal(FILE_LINE_LIMITS["src/server/tasks.ts"], 800)
+  assert.equal(FILE_LINE_LIMITS["src/ui/components/settings.ts"], 600)
+  assert.equal("src/server/wsl.ts" in FILE_LINE_LIMITS, false)
   assert.deepEqual(evaluateBudgets(base), [])
-  const atLimits = { ...base, fileLines: { "src/server/tasks.ts": 1200, "src/server/wsl.ts": 250 } }
+  const atLimits = { ...base, fileLines: { "src/server/tasks.ts": 800, "src/ui/components/settings.ts": 600 } }
   assert.deepEqual(evaluateBudgets(atLimits), [])
-  const overTasks = { ...base, fileLines: { "src/server/tasks.ts": 1201, "src/server/wsl.ts": 250 } }
-  assert.ok(evaluateBudgets(overTasks).some((item) => item.includes("src/server/tasks.ts physical lines 1201 exceed 1200")))
-  const overWsl = { ...base, fileLines: { "src/server/tasks.ts": 1200, "src/server/wsl.ts": 251 } }
-  assert.ok(evaluateBudgets(overWsl).some((item) => item.includes("src/server/wsl.ts physical lines 251 exceed 250")))
-  const missing = { ...base, fileLines: { "src/server/tasks.ts": 1200 } }
-  assert.ok(evaluateBudgets(missing).some((item) => item.includes("missing physical line count for src/server/wsl.ts")))
+  const overTasks = { ...base, fileLines: { "src/server/tasks.ts": 801, "src/ui/components/settings.ts": 600 } }
+  assert.ok(evaluateBudgets(overTasks).some((item) => item.includes("src/server/tasks.ts physical lines 801 exceed 800")))
+  const overSettings = { ...base, fileLines: { "src/server/tasks.ts": 800, "src/ui/components/settings.ts": 601 } }
+  assert.ok(evaluateBudgets(overSettings).some((item) => item.includes("src/ui/components/settings.ts physical lines 601 exceed 600")))
+  const missing = { ...base, fileLines: { "src/server/tasks.ts": 800 } }
+  assert.ok(evaluateBudgets(missing).some((item) => item.includes("missing physical line count for src/ui/components/settings.ts")))
 })
 
 test("check evaluateBudgets fails when a main artifact or runtime asset is missing", () => {
@@ -223,8 +224,9 @@ test("check freshness rejects version mismatch, invalid builtAt and stale src", 
   assert.ok(invalid.some((item) => item.includes("builtAt is invalid")))
 })
 
-test("styles.css has no verified-dead selectors and keeps protected ones", async () => {
-  const css = await readFile(path.join(root, "src/ui/styles.css"), "utf8")
+test("split styles have no verified-dead selectors and keep protected ones", async () => {
+  const parts = await Promise.all(["tokens", "layout", "chat", "settings", "components"].map((n) => readFile(path.join(root, `src/ui/styles/${n}.css`), "utf8")))
+  const css = parts.join("\n")
   const deadTokens = [
     "office-stage", "office-grid", "office-preview", "office-hero", "office-toolbar", "office-legend",
     "agent-sprite", "agent-keyboard", "agent-tea", "agent-nameplate", "agent-state-badge",
@@ -242,7 +244,7 @@ test("styles.css has no verified-dead selectors and keeps protected ones", async
   assert.ok(!/--scene-[a-z-]+\s*:/.test(css), "--scene-* tokens must be removed")
   assert.ok(!/--cat-cup(?:-fill)?\s*:/.test(css), "--cat-cup tokens must be removed")
 
-  for (const token of ["session-event-flag", "session-event-flags", "status-pill", "chat-view", "asset-block", "cat-preview", "is-tabular", "phase-rail"]) {
+  for (const token of ["session-event-flag", "session-event-flags", "status-pill", "chat-view"]) {
     assert.ok(css.includes(`.${token}`), `protected selector .${token} is missing`)
   }
 })

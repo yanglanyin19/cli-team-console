@@ -14,7 +14,6 @@ import { assertValidAppNonce } from "./runtime-auth.js"
 import { readUiResource, uiResourceListEntry, UI_RESOURCE_URI, UI_MIME_TYPE } from "./ui.js"
 import { formatError, isRecord, oneLine } from "./util.js"
 import { dispatchTool } from "./tools/dispatch.js"
-import { reviewTool } from "./tools/review.js"
 import { adminTool } from "./tools/admin.js"
 import { toolDefinitions } from "./tools/schemas.js"
 import {
@@ -62,7 +61,6 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   team_provider_remove: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_config_get: READ_POLICY,
   team_config_set: { mutating: true, appOnlyWrite: true, owner: "none" },
-  team_wsl_discover: READ_POLICY,
   team_skill_catalog: READ_POLICY,
   team_chat_resources: READ_POLICY,
   team_chat_close: { mutating: true, appOnlyWrite: true, owner: "task" },
@@ -73,10 +71,6 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   open_team_dashboard: READ_POLICY,
   open_team_global: READ_POLICY,
   open_team_thread: READ_POLICY,
-  team_review_changes: { ...READ_POLICY, owner: "task" },
-  team_merge_preview: { ...READ_POLICY, owner: "task" },
-  team_merge_apply: { mutating: true, appOnlyWrite: true, owner: "task" },
-  team_merge_undo: { mutating: true, appOnlyWrite: true, owner: "task" },
   team_playbook_list: READ_POLICY,
   team_playbook_run: WRITE_POLICY,
   team_doctor: READ_POLICY,
@@ -180,8 +174,6 @@ export async function callTool(
     assertToolPolicy(name, policy, args, context, deps, argNonce)
     const dispatched = await dispatchTool(name, args, context, deps, refreshMs)
     if (dispatched !== undefined) return dispatched
-    const reviewed = await reviewTool(name, args, context, deps)
-    if (reviewed !== undefined) return reviewed
     const administered = await adminTool(name, args, context, deps)
     if (administered !== undefined) return administered
     return fail(`未知工具: ${name}`)

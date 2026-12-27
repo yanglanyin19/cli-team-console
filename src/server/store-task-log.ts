@@ -23,6 +23,8 @@ export const LOG_FLUSH_MAX_ITEMS = 32
 export const LOG_FLUSH_MAX_BYTES = 64 * 1024
 /** Detail/task-log tail reads are capped at 256KB (V16). */
 export const TASK_LOG_TAIL_BYTES = 256 * 1024
+/** Single JSONL line cap; oversized or binary-NUL lines are skipped (OOM guard). */
+export const MAX_LOG_LINE_BYTES = 256 * 1024
 /** watchdog-signals.jsonl rotates once it would exceed 4MB (V18). */
 export const WATCHDOG_SIGNAL_LOG_MAX_BYTES = 4 * 1024 * 1024
 /** Defer signals are sampled to at most one write per 5 seconds (V28). */
@@ -51,9 +53,26 @@ export function boundEvent(event: TaskEvent): TaskEvent {
   }
 }
 
+/** Yield only bounded, non-binary lines without ever slicing an oversized line. */
+function* safeLogLines(text: string): Generator<string> {
+  let start = 0
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start)
+    const end = nl === -1 ? text.length : nl
+    const lineEnd = end > start && text.charCodeAt(end - 1) === 13 ? end - 1 : end
+    // Character count <= byte cap bounds the slice before checking UTF-8 bytes.
+    if (lineEnd > start && lineEnd - start <= MAX_LOG_LINE_BYTES) {
+      const line = text.slice(start, lineEnd)
+      if (!/\0{2,}/.test(line) && Buffer.byteLength(line, "utf8") <= MAX_LOG_LINE_BYTES) yield line
+    }
+    if (nl === -1) break
+    start = nl + 1
+  }
+}
+
 export function parseLogEvents(text: string): TaskEvent[] {
   const events: TaskEvent[] = []
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of safeLogLines(text)) {
     if (!line.trim()) continue
     try {
       const parsed = JSON.parse(line)
@@ -67,16 +86,23 @@ export function parseLogEvents(text: string): TaskEvent[] {
   return events
 }
 
-/** Read at most `maxBytes` from the end of a file (or the whole file when smaller). */
+/** Read at most `maxBytes` (hard-capped) from the end of a file, skipping garbage lines. */
 export async function readTaskLogTail(file: string, maxBytes = TASK_LOG_TAIL_BYTES): Promise<string> {
+  const limit = Math.max(1, Math.min(maxBytes, MAX_LOG_LINE_BYTES * 4))
   try {
     const info = await stat(file)
-    if (info.size <= maxBytes) return await readFile(file, "utf8")
+    if (info.size <= 0) return ""
+    if (info.size <= limit) {
+      return [...safeLogLines(await readFile(file, "utf8"))].join("\n")
+    }
     const handle = await open(file, "r")
     try {
-      const buffer = Buffer.alloc(maxBytes)
-      await handle.read(buffer, 0, maxBytes, info.size - maxBytes)
-      return buffer.toString("utf8")
+      const buffer = Buffer.alloc(limit)
+      const { bytesRead } = await handle.read(buffer, 0, limit, info.size - limit)
+      // Drop the leading partial line: its beginning (possibly a huge line) is absent.
+      const firstNewline = buffer.subarray(0, bytesRead).indexOf(10)
+      const start = firstNewline === -1 ? bytesRead : firstNewline + 1
+      return [...safeLogLines(buffer.toString("utf8", start, bytesRead))].join("\n")
     } finally {
       await handle.close()
     }
@@ -93,9 +119,9 @@ export interface TaskLogHooks {
 
 /** Owns per-task log buffers, flush queues, sizes, rotation and bounded reads. */
 export class TaskLogManager {
-  private logQueues = new Map<string, Promise<void>>()
-  private logSizes = new Map<string, number>()
-  private logBuffers = new Map<string, { lines: string[]; bytes: number; timer?: NodeJS.Timeout }>()
+  private lQ = new Map<string, Promise<void>>()
+  private lS = new Map<string, number>()
+  private b = new Map<string, { lines: string[]; bytes: number; timer?: NodeJS.Timeout }>()
 
   constructor(
     private readonly paths: ServerPaths,
@@ -103,7 +129,7 @@ export class TaskLogManager {
   ) {}
 
   appendEvent(id: string, event: TaskEvent): Promise<void> {
-    return this.enqueueLogLine(id, `${JSON.stringify(event)}\n`)
+    return this.eLL(id, `${JSON.stringify(event)}\n`)
   }
 
   /**
@@ -111,13 +137,13 @@ export class TaskLogManager {
    * (timer), 32 items, or 64KB. Buffered lines keep their order because every
    * flush is chained onto the same per-task queue.
    */
-  enqueueLogLine(id: string, line: string): Promise<void> {
+  eLL(id: string, line: string): Promise<void> {
     this.hooks.assertWritable()
     const bytes = Buffer.byteLength(line, "utf8")
-    let buffer = this.logBuffers.get(id)
+    let buffer = this.b.get(id)
     if (!buffer) {
       buffer = { lines: [], bytes: 0 }
-      this.logBuffers.set(id, buffer)
+      this.b.set(id, buffer)
     }
     buffer.lines.push(line)
     buffer.bytes += bytes
@@ -135,10 +161,10 @@ export class TaskLogManager {
   }
 
   flush(id: string): Promise<void> {
-    const buffer = this.logBuffers.get(id)
+    const buffer = this.b.get(id)
     if (this.hooks.isReadOnly()) {
       if (buffer?.timer) clearTimeout(buffer.timer)
-      this.logBuffers.delete(id)
+      this.b.delete(id)
       if (buffer?.lines.length) {
         process.stderr.write(
           `cli-team-console: refused to append log for ${id} in read-only mode: ${this.hooks.readOnlyReason() || "read-only"}\n`,
@@ -147,36 +173,36 @@ export class TaskLogManager {
       return Promise.resolve()
     }
     if (!buffer || !buffer.lines.length) {
-      return this.logQueues.get(id)?.catch(() => undefined) ?? Promise.resolve()
+      return this.lQ.get(id)?.catch(() => undefined) ?? Promise.resolve()
     }
     if (buffer.timer) {
       clearTimeout(buffer.timer)
       buffer.timer = undefined
     }
-    this.logBuffers.delete(id)
+    this.b.delete(id)
     const payload = buffer.lines.join("")
     const bytes = buffer.bytes
-    const previous = this.logQueues.get(id) ?? Promise.resolve()
+    const previous = this.lQ.get(id) ?? Promise.resolve()
     const next = previous
       .catch(() => undefined)
       .then(async () => {
         const file = path.join(this.paths.logs, `${id}.jsonl`)
-        let size = this.logSizes.get(id) ?? 0
+        let size = this.lS.get(id) ?? 0
         if (size + bytes > LOG_ROTATE_BYTES) {
-          await this.rotateLog(id)
+          await this.rot(id)
           size = 0
         }
         await appendFile(file, payload, { encoding: "utf8", mode: 0o600 })
-        this.logSizes.set(id, size + bytes)
+        this.lS.set(id, size + bytes)
       })
       .catch((error) => {
         process.stderr.write(`cli-team-console: cannot append log for ${id}: ${formatError(error)}\n`)
       })
-    this.logQueues.set(id, next)
+    this.lQ.set(id, next)
     return next
   }
 
-  private async rotateLog(id: string): Promise<void> {
+  private async rot(id: string): Promise<void> {
     const base = path.join(this.paths.logs, `${id}.jsonl`)
     await unlink(`${base}.${MAX_LOG_ROTATIONS}`).catch(() => undefined)
     for (let index = MAX_LOG_ROTATIONS - 1; index >= 1; index -= 1) {
@@ -187,30 +213,30 @@ export class TaskLogManager {
 
   async flushTask(id: string): Promise<void> {
     await this.flush(id).catch(() => undefined)
-    await this.logQueues.get(id)?.catch(() => undefined)
+    await this.lQ.get(id)?.catch(() => undefined)
   }
 
   async flushAll(): Promise<void> {
-    await Promise.all([...this.logBuffers.keys()].map((id) => this.flush(id).catch(() => undefined)))
-    await Promise.all([...this.logQueues.values()].map((promise) => promise.catch(() => undefined)))
+    await Promise.all([...this.b.keys()].map((id) => this.flush(id).catch(() => undefined)))
+    await Promise.all([...this.lQ.values()].map((promise) => promise.catch(() => undefined)))
   }
 
   /** Synchronous crash flush for buffered log lines; no-op in read-only mode. */
   flushAllSync(): void {
     if (this.hooks.isReadOnly()) return
     try {
-      for (const [id, buffer] of [...this.logBuffers.entries()]) {
+      for (const [id, buffer] of [...this.b.entries()]) {
         if (buffer.timer) clearTimeout(buffer.timer)
         if (!buffer.lines.length) continue
         const file = path.join(this.paths.logs, `${id}.jsonl`)
         try {
           mkdirSync(path.dirname(file), { recursive: true })
           appendFileSync(file, buffer.lines.join(""), { encoding: "utf8", mode: 0o600 })
-          this.logSizes.set(id, (this.logSizes.get(id) ?? 0) + buffer.bytes)
+          this.lS.set(id, (this.lS.get(id) ?? 0) + buffer.bytes)
         } catch (error) {
           process.stderr.write(`cli-team-console: crash flush log ${id} failed: ${formatError(error)}\n`)
         }
-        this.logBuffers.delete(id)
+        this.b.delete(id)
       }
     } catch (error) {
       process.stderr.write(`cli-team-console: crash flush logs failed: ${formatError(error)}\n`)
@@ -225,12 +251,12 @@ export class TaskLogManager {
     const logFile = path.join(this.paths.logs, `${taskId}.jsonl`)
     try {
       const info = await stat(logFile)
-      this.logSizes.set(taskId, info.size)
+      this.lS.set(taskId, info.size)
       if (info.size <= 0) return []
       const text = await readTaskLogTail(logFile, maxBytes)
       return parseLogEvents(text).slice(-maxEvents)
     } catch {
-      this.logSizes.set(taskId, 0)
+      this.lS.set(taskId, 0)
       return []
     }
   }

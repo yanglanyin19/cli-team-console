@@ -90,7 +90,7 @@ test("the app shell is served with CSP and without any CORS header", async () =>
   assert.match(res.headers["content-security-policy"], /default-src 'self'/)
   assert.equal(res.headers["access-control-allow-origin"], undefined)
   assert.ok(res.body.includes("standalone"))
-  assert.ok(res.body.includes('/app.js'), "app.js must be referenced")
+  assert.match(res.body, /\/app(?:\.[a-f0-9]+)?\.js/, "app.js (or content-hashed variant) must be referenced")
   assert.ok(res.body.includes('name="cli-team-standalone"'), "standalone meta marker must be injected")
   assert.ok(!res.body.includes("APP_SCRIPT"), "placeholders must be substituted")
 })

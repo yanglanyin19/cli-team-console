@@ -66,12 +66,11 @@ test("receipt-copy pure dictionary returns plain Chinese copy with zero banned t
   assert.match(detail, /protocolDrift: status=drift/)
 })
 
-test("UI F11/F12 static invariants: no 500ms interval, no duplicate estimate, fixed WSL hint, plain diff copy", async () => {
-  const [settings, taskSession, chat, diffDrawer, model, features] = await Promise.all([
+test("UI F11/F12 static invariants: no 500ms interval, no duplicate estimate, fixed copy, 3 user switches", async () => {
+  const [settings, taskSession, chat, model, features] = await Promise.all([
     readFile(path.join(root, "src/ui/components/settings.ts"), "utf8"),
     readFile(path.join(root, "src/ui/components/task-session.ts"), "utf8"),
     readFile(path.join(root, "src/ui/components/chat.ts"), "utf8"),
-    readFile(path.join(root, "src/ui/components/diff-drawer.ts"), "utf8"),
     readFile(path.join(root, "src/ui/model.ts"), "utf8"),
     readFile(path.join(root, "src/shared/features.ts"), "utf8"),
   ])
@@ -79,15 +78,13 @@ test("UI F11/F12 static invariants: no 500ms interval, no duplicate estimate, fi
   assert.equal(/setInterval\(/.test(settings), false, "settings.ts must not keep redundant 500ms setInterval")
   assert.equal(taskSession.includes("估算 "), false, "task-session.ts must not duplicate token estimate")
   assert.equal(taskSession.includes("checkpoint/resume"), false, "task-session.ts must use plain Chinese instead of checkpoint/resume")
-  assert.equal(chat.includes("展开「更多选项」填写 Linux 目录"), false, "chat.ts WSL hint must point to top cwd bar")
-  assert.equal(diffDrawer.includes("mergeWorktreeReview 默认关闭"), false, "diff-drawer.ts must not show raw switch name")
-  assert.match(diffDrawer, /openFeatureSettings\?\.\("mergeWorktreeReview"\)/)
+  assert.equal(chat.includes("展开「更多选项」填写 Linux 目录"), false, "chat.ts must not keep removed WSL hint")
 
-  // Verify UI_USER_SWITCHES stays <= 5 and synced with USER_FACING_SWITCH_NAMES.
+  // Verify UI_USER_SWITCHES stays <= 3 and synced with USER_FACING_SWITCH_NAMES.
   const uiBlock = model.match(/export const UI_USER_SWITCHES[\s\S]*?=\s*\[([\s\S]*?)\]/)?.[1] ?? ""
   const uiNames = [...uiBlock.matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1])
   const srvBlock = features.match(/export const USER_FACING_SWITCH_NAMES\s*=\s*\[([\s\S]*?)\]/)?.[1] ?? ""
   const srvNames = [...srvBlock.matchAll(/"([^"]+)"/g)].map((m) => m[1])
-  assert.ok(uiNames.length > 0 && uiNames.length <= 5, `expected 1..5 user switches, got ${uiNames.length}`)
+  assert.ok(uiNames.length > 0 && uiNames.length <= 3, `expected 1..3 user switches, got ${uiNames.length}`)
   assert.deepEqual(uiNames, srvNames)
 })

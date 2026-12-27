@@ -119,41 +119,26 @@ export function buildTeamMeetingPlan(
   const cwd = req.cwd?.trim() || undefined
   const readOnly = req.readOnly !== false
   const tasks: DelegateInput["tasks"] = []
-  const workerIndexes: number[] = []
+  const workerIndexes = uniqueWorkers.map((_, i) => i)
 
   uniqueWorkers.forEach((providerId, index) => {
     const name = providers[providerId]?.name ?? providerId
-    const dependsOnIndexes = mode === "roundtable" && index > 0
-      ? Array.from({ length: index }, (_, prev) => prev)
-      : undefined
+    const dependsOnIndexes = mode === "roundtable" && index > 0 ? Array.from({ length: index }, (_, prev) => prev) : undefined
     const prompt = [
-      `你正在参加由「${conductorName}」主持的多 CLI 团队会议（模式：${mode === "roundtable" ? "圆桌接力" : "并行会诊"}）。`,
-      `参会成员：${workerNames.join("、")}。`,
-      `你的角色：${name}。`,
-      dependsOnIndexes
-        ? "请结合前面所有参会者的只读摘要，补充差异点、风险和更优方案，避免重复套话。"
-        : "请直接给出你的独立方案、核心依据与风险提示，简洁具体。",
+      `团队会议发言（主持：${conductorName}，${mode === "roundtable" ? "圆桌接力" : "并行会诊"}）。成员：${workerNames.join("、")}。你是 ${name}。`,
+      dependsOnIndexes ? "参考前面参会者只读摘要，补充差异、风险与更优方案，避免套话。" : "直接给出独立方案、核心依据与风险，简洁具体。",
       "",
-      `会议议题：${topic}`,
+      `议题：${topic}`,
     ].join("\n")
 
-    tasks.push({
-      title: `${name} · 会议发言`,
-      prompt,
-      providerId,
-      cwd,
-      mode: readOnly ? "read" : "edit",
-      ...(dependsOnIndexes ? { dependsOnIndexes } : {}),
-    })
-    workerIndexes.push(index)
+    tasks.push({ title: `${name} · 会议发言`, prompt, providerId, cwd, mode: readOnly ? "read" : "edit", ...(dependsOnIndexes ? { dependsOnIndexes } : {}) })
   })
 
   // Append Conductor synthesis task whenever there are 2+ participants or conductor isn't the sole worker.
   if (uniqueWorkers.length >= 2 || (uniqueWorkers.length === 1 && uniqueWorkers[0] !== conductorId)) {
     const synthPrompt = [
-      `你是本次多 CLI 团队会议的主控指挥（借壳主控：${conductorName}）。`,
-      `参会 CLI：${workerNames.join("、")}。`,
-      "请汇总上述所有参会 CLI 的只读观点摘要，指出分歧点，并给出最终可执行结论与下一步清单。",
+      `你是会议主控（借壳：${conductorName}）。参会：${workerNames.join("、")}。`,
+      "汇总各 CLI 只读摘要，指出分歧并给出最终可执行结论与下一步清单。",
       "",
       `原始议题：${topic}`,
     ].join("\n")

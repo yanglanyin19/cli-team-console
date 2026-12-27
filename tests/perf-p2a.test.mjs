@@ -27,7 +27,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 let tmpRoot
 let daemonModule
-let worktreePoolModule
 let coreModule
 let coreDataDir
 
@@ -91,7 +90,6 @@ before(async () => {
   const result = await build({
     entryPoints: [
       path.join(root, "src/server/opencode-daemon.ts"),
-      path.join(root, "src/server/worktree-pool.ts"),
       path.join(root, "src/server/core.ts"),
     ],
     outdir: outDir,
@@ -104,7 +102,6 @@ before(async () => {
   })
   for (const file of result.outputFiles) await writeFile(file.path, file.contents)
   daemonModule = await import(pathToFileURL(path.join(outDir, "opencode-daemon.mjs")).href)
-  worktreePoolModule = await import(pathToFileURL(path.join(outDir, "worktree-pool.mjs")).href)
 
   // Set up the core data dir BEFORE importing core so freezeDataDirInfo latches it.
   coreDataDir = path.join(tmpRoot, "core-data")
@@ -309,58 +306,8 @@ describe("OpenCodeDaemonPool", () => {
   })
 })
 
-describe("WorktreeWarmPool", () => {
-  test("prepares a detached worktree, claims a branch in isolation, leaves the main worktree untouched, and cleans up on shutdown", async () => {
-    const repo = await mkdtemp(path.join(tmpRoot, "warm-repo-"))
-    let r = await git(repo, ["-c", "init.defaultBranch=main", "init"])
-    assert.equal(r.code, 0, r.stderr)
-    await writeFile(path.join(repo, "README.md"), "hello\n")
-    r = await git(repo, ["add", "."])
-    assert.equal(r.code, 0, r.stderr)
-    r = await git(repo, ["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "init"])
-    assert.equal(r.code, 0, r.stderr)
-
-    const headBefore = (await git(repo, ["rev-parse", "HEAD"])).stdout.trim()
-    const branchBefore = (await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()
-
-    const pool = new worktreePoolModule.WorktreeWarmPool({ baseDir: path.join(tmpRoot, "warm-slots") })
-    let claim = null
-    try {
-      await pool.warm(repo)
-      const prepared = pool.debugState(repo)
-      assert.equal(prepared.ready, 1, "one detached worktree is prepared")
-      assert.equal(prepared.slots.length, 1)
-      assert.ok(existsSync(prepared.slots[0]), "prepared slot dir exists")
-      const slotBranch = (await git(prepared.slots[0], ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()
-      assert.equal(slotBranch, "HEAD", "prepared worktree is detached")
-
-      claim = await pool.claim(repo, "cli-team/task-warm")
-      assert.ok(claim, "claim returns a worktree")
-      assert.equal(claim.branch, "cli-team/task-warm")
-      assert.ok(existsSync(claim.worktreePath), "claimed worktree dir exists")
-      const claimedBranch = (await git(claim.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()
-      assert.equal(claimedBranch, "cli-team/task-warm", "claimed worktree is on the target branch")
-
-      await pool.waitForReplenish(repo)
-      await waitFor(() => pool.debugState(repo).ready === 1, 8000, "a replacement warm slot")
-
-      // Main working tree must be completely untouched.
-      const headAfter = (await git(repo, ["rev-parse", "HEAD"])).stdout.trim()
-      const branchAfter = (await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim()
-      const statusAfter = (await git(repo, ["status", "--porcelain"])).stdout.trim()
-      assert.equal(headAfter, headBefore, "main HEAD unchanged")
-      assert.equal(branchAfter, branchBefore, "main branch unchanged")
-      assert.equal(statusAfter, "", "main working tree is clean")
-
-      const unusedSlots = pool.debugState(repo).slots.slice()
-      await pool.shutdown()
-      for (const dir of unusedSlots) {
-        assert.equal(existsSync(dir), false, "unused warm slot dir removed on shutdown")
-      }
-      assert.ok(existsSync(claim.worktreePath), "claimed worktree is not deleted by pool.shutdown()")
-    } finally {
-      await pool.shutdown().catch(() => undefined)
-      if (claim) await git(repo, ["worktree", "remove", "--force", claim.worktreePath]).catch(() => undefined)
-    }
+describe("WorktreeWarmPool removed in 0.26.0", () => {
+  test("src/server/worktree-pool.ts is physically removed", () => {
+    assert.equal(existsSync(path.join(root, "src/server/worktree-pool.ts")), false)
   })
 })

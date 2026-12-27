@@ -29,8 +29,7 @@ import { resolveWatchdogSettings } from "./watchdog.js"
 import type { Store } from "./store.js"
 import { enqueueApproval } from "./task-approvals.js"
 import type { LocalTask, TaskRuntime } from "./task-scheduler.js"
-import { listWorktreeChangedFiles } from "./worktree.js"
-import { atomicWriteText, formatError, isRecord, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
+import { ev, atomicWriteText, formatError, isRecord, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 export const AGY_SESSION_TMP_PREFIX = "agy-settings"
 
@@ -46,7 +45,7 @@ export interface AntigravitySessionBuild {
 /** Human-readable text for each unrestricted-gate refusal code. */
 export const UNRESTRICTED_FAILURE_TEXT: Record<string, string> = {
   unrestricted_not_confirmed: "高权限免审未确认或已过期（24h），请在设置页重新确认",
-  unrestricted_requires_worktree: "高权限免审仅允许在隔离 Git worktree 内使用",
+  unrestricted_requires_worktree: "高权限免审仅允许在宿主隔离工作区使用（当前无内置隔离，已拒绝）",
   unrestricted_read_forbidden: "只读任务不允许高权限免审",
   unrestricted_switch_off: "未启用 Antigravity 受控 headless，高权限免审不可用",
 }
@@ -158,7 +157,6 @@ export async function buildAntigravitySession(input: {
     confirmedAt: policy.unrestrictedConfirmedAt,
     now: Date.now(),
     mode: task.mode,
-    worktreePath: task.worktreePath,
     cwd: effectiveCwd,
     scopedHeadlessEnabled: scopedHeadless,
   })
@@ -212,7 +210,6 @@ export interface AcpExecutionInput {
   effectiveCwd: string
   addDirs: string[]
   resumeSessionId?: string
-  worktreePath?: string
 }
 
 export interface AcpFallbackDecision {
@@ -298,7 +295,6 @@ async function tryRunAcpWithProfile(
     effectiveCwd,
     addDirs,
     resumeSessionId,
-    worktreePath,
   } = input
   const isAntigravity = providerProfile === "antigravity"
   const rawProfile = provider.permissionPolicy?.profile
@@ -316,7 +312,6 @@ async function tryRunAcpWithProfile(
       confirmedAt: policy.unrestrictedConfirmedAt,
       now: Date.now(),
       mode: task.mode,
-      worktreePath: task.worktreePath,
       cwd: effectiveCwd,
       scopedHeadlessEnabled: true,
     })
@@ -361,12 +356,7 @@ async function tryRunAcpWithProfile(
     sessionInfo = existing.sessionInfo
     hotReused = true
     runtime.acp = { runner, sessionId }
-    store.appendEvent(task.id, {
-      type: "status",
-      role: "system",
-      text: `复用 ACP 热会话（generation ${existing.generation}）`,
-      data: { kind: "acp_hot_reused", sessionId, generation: existing.generation },
-    })
+    store.appendEvent(task.id, ev("status", "system", `复用 ACP 热会话（generation ${existing.generation}）`, { kind: "acp_hot_reused", sessionId, generation: existing.generation }))
   } else if (existing) {
     const reason = existing.runner.isAlive()
       ? (existing.baselineKey !== nextBaselineKey ? "baseline_changed" : "cross_task_reuse_disabled")
@@ -377,12 +367,7 @@ async function tryRunAcpWithProfile(
     runtime.warmAcp = undefined
     if (runtime.acp?.runner === existing.runner) runtime.acp = undefined
     await existing.runner.close().catch(() => undefined)
-    store.appendEvent(task.id, {
-      type: "status",
-      role: "system",
-      text: `ACP 热会话不可复用（${reason}），已重建进程`,
-      data: { kind: "acp_rebuilt", reason, baselineKey: nextBaselineKey },
-    })
+    store.appendEvent(task.id, ev("status", "system", `ACP 热会话不可复用（${reason}），已重建进程`, { kind: "acp_rebuilt", reason, baselineKey: nextBaselineKey }))
   }
 
   if (!runner) {
@@ -400,7 +385,6 @@ async function tryRunAcpWithProfile(
       env: {
         CLI_TEAM_TASK_ID: task.id,
         CLI_TEAM_TASK_MODE: task.mode,
-        ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
       },
     })
     runner = created
@@ -425,12 +409,7 @@ async function tryRunAcpWithProfile(
         const parts: string[] = []
         if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
         if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
-        appendTaskEvent({
-          type: "status",
-          role: "system",
-          text: parts.join(" | "),
-          data: { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings },
-        })
+        appendTaskEvent(ev("status", "system", parts.join(" | "), { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings }))
       }
     } catch (error) {
       const reason = formatError(error)
@@ -453,26 +432,16 @@ async function tryRunAcpWithProfile(
         const failureText = authError
           ? `ACP 认证失败：${reason}`
           : `ACP 启动失败且已阻止回退 headless（${fallbackDecision.detail ?? fallbackDecision.reason}）：${reason}`
-        store.appendEvent(task.id, {
-          type: "error",
-          role: "system",
-          text: failureText,
-          data: {
+        store.appendEvent(task.id, ev("error", "system", failureText, {
             kind: eventKind,
             reason,
             authError,
             fallbackBlockedReason: fallbackDecision.reason,
-          },
-        })
+          }))
         await failTask(task, failureText)
         return "handled"
       }
-      store.appendEvent(task.id, {
-        type: "status",
-        role: "system",
-        text: `ACP 通道不可用，已回退到 headless：${reason}`,
-        data: { kind: "acp_fallback", reason, authError: false },
-      })
+      store.appendEvent(task.id, ev("status", "system", `ACP 通道不可用，已回退到 headless：${reason}`, { kind: "acp_fallback", reason, authError: false }))
       return "fallback"
     }
   }
@@ -503,12 +472,7 @@ async function tryRunAcpWithProfile(
     if (!isCurrentTurn(turnGen)) return
     const text = String(chunk ?? "").trim()
     if (!text) return
-    appendTaskEvent({
-      type: "raw",
-      role: "system",
-      text: truncateBytes(text, 16 * 1024),
-      data: { stream: "stderr", transport: "acp" },
-    })
+    appendTaskEvent(ev("raw", "system", truncateBytes(text, 16 * 1024), { stream: "stderr", transport: "acp" }))
   }
 
   const onPermission = (req: AcpPermissionRequest): void => {
@@ -570,12 +534,7 @@ async function tryRunAcpWithProfile(
           })
           task.permissionDenials = [...permissionDenials]
         }
-        appendTaskEvent({
-          type: "status",
-          role: "system",
-          text: "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段",
-          data: { kind: "acp_rule_denied", tool, target },
-        })
+        appendTaskEvent(ev("status", "system", "命令被全局权限规则直接拒绝，未弹出审批，请检查全局 deny 或复制规则片段", { kind: "acp_rule_denied", tool, target }))
       }
     }
   }
@@ -592,42 +551,25 @@ async function tryRunAcpWithProfile(
       current.progress = { phase: "working", label: "执行中（ACP）" }
     })
     const agentVersion = handshake?.agentInfo?.version ?? "v1"
-    appendTaskEvent({
-      type: "status",
-      role: "system",
-      text: `已启动 ${provider.name}（ACP ${agentVersion}）`,
-      data: {
+    appendTaskEvent(ev("status", "system", `已启动 ${provider.name}（ACP ${agentVersion}）`, {
         kind: "acp_session_init",
         transport: "acp",
         sessionId,
         ...(handshake?.agentInfo?.name ? { agentName: handshake.agentInfo.name } : {}),
         ...(handshake?.agentInfo?.version ? { agentVersion: handshake.agentInfo.version } : {}),
-      },
-    })
+      }))
     if (unrestricted) {
-      appendTaskEvent({
-        type: "status",
-        role: "system",
-        text: "Antigravity 高权限免审已启用（ACP）",
-        data: {
+      appendTaskEvent(ev("status", "system", "Antigravity 高权限免审已启用（ACP）", {
           kind: "unrestricted_enabled",
-          worktreePath,
-          branch: task.branch,
           confirmedAt: provider.permissionPolicy?.unrestrictedConfirmedAt,
           platform: process.platform,
           sandboxAvailable,
-        },
-      })
+        }))
     }
     if (isAntigravity) {
       const globalDiagnosis = diagnoseGlobalAcpRules(await readGlobalAntigravityRaw())
       if (globalDiagnosis.broadDeny) {
-        appendTaskEvent({
-          type: "status",
-          role: "system",
-          text: "全局 deny 过于宽泛，ACP 审批不会触发",
-          data: { kind: "acp_broad_deny", rules: globalDiagnosis.matchedDenyRules },
-        })
+        appendTaskEvent(ev("status", "system", "全局 deny 过于宽泛，ACP 审批不会触发", { kind: "acp_broad_deny", rules: globalDiagnosis.matchedDenyRules }))
       }
     }
 
@@ -665,10 +607,7 @@ async function tryRunAcpWithProfile(
     let failedByEmpty = false
     let emptyFailureReason = ""
     if (!failedByRule && !finalText) {
-      const changedFiles = (task.mode === "edit" && task.worktreePath)
-        ? await listWorktreeChangedFiles(task.worktreePath).catch(() => [])
-        : []
-      const verifiedSideEffects = task.mode === "edit" && (changedFiles.length > 0 || seenToolCalls.size > 0)
+      const verifiedSideEffects = task.mode === "edit" && seenToolCalls.size > 0
       if (!verifiedSideEffects) {
         failedByEmpty = true
         emptyFailureReason = "ACP 回合以退出码 0 结束，但未返回任何有效输出且无已验证副作用（empty_output_exit_zero）"
@@ -677,7 +616,7 @@ async function tryRunAcpWithProfile(
     const failed = failedByRule || failedByEmpty
     const resultText = finalText || (failed ? "" : "编辑任务已完成（检测到文件/工具变更，ACP 未返回总结文本）。")
     if (failedByRule) {
-      appendTaskEvent({ type: "error", role: "system", text: ruleDeniedReason! })
+      appendTaskEvent(ev("error", "system", ruleDeniedReason!))
     } else if (failedByEmpty) {
       appendTaskEvent({
         type: "error",
@@ -691,18 +630,13 @@ async function tryRunAcpWithProfile(
         },
       })
     } else {
-      appendTaskEvent({
-        type: "result",
-        role: "assistant",
-        text: truncateBytes(resultText, 64 * 1024),
-        data: {
+      appendTaskEvent(ev("result", "assistant", truncateBytes(resultText, 64 * 1024), {
           transport: "acp",
           stopReason: promptResult.stopReason,
           ...(turnUsage ? { usage: turnUsage, turnUsage } : {}),
           ...(contextUsage ? { contextUsage } : {}),
           toolCount: seenToolCalls.size,
-        },
-      })
+        }))
     }
     await store.updateTask(
       task.id,
@@ -736,12 +670,7 @@ async function tryRunAcpWithProfile(
     runner.off("permission", onPermission)
     runner.off("update", onUpdate)
     if (unrestricted) {
-      store.appendEvent(task.id, {
-        type: "status",
-        role: "system",
-        text: "Antigravity 高权限免审会话结束",
-        data: { kind: "unrestricted_finished", unrestricted: true },
-      })
+      store.appendEvent(task.id, ev("status", "system", "Antigravity 高权限免审会话结束", { kind: "unrestricted_finished", unrestricted: true }))
     }
     runtime.acp = undefined
     if (keepWarm && sessionInfo) {
@@ -764,14 +693,9 @@ async function tryRunAcpWithProfile(
         runtime.warmAcpCleanup = undefined
         runtime.warmAcp = undefined
         approvedCache.clear()
-        store.appendEvent(task.id, {
-          type: "status",
-          role: "system",
-          text: reason === "idle"
+        store.appendEvent(task.id, ev("status", "system", reason === "idle"
             ? `ACP 热会话空闲达到阈值（${Math.round(idleTimeoutMs / 1000)} 秒），已释放热会话；任务日志与现场保留`
-            : "ACP 热会话进程已退出",
-          data: { kind: "acp_warm_closed", reason, sessionId, idleTimeoutMs },
-        })
+            : "ACP 热会话进程已退出", { kind: "acp_warm_closed", reason, sessionId, idleTimeoutMs }))
         if (reason === "idle") {
           void store.appendWatchdogSignal({
             kind: "acp_warm_idle",

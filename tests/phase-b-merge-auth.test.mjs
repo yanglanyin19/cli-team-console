@@ -13,7 +13,6 @@ const execFileAsync = promisify(execFile)
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 let tmpDir
 let storeMod
-let mergeMod
 let toolsMod
 let tasksMod
 let healthMod
@@ -110,97 +109,22 @@ async function setupWorktreeRepo(name) {
 before(async () => {
   tmpDir = await mkdtemp(path.join(os.tmpdir(), "cli-team-phase-b-"))
   storeMod = await bundle("src/server/store.ts", "store")
-  mergeMod = await bundle("src/server/worktree-merge.ts", "worktree-merge")
   toolsMod = await bundle("src/server/tools.ts", "tools")
   tasksMod = await bundle("src/server/tasks.ts", "tasks")
   healthMod = await bundle("src/server/health.ts", "health")
 })
 
 after(async () => {
-  delete process.env.CLI_TEAM_MERGE_WORKTREE_REVIEW
   await stop()
   await rm(tmpDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => undefined)
 })
 
-test("applyWorktreeMerge 受开关门控，脏工作区拒绝自动 stash，一次性 token 不可重放，且支持 24h revert 撤销", async (t) => {
-  const { data, repo, wtDir, store, task } = await setupWorktreeRepo("cycle")
-  t.after(() => store.releaseWriterLock())
-
-  delete process.env.CLI_TEAM_MERGE_WORKTREE_REVIEW
-  const preview = await mergeMod.previewWorktreeMerge(store, { taskId: task.id })
-  assert.equal(preview.canMerge, true)
-  assert.ok(preview.confirmToken?.startsWith("mrg_"))
-
-  await assert.rejects(
-    mergeMod.applyWorktreeMerge(store, { taskId: task.id, confirmToken: preview.confirmToken }),
-    /mergeWorktreeReview 开关未开启/,
-  )
-
-  process.env.CLI_TEAM_MERGE_WORKTREE_REVIEW = "1"
-  // 同一 token 消费一次后不可重放；先重新预览并测试脏工作区拒绝。
-  const preview2 = await mergeMod.previewWorktreeMerge(store, { taskId: task.id })
-  await writeFile(path.join(repo, "dirty.txt"), "uncommitted\n", "utf8")
-  await assert.rejects(
-    mergeMod.applyWorktreeMerge(store, { taskId: task.id, confirmToken: preview2.confirmToken }),
-    /绝不自动 stash/,
-  )
-  assert.equal(existsSync(path.join(repo, "dirty.txt")), true, "脏文件不得被 stash 或删除")
-  await rm(path.join(repo, "dirty.txt"))
-
-  // 令牌已在上面尝试时消费（或重新预览获得新鲜令牌），重用应失败
-  await assert.rejects(
-    mergeMod.applyWorktreeMerge(store, { taskId: task.id, confirmToken: preview2.confirmToken }),
-    /confirmToken 无效/,
-  )
-
-  const preview3 = await mergeMod.previewWorktreeMerge(store, { taskId: task.id })
-  const applied = await mergeMod.applyWorktreeMerge(store, { taskId: task.id, confirmToken: preview3.confirmToken })
-  assert.equal(applied.status, "merged")
-  assert.equal(applied.worktreeRemoved, false, "未确认清理时应保留 worktree")
-  assert.equal(existsSync(wtDir), true)
-  assert.equal(existsSync(path.join(repo, "added.txt")), true)
-
-  const backupRes = await git(repo, "rev-parse", applied.backupRef)
-  assert.equal(backupRes.stdout.trim(), applied.beforeHead)
-
-  const auditRaw = await readFile(path.join(data, "audit", "merges.jsonl"), "utf8")
-  const auditActions = auditRaw.trim().split(/\r?\n/).map((line) => JSON.parse(line).action)
-  assert.ok(auditActions.includes("merge_apply_start"))
-  assert.ok(auditActions.includes("merge_apply_succeeded"))
-
-  // 24h 内安全撤销默认走 git revert -m 1
-  const undone = await mergeMod.undoWorktreeMerge(store, { taskId: task.id })
-  assert.equal(undone.status, "reverted")
-  assert.equal(undone.method, "revert")
-  assert.equal(existsSync(path.join(repo, "added.txt")), false, "revert 后新增文件应回滚")
-
-  // 超 24h 窗口禁止撤销
-  await store.updateTask(task.id, (cur) => {
-    cur.mergeState = {
-      ...cur.mergeState,
-      status: "merged",
-      mergedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
-    }
-  }, true)
-  await assert.rejects(
-    mergeMod.undoWorktreeMerge(store, { taskId: task.id }),
-    /24 小时安全撤销窗口/,
-  )
-})
-
-test("合并成功后仅在 removeWorktree && confirmRemoveWorktree 均为 true 时清理隔离 worktree", async (t) => {
-  const { wtDir, store, task } = await setupWorktreeRepo("cleanup")
-  t.after(() => store.releaseWriterLock())
-  process.env.CLI_TEAM_MERGE_WORKTREE_REVIEW = "1"
-  const preview = await mergeMod.previewWorktreeMerge(store, { taskId: task.id })
-  const merged = await mergeMod.applyWorktreeMerge(store, {
-    taskId: task.id,
-    confirmToken: preview.confirmToken,
-    removeWorktree: true,
-    confirmRemoveWorktree: true,
-  })
-  assert.equal(merged.worktreeRemoved, true)
-  assert.equal(existsSync(wtDir), false, "二次确认清理后 worktree 目录应已删除")
+test("0.26.0: worktree-merge.ts 和 merge 工具已物理移除", async () => {
+  assert.equal(existsSync(path.join(root, "src/server/worktree-merge.ts")), false)
+  const names = toolsMod.toolDefinitions().map((d) => d.name)
+  assert.equal(names.includes("team_merge_apply"), false)
+  assert.equal(names.includes("team_merge_undo"), false)
+  assert.equal(names.includes("team_merge_preview"), false)
 })
 
 test("appOnly 敏感工具严格校验运行期 sessionNonce（防混淆代理）", async (t) => {
@@ -220,8 +144,8 @@ test("appOnly 敏感工具严格校验运行期 sessionNonce（防混淆代理�
 
   // 1. strict=true 工具在未传/伪造 sessionNonce 时直接拒绝
   const resNoNonce = await toolsMod.callTool(
-    "team_merge_apply",
-    { taskId: "t1", confirmToken: "mrg_fake" },
+    "team_config_set",
+    { patch: { maxParallel: 2 } },
     { additionalDirectories: [] },
     deps,
   )
@@ -229,7 +153,7 @@ test("appOnly 敏感工具严格校验运行期 sessionNonce（防混淆代理�
   assert.match(resNoNonce.content[0].text, /sessionNonce/)
 
   const resBadNonce = await toolsMod.callTool(
-    "team_merge_undo",
+    "team_task_retry",
     { taskId: "t1" },
     { additionalDirectories: [], sessionNonce: "forged-nonce-value" },
     deps,
@@ -298,22 +222,4 @@ test("appOnly 敏感工具严格校验运行期 sessionNonce（防混淆代理�
   assert.doesNotMatch(approveAuthed.content[0].text, /sessionNonce/)
 })
 
-test("TOCTOU guard blocks apply when worktree content changes after preview, and blocks running tasks", async (t) => {
-  const { wtDir, store, task } = await setupWorktreeRepo("toctou")
-  t.after(() => store.releaseWriterLock())
-  process.env.CLI_TEAM_MERGE_WORKTREE_REVIEW = "1"
 
-  // Running task cannot be previewed or merged
-  await store.updateTask(task.id, (cur) => { cur.status = "running" })
-  await assert.rejects(() => mergeMod.previewWorktreeMerge(store, { taskId: task.id }), /等待任务完成/)
-  await store.updateTask(task.id, (cur) => { cur.status = "succeeded" })
-
-  const preview = await mergeMod.previewWorktreeMerge(store, { taskId: task.id })
-  assert.equal(preview.canMerge, true)
-  // Tamper worktree file after preview
-  await writeFile(path.join(wtDir, "added.txt"), "tampered after preview\n", "utf8")
-  await assert.rejects(
-    () => mergeMod.applyWorktreeMerge(store, { taskId: task.id, confirmToken: preview.confirmToken }),
-    /TOCTOU/,
-  )
-})

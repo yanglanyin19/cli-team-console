@@ -1,10 +1,12 @@
+import { existsSync, statSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type { TaskExecutionMode, TeamTask } from "../../shared/types.js"
 import { isPluginRootPath } from "../paths.js"
 import type { HealthService } from "../health.js"
 import type { Store } from "../store.js"
 import type { RequestContext, TaskManager } from "../tasks.js"
-import { assertPlainText, isRecord, truncateBytes } from "../util.js"
+import { assertPlainText, isPathInside, isRecord, truncateBytes } from "../util.js"
 
 export interface ToolCallResult {
   content: Array<{ type: "text"; text: string }>
@@ -118,6 +120,48 @@ export function taskStatusSummary(task: TeamTask): string {
 
 export function isStandaloneContext(context?: RequestContext): boolean {
   return context?.standalone === true
+}
+
+export function mergeUniquePaths(...lists: ReadonlyArray<ReadonlyArray<string>>): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const list of lists) {
+    for (const item of list) {
+      if (typeof item !== "string" || !item.trim()) continue
+      const resolved = path.resolve(item)
+      const key = process.platform === "win32" ? resolved.toLowerCase() : resolved
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(resolved)
+    }
+  }
+  return result
+}
+
+export function recentWorkspaceRoots(tasks: readonly TeamTask[], dataDir?: string, max = 8): string[] {
+  const tmpRoot = path.resolve(os.tmpdir())
+  const dataRoot = dataDir?.trim() ? path.resolve(dataDir) : ""
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (let i = tasks.length - 1; i >= 0 && result.length < max; i -= 1) {
+    const raw = tasks[i]?.cwd
+    if (typeof raw !== "string" || !raw.trim() || isPluginRootPath(raw)) continue
+    const resolved = path.resolve(raw)
+    if (isPathInside(tmpRoot, resolved)) continue
+    if (dataRoot && isPathInside(dataRoot, resolved)) continue
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved
+    if (seen.has(key)) continue
+    let okDir = false
+    try {
+      okDir = existsSync(resolved) && statSync(resolved).isDirectory()
+    } catch {
+      okDir = false
+    }
+    if (!okDir) continue
+    seen.add(key)
+    result.push(resolved)
+  }
+  return result
 }
 
 export function workspaceRootsFromContext(context?: RequestContext): string[] {

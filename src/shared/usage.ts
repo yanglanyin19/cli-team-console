@@ -85,6 +85,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+const finNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
+
 function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0
 }
@@ -104,7 +106,7 @@ function addCounts(target: UsageCounts, sample: UsageSample): void {
   target.cacheRead += count(sample.cacheRead)
   target.cacheCreation += count(sample.cacheCreation)
   target.output += count(sample.output)
-  if (typeof sample.reasoning === "number" && Number.isFinite(sample.reasoning)) {
+  if (finNum(sample.reasoning)) {
     target.reasoning = count(target.reasoning) + count(sample.reasoning)
   }
 }
@@ -116,7 +118,7 @@ function replaceCounts(sample: UsageSample): UsageCounts {
     cacheCreation: count(sample.cacheCreation),
     output: count(sample.output),
   }
-  if (typeof sample.reasoning === "number" && Number.isFinite(sample.reasoning)) {
+  if (finNum(sample.reasoning)) {
     next.reasoning = count(sample.reasoning)
   }
   return next
@@ -169,8 +171,8 @@ export interface UsageAccumulatorOptions {
  * consumed directly from the stream parser (never through event coalescing).
  */
 export class UsageAccumulator {
-  private readonly defaultProviderId?: ProviderId
-  private sampledProviderId?: ProviderId
+  private readonly defPid?: ProviderId
+  private sampPid?: ProviderId
   private readonly groups = new Map<string, UsageGroup>()
   private readonly sources = new Set<string>()
   private terminal = false
@@ -178,9 +180,9 @@ export class UsageAccumulator {
 
   constructor(options?: UsageAccumulatorOptions | ProviderId) {
     if (typeof options === "string") {
-      this.defaultProviderId = options
+      this.defPid = options
     } else if (options) {
-      this.defaultProviderId = options.providerId
+      this.defPid = options.providerId
     }
   }
 
@@ -188,8 +190,8 @@ export class UsageAccumulator {
     if (!sample || typeof sample !== "object") return
     const providerId = typeof sample.providerId === "string" && sample.providerId
       ? sample.providerId
-      : this.defaultProviderId ?? "unknown"
-    if (!this.sampledProviderId) this.sampledProviderId = providerId
+      : this.defPid ?? "unknown"
+    if (!this.sampPid) this.sampPid = providerId
     const attempt = Number.isInteger(sample.attempt) && sample.attempt > 0 ? sample.attempt : 1
     const invocationId = typeof sample.invocationId === "string" && sample.invocationId
       ? sample.invocationId
@@ -256,7 +258,7 @@ export class UsageAccumulator {
 
   private summary(): TaskUsageSummary {
     const { totals, hasReasoning, warnings, groups } = this.aggregate()
-    const providerId = this.defaultProviderId ?? this.sampledProviderId ?? "unknown"
+    const providerId = this.defPid ?? this.sampPid ?? "unknown"
     const verifiedProvider = isUsageVerifiedProvider(providerId)
     let status: UsageStatus
     if (!verifiedProvider) {

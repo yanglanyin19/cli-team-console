@@ -25,15 +25,30 @@ const SERVER_LIMIT = 420 * 1024
 const SERVER_CHUNKS_TOTAL_LIMIT = 648_000
 const SERVER_CHUNKS_WARN_LIMIT = 630_000
 const SERVER_CORE_LIMIT = 204_000
-const APP_JS_LIMIT = 404 * 1024
-const APP_CSS_LIMIT = 114 * 1024
+const APP_JS_LIMIT = 230 * 1024
+const APP_CSS_LIMIT = 60 * 1024
 const APP_CSS_WARN_LIMIT = Math.floor(APP_CSS_LIMIT * 0.9)
-const DIST_TOTAL_LIMIT = 1_152_000
+const DIST_TOTAL_LIMIT = 737_280
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
 const FILE_LINE_LIMITS = {
-  "src/server/tasks.ts": 1_200,
-  "src/server/wsl.ts": 250,
+  "src/server/tasks.ts": 800,
+  "src/ui/components/settings.ts": 600,
+}
+// Layer-2 core single-file budget (Stage 3 four-layer gate): each core module
+// must stay small so the runtime layer can grow without re-bloating the core.
+const CORE_FILE_LINE_LIMITS = {
+  "src/server/core/config-store.ts": 500,
+  "src/server/core/session-store.ts": 500,
+  "src/server/core/dir-watcher.ts": 500,
+  "src/server/core/event-bus.ts": 500,
+}
+// Four-layer import matrix (Stage 3): the one legitimate shared -> providers
+// edge is the catalog aggregation barrel, which re-exports the provider schema
+// helpers and folds the qoder catalog entry into PROVIDER_CATALOG. Every other
+// shared -> providers/server/ui edge is a layering violation.
+const SHARED_PROVIDER_EDGE_ALLOWLIST = {
+  "src/shared/providers.ts": ["../providers/schema.js", "../providers/qoder/index.js"],
 }
 const FILE_LINE_WARNINGS = {
   "src/server/store.ts": 1_364,
@@ -473,6 +488,8 @@ function collectDefinitionNames(source) {
 function collectCaseNames(source) {
   const names = new Set()
   for (const match of source.matchAll(/case\s+"((?:team|open_team)[a-z0-9_]*)"/g)) names.add(match[1])
+  for (const match of source.matchAll(/^\s{2}((?:team|open_team)[a-z0-9_]*)\s*:/gm)) names.add(match[1])
+  for (const match of source.matchAll(/^\s{4}\["((?:team|open_team)[a-z0-9_]*)"\s*,/gm)) names.add(match[1])
   return names
 }
 
@@ -485,13 +502,20 @@ function collectCaseNames(source) {
  */
 function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSITION_ALLOWLIST }) {
   const problems = []
+  const isSourceFile = (file) => /\.(ts|tsx|js|mjs)$/.test(file)
+  // Layer 4 (§ four-layer matrix) — src/ui may only depend on src/shared.
   for (const [file, source] of Object.entries(files || {})) {
     if (typeof source !== "string") continue
     if (!file.startsWith("src/ui/")) continue
-    if (!/\.(ts|tsx|js|mjs)$/.test(file)) continue
+    if (!isSourceFile(file)) continue
     for (const specifier of collectImportSpecifiers(source)) {
       const resolved = resolveRelativeServerImport(file, specifier)
-      if (!resolved || !resolved.startsWith("src/server/")) continue
+      if (!resolved) continue
+      if (resolved.startsWith("src/providers/")) {
+        problems.push(`${file} must not import provider module ${specifier} (${resolved})`)
+        continue
+      }
+      if (!resolved.startsWith("src/server/")) continue
       const targetTs = resolved.replace(/\.js$/, ".ts")
       const target = files[resolved] ?? files[targetTs] ?? ""
       const allowed = (uiTransitionAllowlist[file] || []).includes(specifier)
@@ -500,13 +524,73 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
     }
   }
 
+  // Four-layer import matrix.
+  //  - src/shared/ must stay contract-only: zero imports of src/server, src/ui,
+  //    and (other than the catalog-aggregation barrel) src/providers.
+  //  - src/server/core/ must not reach upward into tasks.ts, tools/, runtime/, ui/.
+  //  - src/providers/<id>/ must never import another provider directory.
+  for (const [file, source] of Object.entries(files || {})) {
+    if (typeof source !== "string" || !isSourceFile(file)) continue
+    const segments = file.split("/")
+    if (file.startsWith("src/shared/")) {
+      for (const specifier of collectImportSpecifiers(source)) {
+        const resolved = resolveRelativeServerImport(file, specifier)
+        if (!resolved) continue
+        if (resolved.startsWith("src/server/") || resolved.startsWith("src/ui/")) {
+          problems.push(`${file} must not import ${resolved} (shared layer depends on neither server nor ui)`)
+        } else if (resolved.startsWith("src/providers/")) {
+          const allow = SHARED_PROVIDER_EDGE_ALLOWLIST[file] || []
+          if (!allow.includes(specifier)) {
+            problems.push(`${file} must not import provider module ${specifier} (${resolved})`)
+          }
+        }
+      }
+    } else if (file.startsWith("src/server/core/")) {
+      for (const specifier of collectImportSpecifiers(source)) {
+        const resolved = resolveRelativeServerImport(file, specifier)
+        if (!resolved) continue
+        if (
+          resolved === "src/server/tasks" ||
+          resolved === "src/server/tasks.ts" ||
+          resolved.startsWith("src/server/tools/") ||
+          resolved.startsWith("src/server/runtime/") ||
+          resolved.startsWith("src/ui/")
+        ) {
+          problems.push(`${file} must not import ${resolved} (core layer must not depend upward on tasks/tools/runtime/ui)`)
+        }
+      }
+    } else if (segments[0] === "src" && segments[1] === "providers" && segments.length >= 4) {
+      const owner = segments[2]
+      for (const specifier of collectImportSpecifiers(source)) {
+        const resolved = resolveRelativeServerImport(file, specifier)
+        if (!resolved || !resolved.startsWith("src/providers/")) continue
+        const target = resolved.split("/")
+        if (target.length >= 4 && target[2] !== owner) {
+          problems.push(`${file} must not import provider module ${specifier} (${resolved}) — no cross-provider imports`)
+        }
+      }
+    }
+  }
+
+  // Layer-2 core single-file line budget.
+  for (const [file, limit] of Object.entries(CORE_FILE_LINE_LIMITS)) {
+    const coreSource = files?.[file]
+    if (typeof coreSource !== "string") {
+      problems.push(`missing source for core file ${file}`)
+      continue
+    }
+    const coreLines = (coreSource.replace(/\r\n/g, "\n").match(/\n/g) || []).length
+    if (coreLines > limit) {
+      problems.push(`${file} physical lines ${coreLines} exceed ${limit}`)
+    }
+  }
+
   const toolsSource = files?.["src/server/tools.ts"]
   if (typeof toolsSource === "string") {
     const schemasSource = files?.["src/server/tools/schemas.ts"]
     const dispatchSource = files?.["src/server/tools/dispatch.ts"]
-    const reviewSource = files?.["src/server/tools/review.ts"]
     const adminSource = files?.["src/server/tools/admin.ts"]
-    const splitMode = [schemasSource, dispatchSource, reviewSource, adminSource].some((src) => typeof src === "string")
+    const splitMode = [schemasSource, dispatchSource, adminSource].some((src) => typeof src === "string")
     if (splitMode) {
       const policyStart = toolsSource.indexOf("const TOOL_POLICIES")
       const policyEnd = toolsSource.indexOf("\nfunction assertTaskOwner", policyStart)
@@ -522,7 +606,7 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
           for (const name of collectDefinitionNames(src)) definitions.add(name)
         }
         const cases = new Set()
-        for (const src of [dispatchSource, reviewSource, adminSource, toolsSource]) {
+        for (const src of [dispatchSource, adminSource, toolsSource]) {
           if (typeof src !== "string") continue
           for (const name of collectCaseNames(src)) cases.add(name)
         }
@@ -576,15 +660,17 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
     }
   }
 
-  const serverFiles = Object.keys(files || {}).filter((file) => file.startsWith("src/server/") && file.endsWith(".ts"))
+  const graphFiles = Object.keys(files || {}).filter(
+    (file) => (file.startsWith("src/server/") || file.startsWith("src/providers/")) && file.endsWith(".ts"),
+  )
   const graph = new Map()
-  for (const file of serverFiles) {
+  for (const file of graphFiles) {
     const edges = new Set()
     for (const specifier of collectStaticImportSpecifiers(files[file] || "")) {
       const resolved = resolveRelativeServerImport(file, specifier)
       if (!resolved) continue
-      const target = serverFiles.includes(resolved) ? resolved : resolved.replace(/\.js$/, ".ts")
-      if (serverFiles.includes(target)) edges.add(target)
+      const target = graphFiles.includes(resolved) ? resolved : resolved.replace(/\.js$/, ".ts")
+      if (graphFiles.includes(target)) edges.add(target)
     }
     graph.set(file, [...edges])
   }
@@ -610,7 +696,7 @@ function evaluateArchitecture({ files, uiTransitionAllowlist = UI_SERVER_TRANSIT
     stack.pop()
     state.set(node, 2)
   }
-  for (const node of serverFiles) visit(node)
+  for (const node of graphFiles) visit(node)
 
   const tasksSource = files?.["src/server/tasks.ts"]
   if (typeof tasksSource === "string") {
@@ -752,8 +838,10 @@ export {
   APP_CSS_LIMIT,
   APP_CSS_WARN_LIMIT,
   APP_JS_LIMIT,
+  CORE_FILE_LINE_LIMITS,
   FILE_LINE_LIMITS,
   FILE_LINE_WARNINGS,
+  SHARED_PROVIDER_EDGE_ALLOWLIST,
   SERVER_CHUNKS_TOTAL_LIMIT,
   SERVER_CHUNKS_WARN_LIMIT,
   SERVER_CORE_LIMIT,

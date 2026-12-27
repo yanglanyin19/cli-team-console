@@ -181,7 +181,6 @@ test("D6: audit logs rotate at 4MB retaining .1.jsonl, read 256KB tail, and fail
   assert.equal(mods.store.AUDIT_LOG_MAX_BYTES, 4 * 1024 * 1024)
   assert.equal(mods.store.AUDIT_LOG_TAIL_BYTES, 256 * 1024)
   assert.equal(mods.store.auditArchivePath(paths.approvalAudit), path.join(paths.auditDir, "approvals.1.jsonl"))
-  assert.equal(mods.store.auditArchivePath(paths.mergeAudit), path.join(paths.auditDir, "merges.1.jsonl"))
 
   const store = new mods.store.Store(paths)
   await store.init()
@@ -197,13 +196,6 @@ test("D6: audit logs rotate at 4MB retaining .1.jsonl, read 256KB tail, and fail
     const curRecords = await store.listApprovalAudits()
     assert.deepEqual(curRecords.map((r) => r.seq), [1])
 
-    // Merge audit rotation + 256KB tail read check.
-    const mergeArchive = path.join(paths.auditDir, "merges.1.jsonl")
-    await writeFile(paths.mergeAudit, seedLine.repeat(repeats), "utf8")
-    await store.appendMergeAudit({ seq: 42, action: "merge_apply_start" })
-    assert.ok((await stat(mergeArchive)).size > 3 * 1024 * 1024)
-    assert.deepEqual((await store.listMergeAudits()).map((r) => r.seq), [42])
-
     // Tail read >256KB drops head and keeps valid tail JSON lines.
     const bigAudit = path.join(dataDir, "big.jsonl")
     const head = `${JSON.stringify({ marker: "HEAD_SENTINEL", pad: "x".repeat(100) })}\n`
@@ -215,10 +207,9 @@ test("D6: audit logs rotate at 4MB retaining .1.jsonl, read 256KB tail, and fail
     assert.equal(tailText.includes("HEAD_SENTINEL"), false)
     assert.ok(tailText.includes("TAIL_SENTINEL"))
 
-    // Fail-closed: directory target must reject on both approval and merge audits.
-    const badStore = new mods.store.Store({ ...paths, approvalAudit: dataDir, mergeAudit: dataDir })
+    // Fail-closed: directory target must reject on approval audit.
+    const badStore = new mods.store.Store({ ...paths, approvalAudit: dataDir })
     await assert.rejects(() => badStore.appendApprovalAudit({ seq: 99 }))
-    await assert.rejects(() => badStore.appendMergeAudit({ seq: 99 }))
 
     // Fail-closed: direct appendAuditJsonlRotating throws if rename fails (e.g. target is non-empty dir).
     const blockedTarget = path.join(dataDir, "blocked.jsonl")
@@ -323,11 +314,10 @@ test("F12: TaskManager.shutdown closes each active ACP runner only once", async 
 
 // ---- D1/D3/P1: features & bench -------------------------------------------
 
-test("D1/D3/D2: watchdog multi-signal config and user-facing switch subset", () => {
-  assert.equal(mods.features.DEFAULT_FEATURE_FLAGS.mergeWorktreeReview, false)
-  assert.ok(mods.features.USER_FACING_SWITCH_NAMES.length <= 5)
-  assert.ok(mods.features.USER_FACING_SWITCH_NAMES.includes("mergeWorktreeReview"))
-  assert.equal(mods.features.FEATURE_SWITCHES.length, 6)
+test("D1/D3/D2: watchdog multi-signal config and 0.26.0 converged switches", () => {
+  assert.equal(mods.features.DEFAULT_FEATURE_FLAGS.taskWatchdog, true)
+  assert.equal(mods.features.USER_FACING_SWITCH_NAMES.length, 3)
+  assert.equal(mods.features.FEATURE_SWITCHES.length, 4)
   assert.equal(mods.features.featureSwitch("opencodeDaemonPool").tier, "internal")
 
   assert.equal(mods.bench.parseArgs(["--evict"]).evict, true)

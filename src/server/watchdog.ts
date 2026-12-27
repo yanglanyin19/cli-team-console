@@ -4,7 +4,6 @@ import { spawn, type ChildProcess } from "node:child_process"
 import type { WatchdogConfig, WatchdogLivenessSignals, WatchdogMode, WatchdogSignalSnapshot } from "../shared/types.js"
 import { isLinuxProcStatDead } from "./concurrency-guard.js"
 import { featureEnabled } from "./features.js"
-import { cleanupWslTask } from "./process.js"
 
 export interface ProcessOutcome {
   code: number | null
@@ -46,8 +45,6 @@ export interface WatchdogOptions {
   platform?: NodeJS.Platform
   clock?: WatchdogClock
   kill?: (pid: number, platform: NodeJS.Platform) => Promise<string | undefined>
-  /** WSL inner-process sweep before the host tree kill; injectable for unit tests. */
-  wslCleanup?: (child: ChildProcess) => Promise<void>
   /**
    * While this returns true the idle timer never fires: a headless CLI that is
    * blocked waiting for a stdin approval (or a long silent tool call surfaced
@@ -278,7 +275,7 @@ async function mtimeMs(file?: string): Promise<number | undefined> {
  *   - mode === "auto" (explicit legacy opt-in), or
  *   - autoKillAfterMs > 0 and idle has accumulated past that hard cap.
  * POSIX cleans up the negative pid process group; Windows runs
- * `taskkill /PID /T /F` after an optional WSL inner sweep.
+ * `taskkill /PID /T /F`.
  */
 export function createProcessWatchdog(child: ChildProcess, options: WatchdogOptions = {}): ProcessWatchdog {
   const clock = options.clock ?? realClock
@@ -334,12 +331,9 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
     return (usage.user + usage.system) / 1000
   }
 
-  // Default production path: wsl.exe hides its distro children from taskkill,
-  // so sweep the marked inner processes first; a custom kill owns its policy.
   const cleanup = async (): Promise<string | undefined> => {
     if (!groupPid) return undefined
     if (options.kill) return await options.kill(groupPid, platform)
-    if (platform === "win32") await (options.wslCleanup ?? cleanupWslTask)(child)
     return await cleanupProcessGroup(groupPid, platform)
   }
   child.once?.("exit", (code, signal) => {

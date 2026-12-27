@@ -12,10 +12,8 @@ import { LineSplitter, type SpawnSpec } from "./process.js"
 import type { Store } from "./store.js"
 import { detectApprovalPrompt, requestApproval } from "./task-approvals.js"
 import type { TaskRuntime } from "./task-scheduler.js"
-import { recordCrossModifiedFiles } from "./task-worktree.js"
-import { listWorktreeChangedFiles } from "./worktree.js"
 import { recordMetric } from "./metrics.js"
-import { formatError, isRecord, nowIso, randomId, truncateBytes } from "./util.js"
+import { ev, formatError, isRecord, nowIso, randomId, truncateBytes } from "./util.js"
 import { createProcessWatchdog, formatProcessFailure, resolveWatchdogSettings, waitForProcess } from "./watchdog.js"
 
 const DOUBAO_NOISE_EVENT_RE = /^(?:im_request_|im_stream_|im_task_|cli_task_|cli_device_ready|cli_input_skills_loaded|cli_runtime_update_|sandbox_prepared)/
@@ -83,7 +81,10 @@ export async function runHeadlessProcess(input: {
   const usageAccumulator = sharedUsageAccumulator ?? new UsageAccumulator({ providerId: task.providerId })
   let consumedUsageSamples = 0
   const state = createParseState({ attempt: task.attempt ?? 1, invocationId })
-  const stdoutSplitter = new LineSplitter()
+  // A single NDJSON line must never be allowed to grow unbounded: a 10MB line
+  // would otherwise be buffered whole and parsed, risking OOM. Cap each line at
+  // 256KB; longer lines are truncated and their remainder dropped.
+  const stdoutSplitter = new LineSplitter(256 * 1024)
   const stderrSplitter = new LineSplitter(512 * 1024)
   const runStartSeq = task.events.at(-1)?.seq ?? 0
   let stderrTail = ""
@@ -133,18 +134,13 @@ export async function runHeadlessProcess(input: {
     const lastEventName = doubaoNoiseLastEvent
     doubaoNoiseCount = 0
     doubaoNoiseLastEvent = ""
-    appendTaskEvent({
-      type: "raw",
-      role: "system",
-      text: `[豆包内部状态已折叠 ${count} 条${lastEventName ? `，最近: ${lastEventName}` : ""}]`,
-      data: {
+    appendTaskEvent(ev("raw", "system", `[豆包内部状态已折叠 ${count} 条${lastEventName ? `，最近: ${lastEventName}` : ""}]`, {
         stream: "stderr",
         internalNoise: true,
         noiseGroup: "doubao_im",
         collapsedCount: count,
         ...(lastEventName ? { lastEventName } : {}),
-      },
-    })
+      }))
   }
 
   const recordDenial = (denial: PermissionDenial): void => {
@@ -167,12 +163,7 @@ export async function runHeadlessProcess(input: {
     if (AGY_SOFT_DENY.test(line)) {
       const tool = AGY_DENY_TOOL.exec(line)?.[1]
       const suggestedRule = AGY_DENY_HINT.exec(line)?.[1]
-      appendTaskEvent({
-        type: "status",
-        role: "system",
-        text: tool ? `headless 权限被拒：${tool}` : "headless 权限被拒（stderr）",
-        data: { kind: "permission_denied", source: "stderr", tool, suggestedRule },
-      })
+      appendTaskEvent(ev("status", "system", tool ? `headless 权限被拒：${tool}` : "headless 权限被拒（stderr）", { kind: "permission_denied", source: "stderr", tool, suggestedRule }))
       recordDenial({
         kind: "permission_denied",
         action: tool ?? "command",
@@ -186,17 +177,12 @@ export async function runHeadlessProcess(input: {
     if (modeMatch) {
       const reason = truncateBytes(line.trim(), 300)
       health.markAntigravitySandboxUnavailable(reason)
-      appendTaskEvent({
-        type: "status",
-        role: "system",
-        text: `--mode ${modeMatch[1]} 不可用，已回退默认模式`,
-        data: {
+      appendTaskEvent(ev("status", "system", `--mode ${modeMatch[1]} 不可用，已回退默认模式`, {
           kind: "mode_downgraded",
           requested: modeMatch[1],
           effective: "default",
           reason,
-        },
-      })
+        }))
     }
   }
 
@@ -213,13 +199,12 @@ export async function runHeadlessProcess(input: {
   let child: ChildProcess
   try {
     child = spawn(spec.file, spec.args, {
-      cwd: spec.wsl ? undefined : cwd,
+      cwd,
       env: {
         ...providerSpawnEnv(task.providerId),
         NO_COLOR: "1",
         CLI_TEAM_TASK_ID: task.id,
         CLI_TEAM_TASK_MODE: task.mode,
-        ...(task.worktreePath ? { CLI_TEAM_WORKTREE: task.worktreePath } : {}),
         ...opencodeContextEnv,
       },
       shell: false,
@@ -269,12 +254,7 @@ export async function runHeadlessProcess(input: {
               snapshot,
             }
           })
-          appendTaskEvent({
-            type: "status",
-            role: "system",
-            text: `看门狗：CLI 已 ${Math.round(snapshot.idleMs / 1000)} 秒无输出，进程仍在运行（未自动终止）。请选择继续等待、延长或终止。`,
-            data: { kind: "watchdog_notice", promptId, idleMs: snapshot.idleMs, idleTimeoutMs: meta.idleTimeoutMs, autoKillAfterMs: meta.autoKillAfterMs, snapshot },
-          })
+          appendTaskEvent(ev("status", "system", `看门狗：CLI 已 ${Math.round(snapshot.idleMs / 1000)} 秒无输出，进程仍在运行（未自动终止）。请选择继续等待、延长或终止。`, { kind: "watchdog_notice", promptId, idleMs: snapshot.idleMs, idleTimeoutMs: meta.idleTimeoutMs, autoKillAfterMs: meta.autoKillAfterMs, snapshot }))
         },
         onActivity: () => {
           // 输出恢复后清掉残留提示：否则旧提示会留在任务记录里（重启读回），
@@ -379,7 +359,7 @@ export async function runHeadlessProcess(input: {
     try {
       events = adapter.parseLine(line, state)
     } catch (error) {
-      events = [{ type: "raw" as const, role: "system" as const, text: truncateBytes(line, 32 * 1024), data: { parseError: formatError(error) } }]
+      events = [ev("raw" as const, "system" as const, truncateBytes(line, 32 * 1024), { parseError: formatError(error) })]
     }
     // Usage frames bypass the event coalescer entirely so high-frequency
     // message/raw batching can never drop token counters.
@@ -419,12 +399,7 @@ export async function runHeadlessProcess(input: {
         }
       }
       flushDoubaoNoise()
-      appendTaskEvent({
-        type: "raw",
-        role: "system",
-        text: truncateBytes(line, 32 * 1024),
-        data: { stream: "stderr" },
-      })
+      appendTaskEvent(ev("raw", "system", truncateBytes(line, 32 * 1024), { stream: "stderr" }))
       if (task.providerId === "antigravity") handleAntigravityStderr(line)
       const detectedApproval = keepStdinOpen ? detectApprovalPrompt(line) : null
       if (detectedApproval) requestApproval(store, task.id, runtime, detectedApproval)
@@ -454,30 +429,25 @@ export async function runHeadlessProcess(input: {
       }
     }
     flushDoubaoNoise()
-    appendTaskEvent({ type: "raw", role: "system", text: truncateBytes(line, 32 * 1024), data: { stream: "stderr" } })
+    appendTaskEvent(ev("raw", "system", truncateBytes(line, 32 * 1024), { stream: "stderr" }))
     if (task.providerId === "antigravity") handleAntigravityStderr(line)
   }
   flushDoubaoNoise()
   eventSink.close()
 
   if (outcome.timedOut) {
-    appendTaskEvent({
-      type: "status",
-      role: "system",
-      text: outcome.cleanupError
+    appendTaskEvent(ev("status", "system", outcome.cleanupError
         ? `看门狗：进程组清理异常（可能存在残留进程：${outcome.cleanupError}）；已保留日志与现场。`
         : outcome.watchdogReason === "user"
           ? "看门狗：用户确认终止进程组；已保留完整日志与现场（不承诺 checkpoint/resume，仅支持 CLI 原生 resume 或换 CLI/重开）。"
-          : "看门狗：CLI 长时无输出，已由自动模式/硬上限终止进程组；已保留半截输出与现场。",
-      data: {
+          : "看门狗：CLI 长时无输出，已由自动模式/硬上限终止进程组；已保留半截输出与现场。", {
         kind: "watchdog_timeout",
         idleTimeoutMs: watchdogSettings.idleTimeoutMs,
         autoKillAfterMs: watchdogSettings.autoKillAfterMs,
         mode: watchdogSettings.mode,
         reason: outcome.watchdogReason ?? "auto",
         cleanupError: outcome.cleanupError,
-      },
-    })
+      }))
   }
 
   if (runtime.interruptReason) {
@@ -520,13 +490,8 @@ export async function runHeadlessProcess(input: {
   if (isQoderSdkWorkerRemoved(task.providerId, outcome.code, `${failure}\n${stderrTail}`)) {
     failure = "qodercli 已移除 SDK worker（exit 42）：请升级或重新登录 qodercli，并改用当前 headless CLI；插件不会自动换模型或重试。"
   }
-  let verifiedWorktreeChanges = false
   if (!failure && !resultText) {
-    const changedFiles = (task.mode === "edit" && task.worktreePath)
-      ? await listWorktreeChangedFiles(task.worktreePath).catch(() => [])
-      : []
-    verifiedWorktreeChanges = changedFiles.length > 0
-    if (task.mode !== "edit" || (!verifiedWorktreeChanges && !hadToolCalls)) {
+    if (task.mode !== "edit" || !hadToolCalls) {
       failure = "CLI 以退出码 0 结束，但未返回任何有效输出且无已验证副作用（empty_output_exit_zero）"
       state.cliError = state.cliError ?? {
         message: failure,
@@ -537,13 +502,28 @@ export async function runHeadlessProcess(input: {
     }
   }
   const succeeded = !failure
+  // CLI_TEAM_ERROR_RETRY=0 hard-disables the optional-arg degradation retry.
+  const argRetryEnabled = process.env.CLI_TEAM_ERROR_RETRY !== "0"
+  // A real upstream response failure is never an argument rejection: any 5xx
+  // (server), 401/403 (auth) or 429 (rate/quota) must never trigger a rerun with
+  // stripped optional params, even when the text looks like a rejected flag.
+  const errorStatus = state.cliError?.httpStatus
+  const statusBlocksArgRetry =
+    typeof errorStatus === "number" && (errorStatus >= 500 || errorStatus === 401 || errorStatus === 403 || errorStatus === 429)
+  const categoryBlocksArgRetry =
+    state.cliError?.category === "auth" ||
+    state.cliError?.category === "rate_limit" ||
+    state.cliError?.category === "quota_exhausted"
   const categoryAllowsArgRetry =
     outcome.code !== 3221225786 &&
     !/0xC000013A|3221225786/.test(`${failure}\n${stderrTail}`) &&
+    !statusBlocksArgRetry &&
+    !categoryBlocksArgRetry &&
     (!state.cliError?.category || state.cliError.category === "unknown" || state.cliError.category === "process_error")
   if (
     !succeeded &&
     allowArgRetry &&
+    argRetryEnabled &&
     !hadSideEffects &&
     categoryAllowsArgRetry &&
     isRetryableStartupArgError(`${failure}\n${stderrTail}`)
@@ -576,18 +556,10 @@ export async function runHeadlessProcess(input: {
     : undefined
   const finalUsage = usageAccumulator.finalize(succeeded ? "completed" : "failed")
 
-  if (succeeded && task.mode === "edit" && task.worktreePath) {
-    await recordCrossModifiedFiles(store, task).catch(() => undefined)
-  }
   if (succeeded) {
     const last = task.events.at(-1)
     if (!last || last.type !== "result" || last.text !== result) {
-      appendTaskEvent({
-        type: "result",
-        role: "assistant",
-        text: truncateBytes(result, 64 * 1024),
-        data: { exitCode: outcome.code, resumeMode: task.resumeMode },
-      })
+      appendTaskEvent(ev("result", "assistant", truncateBytes(result, 64 * 1024), { exitCode: outcome.code, resumeMode: task.resumeMode }))
     }
   } else if (error) {
     const errorText = truncateBytes(error, 8000)

@@ -1,10 +1,9 @@
-import { randomUUID } from "node:crypto"
 import { spawn, type ChildProcess } from "node:child_process"
 import { constants } from "node:fs"
 import { access, lstat, open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { assertArgvBounds } from "../shared/provider-manifest.js"
-import { formatError, truncateBytes } from "./util.js"
+import { formatError } from "./util.js"
 
 export interface SpawnSpec {
   file: string
@@ -12,8 +11,6 @@ export interface SpawnSpec {
   /** Human-readable form for logs. Never executed through a shell. */
   display: string
   shim?: boolean
-  /** Distro-local process: the host spawn must not receive the Linux cwd. */
-  wsl?: boolean
 }
 
 export interface CommandResult {
@@ -171,9 +168,7 @@ async function resolveWhichUncached(command: string, pathValue: string): Promise
 
 function resolveShimPath(raw: string, shimDir: string): string {
   let value = raw.trim().replace(/^"|"$/g, "")
-  value = value.replace(/%~dp0/gi, `${shimDir}${path.sep}`)
-  value = value.replace(/%dp0%/gi, `${shimDir}${path.sep}`)
-  value = value.replace(/%~dp0%/gi, `${shimDir}${path.sep}`)
+  value = value.replace(/%~?dp0%?/gi, `${shimDir}${path.sep}`)
   value = value.replace(/\//g, path.sep)
   return path.isAbsolute(value) ? path.normalize(value) : path.resolve(shimDir, value)
 }
@@ -267,22 +262,12 @@ async function parseCmdShimUncached(shimPath: string, size: number): Promise<Par
     return { file: nodeExecutable, prefixArgs: [script] }
   }
 
-  const nativePatterns = [
-    /"([^"]*(?:%~?dp0%?)[^"]*\.exe)"/i,
-    /"([^"]*node_modules[^"]*\.exe)"/i,
+  const nativeMatches = [
+    ...text.matchAll(/"([^"]*(?:%~?dp0%?|node_modules)[^"]*\.exe)"/gi),
+    ...text.matchAll(/%~?dp0%?[^\s"'<>|]*?\.exe(?=[\s"'<>|]|$)/gi),
   ]
-  for (const pattern of nativePatterns) {
-    const match = pattern.exec(text)
-    if (!match) continue
-    const native = resolveShimPath(match[1], shimDir)
-    if (path.basename(native).toLowerCase() === "node.exe") continue
-    if (await isFile(native)) return { file: native, prefixArgs: [] }
-  }
-  // Unquoted `%~dp0...\tool.exe` launchers.
-  const unquotedNative = /%~?dp0%?[^\s"'<>|]*?\.exe(?=[\s"'<>|]|$)/gi
-  let nativeMatch: RegExpExecArray | null
-  while ((nativeMatch = unquotedNative.exec(text)) !== null) {
-    const native = resolveShimPath(nativeMatch[0], shimDir)
+  for (const match of nativeMatches) {
+    const native = resolveShimPath(match[1] ?? match[0], shimDir)
     if (path.basename(native).toLowerCase() === "node.exe") continue
     if (await isFile(native)) return { file: native, prefixArgs: [] }
   }
@@ -294,7 +279,7 @@ async function parseCmdShimUncached(shimPath: string, size: number): Promise<Par
 
 /** Build a shell-free spawn specification for the resolved command. */
 export async function buildSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
-  // V24: single-arg and total-argv bounds apply to Windows, POSIX and WSL spawns.
+  // V24: single-arg and total-argv bounds apply to Windows and POSIX spawns.
   assertArgvBounds([command, ...args], "CLI")
   const resolved = await which(command)
   if (!resolved) throw new Error(`未找到可执行文件: ${command}`)
@@ -412,100 +397,85 @@ async function doRefreshWindowsPath(): Promise<boolean> {
   return true
 }
 
+interface ExecDefaults { timeout: number; maxTimeout: number; maxOutput: number }
+
+async function execCollect(
+  command: string,
+  args: string[],
+  options: StreamingCommandOptions,
+  def: ExecDefaults,
+  streamLines: boolean,
+): Promise<CommandResult> {
+  const started = Date.now()
+  const timeoutMs = Math.max(1000, Math.min(options.timeoutMs ?? def.timeout, def.maxTimeout))
+  const maxOutput = Math.max(1024, Math.min(options.maxOutputBytes ?? def.maxOutput, 4 * 1024 * 1024))
+  let spec: SpawnSpec
+  try {
+    spec = await buildSpawnSpec(command, withUtf8Console(command, args))
+  } catch (error) {
+    return { code: null, signal: null, stdout: "", stderr: "", timedOut: false, error: formatError(error), durationMs: Date.now() - started }
+  }
+  return new Promise<CommandResult>((resolve) => {
+    let stdout = ""
+    let stderr = ""
+    let timedOut = false
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+    const outLines = streamLines ? new LineSplitter(1024 * 1024) : null
+    const errLines = streamLines ? new LineSplitter(1024 * 1024) : null
+    const onLine = options.onLine
+    const emit = (stream: "stdout" | "stderr", lines: string[]): void => {
+      if (!onLine) return
+      for (const line of lines) {
+        try { onLine(stream, line) } catch { /* consumer callback must not break child */ }
+      }
+    }
+    let child: ChildProcess
+    try {
+      child = spawn(spec.file, spec.args, { cwd: options.cwd, env: options.env ?? process.env, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    } catch (error) {
+      resolve({ code: null, signal: null, stdout, stderr, timedOut, error: formatError(error), durationMs: Date.now() - started })
+      return
+    }
+    const append = (cur: string, chunk: Buffer): string =>
+      cur.length >= maxOutput ? cur : cur + chunk.toString("utf8").slice(0, maxOutput - cur.length)
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout = append(stdout, chunk)
+      if (outLines) emit("stdout", outLines.push(chunk.toString("utf8")))
+    })
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr = append(stderr, chunk)
+      if (errLines) emit("stderr", errLines.push(chunk.toString("utf8")))
+    })
+    const finish = (result: CommandResult): void => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (outLines && errLines) {
+        emit("stdout", outLines.flush())
+        emit("stderr", errLines.flush())
+      }
+      resolve(result)
+    }
+    child.on("error", (error) => finish({ code: null, signal: null, stdout, stderr, timedOut, error: formatError(error), durationMs: Date.now() - started }))
+    timer = setTimeout(() => {
+      timedOut = true
+      void killProcessTree(child)
+    }, timeoutMs)
+    timer.unref()
+    child.on("close", (code, signal) => finish(streamLines
+      ? { code, signal, stdout, stderr, timedOut, error: timedOut ? "命令超时，已终止进程树" : undefined, durationMs: Date.now() - started }
+      : { code, signal, stdout, stderr, timedOut, durationMs: Date.now() - started }))
+  })
+}
+
 /** Run a short read-only helper command, never through a shell. */
 export async function runCommand(
   command: string,
   args: string[],
   options: { cwd?: string; timeoutMs?: number; maxOutputBytes?: number; env?: NodeJS.ProcessEnv } = {},
-): Promise<CommandResult> {  const started = Date.now()
-  const timeoutMs = Math.max(1000, Math.min(options.timeoutMs ?? 15_000, 120_000))
-  const maxOutput = Math.max(1024, Math.min(options.maxOutputBytes ?? 256 * 1024, 4 * 1024 * 1024))
-  let spec: SpawnSpec
-  try {
-    spec = await buildSpawnSpec(command, withUtf8Console(command, args))
-  } catch (error) {
-    return {
-      code: null,
-      signal: null,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      error: formatError(error),
-      durationMs: Date.now() - started,
-    }
-  }
-
-  return await new Promise<CommandResult>((resolve) => {
-    let stdout = ""
-    let stderr = ""
-    let timedOut = false
-    let settled = false
-    let child: ChildProcess
-    try {
-      child = spawn(spec.file, spec.args, {
-        cwd: options.cwd,
-        env: options.env ?? process.env,
-        shell: false,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      })
-    } catch (error) {
-      resolve({
-        code: null,
-        signal: null,
-        stdout,
-        stderr,
-        timedOut,
-        error: formatError(error),
-        durationMs: Date.now() - started,
-      })
-      return
-    }
-
-    const append = (current: string, chunk: Buffer): string => {
-      if (current.length >= maxOutput) return current
-      return current + chunk.toString("utf8").slice(0, maxOutput - current.length)
-    }
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout = append(stdout, chunk)
-    })
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = append(stderr, chunk)
-    })
-    child.on("error", (error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({
-        code: null,
-        signal: null,
-        stdout,
-        stderr,
-        timedOut,
-        error: formatError(error),
-        durationMs: Date.now() - started,
-      })
-    })
-    const timer = setTimeout(() => {
-      timedOut = true
-      void killProcessTree(child)
-    }, timeoutMs)
-    timer.unref()
-    child.on("close", (code, signal) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({
-        code,
-        signal,
-        stdout,
-        stderr,
-        timedOut,
-        durationMs: Date.now() - started,
-      })
-    })
-  })
+): Promise<CommandResult> {
+  return execCollect(command, args, options, { timeout: 15_000, maxTimeout: 120_000, maxOutput: 256 * 1024 }, false)
 }
 
 export interface StreamingCommandOptions {
@@ -522,149 +492,7 @@ export async function runCommandStreaming(
   args: string[],
   options: StreamingCommandOptions = {},
 ): Promise<CommandResult> {
-  const started = Date.now()
-  const timeoutMs = Math.max(1000, Math.min(options.timeoutMs ?? 120_000, 10 * 60_000))
-  const maxOutput = Math.max(1024, Math.min(options.maxOutputBytes ?? 512 * 1024, 4 * 1024 * 1024))
-  let spec: SpawnSpec
-  try {
-    spec = await buildSpawnSpec(command, withUtf8Console(command, args))
-  } catch (error) {
-    return {
-      code: null,
-      signal: null,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      error: formatError(error),
-      durationMs: Date.now() - started,
-    }
-  }
-
-  return await new Promise<CommandResult>((resolve) => {
-    let stdout = ""
-    let stderr = ""
-    let timedOut = false
-    let settled = false
-    let timer: NodeJS.Timeout | undefined
-    const outLines = new LineSplitter(1024 * 1024)
-    const errLines = new LineSplitter(1024 * 1024)
-    const emit = (stream: "stdout" | "stderr", lines: string[]): void => {
-      if (!options.onLine) return
-      for (const line of lines) {
-        try {
-          options.onLine(stream, line)
-        } catch {
-          // A consumer callback must not break the child process.
-        }
-      }
-    }
-    let child: ChildProcess
-    try {
-      child = spawn(spec.file, spec.args, {
-        cwd: options.cwd,
-        env: options.env ?? process.env,
-        shell: false,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      })
-    } catch (error) {
-      resolve({
-        code: null,
-        signal: null,
-        stdout,
-        stderr,
-        timedOut,
-        error: formatError(error),
-        durationMs: Date.now() - started,
-      })
-      return
-    }
-
-    const append = (current: string, chunk: Buffer): string => {
-      if (current.length >= maxOutput) return current
-      return current + chunk.toString("utf8").slice(0, maxOutput - current.length)
-    }
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout = append(stdout, chunk)
-      emit("stdout", outLines.push(chunk.toString("utf8")))
-    })
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = append(stderr, chunk)
-      emit("stderr", errLines.push(chunk.toString("utf8")))
-    })
-    const finish = (result: CommandResult): void => {
-      if (settled) return
-      settled = true
-      if (timer) clearTimeout(timer)
-      emit("stdout", outLines.flush())
-      emit("stderr", errLines.flush())
-      resolve(result)
-    }
-    child.on("error", (error) => {
-      finish({
-        code: null,
-        signal: null,
-        stdout,
-        stderr,
-        timedOut,
-        error: formatError(error),
-        durationMs: Date.now() - started,
-      })
-    })
-    timer = setTimeout(() => {
-      timedOut = true
-      void killProcessTree(child)
-    }, timeoutMs)
-    timer.unref()
-    child.on("close", (code, signal) => {
-      finish({
-        code,
-        signal,
-        stdout,
-        stderr,
-        timedOut,
-        error: timedOut ? "命令超时，已终止进程树" : undefined,
-        durationMs: Date.now() - started,
-      })
-    })
-  })
-}
-
-/** WSL inner-process cleanup, scoped by a per-task random env marker. */
-const WSL_TASK_ENV = "CLI_TEAM_WSL_TASK="
-const WSL_DISTRO_SAFE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const WSL_MARKER_SAFE = /^[A-Za-z0-9-]{8,80}$/
-
-/** Extract the unique inner-process marker from a wsl.exe child, never from user input. */
-export function wslCleanupTarget(child: ChildProcess): { distro: string; marker: string } | null {
-  if (path.win32.basename(String(child.spawnfile ?? "")).toLowerCase() !== "wsl.exe") return null
-  const args = child.spawnargs ?? []
-  const distro = args[args.indexOf("-d") + 1] ?? ""
-  const marker = args.find((arg) => arg.startsWith(WSL_TASK_ENV))?.slice(WSL_TASK_ENV.length) ?? ""
-  return WSL_DISTRO_SAFE.test(distro) && WSL_MARKER_SAFE.test(marker) ? { distro, marker } : null
-}
-
-/** Shell-free /proc scan or kill argv; grep -l prints only matching environ paths. */
-export function wslCleanupArgv(distro: string, marker: string, pids: string[] = []): string[] {
-  if (pids.length) return ["-d", distro, "--", "/usr/bin/kill", "-KILL", ...pids]
-  return ["-d", distro, "--", "/usr/bin/find", "/proc", "-maxdepth", "2", "-name", "environ", "-exec", "/usr/bin/grep", "-l", WSL_TASK_ENV + marker, "{}", "+"]
-}
-
-export async function cleanupWslTask(child: ChildProcess): Promise<void> {
-  const target = wslCleanupTarget(child)
-  if (!target) return
-  try {
-    const wsl = await import("./wsl.js")
-    const env = wsl.buildWslHostEnv(process.env)
-    const found = await runCommand(child.spawnfile, wslCleanupArgv(target.distro, target.marker), { timeoutMs: 8000, env })
-    const pids = found.stdout.split(String.fromCharCode(10)).map((line) => line.trim())
-      .filter((line) => line.startsWith("/proc/") && line.endsWith("/environ"))
-      .map((line) => line.slice(6, -8)).filter((pid) => /^[1-9][0-9]*$/.test(pid) && Number(pid) > 1).slice(0, 128)
-    if (pids.length) await runCommand(child.spawnfile, wslCleanupArgv(target.distro, target.marker, pids), { timeoutMs: 5000, env })
-  } catch {
-    // Host taskkill below still runs; cleanup must never mask the original outcome.
-  }
+  return execCollect(command, args, options, { timeout: 120_000, maxTimeout: 10 * 60_000, maxOutput: 512 * 1024 }, true)
 }
 
 export interface ProcessTreeKillResult {
@@ -699,7 +527,6 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     }
   }
   if (process.platform === "win32") {
-    await cleanupWslTask(child)
     let taskkillCode: number | null = null
     let taskkillError: string | undefined
     await new Promise<void>((resolve) => {
@@ -808,46 +635,102 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
   }
 }
 
-/** Line-delimited stream splitter with a hard buffer bound. */
+const MAX_LINE_NUL_RUN = 4
+const MAX_LINE_NULS = 32
+
+/** Take the longest UTF-8 prefix within `maxBytes`, without allocating the whole piece. */
+function takePrefixBytes(piece: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  if (Buffer.byteLength(piece, "utf8") <= maxBytes) return piece
+  let bytes = 0
+  let end = 0
+  while (end < piece.length) {
+    const cp = piece.codePointAt(end) ?? 0
+    const size = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+    if (bytes + size > maxBytes) break
+    bytes += size
+    end += cp > 0xffff ? 2 : 1
+  }
+  return piece.slice(0, end)
+}
+
+/** Line-delimited stream splitter with a hard buffer bound and binary-flood guard. */
 export class LineSplitter {
   private buffer = ""
-  private overflowed = false
-  private readonly maxBytes: number
+  /** While true, remaining bytes are scanned for `\n` with zero concatenation. */
+  private d = false
+  private bL = false
+  private nR = 0
+  private nT = 0
+  private readonly mB: number
 
-  constructor(maxBytes = 4 * 1024 * 1024) {
-    this.maxBytes = maxBytes
+  constructor(maxBytes = 256 * 1024) {
+    this.mB = maxBytes
   }
 
   push(chunk: string): string[] {
-    this.buffer += chunk
     const lines: string[] = []
-    let newlineIndex = this.buffer.indexOf("\n")
-    while (newlineIndex !== -1) {
-      const raw = this.buffer.slice(0, newlineIndex)
-      this.buffer = this.buffer.slice(newlineIndex + 1)
-      if (this.overflowed) {
-        this.overflowed = false
-      } else {
-        lines.push(raw.endsWith("\r") ? raw.slice(0, -1) : raw)
+    let start = 0
+    while (start < chunk.length) {
+      const nl = chunk.indexOf("\n", start)
+      const end = nl === -1 ? chunk.length : nl
+      if (!this.d) {
+        const piece = chunk.slice(start, end)
+        const room = Math.max(0, this.mB - Buffer.byteLength(this.buffer, "utf8"))
+        const overflow = Buffer.byteLength(piece, "utf8") > room
+        const limited = overflow ? takePrefixBytes(piece, room) : piece
+        if (this.hN(limited)) {
+          this.d = true
+          this.bL = true
+          this.buffer = ""
+        } else {
+          this.buffer += limited
+          if (overflow) this.d = true
+        }
       }
-      newlineIndex = this.buffer.indexOf("\n")
-    }
-    if (Buffer.byteLength(this.buffer, "utf8") > this.maxBytes) {
-      lines.push(truncateBytes(this.buffer, this.maxBytes))
-      this.buffer = ""
-      this.overflowed = true
+      if (nl === -1) break
+      if (!this.bL) lines.push(this.tL())
+      this.reset()
+      start = nl + 1
     }
     return lines
   }
 
   flush(): string[] {
-    const remaining = this.buffer
-    this.buffer = ""
-    if (!remaining.trim() || this.overflowed) {
-      this.overflowed = false
+    if (this.d || this.bL) {
+      this.reset()
       return []
     }
+    const remaining = this.buffer
+    this.reset()
+    if (!remaining.trim()) return []
     return [remaining.endsWith("\r") ? remaining.slice(0, -1) : remaining]
+  }
+
+  private hN(piece: string): boolean {
+    for (let index = 0; index < piece.length; index += 1) {
+      if (piece.charCodeAt(index) === 0) {
+        this.nR += 1
+        this.nT += 1
+        if (this.nR >= MAX_LINE_NUL_RUN || this.nT >= MAX_LINE_NULS) return true
+      } else {
+        this.nR = 0
+      }
+    }
+    return false
+  }
+
+  private tL(): string {
+    const line = this.buffer
+    return line.endsWith("\r") ? line.slice(0, -1) : line
+  }
+
+  private reset(): void {
+    this.buffer = ""
+    this.d = false
+    this.bL = false
+    this.nR = 0
+    this.nT = 0
   }
 }
 
@@ -976,47 +859,7 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
   return [...killed]
 }
 
-/** A command that starts with "/" lives inside a WSL distro only on a Windows host. */
-export function isWslCommand(command: string, platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "win32" && command.startsWith("/")
-}
-
-/**
- * Resolve a spawn spec, routing distro-local commands through wsl.exe when the
- * bridge switch is on. wsl.js is imported lazily so this module keeps no
- * load-time cycle with it.
- */
-export async function resolveSpawnSpec(
-  command: string,
-  args: string[],
-  cwd?: string,
-  innerEnv: Record<string, string> = {},
-): Promise<SpawnSpec> {
-  if (!isWslCommand(command)) return await buildSpawnSpec(command, args)
-  const { featureEnabled, getWslDistroConfig } = await import("./features.js")
-  if (!featureEnabled("wslCliBridge")) {
-    throw new Error("该 CLI 位于 WSL 发行版内，需开启「WSL CLI 桥接」开关后才能执行。")
-  }
-  const wsl = await import("./wsl.js")
-  const exe = await wsl.resolveWslExecutable()
-  if (!exe) throw new Error("未找到 wsl.exe：宿主 PATH 不可见，且系统目录兜底路径不存在。")
-  const distro = getWslDistroConfig() || (await wsl.listDistros())[0]
-  if (!distro) throw new Error("未找到可用的 WSL 发行版。")
-  const found = await wsl.discoverWslCommand(distro, command)
-  if (!found) throw new Error(`WSL 发行版 ${distro} 内未找到可执行文件：${command}`)
-  const pathValue = [...found.dirs, wsl.WSL_DEFAULT_PATH].join(":")
-  const marker = randomUUID()
-  return {
-    file: exe,
-    // 任务级 env（如 OPENCODE_CONFIG_CONTENT）必须显式进入 wsl.exe -- env 列表，
-    // 否则宿主 env 不会自动透传到发行版内层进程。
-    args: wsl.buildWslArgs(distro, found.path, args, pathValue, innerEnv, cwd, marker),
-    wsl: true,
-    display: `wsl.exe -d ${distro} -- ${found.path} ${args.join(" ")}`.trim(),
-  }
-}
-
-/** A distro-local CLI may never be handed a host worktree (first phase). */
-export function wslWorktreeBlocked(executable: string | undefined): boolean {
-  return typeof executable === "string" && isWslCommand(executable)
+/** Resolve a host spawn spec directly. */
+export async function resolveSpawnSpec(command: string, args: string[]): Promise<SpawnSpec> {
+  return await buildSpawnSpec(command, args)
 }

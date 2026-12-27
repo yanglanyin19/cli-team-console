@@ -20,7 +20,6 @@ export interface ReceiptDriftHint {
 export interface ReceiptCopyInput {
   resumeMode?: ReceiptResumeMode
   mode?: "read" | "edit"
-  hasWorktree?: boolean
   acpWarmActive?: boolean
   degradedCount?: number
   redactionCount?: number
@@ -63,9 +62,7 @@ export function buildReceiptCopy(input: ReceiptCopyInput): ReceiptCopy {
   const headline = input.acpWarmActive ? "热会话直接复用" : RESUME_HEADLINE[resumeMode]
 
   const touchesOriginalDir = input.mode === "edit"
-    ? input.hasWorktree
-      ? "隔离副本（不改原目录）"
-      : "可能改动原目录"
+    ? "可能改动原目录"
     : "只读（不改原目录）"
 
   const badges: string[] = []
@@ -88,8 +85,6 @@ export function buildReceiptCopy(input: ReceiptCopyInput): ReceiptCopy {
     nextAction = "任务已中断，现场已保留；可重试或换个 CLI 接手。"
   } else if (input.protocolDrift?.status === "drift") {
     nextAction = "当前 CLI 版本与基线不同，如遇异常请展开详情核对版本。"
-  } else if (input.mode === "edit" && input.hasWorktree) {
-    nextAction = "可在「查看改动」中审查差异后再决定是否合并。"
   } else if (input.mode === "edit") {
     nextAction = "当前为直接可写模式，建议完成后核对目录变更。"
   } else {

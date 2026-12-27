@@ -46,7 +46,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.25.0"
+  return "0.26.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -135,7 +135,7 @@ function initialize(params: Record<string, unknown>): Record<string, unknown> {
       version: getServerVersion(),
     },
     instructions:
-      "本 Server 监督本机编程 CLI。先调用 team_snapshot。派发任务用 team_delegate，等待用 team_wait，追加指令用 team_send，停止用 team_cancel。CLI 请求授权时由用户在控制台调用 team_approve 回传决定，不得自行批准。写任务默认使用独立 Git worktree，不自动提交或合并。不得读取凭证，不得默认绕过 CLI 权限。",
+      "本 Server 监督本机编程 CLI。先调用 team_snapshot。派发任务用 team_delegate，等待用 team_wait，追加指令用 team_send，停止用 team_cancel。CLI 请求授权时由用户在控制台调用 team_approve 回传决定，不得自行批准。同目录及父子目录写任务强制串行排队；Worktree 由宿主或 CLI 自身决策，不内置自动创建/合并。不得读取凭证，不得默认绕过 CLI 权限。",
   }
 }
 
@@ -189,8 +189,15 @@ function readEntryConfig(): Record<string, unknown> | null {
   }
 }
 
-function snapshotCacheEnabled(_cfg?: Record<string, unknown> | null): boolean {
-  return true
+function installExitHandlers(): void {
+  process.on("SIGINT", () => void shutdown("SIGINT"))
+  process.on("SIGTERM", () => void shutdown("SIGTERM"))
+  process.on("uncaughtException", (error) => {
+    process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}\n`)
+  })
+  process.on("unhandledRejection", (reason) => {
+    process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}\n`)
+  })
 }
 
 const EMPTY_FALLBACK_CONFIG: Record<string, unknown> = {
@@ -237,9 +244,8 @@ function emptySnapshotConfig(raw: Record<string, unknown> | null): Record<string
  * process epoch is attached so a stale `sinceEpoch` can never collide.
  */
 function tryEmptySnapshot(args: unknown): Record<string, unknown> | null {
-  const rawConfig = readEntryConfig()
-  if (!snapshotCacheEnabled(rawConfig)) return null
   if (!isRecord(args)) return null
+  const rawConfig = readEntryConfig()
   if (args.refreshHealth === true || args.incremental === true || args.sinceRevision !== undefined) return null
   if (existsSync(path.join(entryPaths.data, "snapshot-cache.json"))) return null
   let tasksEmpty = false
@@ -295,7 +301,6 @@ function tryEmptySnapshot(args: unknown): Record<string, unknown> | null {
 }
 
 function tryCachedSnapshot(args: unknown): Record<string, unknown> | null {
-  if (!snapshotCacheEnabled()) return null
   if (!isRecord(args)) return null
   if (args.refreshHealth === true || args.incremental === true || args.sinceRevision !== undefined) return null
   const file = path.join(entryPaths.data, "snapshot-cache.json")
@@ -549,11 +554,23 @@ async function shutdown(reason: string): Promise<void> {
   if (closing) return
   closing = true
   process.stderr.write(`cli-team-console: shutting down (${reason}) at ${new Date().toISOString()}\n`)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const hardTimeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`shutdown timed out after 1800ms (${reason})`)), 1800)
+    timer.unref()
+  })
   try {
-    const api = core ?? (corePromise ? await corePromise : null)
-    if (api) await api.shutdown(reason)
+    await Promise.race([
+      (async () => {
+        const api = core ?? (corePromise ? await corePromise : null)
+        if (api) await api.shutdown(reason)
+      })(),
+      hardTimeout,
+    ])
   } catch (error) {
-    process.stderr.write(`cli-team-console: shutdown failed: ${(error as Error).message}\n`)
+    process.stderr.write(`cli-team-console: shutdown failed: ${(error as Error).message}; forcing exit\n`)
+  } finally {
+    if (timer) clearTimeout(timer)
   }
   process.exit(0)
 }
@@ -594,15 +611,8 @@ async function main(): Promise<void> {
     broadcaster = handle.broadcast
     // Kick off lazy core load immediately in standalone mode so /api/health transitions 503 -> 200.
     void loadCore().catch(() => undefined)
-    process.stderr.write(`cli-team-console standalone: ${handle.url}\n`)
-    process.on("SIGINT", () => void shutdown("SIGINT"))
-    process.on("SIGTERM", () => void shutdown("SIGTERM"))
-    process.on("uncaughtException", (error) => {
-      process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}\n`)
-    })
-    process.on("unhandledRejection", (reason) => {
-      process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? reason.message : String(reason)}\n`)
-    })
+    process.stderr.write(`cli-team-console standalone: ${handle.url}\ncli-team-console standalone: optional Chromium window -> chromium --app="${handle.url}"\n`)
+    installExitHandlers()
     return
   }
   // Attach stdin listeners immediately so MCP initialize/ping/tools/list
@@ -641,14 +651,27 @@ async function main(): Promise<void> {
     // pending task state is flushed and the writer lock is released.
     void shutdown("stdout error")
   })
-  process.on("SIGINT", () => void shutdown("SIGINT"))
-  process.on("SIGTERM", () => void shutdown("SIGTERM"))
-  process.on("uncaughtException", (error) => {
-    process.stderr.write(`cli-team-console: uncaughtException: ${error.stack ?? error.message}\n`)
-  })
-  process.on("unhandledRejection", (reason) => {
-    process.stderr.write(`cli-team-console: unhandledRejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}\n`)
-  })
+  installExitHandlers()
+  // Orphan guard: in stdio mode the host owns this child's stdin; if the host
+  // dies without closing the pipe and the parent vanishes, exit on our own.
+  if (process.ppid > 1 && (process.env.CLI_TEAM_DISABLE_PPID_WATCH ?? "") !== "1") {
+    const ppid = process.ppid
+    const ppidTimer = setInterval(() => {
+      if (closing) {
+        clearInterval(ppidTimer)
+        return
+      }
+      try {
+        process.kill(ppid, 0)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+          clearInterval(ppidTimer)
+          void shutdown("parent exited")
+        }
+      }
+    }, 2000)
+    ppidTimer.unref()
+  }
   // Keep the process alive while stdin is open, even if no other handles remain.
   process.stdin.resume()
 }

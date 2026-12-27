@@ -21,7 +21,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "features-0240-"))
 
 let palette
-let checkpoints
 let exportBundle
 
 async function bundleModule(relTs, outName) {
@@ -39,7 +38,6 @@ async function bundleModule(relTs, outName) {
 
 before(async () => {
   palette = await bundleModule("src/ui/components/command-palette.ts", "command-palette.mjs")
-  checkpoints = await bundleModule("src/server/checkpoints.ts", "checkpoints.mjs")
   exportBundle = await bundleModule("src/server/export-bundle.ts", "export-bundle.mjs")
 })
 
@@ -103,134 +101,12 @@ test("command-palette: filterCommands keeps grouping for a broad query", () => {
 })
 
 // ---------------------------------------------------------------------------
-// checkpoints (real git repo + linked worktree)
+// checkpoints removed in 0.26.0 (built-in worktree removed)
 // ---------------------------------------------------------------------------
 
-function git(cwd, args) {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim()
-}
-
-async function makeRepo() {
-  const tmp = await mkdtemp(path.join(os.tmpdir(), "cp-git-"))
-  const repo = path.join(tmp, "repo")
-  await mkdir(repo)
-  git(repo, ["init", "-b", "main"])
-  git(repo, ["config", "user.email", "t@example.com"])
-  git(repo, ["config", "user.name", "Tester"])
-  git(repo, ["config", "commit.gpgsign", "false"])
-  // Keep LF line endings so restored content compares byte-for-byte with the source.
-  git(repo, ["config", "core.autocrlf", "false"])
-  await writeFile(path.join(repo, "a.txt"), "hello\n")
-  git(repo, ["add", "a.txt"])
-  git(repo, ["commit", "-m", "init"])
-  const wt = path.join(tmp, "wt")
-  git(repo, ["worktree", "add", "-b", "feature", wt])
-  return { tmp, repo, wt }
-}
-
-async function cleanRepo(tmp) {
-  await rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
-}
-
-test("checkpoints: clean worktree reports created:false and leaves the stash stack empty", async () => {
-  const { tmp, repo } = await makeRepo()
-  try {
-    const result = await checkpoints.createGitCheckpoint(repo, "clean")
-    assert.deepEqual(result, { created: false, reason: "clean" })
-    assert.equal(git(repo, ["stash", "list"]), "")
-  } finally {
-    await cleanRepo(tmp)
-  }
-})
-
-test("checkpoints: create -> diff -> restore lifecycle stays side-effect free", async () => {
-  const { tmp, repo, wt } = await makeRepo()
-  try {
-    await writeFile(path.join(wt, "a.txt"), "hello\nworld\n")
-    const created = await checkpoints.createGitCheckpoint(wt, "cp1")
-    assert.equal(created.created, true)
-    assert.match(created.oid, /^[0-9a-f]{40}$/i)
-    assert.equal(created.label, "cp1")
-    assert.equal(created.worktreePath, wt)
-    assert.ok(!Number.isNaN(Date.parse(created.createdAt)))
-
-    // No side effects: the stash stack stays empty in both the worktree and the main repo.
-    assert.equal(git(wt, ["stash", "list"]), "")
-    assert.equal(git(repo, ["stash", "list"]), "")
-    // `git stash create` must not touch the working tree.
-    assert.equal(await readFile(path.join(wt, "a.txt"), "utf8"), "hello\nworld\n")
-
-    // diff HEAD..checkpoint shows the change.
-    const head = git(wt, ["rev-parse", "HEAD"])
-    const diff = await checkpoints.diffGitCheckpoints(wt, head, created.oid)
-    assert.equal(diff.truncated, false)
-    assert.match(diff.diff, /a\.txt/)
-    assert.match(diff.diff, /\+world/)
-
-    // Restore into the linked worktree only.
-    git(wt, ["checkout", "--", "."])
-    assert.equal(await readFile(path.join(wt, "a.txt"), "utf8"), "hello\n")
-    const restored = await checkpoints.restoreGitCheckpoint(wt, created.oid)
-    assert.equal(restored.restored, true)
-    assert.equal(restored.oid, created.oid)
-    assert.equal(await readFile(path.join(wt, "a.txt"), "utf8"), "hello\nworld\n")
-  } finally {
-    await cleanRepo(tmp)
-  }
-})
-
-test("checkpoints: diffGitCheckpoints honours the byte cap", async () => {
-  const { tmp, wt } = await makeRepo()
-  try {
-    await writeFile(path.join(wt, "a.txt"), "line\n".repeat(5000))
-    const created = await checkpoints.createGitCheckpoint(wt, "big")
-    assert.equal(created.created, true)
-    const head = git(wt, ["rev-parse", "HEAD"])
-    const diff = await checkpoints.diffGitCheckpoints(wt, head, created.oid, 512)
-    assert.equal(diff.truncated, true)
-    assert.ok(Buffer.byteLength(diff.diff, "utf8") <= 512)
-  } finally {
-    await cleanRepo(tmp)
-  }
-})
-
-test("checkpoints: non-hex / out-of-range OIDs are rejected", async () => {
-  const { tmp, wt } = await makeRepo()
-  try {
-    await assert.rejects(() => checkpoints.diffGitCheckpoints(wt, "zzzzzzz"), /7\.\.40/)
-    await assert.rejects(() => checkpoints.diffGitCheckpoints(wt, "abc"), /7\.\.40/)
-    await assert.rejects(() => checkpoints.restoreGitCheckpoint(wt, "not-hex"), /7\.\.40/)
-    const head = git(wt, ["rev-parse", "HEAD"])
-    await assert.rejects(() => checkpoints.diffGitCheckpoints(wt, head, "xyzxyzxyz"), /7\.\.40/)
-  } finally {
-    await cleanRepo(tmp)
-  }
-})
-
-test("checkpoints: rejects labels starting with '-'", async () => {
-  const { tmp, wt } = await makeRepo()
-  try {
-    await writeFile(path.join(wt, "a.txt"), "changed\n")
-    await assert.rejects(() => checkpoints.createGitCheckpoint(wt, "--option"), /不能以 '-' 开头/)
-    await assert.rejects(() => checkpoints.createGitCheckpoint(wt, "-m"), /不能以 '-' 开头/)
-  } finally {
-    await cleanRepo(tmp)
-  }
-})
-
-test("checkpoints: restore fails closed on the main working tree", async () => {
-  const { tmp, repo } = await makeRepo()
-  try {
-    const head = git(repo, ["rev-parse", "HEAD"])
-    await assert.rejects(() => checkpoints.restoreGitCheckpoint(repo, head), /主工作区/)
-  } finally {
-    await cleanRepo(tmp)
-  }
+test("checkpoints module is physically removed in 0.26.0", async () => {
+  const { existsSync } = await import("node:fs")
+  assert.equal(existsSync(path.join(root, "src/server/checkpoints.ts")), false)
 })
 
 // ---------------------------------------------------------------------------

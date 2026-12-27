@@ -286,6 +286,7 @@ describe("Store idle scan skip", () => {
     t.after(() => writer.releaseWriterLock())
     const reader = new storeModule.Store(pathsFor(data))
     await reader.init()
+    t.after(() => reader.releaseWriterLock())
     // Two Store instances in one process share pid identity, so the lock check
     // would treat the second as the same writer. Force the read-only role to
     // model a separate UI process deterministically.

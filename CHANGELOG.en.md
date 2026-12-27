@@ -4,6 +4,22 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.26.0] - 2026-12-26
+
+### Architecture & Slimming
+- **Four-Layer Decoupling**: Split into Layer 1 `src/shared/types/*`, Layer 2 `src/server/core/*` (<500 lines each), Layer 3 `src/providers/<id>/*` + `registry.ts` (zero cross-provider imports), and Layer 4 `src/server/runtime/*`; enforced import matrix in `scripts/check.mjs` and enabled UTF-8 charset on server esbuild output.
+- **Full WSL & Built-in Worktree Removal**: Removed WSL, worktree, diff-drawer, playbooks drawer, and `tools/review.ts` (keeping a single silent config strip for legacy `wsl`/`wslCliBridge`); moved approval handlers into `tools/dispatch.ts`; MCP tools 41→36, `appOnlyWrite` 17→15, switches 6→4; added hierarchical `WorkspaceEditQueue` to serialize overlapping `edit` cwds.
+- **Tighter Hard Budgets**: `dist` `1,000,745 B → 715,437 B` (≤720 KiB), `app.js` `357,806 B → 228,037 B` (≤230 KiB), `app.css` `103,434 B → 43,003 B` (≤60 KiB), `settings.ts` `3,333 → ~300` lines.
+
+### Fixes & Reliability
+- **OpenCode 2.6.7 Error Whitelist & Retry Fence**: Whitelisted `error.name` and `error.data.{message,ref<=64,statusCode,isRetryable}`; 5xx classified as non-retryable `unknown`; blocked arg retries on 401/403/429/5xx and added `CLI_TEAM_ERROR_RETRY=0` rollback plus real redacted 2.6.7 fixture.
+- **DirWatcher & 10MB JSONL Guard**: Integrated `DirWatcher` (`CLI_TEAM_STORE_WATCH=poll` fallback), capped `LineSplitter` at 256KB with zero-concat overflow discard, and hardened `store-task-log.ts`.
+- **Named-Pipe Writer Lock & Self-Healing Exit**: Replaced slow PID polling with per-dataDir named-pipe/Unix-socket exclusive lock (kernel-released on `SIGKILL`, `CLI_TEAM_LOCK_BACKEND=legacy` fallback); added 2s stdio `ppid` watch and 1800ms hard `shutdown()` timeout.
+
+### UI & Standalone
+- **3+System Solid Themes & Two-Column Workbench**: Removed 8 legacy themes and all `backdrop-filter`/glass/glow; kept `graphite`, `paper`, `mist`, and `system` (with legacy migration and `forced-colors` support); split CSS into 5 layered files and rewrote Settings into 3 minimal ARIA APG groups.
+- **Standalone Caching & SSE Replay**: Added content-hashed immutable assets, `ETag`/`304`, in-memory `br`/`gzip`, `CLI_TEAM_STANDALONE_CACHE=off` rollback, SSE `Last-Event-ID` 256-entry replay, 15s heartbeat (no idle extension), and `BroadcastChannel` tab sync.
+
 ## [0.25.0] - 2026-12-26
 
 ### Added

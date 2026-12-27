@@ -1,5 +1,8 @@
-import "./styles.css"
-import "./styles-features.css"
+import "./styles/tokens.css"
+import "./styles/layout.css"
+import "./styles/chat.css"
+import "./styles/settings.css"
+import "./styles/components.css"
 import { App } from "./app.js"
 
 const root = document.getElementById("app")

@@ -104,7 +104,7 @@ before(async () => {
 
   const adapterOut = path.join(tmpRoot, "opencode-adapter.mjs")
   await esbuildBuild({
-    entryPoints: [path.join(root, "src/server/adapters/opencode.ts")],
+    entryPoints: [path.join(root, "src/providers/opencode/index.ts")],
     outfile: adapterOut,
     bundle: true,
     platform: "node",

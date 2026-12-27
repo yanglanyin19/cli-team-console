@@ -21,6 +21,8 @@ import { buildTakeoverRelay, validateTakeoverTarget } from "../task-recovery.js"
 import type { DelegateResult, RequestContext } from "../tasks.js"
 import { taskSummary } from "../tasks.js"
 import { buildFlowDiagnostics } from "../../shared/flow-projection.js"
+import { listPlaybooks, buildPlaybookDelegateInput } from "../../shared/playbooks.js"
+import { publicTask } from "../store.js"
 import { assertId, assertPlainText, isRecord, isValidId, oneLine, truncateBytes } from "../util.js"
 import {
   asPath,
@@ -28,9 +30,11 @@ import {
   fail,
   integerArray,
   isStandaloneContext,
+  mergeUniquePaths,
   ok,
   optionalExecutionMode,
   optionalString,
+  recentWorkspaceRoots,
   resolveDelegateContext,
   stringArray,
   taskStatusSummary,
@@ -39,11 +43,79 @@ import {
   type ToolDependencies,
 } from "./shared.js"
 
+export type Args = Record<string, unknown>
+type Deps = ToolDependencies
+type Validator = (value: unknown, label: string) => unknown
+
+export const V = {
+  str: (max: number, req = false, trim = false): Validator => (v, l) =>
+    v === undefined && !req ? undefined : trim ? assertPlainText(v, l, max).trim() : assertPlainText(v, l, max),
+  id: (req = false): Validator => (v, l) => (v === undefined && !req ? undefined : assertId(v, l)),
+  bool: (): Validator => (v, l) => {
+    if (v !== undefined && typeof v !== "boolean") throw new Error(`${l} 必须是布尔值`)
+    return v
+  },
+  flag: (): Validator => (v) => v === true,
+  num: (min: number, max: number, def: number | undefined, int = true): Validator => (v, l) => {
+    if (v === undefined) return def
+    const n = Number(v)
+    if (!(int ? Number.isInteger(n) : Number.isFinite(n)) || n < min || n > max) throw new Error(`${l} 须在 ${min}..${max} 之间`)
+    return n
+  },
+  enum: (allowed: readonly string[], req = false): Validator => (v, l) => {
+    if (v === undefined && !req) return undefined
+    if (typeof v !== "string" || !allowed.includes(v)) throw new Error(`${l} 只能是 ${allowed.join("、")}`)
+    return v
+  },
+  arr: (maxItems: number, ids = false): Validator => (v, l) => {
+    if (v === undefined) return undefined
+    return stringArray(v, l, maxItems).map((s) => (ids ? assertId(s, l) : s))
+  },
+  rec: (req = false): Validator => (v, l) => {
+    if (v === undefined) return req ? undefined as never : undefined
+    if (!isRecord(v)) throw new Error(`${l} 必须是对象`)
+    return v
+  },
+}
+
+export function parseParams(args: Args, spec: Record<string, Validator>, label = ""): Record<string, any> {
+  assertKeys(args, Object.keys(spec), label)
+  const out: Record<string, unknown> = {}
+  for (const [k, fn] of Object.entries(spec)) {
+    const val = fn(args[k], label ? `${label}.${k}` : k)
+    if (val !== undefined) out[k] = val
+  }
+  return out
+}
+
+const { str: vs, num: vn, enum: ve, arr: va, id: vi, bool: vb, flag: vf } = V
+
+export const stripUndef = <T extends Record<string, unknown>>(o: T): T => {
+  for (const k in o) if (o[k] === undefined) delete o[k]
+  return o
+}
+
+const idArray = (value: unknown, label: string, maxItems: number): string[] => {
+  const arr = stringArray(value, label, maxItems)
+  for (const id of arr) if (!isValidId(id)) throw new Error(`${label} 含无效 id: ${id}`)
+  return arr
+}
+
+const activeTask = (t: TeamTask): boolean => t.status === "queued" || t.status === "running" || t.status === "waiting_approval"
+
 function isSameSessionTask(task: TeamTask, currentSessionId?: string): boolean {
   const taskSession = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
   const callerSession = typeof currentSessionId === "string" ? currentSessionId.trim() : ""
-  if (!callerSession) return !taskSession
-  return taskSession === callerSession
+  return callerSession ? taskSession === callerSession : !taskSession
+}
+
+function withBatchDigest(task: TeamTask, batchDigest: string): TeamTask {
+  let next = task
+  if (task.approval?.status === "pending") next = { ...next, approval: { ...task.approval, batchDigest } }
+  if (task.pendingApprovals?.length) {
+    next = { ...next, pendingApprovals: task.pendingApprovals.map((item) => (item.status === "pending" ? { ...item, batchDigest } : item)) }
+  }
+  return next
 }
 
 function computeCrossSessionSlots(tasks: readonly TeamTask[], currentSessionId?: string): CrossSessionSlots {
@@ -55,17 +127,20 @@ function computeCrossSessionSlots(tasks: readonly TeamTask[], currentSessionId?:
     if (isSameSessionTask(task, currentSessionId)) continue
     total += 1
     byStatus[task.status] = (byStatus[task.status] ?? 0) + 1
-    if (task.status === "queued" || task.status === "running" || task.status === "waiting_approval") {
-      active += 1
-    }
+    if (activeTask(task)) active += 1
     const sid = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
     sessions.add(sid || "__sessionless__")
   }
   return { total, active, sessionCount: sessions.size, byStatus }
 }
 
+const mkPerf = (refreshMs: number, snapshotMs: number, taskCount: number): SnapshotPerf => {
+  const r = Number(refreshMs.toFixed(2))
+  return { refreshMs: r, snapshotMs: Number(snapshotMs.toFixed(2)), totalMs: Number((refreshMs + snapshotMs).toFixed(2)), taskCount }
+}
+
 async function buildSnapshot(
-  deps: ToolDependencies,
+  deps: Deps,
   eventLimit = 80,
   currentSessionId?: string,
   refreshMs = 0,
@@ -73,229 +148,117 @@ async function buildSnapshot(
   deltaOptions?: { sinceRevision?: number; incremental?: boolean; includeCrossSession?: boolean; standaloneMode?: boolean },
 ): Promise<TeamSnapshot> {
   const started = performance.now()
-  const allRecentTasks = deps.store.listTasks().slice(-100)
-  const includeCrossSession = deltaOptions?.includeCrossSession === true
-  const crossSessionSlots = computeCrossSessionSlots(allRecentTasks, currentSessionId)
-  const visibleTasks = includeCrossSession
-    ? allRecentTasks
-    : allRecentTasks.filter((task) => isSameSessionTask(task, currentSessionId))
-  const incremental = deltaOptions?.incremental === true &&
-    typeof deltaOptions?.sinceRevision === "number" &&
-    deltaOptions.sinceRevision > 0 &&
-    deltaOptions.sinceRevision < deps.store.revision
-  const order = visibleTasks.map((task) => task.id)
+  const allRecent = deps.store.listTasks().slice(-100)
+  const includeCross = deltaOptions?.includeCrossSession === true
+  const crossSessionSlots = computeCrossSessionSlots(allRecent, currentSessionId)
+  const visible = includeCross ? allRecent : allRecent.filter((task) => isSameSessionTask(task, currentSessionId))
+  const sinceRev = deltaOptions?.sinceRevision
+  const incremental = deltaOptions?.incremental === true && typeof sinceRev === "number" && sinceRev > 0 && sinceRev < deps.store.revision
+  const order = visible.map((task) => task.id)
   const pendingSeed = collectPendingSeed(deps.store)
-  const selectedTasks = incremental
-    ? visibleTasks.filter((task) =>
-        deps.store.taskRevision(task.id) > (deltaOptions?.sinceRevision ?? 0) ||
-        (pendingSeed.length > 0 && task.status === "waiting_approval"),
-      )
-    : visibleTasks
-  const taskList: TeamTask[] = selectedTasks.map((task) => {
+  const selected = incremental ? visible.filter((task) => deps.store.taskRevision(task.id) > (sinceRev ?? 0) || (pendingSeed.length > 0 && task.status === "waiting_approval")) : visible
+  const batchDigest = pendingSeed.length > 0 ? computeApprovalBatchDigest(pendingSeed) : ""
+  const taskList: TeamTask[] = selected.map((task) => {
     const projected = deps.store.frozenPublicTask(task, eventLimit, true) as TeamTask
-    if (includeCrossSession && !isSameSessionTask(task, currentSessionId)) {
-      return { ...projected, hostIsolated: true }
-    }
-    return projected
+    const withDigest = batchDigest && projected.status === "waiting_approval" ? withBatchDigest(projected, batchDigest) : projected
+    return includeCross && !isSameSessionTask(task, currentSessionId) ? { ...withDigest, hostIsolated: true } : withDigest
   })
-  // 为当前所有 waiting_approval 任务的待审请求统一注入同源 batchDigest，确保 UI 批量确认与后端校验完全一致。
-  // 增量分支同步包含全部 waiting_approval 任务，避免未变更的待审任务在客户端保留旧摘要。
-  // 注意：冻结片段（terminal 任务）不可原地改写，待审任务是非终态不会被缓存；
-  // 这里仍用浅拷贝替换，避免对任何可能被冻结的对象赋值。
-  if (pendingSeed.length > 0) {
-    const batchDigest = computeApprovalBatchDigest(pendingSeed)
-    for (let index = 0; index < taskList.length; index += 1) {
-      const current = taskList[index]
-      if (current.status !== "waiting_approval") continue
-      let next = current
-      if (current.approval && current.approval.status === "pending") {
-        next = { ...next, approval: { ...current.approval, batchDigest } }
-      }
-      if (current.pendingApprovals?.length) {
-        next = {
-          ...next,
-          pendingApprovals: current.pendingApprovals.map((item) =>
-            item.status === "pending" ? { ...item, batchDigest } : item,
-          ),
-        }
-      }
-      if (next !== current) taskList[index] = next
-    }
-  }
   const [skillCatalog, snapshotAssets, snapshotAvatars] = await Promise.all([
     skillCatalogEntries(deps.store.config),
     buildSnapshotAssets(deps.store, false),
     buildSnapshotAvatarsWithPocket(deps.store),
   ])
-  const snapshot = {
+  const runs = deps.store.runs.slice(-50)
+  const perf = mkPerf(refreshMs, performance.now() - started, taskList.length)
+  const mergedRoots = mergeUniquePaths(
+    workspaceRoots ?? [],
+    recentWorkspaceRoots(deps.store.listTasks(), deps.store.paths.data),
+  )
+  const base = {
     revision: deps.store.revision,
     epoch: deps.store.epoch,
     currentSessionId,
     config: deps.store.config,
-    runs: deps.store.runs.slice(-50),
+    runs,
     tasks: taskList,
     health: deps.store.health,
     installJobs: deps.health.listInstallJobs(40),
-    // Read-only shadow compare: both projections are derived from the same
-    // task facts, the differences are reported and never written back.
-    flowDiagnostics: buildFlowDiagnostics(
-      visibleTasks,
-      deps.store.runs.slice(-50).flatMap((run) => run.taskIds),
-    ),
+    flowDiagnostics: buildFlowDiagnostics(visible, runs.flatMap((run) => run.taskIds)),
     ...(deltaOptions?.standaloneMode ? { standaloneMode: true } : {}),
     crossSessionSlots,
     scheduler: deps.tasks.schedulerInfo(),
     skillCatalog,
-    ...(workspaceRoots?.length ? { workspaceRoots } : {}),
-    assets: {
-      ...snapshotAssets,
-      avatars: snapshotAvatars,
-    },
+    ...(mergedRoots.length ? { workspaceRoots: mergedRoots } : {}),
+    assets: { ...snapshotAssets, avatars: snapshotAvatars },
     features: featureFlags(),
-    // Always present: process identity is a read-only diagnostic and is not
-    // gated by any feature switch.
     serverIdentity: serverIdentity(),
-  }
-  const snapshotMs = Number((performance.now() - started).toFixed(2))
-  const perf: SnapshotPerf = {
-    refreshMs: Number(refreshMs.toFixed(2)),
-    snapshotMs,
-    totalMs: Number((refreshMs + snapshotMs).toFixed(2)),
-    taskCount: taskList.length,
+    _perf: perf,
   }
   const result: TeamSnapshot = incremental
-    ? {
-        ...snapshot,
-        delta: {
-          incremental: true,
-          baseRevision: deltaOptions?.sinceRevision ?? 0,
-          revision: deps.store.revision,
-          order,
-          changedTaskIds: taskList.map((task) => task.id),
-          full: false,
-        },
-        _perf: perf,
-      }
-    : { ...snapshot, _perf: perf }
-  if (!incremental) {
-    saveSnapshotCache(deps.store.paths, result)
-  }
-  recordMetric(deps.store.paths, "snapshot", {
-    refreshMs: perf.refreshMs,
-    snapshotMs: perf.snapshotMs,
-    totalMs: perf.totalMs,
-    taskCount: perf.taskCount,
-    revision: deps.store.revision,
-    incremental: incremental ? 1 : 0,
-  })
+    ? { ...base, delta: { incremental: true, baseRevision: sinceRev ?? 0, revision: deps.store.revision, order, changedTaskIds: taskList.map((t) => t.id), full: false } }
+    : base
+  if (!incremental) saveSnapshotCache(deps.store.paths, result)
+  recordMetric(deps.store.paths, "snapshot", { ...perf, revision: deps.store.revision, incremental: incremental ? 1 : 0 })
   return result
 }
 
-function snapshotText(snapshot: TeamSnapshot): string {
-  // Structured content already carries the full snapshot; the text channel only
-  // needs a compact human-readable summary (< 200 bytes) so MCP token/serialization
-  // cost stays low. Detail is fetched via team_task_detail or the console.
-  let active = 0
-  for (const task of snapshot.tasks) {
-    if (task.status === "queued" || task.status === "running" || task.status === "waiting_approval") active += 1
-  }
-  return `团队快照 revision=${snapshot.revision}, tasks=${snapshot.tasks.length}, active=${active}, runs=${snapshot.runs.length}`
-}
+const snapshotText = (snapshot: TeamSnapshot): string =>
+  `团队快照 revision=${snapshot.revision}, tasks=${snapshot.tasks.length}, active=${snapshot.tasks.filter(activeTask).length}, runs=${snapshot.runs.length}`
 
-export async function openSnapshot(deps: ToolDependencies, label: string, context?: RequestContext): Promise<ToolCallResult> {
-  const snapshot = await buildSnapshot(
-    deps,
-    80,
-    context?.sessionId,
-    0,
-    workspaceRootsFromContext(context),
-    { standaloneMode: isStandaloneContext(context) },
-  )
+export async function openSnapshot(deps: Deps, label: string, context?: RequestContext): Promise<ToolCallResult> {
+  const snapshot = await buildSnapshot(deps, 80, context?.sessionId, 0, workspaceRootsFromContext(context), { standaloneMode: isStandaloneContext(context) })
   return ok(`${label}。${snapshotText(snapshot)}`, { ...snapshot, view: label })
 }
 
+const reqT = (max: number): Validator => (v, l) => {
+  const s = assertPlainText(v, l, max).trim()
+  if (!s) throw new Error(`${l} 不能为空`)
+  return s
+}
+
 function parseDelegateTask(raw: unknown, index: number): DelegateTaskInput {
-  if (!isRecord(raw)) throw new Error(`tasks[${index}] 必须是对象`)
-  assertKeys(
-    raw,
-    [
-      "providerId",
-      "memberId",
-      "title",
-      "prompt",
-      "mode",
-      "model",
-      "skillIds",
-      "skillPaths",
-      "cwd",
-      "worktree",
-      "executionMode",
-      "dependsOnIndexes",
-      "dependsOnTaskIds",
-      "scopePaths",
-      "reasoningEffort",
-      "contextWindow",
-      "origin",
-    ],
-    `tasks[${index}]`,
-  )
-  const providerId = assertPlainText(raw.providerId, `tasks[${index}].providerId`, 80).trim()
-  if (!providerId) throw new Error(`tasks[${index}].providerId 不能为空`)
-  const memberId = raw.memberId === undefined
-    ? undefined
-    : assertPlainText(raw.memberId, `tasks[${index}].memberId`, 80).trim() || undefined
-  if (memberId !== undefined && !isValidId(memberId)) throw new Error(`tasks[${index}].memberId 含无效 id: ${memberId}`)
-  const title = assertPlainText(raw.title, `tasks[${index}].title`, 1000).trim()
-  if (!title) throw new Error(`tasks[${index}].title 不能为空`)
-  const prompt = assertPlainText(raw.prompt, `tasks[${index}].prompt`, 200 * 1024).trim()
-  if (!prompt) throw new Error(`tasks[${index}].prompt 不能为空`)
-  const mode = raw.mode === undefined ? undefined : raw.mode
-  if (mode !== undefined && mode !== "read" && mode !== "edit") throw new Error(`tasks[${index}].mode 只能是 read 或 edit`)
-  const model = optionalString(raw.model, `tasks[${index}].model`, 200)
-  const skillIds = stringArray(raw.skillIds, `tasks[${index}].skillIds`, 16)
-  for (const id of skillIds) {
-    if (!isValidId(id)) throw new Error(`tasks[${index}].skillIds 含无效 id: ${id}`)
-  }
-  const skillPaths = stringArray(raw.skillPaths, `tasks[${index}].skillPaths`, 16).map((item, pathIndex) =>
-    asPath(item, `tasks[${index}].skillPaths[${pathIndex}]`) as string,
-  )
-  const cwd = asPath(raw.cwd, `tasks[${index}].cwd`)
-  if (raw.worktree !== undefined && typeof raw.worktree !== "boolean") throw new Error(`tasks[${index}].worktree 必须是布尔值`)
-  const executionMode = optionalExecutionMode(raw.executionMode, `tasks[${index}].executionMode`)
-  const dependsOnIndexes = integerArray(raw.dependsOnIndexes, `tasks[${index}].dependsOnIndexes`, 12)
-  const dependsOnTaskIds = stringArray(raw.dependsOnTaskIds, `tasks[${index}].dependsOnTaskIds`, 12)
-  for (const id of dependsOnTaskIds) {
-    if (!isValidId(id)) throw new Error(`tasks[${index}].dependsOnTaskIds 含无效 id: ${id}`)
-  }
-  const scopePaths = stringArray(raw.scopePaths, `tasks[${index}].scopePaths`, 32)
-    .map((item, pathIndex) => assertPlainText(item, `tasks[${index}].scopePaths[${pathIndex}]`, 512).trim())
-    .filter(Boolean)
-  const reasoningEffort = optionalString(raw.reasoningEffort, `tasks[${index}].reasoningEffort`, 64)?.trim() || undefined
-  const contextWindow = optionalString(raw.contextWindow, `tasks[${index}].contextWindow`, 64)?.trim() || undefined
-  const origin = raw.origin
-  if (origin !== undefined && origin !== "delegate" && origin !== "chat") {
-    throw new Error(`tasks[${index}].origin 只能是 delegate 或 chat`)
-  }
+  const prefix = `tasks[${index}]`
+  if (!isRecord(raw)) throw new Error(`${prefix} 必须是对象`)
+  const a = parseParams(raw, {
+    providerId: reqT(80), title: reqT(1000), prompt: reqT(200 * 1024), mode: ve(["read", "edit"]), model: vs(200),
+    skillIds: (v, l) => idArray(v, l, 16),
+    skillPaths: (v, l) => stringArray(v, l, 16).map((s, i) => asPath(s, `${l}[${i}]`)),
+    cwd: (v, l) => asPath(v, l), worktree: vb(), executionMode: (v, l) => optionalExecutionMode(v, l),
+    dependsOnIndexes: (v, l) => integerArray(v, l, 12), dependsOnTaskIds: (v, l) => idArray(v, l, 12),
+    scopePaths: (v, l) => stringArray(v, l, 32).map((s, i) => assertPlainText(s, `${l}[${i}]`, 512).trim()).filter(Boolean),
+    reasoningEffort: vs(64, false, true), contextWindow: vs(64, false, true),
+    memberId: (v, l) => {
+      if (v === undefined) return undefined
+      const s = assertPlainText(v, l, 80).trim() || undefined
+      if (s !== undefined && !isValidId(s)) throw new Error(`${l} 含无效 id: ${s}`)
+      return s
+    },
+    origin: ve(["delegate", "chat"]),
+  }, prefix)
+  const scopePaths = (a.scopePaths as string[] | undefined) ?? []
   return {
-    providerId,
-    title: title.slice(0, 200),
-    prompt,
-    mode: mode as DelegateTaskInput["mode"],
-    model,
-    skillIds,
-    skillPaths,
-    cwd,
-    worktree: raw.worktree as boolean | undefined,
-    executionMode,
-    dependsOnIndexes,
-    dependsOnTaskIds,
-    memberId,
-    ...(scopePaths.length ? { scopePaths } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {}),
-    ...(contextWindow ? { contextWindow } : {}),
-    ...(origin ? { origin } : {}),
+    providerId: a.providerId as string,
+    title: (a.title as string).slice(0, 200),
+    prompt: a.prompt as string,
+    mode: a.mode as DelegateTaskInput["mode"],
+    model: a.model as string | undefined,
+    skillIds: (a.skillIds as string[]) ?? [],
+    skillPaths: (a.skillPaths as string[]) ?? [],
+    cwd: a.cwd as string | undefined,
+    worktree: a.worktree as boolean | undefined,
+    executionMode: a.executionMode as DelegateInput["executionMode"],
+    dependsOnIndexes: (a.dependsOnIndexes as number[]) ?? [],
+    dependsOnTaskIds: (a.dependsOnTaskIds as string[]) ?? [],
+    memberId: a.memberId as string | undefined,
+    ...stripUndef({
+      scopePaths: scopePaths.length ? scopePaths : undefined,
+      reasoningEffort: (a.reasoningEffort as string) || undefined,
+      contextWindow: (a.contextWindow as string) || undefined,
+      origin: a.origin as DelegateTaskInput["origin"],
+    }),
   }
 }
+
 
 function delegatedText(result: DelegateResult): string {
   const withDeps = result.tasks.filter((task) => task.dependsOn.length)
@@ -303,507 +266,257 @@ function delegatedText(result: DelegateResult): string {
     `已创建 run ${result.run.id}（${result.run.title}），排队 ${result.tasks.length} 个任务；并发上限由配置决定。`,
     ...result.tasks.map(taskStatusSummary),
     withDeps.length ? `依赖：${withDeps.map((task) => `${task.id} ← ${task.dependsOn.join(", ")}`).join("；")}` : "",
-    "写任务默认在插件数据目录创建独立 worktree，不自动提交或合并；请用 team_wait 等待真实结果。",
-    "技能注入模式会在任务启动后写入任务事件与 injectedSkills。",
+    "同目录写任务串行；不自动建/合 worktree；用 team_wait 等真实结果。",
   ].filter(Boolean).join("\n")
 }
 
-async function handleTeamSnapshot(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-  refreshMs: number,
-): Promise<ToolCallResult> {
-  const name = "team_snapshot"
-  assertKeys(args, ["refreshHealth", "sessionId", "includeCrossSession", "sinceRevision", "sinceEpoch", "incremental", "eventLimit"], name)
-  if (args.refreshHealth !== undefined && typeof args.refreshHealth !== "boolean") throw new Error("refreshHealth 必须是布尔值")
-  if (args.includeCrossSession !== undefined && typeof args.includeCrossSession !== "boolean") throw new Error("includeCrossSession 必须是布尔值")
-  if (args.incremental !== undefined && typeof args.incremental !== "boolean") throw new Error("incremental 必须是布尔值")
-  const requestedSession = args.sessionId === undefined ? undefined : assertPlainText(args.sessionId, "sessionId", 200).trim()
-  let sinceRevision: number | undefined
-  if (args.sinceRevision !== undefined) {
-    const num = Number(args.sinceRevision)
-    if (!Number.isInteger(num) || num < 0) throw new Error("sinceRevision 必须是非负整数")
-    sinceRevision = num
-  }
-  const eventLimit = args.eventLimit === undefined ? 80 : Number(args.eventLimit)
-  if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 200) {
-    throw new Error("eventLimit 必须是 1..200 的整数")
-  }
-  // unchanged 必须同时匹配 revision 与本进程 epoch：新进程 revision 又从 1 起，
-  // 只看 revision 会把重启后的新任务当成“无变化”而过滤掉。
-  const sinceEpoch = args.sinceEpoch === undefined ? undefined : assertPlainText(args.sinceEpoch, "sinceEpoch", 120).trim()
-  const sameEpoch = sinceEpoch === undefined || sinceEpoch === deps.store.epoch
-  if (sinceRevision !== undefined && !args.refreshHealth && sameEpoch && deps.store.revision === sinceRevision) {
+async function handleTeamSnapshot(args: Args, context: RequestContext, deps: Deps, refreshMs: number): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    refreshHealth: vb(), sessionId: vs(200, false, true), includeCrossSession: vb(), sinceRevision: vn(0, Infinity, undefined),
+    sinceEpoch: vs(120, false, true), incremental: vb(), eventLimit: vn(1, 200, 80),
+  }, "team_snapshot")
+  const { sessionId, sinceRevision, eventLimit } = a as { sessionId?: string; sinceRevision?: number; eventLimit: number }
+  if (sinceRevision !== undefined && !a.refreshHealth && (a.sinceEpoch === undefined || a.sinceEpoch === deps.store.epoch) && deps.store.revision === sinceRevision) {
     return ok(`团队快照无变化（revision=${deps.store.revision}）。`, {
-      unchanged: true,
-      revision: deps.store.revision,
-      epoch: deps.store.epoch,
-      _perf: {
-        refreshMs: Number(refreshMs.toFixed(2)),
-        snapshotMs: 0,
-        totalMs: Number(refreshMs.toFixed(2)),
-        taskCount: deps.store.listTasks().length,
-      },
+      unchanged: true, revision: deps.store.revision, epoch: deps.store.epoch,
+      _perf: mkPerf(refreshMs, 0, deps.store.listTasks().length),
     })
   }
-  if (args.refreshHealth) {
+  if (a.refreshHealth) {
     const enabled = Object.values(deps.store.config.providers).filter((provider) => provider.enabled).map((provider) => provider.id)
     await deps.health.probeMany(enabled, { checkUpdate: false, signal: context.signal })
   }
-  const snapshot = await buildSnapshot(
-    deps,
-    eventLimit,
-    requestedSession || context.sessionId,
-    refreshMs,
-    workspaceRootsFromContext(context),
-    {
-      sinceRevision,
-      incremental: args.incremental === true,
-      includeCrossSession: args.includeCrossSession === true,
-      standaloneMode: isStandaloneContext(context),
-    },
-  )
+  const snapshot = await buildSnapshot(deps, eventLimit, sessionId || context.sessionId, refreshMs, workspaceRootsFromContext(context), {
+    sinceRevision, incremental: a.incremental === true, includeCrossSession: a.includeCrossSession === true, standaloneMode: isStandaloneContext(context),
+  })
   const perf = snapshot._perf
   recordMetric(deps.store.paths, "team_snapshot_served", {
-    sinceRevision: sinceRevision ?? null,
-    revision: snapshot.revision,
-    taskCount: snapshot.tasks.length,
-    incremental: isRecord(snapshot.delta) ? 1 : 0,
-    totalMs: perf?.totalMs ?? null,
-    refreshMs: perf?.refreshMs ?? null,
-    snapshotMs: perf?.snapshotMs ?? null,
+    sinceRevision: sinceRevision ?? null, revision: snapshot.revision, taskCount: snapshot.tasks.length,
+    incremental: isRecord(snapshot.delta) ? 1 : 0, totalMs: perf?.totalMs ?? null, refreshMs: perf?.refreshMs ?? null, snapshotMs: perf?.snapshotMs ?? null,
   })
   return ok(snapshotText(snapshot), { ...snapshot })
 }
 
-async function handleTeamTaskDetail(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_task_detail"
-  assertKeys(args, ["taskId", "eventLimit", "eventOffset", "resultOffset", "resultLimit", "fullResult", "takeoverPreview", "takeoverProviderId"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const eventLimit = args.eventLimit === undefined ? 200 : Number(args.eventLimit)
-  if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 2000) throw new Error("eventLimit 必须是 1..2000 的整数")
-  const eventOffset = args.eventOffset === undefined ? undefined : Number(args.eventOffset)
-  if (eventOffset !== undefined && (!Number.isInteger(eventOffset) || eventOffset < 0)) throw new Error("eventOffset 必须是非负整数")
-  const resultOffset = args.resultOffset === undefined ? undefined : Number(args.resultOffset)
-  if (resultOffset !== undefined && (!Number.isInteger(resultOffset) || resultOffset < 0)) throw new Error("resultOffset 必须是非负整数")
-  const resultLimit = args.resultLimit === undefined ? undefined : Number(args.resultLimit)
-  if (resultLimit !== undefined && (!Number.isInteger(resultLimit) || resultLimit < 1024 || resultLimit > 524288)) {
-    throw new Error("resultLimit 必须是 1024..524288 的整数")
-  }
-  const fullResult = args.fullResult === true
-  const takeoverPreview = args.takeoverPreview === true
-  const takeoverProviderId = args.takeoverProviderId === undefined
-    ? undefined
-    : assertPlainText(args.takeoverProviderId, "takeoverProviderId", 80).trim()
-  const page = await deps.tasks.detailPage(taskId, { eventLimit, eventOffset, resultOffset, resultLimit, fullResult })
+async function handleTeamTaskDetail(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    taskId: vi(true), eventLimit: vn(1, 2000, 200), eventOffset: vn(0, Infinity, undefined), resultOffset: vn(0, Infinity, undefined),
+    resultLimit: vn(1024, 524288, undefined), fullResult: vf(), takeoverPreview: vf(), takeoverProviderId: vs(80, false, true),
+  }, "team_task_detail")
+  const taskId = a.taskId as string
+  const page = await deps.tasks.detailPage(taskId, {
+    eventLimit: a.eventLimit as number, eventOffset: a.eventOffset as number | undefined, resultOffset: a.resultOffset as number | undefined,
+    resultLimit: a.resultLimit as number | undefined, fullResult: a.fullResult as boolean,
+  })
   if (!page) return fail(`任务不存在: ${taskId}`)
   let { task } = page
   const { truncation } = page
   if (task.status === "waiting_approval") {
     const pendingSeed = collectPendingSeed(deps.store)
-    if (pendingSeed.length > 0) {
-      const batchDigest = computeApprovalBatchDigest(pendingSeed)
-      task = {
-        ...task,
-        ...(task.approval?.status === "pending" ? { approval: { ...task.approval, batchDigest } } : {}),
-        ...(task.pendingApprovals?.length
-          ? {
-              pendingApprovals: task.pendingApprovals.map((item) =>
-                item.status === "pending" ? { ...item, batchDigest } : item,
-              ),
-            }
-          : {}),
-      }
-    }
+    if (pendingSeed.length > 0) task = withBatchDigest(task, computeApprovalBatchDigest(pendingSeed))
   }
   const run = deps.store.getRun(task.runId) ?? null
   const tail = task.events.slice(-6).map((event) => `[${event.type}] ${truncateBytes(event.text, 800)}`).join("\n")
   const pendingNote = task.pendingApprovals?.length
-    ? `\n待审队列(${task.pendingApprovals.length})：${task.pendingApprovals.map((a) => `${a.id}[${a.riskLevel ?? "low"}] ${oneLine(a.question, 160)}`).join("；")}`
+    ? `\n待审(${task.pendingApprovals.length})：${task.pendingApprovals.map((x) => `${x.id}[${x.riskLevel ?? "low"}] ${oneLine(x.question, 160)}`).join("；")}`
     : ""
   const truncNote = truncation.hasMoreResult || truncation.hasMoreEvents
-    ? `\n分页元数据：result ${truncation.resultReturnedBytes}/${truncation.resultTotalBytes}B (offset=${truncation.resultOffset}, hasMore=${truncation.hasMoreResult})；events ${truncation.eventsReturned}/${truncation.eventsTotal} (offset=${truncation.eventOffset}, hasMore=${truncation.hasMoreEvents})`
+    ? `\n分页：result ${truncation.resultReturnedBytes}/${truncation.resultTotalBytes}B (offset=${truncation.resultOffset}, hasMore=${truncation.hasMoreResult})；events ${truncation.eventsReturned}/${truncation.eventsTotal} (offset=${truncation.eventOffset}, hasMore=${truncation.hasMoreEvents})`
     : ""
-  const explicitSlice = fullResult || resultOffset !== undefined || resultLimit !== undefined
-  const header = explicitSlice
+  const header = a.fullResult || a.resultOffset !== undefined || a.resultLimit !== undefined
     ? `- ${task.id} | ${task.providerName} | ${task.status} | ${task.title}${task.result ? `\n结果: ${task.result}` : ""}${task.error ? `\n错误: ${truncateBytes(task.error, 800)}` : ""}`
     : taskStatusSummary(task)
   let takeoverRelay: TakeoverRelaySnapshot | undefined
   let takeoverCheck: { canTakeover: boolean; reason?: string } | undefined
-  if (takeoverPreview) {
+  if (a.takeoverPreview) {
     const rawTask = deps.store.getTask(taskId) ?? task
     const built = buildTakeoverRelay(rawTask, deps.store.listTasks())
     takeoverRelay = { taskId: rawTask.id, ...built, createdAt: new Date().toISOString() }
-    if (takeoverProviderId) {
-      takeoverCheck = validateTakeoverTarget(deps.store, rawTask, takeoverProviderId as TeamTask["providerId"])
-    }
+    if (a.takeoverProviderId) takeoverCheck = validateTakeoverTarget(deps.store, rawTask, a.takeoverProviderId as TeamTask["providerId"])
   }
   const previewNote = takeoverRelay
     ? `\n接盘预览：included=${takeoverRelay.includedTaskIds.length}, redactions=${takeoverRelay.redactionCount}, truncated=${takeoverRelay.truncated}, digest=${takeoverRelay.contextDigest.slice(0, 12)}`
     : ""
   return ok(`${header}${pendingNote}${tail ? `\n最近事件：\n${tail}` : ""}${truncNote}${previewNote}`, {
-    task,
-    run,
-    truncation,
-    ...(takeoverRelay ? { takeoverRelay } : {}),
-    ...(takeoverCheck ? { takeoverCheck } : {}),
+    task, run, truncation, ...stripUndef({ takeoverRelay, takeoverCheck }),
   })
 }
 
-async function handleTeamWait(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_wait"
-  assertKeys(args, ["taskIds", "runId", "timeoutMs", "waitFor", "sinceSeq"], name)
-  const taskIds = args.taskIds === undefined ? undefined : stringArray(args.taskIds, "taskIds", 12).map((id) => assertId(id, "taskIds[]"))
-  const runId = args.runId === undefined ? undefined : assertId(args.runId, "runId")
+async function handleTeamWait(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    taskIds: va(12), runId: vi(), timeoutMs: vn(0, Infinity, 60_000, false), waitFor: ve(["all", "any"]), sinceSeq: V.rec(),
+  }, "team_wait")
+  const taskIds = a.taskIds as string[] | undefined
+  const runId = a.runId as string | undefined
+  if (taskIds) for (const id of taskIds) assertId(id, "taskIds[]")
   if (!taskIds?.length && runId && !deps.store.getRun(runId)) throw new Error(`run 不存在: ${runId}`)
-  const timeoutMs = args.timeoutMs === undefined ? 60_000 : Number(args.timeoutMs)
-  if (!Number.isFinite(timeoutMs)) throw new Error("timeoutMs 必须是数字")
-  const waitFor = args.waitFor === undefined ? "all" : args.waitFor
-  if (waitFor !== "all" && waitFor !== "any") throw new Error("waitFor 只能是 all 或 any")
-  let sinceSeq: Record<string, number> = {}
-  if (args.sinceSeq !== undefined) {
-    if (!isRecord(args.sinceSeq)) throw new Error("sinceSeq 必须是对象")
-    for (const [key, value] of Object.entries(args.sinceSeq)) {
-      if (typeof value === "number" && Number.isFinite(value)) sinceSeq[key] = value
-    }
+  const sinceSeq: Record<string, number> = {}
+  for (const [key, value] of Object.entries((a.sinceSeq as Record<string, unknown>) ?? {})) {
+    if (typeof value === "number" && Number.isFinite(value)) sinceSeq[key] = value
   }
-  const waited = await deps.tasks.wait(taskIds, runId, timeoutMs, waitFor, context.signal)
-  const tasks = waited.tasks.map((task) => {
-    const since = sinceSeq[task.id] ?? 0
-    const events = task.events.filter((event) => event.seq > since).slice(-200)
-    return { ...taskSummary(task), events }
-  })
+  const waited = await deps.tasks.wait(taskIds, runId, a.timeoutMs as number, ((a.waitFor as "all" | "any") ?? "all"), context.signal)
+  const tasks = waited.tasks.map((task) => ({ ...taskSummary(task), events: task.events.filter((event) => event.seq > (sinceSeq[task.id] ?? 0)).slice(-200) }))
   const approvalLines = waited.tasks.flatMap((task) => {
     if (task.status !== "waiting_approval") return []
     const queue = task.pendingApprovals?.length ? task.pendingApprovals : task.approval ? [task.approval] : []
-    return queue
-      .filter((item) => item.status === "pending")
-      .slice(0, 4)
-      .map(
-        (item) =>
-          `  [待审 ${item.id} | ${item.riskLevel ?? "high_risk"}${item.escalatedToUser ? " | 已升级用户" : ""}] ${item.command ? `cmd=${oneLine(item.command, 120)} ` : ""}${oneLine(item.question, 160)}`,
-      )
+    return queue.filter((item) => item.status === "pending").slice(0, 4)
+      .map((item) => `  [待审 ${item.id} | ${item.riskLevel ?? "high_risk"}${item.escalatedToUser ? " | 已升级" : ""}] ${item.command ? `cmd=${oneLine(item.command, 120)} ` : ""}${oneLine(item.question, 160)}`)
   })
   const text = [
-    waited.cancelled
-      ? `等待已取消（${waited.waitedMs}ms）`
-      : waited.waitingApproval
-        ? `等待宿主审批（${waited.waitedMs}ms）：请立即调用 team_host_review_approval 一审（低危 allow / 偏离 deny / 高危 escalate）`
-        : waited.timedOut
-          ? `等待超时（${waited.waitedMs}ms）`
-          : `等待完成（${waited.waitedMs}ms）`,
+    waited.cancelled ? `等待已取消（${waited.waitedMs}ms）`
+      : waited.waitingApproval ? `等待宿主审批（${waited.waitedMs}ms）：请调用 team_host_review_approval 一审（低危 allow / 偏离 deny / 高危 escalate）`
+        : `${waited.timedOut ? "等待超时" : "等待完成"}（${waited.waitedMs}ms）`,
     ...waited.tasks.map(taskStatusSummary),
     ...approvalLines,
   ].join("\n")
-  return ok(text, {
-    timedOut: waited.timedOut,
-    cancelled: waited.cancelled === true,
-    waitingApproval: waited.waitingApproval === true,
-    waitedMs: waited.waitedMs,
-    tasks,
-  })
+  return ok(text, { timedOut: waited.timedOut, cancelled: waited.cancelled === true, waitingApproval: waited.waitingApproval === true, waitedMs: waited.waitedMs, tasks })
 }
 
-function assertWindowsWslIsolation(
-  cfg: ToolDependencies["store"]["config"],
-  tasks: ReadonlyArray<{ providerId?: string; memberId?: string; cwd?: string }>,
-  contextCwd?: string,
-): void {
-  if (process.platform !== "win32") return
-  for (const item of tasks) {
-    const pid = item.memberId ? cfg.members?.[item.memberId]?.providerId : item.providerId
-    if (!pid || pid === "auto") continue
-    const p = cfg.providers[pid]
-    if (!p) continue
-    const exec = p.custom?.executable?.trim() || p.executable
-    const isWslCli = exec.startsWith("/")
-    const rawCwd = (item.cwd ?? contextCwd ?? "").trim()
-    if (!isWslCli && rawCwd.startsWith("/")) {
-      throw new Error(`Windows CLI（${p.name}）与 WSL 已彻底隔离，不接受 Linux 路径 ${rawCwd}；请改用 WSL CLI 或传入 Windows 目录`)
-    }
-    if (isWslCli && rawCwd && !rawCwd.startsWith("/")) {
-      throw new Error(`WSL CLI（${p.name}）与 Windows 已彻底隔离，不接受 Windows 路径 ${rawCwd}；请改用 Windows CLI 或传入 WSL 发行版路径`)
-    }
-    if (isWslCli && rawCwd.startsWith("/mnt/")) {
-      throw new Error(`WSL CLI（${p.name}）拒绝使用 /mnt 跨文件系统路径 ${rawCwd}；请传入发行版本地路径`)
-    }
-  }
+async function handleTeamDelegate(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    title: vs(1000), executionMode: (v, l) => optionalExecutionMode(v, l),
+    tasks: (v, l) => { if (!Array.isArray(v)) throw new Error(`${l} 必须是数组`); return v },
+  }, "team_delegate")
+  const tasks = (a.tasks as unknown[]).map(parseDelegateTask)
+  const result = await deps.tasks.delegate({ title: a.title as string | undefined, executionMode: a.executionMode as DelegateInput["executionMode"], tasks: tasks as DelegateInput["tasks"] }, resolveDelegateContext(context, tasks))
+  return ok(delegatedText(result), { run: result.run, tasks: result.tasks.map((task) => taskSummary(task)) })
 }
 
-async function handleTeamDelegate(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_delegate"
-  assertKeys(args, ["title", "tasks", "executionMode"], name)
-  if (!Array.isArray(args.tasks)) throw new Error("tasks 必须是数组")
-  const requestTitle = args.title === undefined ? undefined : assertPlainText(args.title, "title", 1000)
-  const executionMode = optionalExecutionMode(args.executionMode, "executionMode")
-  const tasks = args.tasks.map(parseDelegateTask)
-  assertWindowsWslIsolation(deps.store.config, tasks, context.cwd)
-  const delegateContext = resolveDelegateContext(context, tasks)
-  const result = await deps.tasks.delegate(
-    { title: requestTitle, executionMode, tasks: tasks as DelegateInput["tasks"] },
-    delegateContext,
-  )
-  const structuredTasks = result.tasks.map((task) => taskSummary(task))
-  return ok(delegatedText(result), {
+async function handleTeamMeetingStart(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  if (process.env.CLI_TEAM_TASK_ID) throw new Error("禁止在子任务进程内递归拉起团队会议")
+  const a = parseParams(args, {
+    topic: vs(4000, true), conductorProviderId: vs(80), workerProviderIds: va(8),
+    mode: ve(["parallel", "roundtable"]), cwd: (v, l) => asPath(v, l), readOnly: vb(),
+  }, "team_conductor_meeting")
+  const workerProviderIds = a.workerProviderIds as string[]
+  if (workerProviderIds.length === 0) throw new Error("workerProviderIds 至少 1 个参会 CLI")
+  const plan = buildTeamMeetingPlan(deps.store.config, {
+    topic: a.topic as string, conductorProviderId: a.conductorProviderId as string | undefined, workerProviderIds,
+    mode: a.mode as "parallel" | "roundtable" | undefined, cwd: a.cwd as string | undefined, readOnly: (a.readOnly as boolean | undefined) ?? true,
+  }, deps.store.health)
+  const result = await deps.tasks.delegate(plan.delegateInput, resolveDelegateContext(context, plan.delegateInput.tasks))
+  return ok(`已拉起团队会议（${plan.mode === "roundtable" ? "圆桌" : "并行会诊"}，主控 ${plan.conductorProviderId}，${result.tasks.length} 任务）`, {
+    meeting: { title: plan.title, mode: plan.mode, conductorProviderId: plan.conductorProviderId, workerProviderIds: plan.workerProviderIds },
     run: result.run,
-    tasks: structuredTasks,
+    tasks: result.tasks.map((task) => taskSummary(task)),
   })
 }
 
-async function handleTeamMeetingStart(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_conductor_meeting"
-  if (process.env.CLI_TEAM_TASK_ID) {
-    throw new Error("禁止在子任务进程内递归拉起团队会议")
-  }
-  assertKeys(args, ["topic", "conductorProviderId", "workerProviderIds", "mode", "cwd", "readOnly"], name)
-  const topic = assertPlainText(args.topic, "topic", 4000)
-  const workerProviderIds = stringArray(args.workerProviderIds, "workerProviderIds", 8)
-  if (workerProviderIds.length === 0) throw new Error("workerProviderIds 至少需要 1 个参会 CLI")
-  const conductorProviderId = optionalString(args.conductorProviderId, "conductorProviderId", 80)
-  if (args.mode !== undefined && args.mode !== "parallel" && args.mode !== "roundtable") {
-    throw new Error("mode 只能是 parallel 或 roundtable")
-  }
-  const mode = args.mode
-  const cwd = asPath(args.cwd, "cwd")
-  if (args.readOnly !== undefined && typeof args.readOnly !== "boolean") {
-    throw new Error("readOnly 必须是布尔值")
-  }
-  const readOnly = args.readOnly === undefined ? true : args.readOnly
-  const plan = buildTeamMeetingPlan(
-    deps.store.config,
-    {
-      topic,
-      conductorProviderId,
-      workerProviderIds,
-      mode,
-      cwd,
-      readOnly,
-    },
-    deps.store.health,
-  )
-  assertWindowsWslIsolation(deps.store.config, plan.delegateInput.tasks, context.cwd)
-  // 禁止无意识混合宿主与 WSL CLI：若同一批任务包含 Windows 与 WSL CLI 则 fail-closed 拒绝。
-  if (process.platform === "win32") {
-    let hasWin = false
-    let hasWsl = false
-    for (const item of plan.delegateInput.tasks) {
-      const p = deps.store.config.providers[item.providerId]
-      const exec = p ? (p.custom?.executable?.trim() || p.executable) : ""
-      if (exec.startsWith("/")) hasWsl = true
-      else hasWin = true
-    }
-    if (hasWin && hasWsl) {
-      throw new Error("同一场团队会议禁止混合 Windows 与 WSL CLI，请分开拉起")
-    }
-  }
-  const delegateContext = resolveDelegateContext(context, plan.delegateInput.tasks)
-  const result = await deps.tasks.delegate(plan.delegateInput, delegateContext)
-  const structuredTasks = result.tasks.map((task) => taskSummary(task))
-  return ok(
-    `已拉起团队会议（${plan.mode === "roundtable" ? "圆桌接力" : "并行会诊"}，主控壳：${plan.conductorProviderId}，共 ${structuredTasks.length} 个任务）`,
-    {
-      meeting: {
-        title: plan.title,
-        mode: plan.mode,
-        conductorProviderId: plan.conductorProviderId,
-        workerProviderIds: plan.workerProviderIds,
-      },
-      run: result.run,
-      tasks: structuredTasks,
-    },
-  )
+const taskOk = (text: string, task: TeamTask): ToolCallResult => ok(`${text}\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
+
+async function handleTeamSend(args: Args, context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    taskId: vi(true), prompt: vs(200 * 1024, true), model: vs(200), reasoningEffort: vs(64), contextWindow: vs(64), skillIds: va(16), mode: ve(["read", "edit"]),
+  }, "team_send")
+  const skillIds = a.skillIds as string[] | undefined
+  if (skillIds) for (const id of skillIds) if (!isValidId(id)) throw new Error(`skillIds 含无效 id: ${id}`)
+  const task = await deps.tasks.send(a.taskId as string, a.prompt as string, context, stripUndef({
+    model: a.model, reasoningEffort: a.reasoningEffort, contextWindow: a.contextWindow, skillIds, mode: a.mode,
+  }))
+  return taskOk("已追加指令并重新排队：", task)
 }
 
-async function handleTeamSend(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_send"
-  assertKeys(args, ["taskId", "prompt", "model", "reasoningEffort", "contextWindow", "skillIds", "mode"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const prompt = assertPlainText(args.prompt, "prompt", 200 * 1024)
-  const model = optionalString(args.model, "model", 200)
-  const reasoningEffort = optionalString(args.reasoningEffort, "reasoningEffort", 64)
-  const contextWindow = optionalString(args.contextWindow, "contextWindow", 64)
-  const skillIds = args.skillIds === undefined ? undefined : stringArray(args.skillIds, "skillIds", 16)
-  if (skillIds) {
-    for (const id of skillIds) {
-      if (!isValidId(id)) throw new Error(`skillIds 含无效 id: ${id}`)
-    }
-  }
-  const mode = args.mode
-  if (mode !== undefined && mode !== "read" && mode !== "edit") throw new Error("mode 只能是 read 或 edit")
-  const task = await deps.tasks.send(taskId, prompt, _context, {
-    ...(model !== undefined ? { model } : {}),
-    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {}),
-    ...(skillIds !== undefined ? { skillIds } : {}),
-    ...(mode !== undefined ? { mode } : {}),
-  })
-  return ok(`已追加指令并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
+async function handleTeamWatchdogDecision(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { taskId: vi(true), action: ve(["continue", "extend", "terminate"], true), extendMs: vn(1000, 3_600_000, 300_000) }, "team_watchdog_decision")
+  const task = await deps.tasks.decideWatchdog(a.taskId as string, a.action as "continue" | "extend" | "terminate", a.extendMs as number)
+  return ok(`看门狗决定已应用：${a.action}`, { task: taskSummary(task) })
 }
 
-async function handleTeamWatchdogDecision(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_watchdog_decision"
-  assertKeys(args, ["taskId", "action", "extendMs"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const action = args.action
-  if (action !== "continue" && action !== "extend" && action !== "terminate") throw new Error("action 只能是 continue、extend 或 terminate")
-  const extendMs = args.extendMs === undefined ? 300_000 : Number(args.extendMs)
-  if (!Number.isFinite(extendMs) || extendMs < 1000 || extendMs > 3_600_000) throw new Error("extendMs 必须是 1000..3600000 的整数")
-  const task = await deps.tasks.decideWatchdog(taskId, action, extendMs)
-  return ok(`看门狗决定已应用：${action}`, { task: taskSummary(task) })
+async function handleTeamTaskRetry(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { taskId: vi(true), reason: vs(500) }, "team_task_retry")
+  return taskOk("已原地重试并重新排队：", await deps.tasks.retry(a.taskId as string, a.reason as string | undefined))
 }
 
-async function handleTeamTaskRetry(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_task_retry"
-  assertKeys(args, ["taskId", "reason"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const reason = optionalString(args.reason, "reason", 500)
-  const task = await deps.tasks.retry(taskId, reason)
-  return ok(`已原地重试并重新排队：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
-}
-
-async function handleTeamTaskTakeover(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_task_takeover"
-  assertKeys(args, ["taskId", "providerId", "reason", "contextDigest"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const providerId = assertPlainText(args.providerId, "providerId", 80).trim() as TeamTask["providerId"]
-  const reason = optionalString(args.reason, "reason", 500)
-  if (args.contextDigest !== undefined) {
-    const expectedDigest = assertPlainText(args.contextDigest, "contextDigest", 128).trim()
+async function handleTeamTaskTakeover(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { taskId: vi(true), providerId: vs(80, true, true), reason: vs(500), contextDigest: vs(128, false, true) }, "team_task_takeover")
+  const taskId = a.taskId as string
+  if (a.contextDigest !== undefined) {
     const targetTask = deps.store.getTask(taskId)
     if (!targetTask) throw new Error(`任务不存在: ${taskId}`)
     const fresh = buildTakeoverRelay(targetTask, deps.store.listTasks())
-    if (!expectedDigest || expectedDigest !== fresh.contextDigest) {
-      throw new Error("接盘上下文摘要不匹配（TOCTOU），请重新预览后再确认接盘")
-    }
+    if (!a.contextDigest || a.contextDigest !== fresh.contextDigest) throw new Error("接盘上下文摘要不匹配（TOCTOU），请重新预览")
   }
-  const result = await deps.tasks.takeover(taskId, providerId, reason)
-  return ok(`已换人接盘并重新排队：\n${taskStatusSummary(result.task)}`, {
-    task: taskSummary(result.task),
-    context: result.context,
+  const result = await deps.tasks.takeover(taskId, a.providerId as TeamTask["providerId"], a.reason as string | undefined)
+  return ok(`已换人接盘并重新排队：\n${taskStatusSummary(result.task)}`, { task: taskSummary(result.task), context: result.context })
+}
+
+async function handleTeamCancel(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { taskId: vi(true), reason: vs(1000) }, "team_cancel")
+  return taskOk("已请求取消：", await deps.tasks.cancel(a.taskId as string, (a.reason as string | undefined) ?? "用户取消"))
+}
+
+async function handleTeamApprove(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    taskId: vi(true), approvalId: vi(), decision: ve(["allow", "deny"], true), note: vs(1000), command: vs(4000),
+  }, "team_approve")
+  const task = await deps.tasks.approve(a.taskId as string, a.decision as "allow" | "deny", {
+    actor: "user", approvalId: a.approvalId as string | undefined, note: a.note as string | undefined, command: a.command as string | undefined,
   })
+  return ok(`已回传授权决定：${a.decision}\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
 }
 
-async function handleTeamCancel(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_cancel"
-  assertKeys(args, ["taskId", "reason"], name)
-  const taskId = assertId(args.taskId, "taskId")
-  const reason = args.reason === undefined ? "用户取消" : assertPlainText(args.reason, "reason", 1000)
-  const task = await deps.tasks.cancel(taskId, reason)
-  return ok(`已请求取消：\n${taskStatusSummary(task)}`, { task: taskSummary(task) })
+async function handleTeamApproveBatch(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, { decision: ve(["allow", "deny"], true), batchDigest: vs(64, true, true), items: (v) => v, note: vs(1000) }, "team_approve_batch")
+  const batchDigest = a.batchDigest as string
+  if (!batchDigest) throw new Error("batchDigest 不能为空")
+  const rawItems = a.items as unknown[]
+  if (!Array.isArray(rawItems) || !rawItems.length || rawItems.length > 32) throw new Error("items 须为 1..32 项")
+  const items = rawItems.map((rawItem, index) => {
+    const label = `items[${index}]`
+    if (!isRecord(rawItem)) throw new Error(`${label} 必须是对象`)
+    assertKeys(rawItem, ["taskId", "approvalId", "command"], label)
+    const command = vs(4000)(rawItem.command, `${label}.command`) as string | undefined
+    return stripUndef({ taskId: assertId(rawItem.taskId, `${label}.taskId`), approvalId: assertId(rawItem.approvalId, `${label}.approvalId`), command: command || undefined })
+  })
+  const updated = await deps.tasks.approveBatch({ items, decision: a.decision as "allow" | "deny", batchDigest, note: a.note as string | undefined })
+  return ok(`已完成批量审批（${a.decision}，${updated.length} 项，${batchDigest}）`, { batchDigest, tasks: updated.map((task) => publicTask(task, 80)) })
 }
 
-async function handleTeamPlaybookList(
-  args: Record<string, unknown>,
-  _context: RequestContext,
-  _deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  assertKeys(args, [], "team_playbook_list")
-  const { listPlaybooks } = await import("../../shared/playbooks.js")
-  const playbooks = listPlaybooks()
-  return ok(
-    `内置 Playbooks（共 ${playbooks.length} 套）：${playbooks.map((p) => `${p.id}（${p.title}）`).join("、")}`,
-    { playbooks },
-  )
+async function handleTeamHostReviewApproval(args: Args, _context: RequestContext, deps: Deps): Promise<ToolCallResult> {
+  const a = parseParams(args, {
+    taskId: vi(true), approvalId: vi(), action: ve(["allow", "deny", "escalate"], true), hostAssessment: vs(1000, true, true), note: vs(1000),
+  }, "team_host_review_approval")
+  if (!a.hostAssessment) throw new Error("hostAssessment 不能为空")
+  const task = await deps.tasks.hostReviewApproval({
+    taskId: a.taskId as string, approvalId: a.approvalId as string | undefined, action: a.action as "allow" | "deny" | "escalate",
+    hostAssessment: a.hostAssessment as string, note: a.note as string | undefined,
+  })
+  return ok(`宿主一审完成（${a.action}）：\n${taskStatusSummary(task)}`, { task: publicTask(task, 80) })
 }
 
-async function handleTeamPlaybookRun(
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-): Promise<ToolCallResult> {
-  const name = "team_playbook_run"
-  assertKeys(args, ["playbookId", "prompt", "cwd", "providerIds", "title"], name)
-  const playbookId = assertPlainText(args.playbookId, "playbookId", 80).trim()
-  const prompt = assertPlainText(args.prompt, "prompt", 40_000)
-  const cwd = optionalString(args.cwd, "cwd", 2048)
-  const title = optionalString(args.title, "title", 120)
-  const requestedIds = Array.isArray(args.providerIds)
-    ? args.providerIds.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
-    : []
-  const enabledIds = Object.values(deps.store.config.providers)
-    .filter((provider) => provider.enabled)
-    .map((provider) => provider.id)
-  const providerIds = requestedIds.length ? requestedIds : enabledIds
-  const { buildPlaybookDelegateInput } = await import("../../shared/playbooks.js")
-  const delegateInput = buildPlaybookDelegateInput(playbookId, { prompt, cwd, providerIds, title })
-  const delegateContext = resolveDelegateContext(context, delegateInput.tasks)
-  const delegated = await deps.tasks.delegate(delegateInput, delegateContext)
-  return ok(
-    `已按模板 ${playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`,
-    { playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) },
-  )
+type Dispatcher = (args: Args, context: RequestContext, deps: Deps, refreshMs: number) => Promise<ToolCallResult>
+
+const DISPATCHERS: Record<string, Dispatcher> = {
+  team_approve: handleTeamApprove,
+  team_approve_batch: handleTeamApproveBatch,
+  team_host_review_approval: handleTeamHostReviewApproval,
+  team_snapshot: handleTeamSnapshot,
+  team_task_detail: handleTeamTaskDetail,
+  team_wait: handleTeamWait,
+  team_delegate: handleTeamDelegate,
+  team_conductor_meeting: handleTeamMeetingStart,
+  team_send: handleTeamSend,
+  team_watchdog_decision: handleTeamWatchdogDecision,
+  team_task_retry: handleTeamTaskRetry,
+  team_task_takeover: handleTeamTaskTakeover,
+  team_cancel: handleTeamCancel,
+  team_playbook_list: async (args) => {
+    assertKeys(args, [], "team_playbook_list")
+    const playbooks = listPlaybooks()
+    return ok(`内置 Playbooks（${playbooks.length}）：${playbooks.map((p) => `${p.id}（${p.title}）`).join("、")}`, { playbooks })
+  },
+  team_playbook_run: async (args, context, deps) => {
+    const a = parseParams(args, { playbookId: vs(80, true, true), prompt: vs(40_000, true), cwd: vs(2048), providerIds: (v) => v, title: vs(120) }, "team_playbook_run")
+    const requestedIds = Array.isArray(a.providerIds) ? a.providerIds.filter((i): i is string => typeof i === "string" && i.trim().length > 0).map((i) => i.trim()) : []
+    const enabledIds = Object.values(deps.store.config.providers).filter((p) => p.enabled).map((p) => p.id)
+    const input = buildPlaybookDelegateInput(a.playbookId as string, {
+      prompt: a.prompt as string, cwd: a.cwd as string | undefined, providerIds: requestedIds.length ? requestedIds : enabledIds, title: a.title as string | undefined,
+    })
+    const delegated = await deps.tasks.delegate(input, resolveDelegateContext(context, input.tasks))
+    return ok(`已按模板 ${a.playbookId} 派发 ${delegated.tasks.length} 个任务（run=${delegated.run.id}）。`, { playbookId: a.playbookId, run: delegated.run, tasks: delegated.tasks.map((item) => taskSummary(item)) })
+  },
 }
 
-export async function dispatchTool(
-  name: string,
-  args: Record<string, unknown>,
-  context: RequestContext,
-  deps: ToolDependencies,
-  refreshMs: number,
-): Promise<ToolCallResult | undefined> {
-  switch (name) {
-    case "team_snapshot":
-      return await handleTeamSnapshot(args, context, deps, refreshMs)
-    case "team_task_detail":
-      return await handleTeamTaskDetail(args, context, deps)
-    case "team_wait":
-      return await handleTeamWait(args, context, deps)
-    case "team_delegate":
-      return await handleTeamDelegate(args, context, deps)
-    case "team_conductor_meeting":
-      return await handleTeamMeetingStart(args, context, deps)
-    case "team_send":
-      return await handleTeamSend(args, context, deps)
-    case "team_watchdog_decision":
-      return await handleTeamWatchdogDecision(args, context, deps)
-    case "team_task_retry":
-      return await handleTeamTaskRetry(args, context, deps)
-    case "team_task_takeover":
-      return await handleTeamTaskTakeover(args, context, deps)
-    case "team_cancel":
-      return await handleTeamCancel(args, context, deps)
-    case "team_playbook_list":
-      return await handleTeamPlaybookList(args, context, deps)
-    case "team_playbook_run":
-      return await handleTeamPlaybookRun(args, context, deps)
-    default:
-      return undefined
-  }
+export async function dispatchTool(name: string, args: Args, context: RequestContext, deps: Deps, refreshMs: number): Promise<ToolCallResult | undefined> {
+  const handler = DISPATCHERS[name]
+  return handler ? handler(args, context, deps, refreshMs) : undefined
 }

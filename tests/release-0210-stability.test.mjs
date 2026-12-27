@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { after, before, test } from "node:test"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { build } from "esbuild"
+import { build, stop } from "esbuild"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 let tempRoot
@@ -55,6 +55,7 @@ before(async () => {
 })
 
 after(async () => {
+  await stop()
   if (tempRoot) await rm(tempRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 }).catch(() => undefined)
 })
 
@@ -195,9 +196,8 @@ test("upgrade config retention: 0.20.0 config loads with original choices intact
   assert.equal(cfg.maxParallelPerProvider, 3)
   assert.equal(cfg.dialogLayout, "bottom")
   assert.equal(cfg.chatSendKey, "mod-enter")
-  assert.equal(cfg.wsl.distro, "Ubuntu-24.04")
-  assert.equal(cfg.wsl.defaultCwd, "/root")
-  assert.equal(cfg.appearance.theme, "forest")
+  assert.equal("wsl" in cfg, false, "legacy wsl field must be silently stripped in 0.26.0")
+  assert.equal(cfg.appearance.theme, "graphite", "legacy forest theme migrates to graphite in 0.26.0")
   assert.equal(cfg.appearance.accentColor, "#12ab34")
   assert.equal(cfg.appearance.catAssets.qoder, "assets/cats/qoder.svg")
   assert.equal(cfg.providers.qoder.model, "kept-model-01")
@@ -230,7 +230,7 @@ test("config rollback safety: normalizeConfig idempotent and preserves unknown l
     selectionMode: "auto",
     maxParallel: 3,
     providers: {},
-    appearance: { theme: "dark", catAssets: {} },
+    appearance: { theme: "graphite", catAssets: {} },
     legacyUnknownField: { keep: true },
   }
   const once = configModule.normalizeConfig(raw)

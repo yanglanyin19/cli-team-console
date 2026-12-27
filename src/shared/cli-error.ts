@@ -3,6 +3,10 @@ import type { CliErrorCategory, CliInvocationError } from "./types.js"
 /** Hard caps so a hostile or huge upstream payload can never flood the UI. */
 const MAX_MESSAGE_CHARS = 500
 const MAX_RAW_SUMMARY_CHARS = 500
+/** Provider request refs (error.data.ref) are opaque ids; keep them short. */
+const MAX_REF_CHARS = 64
+/** An inner `error.response.body` larger than this is never parsed (DoS guard). */
+const MAX_INNER_BODY_CHARS = 256 * 1024
 
 const CATEGORY_LABEL: Record<CliErrorCategory, string> = {
   rate_limit: "触发限流",
@@ -46,32 +50,51 @@ function safeParseJson(value: string): unknown {
 function innerErrorOf(response: unknown): Record<string, unknown> | undefined {
   if (!isRecord(response)) return undefined
   const body = response.body
+  if (typeof body === "string" && body.length > MAX_INNER_BODY_CHARS) return undefined
   const parsed = typeof body === "string" ? safeParseJson(body) : body
   if (!isRecord(parsed)) return undefined
   if (isRecord(parsed.error)) return parsed.error
   return undefined
 }
 
+/** HTTP 500/502/503/504 (and the rest of 5xx) are upstream server failures. */
+function isServerStatus(status: number | undefined): boolean {
+  return status !== undefined && status >= 500 && status <= 599
+}
+
 function classify(errorType: string, code: string, message: string, httpStatus: number | undefined): CliErrorCategory {
   const markers = `${errorType} ${code} ${message}`.toLowerCase()
+  // A 5xx is a real upstream/server failure: classify it as server/unknown first
+  // so a body that merely says "timeout" (503 "Gateway Timeout") is never
+  // downgraded to a retryable timeout.
+  if (isServerStatus(httpStatus)) return "unknown"
   if (
     httpStatus === 429 ||
     errorType === "provider.free-limit" ||
     code === "FreeUsageLimitError" ||
-    /free.?usage.?limit|quota/.test(markers)
+    /free.?usage.?limit|quota|insufficient.?quota/.test(markers)
   ) {
     return "quota_exhausted"
   }
-  if (/rate.?limit|too many requests/.test(markers)) return "rate_limit"
-  if (httpStatus === 401 || httpStatus === 403 || /unauthor|forbidden|authentication|invalid.?api.?key|login/.test(markers)) {
+  if (/rate.?limit|too.?many.?requests|throttl/.test(markers)) return "rate_limit"
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    /unauthor|forbidden|authentication|invalid.?api.?key|api.?key|login|auth/.test(markers)
+  ) {
     return "auth"
   }
-  if (/timeout|timed out|etimedout/.test(markers)) return "timeout"
+  if (/timeout|timed.?out|etimedout/.test(markers)) return "timeout"
   if (/spawn|enoent|exit code|process/.test(markers)) return "process_error"
   return "unknown"
 }
 
-/** Only quota/rate-limit/auth/timeout failures are safe to retry later; nothing is retried automatically. */
+/**
+ * Only a timeout is safe to retry later; auth/quota/rate-limit/5xx are never
+ * retryable. This is derived from the category only — an upstream
+ * `error.data.isRetryable` flag is auxiliary information and can never promote a
+ * failure into an automatic retry.
+ */
 function retryableFor(category: CliErrorCategory): boolean {
   return category === "timeout"
 }
@@ -86,13 +109,25 @@ export function parseCliInvocationError(payload: unknown): CliInvocationError | 
   const error = payload.error
   if (!isRecord(error)) return undefined
   const inner = innerErrorOf(error.response)
+  // OpenCode 2.6.7 / AI SDK surface provider failures as
+  // `{ error: { name, data: { message, ref, statusCode, type, code } } }`.
+  // Only these whitelisted fields are read; request headers, credentials,
+  // response headers and the raw response body are never copied, and `ref` is
+  // hard-truncated. `data.isRetryable` is kept as auxiliary info only: it is
+  // never used to compute `retryable` (see retryableFor).
+  const data = isRecord(error.data) ? error.data : undefined
+  const ref = truncate(asText(data?.ref), MAX_REF_CHARS) || undefined
+  const errorName = asText(error.name) || undefined
+  const upstreamRetryable =
+    typeof data?.isRetryable === "boolean" ? data.isRetryable : undefined
 
-  const errorType = asText(error.type) || asText(inner?.type) || undefined
-  const code = asText(inner?.type) || asText(error.code) || undefined
+  const errorType = asText(error.type) || asText(inner?.type) || errorName || asText(data?.type) || undefined
+  const code =
+    asText(inner?.type) || asText(error.code) || asText(data?.code) || errorName || undefined
   const message =
-    truncate(asText(error.message) || asText(inner?.message), MAX_MESSAGE_CHARS) ||
+    truncate(asText(error.message) || asText(data?.message) || asText(inner?.message), MAX_MESSAGE_CHARS) ||
     truncate(asText(error.error) || asText(inner?.error), MAX_MESSAGE_CHARS)
-  const httpStatus = asNumber(error.status) ?? asNumber(inner?.status)
+  const httpStatus = asNumber(error.status) ?? asNumber(inner?.status) ?? asNumber(data?.statusCode)
   const retryAfterMs = asNumber(error.retryAfterMs)
 
   if (!errorType && !code && !message && httpStatus === undefined && retryAfterMs === undefined) return undefined
@@ -109,7 +144,9 @@ export function parseCliInvocationError(payload: unknown): CliInvocationError | 
       errorType ? `type=${errorType}` : "",
       code ? `code=${code}` : "",
       httpStatus !== undefined ? `status=${httpStatus}` : "",
+      ref ? `ref=${ref}` : "",
       retryAfterMs !== undefined ? `retryAfterMs=${retryAfterMs}` : "",
+      upstreamRetryable !== undefined ? `upstreamRetryable=${upstreamRetryable}` : "",
       message ? `message=${message}` : "",
     ]
       .filter(Boolean)

@@ -123,7 +123,7 @@ function sessionResume(resumeFlag: string, continueFlag: string | null): Provide
 export const MAX_ARG_CHARS = 20_000
 export const MAX_ARGV_CHARS = 100_000
 
-/** Validate argv bounds for Windows, POSIX and WSL spawn paths (pure). */
+/** Validate argv bounds for Windows and POSIX spawn paths (pure). */
 export function assertArgvBounds(argv: readonly string[], label = "CLI"): void {
   let total = 0
   for (const arg of argv) {
@@ -139,225 +139,57 @@ export function assertArgvBounds(argv: readonly string[], label = "CLI"): void {
   }
 }
 
+const UNV_USAGE: ProviderUsagePolicy = { reported: "unverified", source: null, fields: [], strategy: "none" }
+const TOKEN_FIELDS = ["input_tokens", "output_tokens"]
+const CACHE_TOKEN_FIELDS = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+
+function pe(
+  id: string,
+  fmt: ProviderOutputFormat,
+  parse: ProviderParseStrategy,
+  resume: ProviderResumePolicy,
+  delivery: ProviderPromptDelivery,
+  promptFlag: string | null,
+  usage: ProviderUsagePolicy = UNV_USAGE,
+  cap: CapabilityVerificationStatus = "unverified",
+  fixtureAnchor?: string,
+): ProviderManifestEntry {
+  return {
+    id,
+    outputFormat: fmt,
+    parse,
+    resume,
+    prompt: { delivery, positionalDelimiter: delivery === "positional", promptFlag },
+    stripQoderHostEnv: true,
+    capabilityVerified: cap,
+    ...(fixtureAnchor ? { fixtureAnchor } : {}),
+    usage,
+  }
+}
+
+const u = (reported: ProviderUsagePolicy["reported"], source: string | null, fields: readonly string[], strategy: ProviderUsageStrategy): ProviderUsagePolicy =>
+  ({ reported, source, fields, strategy })
+
 const PROVIDER_ENTRIES: readonly ProviderManifestEntry[] = [
-  {
-    id: "claude",
-    outputFormat: "ndjson",
-    parse: "claude-compatible",
-    resume: sessionResume("-r", null),
-    prompt: { delivery: "stdin", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: {
-      reported: "unverified",
-      source: "result.usage",
-      fields: ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"],
-      strategy: "claude-compatible-result",
-    },
-  },
-  {
-    id: "codex",
-    outputFormat: "ndjson",
-    parse: "codex",
-    resume: sessionResume("resume", null),
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: {
-      reported: "unverified",
-      source: "turn.completed.usage",
-      fields: ["input_tokens", "cached_input_tokens", "output_tokens"],
-      strategy: "codex-turn-completed",
-    },
-  },
-  {
-    id: "codebuddy",
-    outputFormat: "ndjson",
-    parse: "generic",
-    resume: sessionResume("-r", "-c"),
-    // Multi-value options such as `--plugin-dir <dirs...>` must never swallow
-    // the prompt, so `--` is mandatory before the positional prompt (N1).
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "captured",
-    fixtureAnchor: "2.191.3",
-    usage: {
-      reported: true,
-      source: "result.usage",
-      fields: ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"],
-      strategy: "codebuddy-result",
-    },
-  },
-  {
-    id: "qwen",
-    outputFormat: "ndjson",
-    parse: "generic",
-    resume: sessionResume("--resume", "--continue"),
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: {
-      reported: "unverified",
-      source: null,
-      fields: [],
-      strategy: "none",
-    },
-  },
-  {
-    id: "opencode",
-    outputFormat: "ndjson",
-    parse: "opencode",
-    resume: sessionResume("--session", "--continue"),
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "captured",
-    fixtureAnchor: "v2.4.5",
-    usage: {
-      reported: true,
-      source: "step_finish.part.tokens",
-      fields: ["input", "output", "reasoning", "cache.read", "cache.write"],
-      strategy: "opencode-step-finish",
-    },
-  },
-  {
-    id: "antigravity",
-    outputFormat: "ndjson",
-    parse: "antigravity",
-    resume: sessionResume("--conversation", "-c"),
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    // ACP 1.5.25 is live-captured (acp-permission-capture.json); headless usage is uncaptured.
-    capabilityVerified: "documented",
-    fixtureAnchor: "1.5.25",
-    usage: {
-      reported: "unverified",
-      source: "result.usage",
-      fields: ["input_tokens", "output_tokens"],
-      strategy: "antigravity-result",
-    },
-  },
-  {
-    id: "doubao",
-    outputFormat: "ndjson",
-    parse: "claude-compatible",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "captured",
-    fixtureAnchor: "2.40.2",
-    usage: {
-      reported: false,
-      source: null,
-      fields: [],
-      strategy: "none",
-    },
-  },
-  {
-    id: "qoder",
-    outputFormat: "ndjson",
-    parse: "claude-compatible",
-    resume: sessionResume("-r", "-c"),
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "captured",
-    fixtureAnchor: "1.1.112",
-    usage: {
-      reported: true,
-      source: "result.usage",
-      fields: ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"],
-      strategy: "qoder-result",
-    },
-  },
-  {
-    id: "kimi",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "stepcode",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "minimax",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "mimo",
-    outputFormat: "ndjson",
-    parse: "generic",
-    resume: NO_RESUME,
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "aider",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "--message" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "copilot",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-p" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "goose",
-    outputFormat: "text",
-    parse: "text",
-    resume: NO_RESUME,
-    prompt: { delivery: "flag-value", positionalDelimiter: false, promptFlag: "-t" },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "droid",
-    outputFormat: "ndjson",
-    parse: "generic",
-    resume: NO_RESUME,
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
-  {
-    id: "cline",
-    outputFormat: "ndjson",
-    parse: "generic",
-    resume: NO_RESUME,
-    prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-    stripQoderHostEnv: true,
-    capabilityVerified: "unverified",
-    usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-  },
+  pe("claude", "ndjson", "claude-compatible", sessionResume("-r", null), "stdin", "-p", u("unverified", "result.usage", CACHE_TOKEN_FIELDS, "claude-compatible-result")),
+  pe("codex", "ndjson", "codex", sessionResume("resume", null), "positional", null, u("unverified", "turn.completed.usage", ["input_tokens", "cached_input_tokens", "output_tokens"], "codex-turn-completed")),
+  // Multi-value options such as `--plugin-dir` must never swallow the prompt: `--` before positional prompt (N1).
+  pe("codebuddy", "ndjson", "generic", sessionResume("-r", "-c"), "positional", "-p", u(true, "result.usage", CACHE_TOKEN_FIELDS, "codebuddy-result"), "captured", "2.191.3"),
+  pe("qwen", "ndjson", "generic", sessionResume("--resume", "--continue"), "positional", "-p"),
+  pe("opencode", "ndjson", "opencode", sessionResume("--session", "--continue"), "positional", null, u(true, "step_finish.part.tokens", ["input", "output", "reasoning", "cache.read", "cache.write"], "opencode-step-finish"), "captured", "v2.4.5"),
+  // ACP 1.5.25 is live-captured; headless usage is uncaptured.
+  pe("antigravity", "ndjson", "antigravity", sessionResume("--conversation", "-c"), "flag-value", "-p", u("unverified", "result.usage", TOKEN_FIELDS, "antigravity-result"), "documented", "1.5.25"),
+  pe("doubao", "ndjson", "claude-compatible", NO_RESUME, "flag-value", "-p", u(false, null, [], "none"), "captured", "2.40.2"),
+  pe("qoder", "ndjson", "claude-compatible", sessionResume("-r", "-c"), "flag-value", "-p", u(true, "result.usage", CACHE_TOKEN_FIELDS, "qoder-result"), "captured", "1.1.112"),
+  pe("kimi", "text", "text", NO_RESUME, "flag-value", "-p"),
+  pe("stepcode", "text", "text", NO_RESUME, "flag-value", "-p"),
+  pe("minimax", "text", "text", NO_RESUME, "positional", null),
+  pe("mimo", "ndjson", "generic", NO_RESUME, "positional", null),
+  pe("aider", "text", "text", NO_RESUME, "flag-value", "--message"),
+  pe("copilot", "text", "text", NO_RESUME, "flag-value", "-p"),
+  pe("goose", "text", "text", NO_RESUME, "flag-value", "-t"),
+  pe("droid", "ndjson", "generic", NO_RESUME, "positional", null),
+  pe("cline", "ndjson", "generic", NO_RESUME, "positional", null),
 ]
 
 export const PROVIDER_MANIFEST: Readonly<Record<string, ProviderManifestEntry>> = Object.fromEntries(
@@ -367,16 +199,8 @@ export const PROVIDER_MANIFEST: Readonly<Record<string, ProviderManifestEntry>> 
 export const PROVIDER_MANIFEST_IDS: readonly string[] = PROVIDER_ENTRIES.map((entry) => entry.id)
 
 /** Conservative manifest for custom providers (positional prompt is delimited). */
-export const CUSTOM_PROVIDER_MANIFEST: ProviderManifestEntry = {
-  id: "custom",
-  outputFormat: "ndjson",
-  parse: "generic",
-  resume: sessionResume("--resume", null),
-  prompt: { delivery: "positional", positionalDelimiter: true, promptFlag: null },
-  stripQoderHostEnv: true,
-  capabilityVerified: "unverified",
-  usage: { reported: "unverified", source: null, fields: [], strategy: "none" },
-}
+export const CUSTOM_PROVIDER_MANIFEST: ProviderManifestEntry =
+  pe("custom", "ndjson", "generic", sessionResume("--resume", null), "positional", null)
 
 export function providerManifest(providerId: string): ProviderManifestEntry | undefined {
   return PROVIDER_MANIFEST[providerId]

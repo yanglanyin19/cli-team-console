@@ -19,7 +19,7 @@ import type { ParsedEvent } from "./adapters.js"
 import { resolveEffortDegradation } from "../shared/capabilities.js"
 import { buildSpawnSpec, killProcessTree, LineSplitter } from "./process.js"
 import { providerSpawnEnv } from "./cli-env.js"
-import { formatError, isRecord, truncateBytes } from "./util.js"
+import { ev, formatError, isRecord, truncateBytes } from "./util.js"
 
 const MAX_ACP_TEXT_BYTES = 64 * 1024
 const MAX_ACP_INFO_CHARS = 2000
@@ -46,7 +46,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.25.0"
+  return "0.26.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =
@@ -300,12 +300,7 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
   if (!isRecord(params) || !isRecord(params.update)) {
     return {
       events: [
-        {
-          type: "raw",
-          role: "system",
-          text: truncateBytes(serializeBounded(params), MAX_ACP_TEXT_BYTES),
-          data: { source: "acp" },
-        },
+        ev("raw", "system", truncateBytes(serializeBounded(params), MAX_ACP_TEXT_BYTES), { source: "acp" }),
       ],
     }
   }
@@ -317,7 +312,7 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
     if (!chunk) return { events: [] }
     return {
       assistantDelta: chunk,
-      events: [{ type: "message", role: "assistant", text: truncateBytes(chunk, MAX_ACP_TEXT_BYTES) }],
+      events: [ev("message", "assistant", truncateBytes(chunk, MAX_ACP_TEXT_BYTES))],
     }
   }
 
@@ -326,12 +321,7 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
     if (!chunk) return { events: [] }
     return {
       events: [
-        {
-          type: "message",
-          role: "assistant",
-          text: truncateBytes(chunk, MAX_ACP_TEXT_BYTES),
-          data: { thought: true },
-        },
+        ev("message", "assistant", truncateBytes(chunk, MAX_ACP_TEXT_BYTES), { thought: true }),
       ],
     }
   }
@@ -382,27 +372,16 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
     return {
       usage,
       events: [
-        {
-          type: "status",
-          role: "system",
-          text:
-            typeof update.used === "number" && typeof update.size === "number"
+        ev("status", "system", typeof update.used === "number" && typeof update.size === "number"
               ? `ACP 上下文用量：${update.used}/${update.size}`
-              : "ACP 用量更新",
-          data: { kind: "usage_update", usage },
-        },
+              : "ACP 用量更新", { kind: "usage_update", usage }),
       ],
     }
   }
 
   return {
     events: [
-      {
-        type: "raw",
-        role: "system",
-        text: truncateBytes(serializeBounded(update), MAX_ACP_TEXT_BYTES),
-        data: { source: "acp", sessionUpdate: kind },
-      },
+      ev("raw", "system", truncateBytes(serializeBounded(update), MAX_ACP_TEXT_BYTES), { source: "acp", sessionUpdate: kind }),
     ],
   }
 }
@@ -474,18 +453,18 @@ export class AcpSessionRunner extends EventEmitter {
   private readonly opts: AcpRunnerOptions
   private child: ChildProcess | null = null
   private splitter = new LineSplitter(2 * 1024 * 1024)
-  private nextId = 0
+  private msgId = 0
   private pending = new Map<string, PendingRpc>()
   private handshake: AcpHandshake | null = null
-  private activeSessionId: string | undefined
+  private sessId: string | undefined
   private closed = false
-  private idleTimer: NodeJS.Timeout | null = null
-  private stderrTail = ""
-  private generation = 0
-  private activeTurnGeneration: number | null = null
-  private turnClosed = false
-  private staleDroppedCount = 0
-  private readonly promptPendingKeys = new Set<string>()
+  private iTimer: NodeJS.Timeout | null = null
+  private errTail = ""
+  private gen = 0
+  private turnGen: number | null = null
+  private tDone = false
+  private staleN = 0
+  private readonly pendKeys = new Set<string>()
 
   private constructor(opts: AcpRunnerOptions) {
     super()
@@ -501,17 +480,17 @@ export class AcpSessionRunner extends EventEmitter {
   }
 
   getStderrTail(): string {
-    return this.stderrTail
+    return this.errTail
   }
 
   /** Current turn generation; every `beginTurn`/`endTurn` advances it. */
   getGeneration(): number {
-    return this.generation
+    return this.gen
   }
 
   /** Count of late frames dropped because their turn had already closed. */
   getStaleDroppedCount(): number {
-    return this.staleDroppedCount
+    return this.staleN
   }
 
   /** True while the child process is spawned and still running. */
@@ -526,56 +505,56 @@ export class AcpSessionRunner extends EventEmitter {
 
   /** Open a new turn generation; late frames from earlier turns become stale. */
   beginTurn(): number {
-    this.generation += 1
-    this.activeTurnGeneration = this.generation
-    this.turnClosed = false
-    return this.generation
+    this.gen += 1
+    this.turnGen = this.gen
+    this.tDone = false
+    return this.gen
   }
 
   /** Close the given (or active) turn so any later frame is stale. */
   endTurn(gen?: number): number {
-    if (gen === undefined || gen === this.activeTurnGeneration) {
-      this.activeTurnGeneration = null
-      this.turnClosed = true
-      this.generation += 1
+    if (gen === undefined || gen === this.turnGen) {
+      this.turnGen = null
+      this.tDone = true
+      this.gen += 1
     }
-    return this.generation
+    return this.gen
   }
 
-  private bumpIdleTimer(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer)
-      this.idleTimer = null
+  private bumpIdle(): void {
+    if (this.iTimer) {
+      clearTimeout(this.iTimer)
+      this.iTimer = null
     }
     if (this.closed) return
     const ms = this.opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
     if (ms <= 0) return
-    this.idleTimer = setTimeout(() => {
+    this.iTimer = setTimeout(() => {
       // 回合进行中（等待长工具调用等）5 分钟无帧并不等于会话死亡：只上报
       // 活跃回合 idle 信号并重新计时，绝不强杀正在执行的任务回合。
-      const activeTurn = this.activeTurnGeneration !== null
+      const activeTurn = this.turnGen !== null
       this.emit("idleTimeout", { activeTurn })
       if (activeTurn) {
-        this.bumpIdleTimer()
+        this.bumpIdle()
         return
       }
       void this.close()
     }, ms)
-    this.idleTimer.unref()
+    this.iTimer.unref()
   }
 
-  private writeFrame(frame: Record<string, unknown>): void {
+  private wFrame(frame: Record<string, unknown>): void {
     const stdin = this.child?.stdin
     if (!stdin || stdin.destroyed || !stdin.writable) {
       throw new Error("ACP 标准输入不可写")
     }
-    this.bumpIdleTimer()
+    this.bumpIdle()
     stdin.write(`${JSON.stringify(frame)}\n`, "utf8")
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>, timeoutOverrideMs?: number): Promise<unknown> {
+  private sReq(method: string, params: Record<string, unknown>, timeoutOverrideMs?: number): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error("ACP 会话已关闭"))
-    const id = ++this.nextId
+    const id = ++this.msgId
     const key = String(id)
     const timeoutMs = timeoutOverrideMs ?? this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
     return new Promise<unknown>((resolve, reject) => {
@@ -585,7 +564,7 @@ export class AcpSessionRunner extends EventEmitter {
       }, timeoutMs)
       this.pending.set(key, { resolve, reject, timer })
       try {
-        this.writeFrame({ jsonrpc: "2.0", id, method, params })
+        this.wFrame({ jsonrpc: "2.0", id, method, params })
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(key)
@@ -594,19 +573,19 @@ export class AcpSessionRunner extends EventEmitter {
     })
   }
 
-  private sendNotification(method: string, params: Record<string, unknown>): void {
+  private sNote(method: string, params: Record<string, unknown>): void {
     if (this.closed) return
     try {
-      this.writeFrame({ jsonrpc: "2.0", method, params })
+      this.wFrame({ jsonrpc: "2.0", method, params })
     } catch {
       // Ignore write failures during shutdown/cancel.
     }
   }
 
-  private handleLine(line: string): void {
+  private hLine(line: string): void {
     if (this.closed) return
     if (!line.trim()) return
-    this.bumpIdleTimer()
+    this.bumpIdle()
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
@@ -619,12 +598,12 @@ export class AcpSessionRunner extends EventEmitter {
     if (typeof parsed.method === "string" && parsed.id !== undefined && parsed.id !== null) {
       const reqId = parsed.id as string | number
       if (parsed.method === "session/request_permission") {
-        if (this.activeTurnGeneration === null) {
-          this.staleDroppedCount += 1
-          this.emit("stale", { method: "session/request_permission", generation: this.generation })
+        if (this.turnGen === null) {
+          this.staleN += 1
+          this.emit("stale", { method: "session/request_permission", generation: this.gen })
           // Answer immediately so the child never hangs waiting on a dead turn.
           try {
-            this.writeFrame({
+            this.wFrame({
               jsonrpc: "2.0",
               id: reqId,
               result: buildAcpPermissionResult([], "deny"),
@@ -635,13 +614,13 @@ export class AcpSessionRunner extends EventEmitter {
           return
         }
         const request = parseAcpPermissionRequest(reqId, parsed.params)
-        request.generation = this.generation
+        request.generation = this.gen
         this.emit("permission", request)
         return
       }
       // Refuse unsupported reverse RPCs cleanly so the server does not stall.
       try {
-        this.writeFrame({
+        this.wFrame({
           jsonrpc: "2.0",
           id: reqId,
           error: { code: -32601, message: `Unsupported client method: ${parsed.method}` },
@@ -655,12 +634,12 @@ export class AcpSessionRunner extends EventEmitter {
     // Server -> Client notification.
     if (typeof parsed.method === "string") {
       if (parsed.method === "session/update") {
-        if (this.turnClosed && this.activeTurnGeneration === null) {
-          this.staleDroppedCount += 1
-          this.emit("stale", { method: "session/update", generation: this.generation })
+        if (this.tDone && this.turnGen === null) {
+          this.staleN += 1
+          this.emit("stale", { method: "session/update", generation: this.gen })
           return
         }
-        this.emit("update", parsed.params, this.generation)
+        this.emit("update", parsed.params, this.gen)
       }
       return
     }
@@ -687,7 +666,7 @@ export class AcpSessionRunner extends EventEmitter {
     }
   }
 
-  private rejectAllPending(reason: string): void {
+  private rejAll(reason: string): void {
     for (const entry of this.pending.values()) {
       clearTimeout(entry.timer)
       entry.reject(new Error(reason))
@@ -725,28 +704,28 @@ export class AcpSessionRunner extends EventEmitter {
     child.stdout?.setEncoding("utf8")
     child.stderr?.setEncoding("utf8")
     child.stdout?.on("data", (chunk: string) => {
-      for (const line of this.splitter.push(chunk)) this.handleLine(line)
+      for (const line of this.splitter.push(chunk)) this.hLine(line)
     })
     child.stderr?.on("data", (chunk: string) => {
-      this.stderrTail = truncateBytes(this.stderrTail + chunk, 64 * 1024)
+      this.errTail = truncateBytes(this.errTail + chunk, 64 * 1024)
       this.emit("stderr", chunk)
     })
     child.on("error", (error) => {
-      this.rejectAllPending(`ACP 进程启动失败: ${formatError(error)}`)
+      this.rejAll(`ACP 进程启动失败: ${formatError(error)}`)
       this.emit("exit", { code: null, signal: null, error: formatError(error) })
     })
     child.on("close", (code, signal) => {
-      for (const line of this.splitter.flush()) this.handleLine(line)
-      if (this.idleTimer) {
-        clearTimeout(this.idleTimer)
-        this.idleTimer = null
+      for (const line of this.splitter.flush()) this.hLine(line)
+      if (this.iTimer) {
+        clearTimeout(this.iTimer)
+        this.iTimer = null
       }
-      this.rejectAllPending(`ACP 进程已退出（code=${code ?? "null"}）`)
+      this.rejAll(`ACP 进程已退出（code=${code ?? "null"}）`)
       this.emit("exit", { code, signal })
     })
-    this.bumpIdleTimer()
+    this.bumpIdle()
 
-    const raw = await this.sendRequest("initialize", {
+    const raw = await this.sReq("initialize", {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
@@ -788,7 +767,7 @@ export class AcpSessionRunner extends EventEmitter {
     return this.handshake
   }
 
-  private parseSessionInfo(raw: unknown, fallbackSessionId?: string): AcpSessionInfo {
+  private pSess(raw: unknown, fallbackSessionId?: string): AcpSessionInfo {
     const rec = isRecord(raw) ? raw : {}
     const sessionId =
       asNonEmptyString(rec.sessionId) ?? asNonEmptyString(rec.session_id) ?? fallbackSessionId
@@ -854,9 +833,9 @@ export class AcpSessionRunner extends EventEmitter {
     if (opts.additionalDirectories?.length) {
       params.additionalDirectories = opts.additionalDirectories
     }
-    const raw = await this.sendRequest("session/new", params)
-    const info = this.parseSessionInfo(raw)
-    this.activeSessionId = info.sessionId
+    const raw = await this.sReq("session/new", params)
+    const info = this.pSess(raw)
+    this.sessId = info.sessionId
     return info
   }
 
@@ -865,18 +844,18 @@ export class AcpSessionRunner extends EventEmitter {
     const sessionCaps = isRecord(caps?.sessionCapabilities) ? caps.sessionCapabilities : {}
     if ("resume" in sessionCaps) {
       try {
-        const resumed = await this.sendRequest("session/resume", { sessionId, cwd: this.opts.cwd })
-        const info = this.parseSessionInfo(resumed, sessionId)
-        this.activeSessionId = info.sessionId
+        const resumed = await this.sReq("session/resume", { sessionId, cwd: this.opts.cwd })
+        const info = this.pSess(resumed, sessionId)
+        this.sessId = info.sessionId
         return info
       } catch {
         // Specification §7.4: tolerate `session/resume` failures and fall back to `session/load`.
       }
     }
     if (caps?.loadSession === true || "load" in sessionCaps) {
-      const loaded = await this.sendRequest("session/load", { sessionId, cwd: this.opts.cwd })
-      const info = this.parseSessionInfo(loaded, sessionId)
-      this.activeSessionId = info.sessionId
+      const loaded = await this.sReq("session/load", { sessionId, cwd: this.opts.cwd })
+      const info = this.pSess(loaded, sessionId)
+      this.sessId = info.sessionId
       return info
     }
     throw new Error("ACP 服务端不支持 session/resume 或 session/load")
@@ -912,7 +891,7 @@ export class AcpSessionRunner extends EventEmitter {
       (!session.availableModeIds || session.availableModeIds.includes(targetModeId))
     ) {
       try {
-        await this.sendRequest("session/set_mode", { sessionId, modeId: targetModeId }, 5_000)
+        await this.sReq("session/set_mode", { sessionId, modeId: targetModeId }, 5_000)
         applied.push(`mode=${targetModeId}`)
       } catch (error) {
         warnings.push(`ACP 模式切换（${targetModeId}）未生效：${formatError(error)}`)
@@ -926,7 +905,7 @@ export class AcpSessionRunner extends EventEmitter {
         warnings.push(`ACP 服务端可用模型列表不包含 ${targetModel}，保持默认模型`)
       } else {
         try {
-          await this.sendRequest("session/set_model", { sessionId, modelId: targetModel }, 5_000)
+          await this.sReq("session/set_model", { sessionId, modelId: targetModel }, 5_000)
           applied.push(`model=${targetModel}`)
         } catch (error) {
           const modelOpt = session.configOptions?.find(
@@ -934,7 +913,7 @@ export class AcpSessionRunner extends EventEmitter {
           )
           if (modelOpt) {
             try {
-              await this.sendRequest(
+              await this.sReq(
                 "session/set_config_option",
                 {
                   sessionId,
@@ -973,7 +952,7 @@ export class AcpSessionRunner extends EventEmitter {
         )
       } else {
         try {
-          await this.sendRequest(
+          await this.sReq(
             "session/set_config_option",
             {
               sessionId,
@@ -995,28 +974,28 @@ export class AcpSessionRunner extends EventEmitter {
   /** Run one `session/prompt` turn; prompt turns can run much longer than control RPCs. */
   async prompt(sessionId: string, text: string, promptTimeoutMs = 30 * 60_000): Promise<AcpPromptResult> {
     if (this.closed) throw new Error("ACP 会话已关闭")
-    const id = ++this.nextId
+    const id = ++this.msgId
     const key = String(id)
-    this.promptPendingKeys.add(key)
+    this.pendKeys.add(key)
     const result = await new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key)
-        this.promptPendingKeys.delete(key)
+        this.pendKeys.delete(key)
         reject(new Error("ACP session/prompt 超时"))
       }, promptTimeoutMs)
       this.pending.set(key, {
         resolve: (value) => {
-          this.promptPendingKeys.delete(key)
+          this.pendKeys.delete(key)
           resolve(value)
         },
         reject: (reason) => {
-          this.promptPendingKeys.delete(key)
+          this.pendKeys.delete(key)
           reject(reason)
         },
         timer,
       })
       try {
-        this.writeFrame({
+        this.wFrame({
           jsonrpc: "2.0",
           id,
           method: "session/prompt",
@@ -1025,7 +1004,7 @@ export class AcpSessionRunner extends EventEmitter {
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(key)
-        this.promptPendingKeys.delete(key)
+        this.pendKeys.delete(key)
         reject(error instanceof Error ? error : new Error(formatError(error)))
       }
     })
@@ -1039,10 +1018,10 @@ export class AcpSessionRunner extends EventEmitter {
   async cancel(sessionId: string): Promise<void> {
     // Close the turn before notifying: any frame that arrives afterwards is stale.
     this.endTurn()
-    this.sendNotification("session/cancel", { sessionId })
+    this.sNote("session/cancel", { sessionId })
     // Reject the in-flight prompt immediately so callers never hang on cancel.
-    for (const key of [...this.promptPendingKeys]) {
-      this.promptPendingKeys.delete(key)
+    for (const key of [...this.pendKeys]) {
+      this.pendKeys.delete(key)
       const entry = this.pending.get(key)
       if (!entry) continue
       this.pending.delete(key)
@@ -1057,10 +1036,10 @@ export class AcpSessionRunner extends EventEmitter {
     options: readonly AcpPermissionOption[] = [],
     expectedGeneration?: number,
   ): void {
-    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.gen) {
       throw new Error("ACP 授权请求已过期（generation 不匹配）")
     }
-    this.writeFrame({
+    this.wFrame({
       jsonrpc: "2.0",
       id: requestId,
       result: buildAcpPermissionResult(options, decision),
@@ -1070,23 +1049,23 @@ export class AcpSessionRunner extends EventEmitter {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer)
-      this.idleTimer = null
+    if (this.iTimer) {
+      clearTimeout(this.iTimer)
+      this.iTimer = null
     }
-    if (this.activeSessionId && this.child?.stdin?.writable) {
+    if (this.sessId && this.child?.stdin?.writable) {
       try {
-        this.writeFrame({
+        this.wFrame({
           jsonrpc: "2.0",
-          id: ++this.nextId,
+          id: ++this.msgId,
           method: "session/close",
-          params: { sessionId: this.activeSessionId },
+          params: { sessionId: this.sessId },
         })
       } catch {
         // Best-effort close notification.
       }
     }
-    this.rejectAllPending("ACP 会话已关闭")
+    this.rejAll("ACP 会话已关闭")
     const child = this.child
     this.child = null
     if (child && child.exitCode === null && child.signalCode === null) {

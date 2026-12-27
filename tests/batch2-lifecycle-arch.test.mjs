@@ -136,7 +136,7 @@ before(async () => {
     ["health", "src/server/health.ts"],
     ["tasks", "src/server/tasks.ts"],
     ["task-execution", "src/server/task-execution.ts"],
-    ["task-worktree", "src/server/task-worktree.ts"],
+    ["workspace-guard", "src/server/runtime/workspace-guard.ts"],
     ["process", "src/server/process.ts"],
     ["process-identity", "src/server/process-identity.ts"],
     ["watchdog", "src/server/watchdog.ts"],
@@ -185,8 +185,15 @@ test("architecture gates: UI->server, TOOL_POLICIES coverage, cycles, tasks.ts <
   })
   assert.ok(uiViolation.some((item) => item.includes("src/ui/component.ts must not import server module")))
 
+  const coreStubs = {
+    "src/server/core/config-store.ts": "\n",
+    "src/server/core/session-store.ts": "\n",
+    "src/server/core/dir-watcher.ts": "\n",
+    "src/server/core/event-bus.ts": "\n",
+  }
   const barrelAllowed = evaluateArchitecture({
     files: {
+      ...coreStubs,
       "src/ui/component.ts": 'import { x } from "../server/policy.js"\n',
       "src/server/policy.ts": "/** barrel */\nexport * from \"../shared/policy.js\"\n",
       "src/server/tools.ts": [
@@ -245,92 +252,25 @@ test("architecture gates: UI->server, TOOL_POLICIES coverage, cycles, tasks.ts <
   assert.ok(cycle.some((item) => item.includes("circular dependency")))
 })
 
-// ---- 2) V07 residual worktree cleanup --------------------------------------
+// ---- 2) V07 (0.26.0): built-in worktree removed, WorkspaceEditQueue releases safely ----
 
-async function git(cwd, ...args) {
-  return await execFileAsync("git", args, { cwd, windowsHide: true })
-}
-
-test("V07: worktree created then cancelled/failed before persisting is cleaned up with its branch", { timeout: 60_000 }, async () => {
-  const repo = path.join(tmpRoot, "v07-repo")
-  const data = path.join(tmpRoot, "v07-data")
-  await mkdir(repo, { recursive: true })
-  await mkdir(data, { recursive: true })
-  await git(repo, "init")
-  await git(repo, "config", "user.name", "Test")
-  await git(repo, "config", "user.email", "test@local")
-  await writeFile(path.join(repo, "a.txt"), "hello\n")
-  await git(repo, "add", "a.txt")
-  await git(repo, "commit", "-m", "init")
-
-  const provider = { id: "fake", name: "Fake", executable: "node", enabled: true }
-  const fakeStore = (updateTask) => ({
-    paths: pathsFor(data),
-    updateTask,
-    appendEvent: () => undefined,
-    listTasks: () => [],
-  })
-
-  // 1) inject a persisted-update failure after worktree creation
-  const failingTask = makeTask({ id: "task_v07_fail", cwd: repo, mode: "edit", status: "queued", worktreePath: undefined })
-  const runtime1 = { cancelRequested: false, allowedRoots: [repo], worktreeRequested: true, pendingApprovals: [] }
-  await assert.rejects(
-    () => mod.taskworktree.prepareExecutionWorktree({
-      store: fakeStore(async () => { throw new Error("persist failed") }),
-      task: failingTask,
-      runtime: runtime1,
-      provider,
-      gitRepoPromise: Promise.resolve(true),
-      throwIfCancelled: () => undefined,
-      throwIfStopping: () => undefined,
-    }),
-    /persist failed/,
-  )
-  const failedPath = path.join(data, "worktrees", "task_v07_fail")
-  assert.equal(existsSync(failedPath), false, "failed worktree directory must be removed")
-  const branchesAfterFail = (await git(repo, "branch", "--list", "cli-team/task_v07_fail")).stdout.trim()
-  assert.equal(branchesAfterFail, "", "failed worktree branch must be deleted")
-
-  // 2) cancellation right after creation triggers the same cleanup
-  const cancelTask = makeTask({ id: "task_v07_cancel", cwd: repo, mode: "edit", status: "queued", worktreePath: undefined })
-  const runtime2 = { cancelRequested: false, allowedRoots: [repo], worktreeRequested: true, pendingApprovals: [] }
-  let checks = 0
-  await assert.rejects(
-    () => mod.taskworktree.prepareExecutionWorktree({
-      store: fakeStore(async () => { throw new Error("should not persist") }),
-      task: cancelTask,
-      runtime: runtime2,
-      provider,
-      gitRepoPromise: Promise.resolve(true),
-      throwIfCancelled: () => {
-        checks += 1
-        if (checks >= 3) throw new Error("cancelled after create")
-      },
-      throwIfStopping: () => undefined,
-    }),
-    /cancelled after create/,
-  )
-  assert.equal(existsSync(path.join(data, "worktrees", "task_v07_cancel")), false)
-  assert.equal((await git(repo, "branch", "--list", "cli-team/task_v07_cancel")).stdout.trim(), "")
-
-  // 3) stale residue from a crashed attempt is cleared before retrying
-  const resumeTask = makeTask({ id: "task_v07_resume", cwd: repo, mode: "edit", status: "queued", worktreePath: undefined })
-  const stalePath = path.join(data, "worktrees", "task_v07_resume")
-  await git(repo, "worktree", "add", "-b", "cli-team/task_v07_resume", stalePath, "HEAD")
-  let persisted = null
-  const runtime3 = { cancelRequested: false, allowedRoots: [repo], worktreeRequested: true, pendingApprovals: [] }
-  const result = await mod.taskworktree.prepareExecutionWorktree({
-    store: fakeStore(async (_id, mutator) => { persisted = {}; mutator(persisted); return persisted }),
-    task: resumeTask,
-    runtime: runtime3,
-    provider,
-    gitRepoPromise: Promise.resolve(true),
-    throwIfCancelled: () => undefined,
-    throwIfStopping: () => undefined,
-  })
-  assert.ok(result.worktreePath && existsSync(result.worktreePath), "retry must succeed after clearing residue")
-  assert.equal(persisted?.worktreePath, result.worktreePath)
-  assert.equal(persisted?.branch, "cli-team/task_v07_resume")
+test("V07 (0.26.0): task-worktree.ts is removed and WorkspaceEditQueue releases waiters after error", async () => {
+  assert.equal(existsSync(path.join(root, "src/server/task-worktree.ts")), false)
+  const queue = new mod.workspaceguard.WorkspaceEditQueue()
+  const dir = path.join(tmpRoot, "v07-queue")
+  await mkdir(dir, { recursive: true })
+  const rel1 = await queue.acquire(dir)
+  let secondGot = false
+  const p2 = queue.acquire(dir).then((rel) => { secondGot = true; return rel })
+  assert.equal(secondGot, false)
+  // Double-release must be idempotent and still wake the waiter cleanly.
+  rel1()
+  rel1()
+  const rel2 = await p2
+  assert.equal(secondGot, true)
+  rel2()
+  assert.equal(queue.activeCount(), 0)
+  assert.equal(queue.totalWaiters(), 0)
 })
 
 // ---- 3) V10 sweepOrphans wired into lifecycle ------------------------------
@@ -586,7 +526,9 @@ test("V16: task detail log tail is capped at 256KB instead of parsing 8MB", { ti
     assert.equal(texts.includes("HEAD_SENTINEL"), false, "head beyond 256KB must not be parsed")
     assert.ok(texts.includes("TAIL_SENTINEL"), "tail events must still load")
     const storeSrc = await readFile(path.join(root, "src/server/store.ts"), "utf8")
+    const sessionSrc = await readFile(path.join(root, "src/server/core/session-store.ts"), "utf8")
     assert.equal(storeSrc.includes("8 * 1024 * 1024"), false)
+    assert.equal(sessionSrc.includes("8 * 1024 * 1024"), false)
   } finally {
     await store.releaseWriterLock()
   }

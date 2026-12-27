@@ -1,6 +1,24 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.25.0）
+# 架构说明（0.26.0）
+
+## 0.26.0 核心变更摘要
+
+- **四层解耦**：
+  - Layer 1 (`src/shared/types/*`)：共享契约拆分（`config` / `provider` / `session` / `ui` / `index`），`src/shared/types.ts` 为纯 re-export barrel；已移除 `WslBridgeConfig` 与 Worktree Diff/Merge 类型。
+  - Layer 2 (`src/server/core/*`)：核心存储与状态原语（`config-store` / `dir-watcher` / `event-bus` / `session-store` / `task-persistence` / `index`），单文件均 `<= 500` 行。
+  - Layer 3 (`src/providers/*`)：8 个内置 CLI 目录（`antigravity` / `claude` / `codebuddy` / `codex` / `doubao` / `opencode` / `qoder` / `qwen`）各自独立 `{index,adapter,parser,health}.ts`，零跨 provider 导入。
+  - Layer 4 (`src/server/runtime/*`)：运行时编排（`executor` / `conductor` / `workspace-guard` + `hooks/{param-degrade,usage,watchdog}`）。
+- **彻底瘦身（0 WSL / 0 内置 worktree）**：物理删除 `wsl.ts`、`wsl-cache.ts`、`worktree*.ts`、`task-worktree.ts`、`checkpoints.ts`、`tools/review.ts`、`diff-drawer.ts`、`playbooks.ts`；`src/server/config.ts` 仅保留 `LEGACY_STRIPPED_KEYS` 静默剥离旧 `wsl` / `wslCliBridge` 字段；内置 worktree 由分层写锁 `WorkspaceEditQueue`（同目录/父子目录 `edit` 串行，不相交目录并行）与 `validateCwd` / `assertRealpathInside` 替代，`unrestricted` 无隔离 worktree 时 fail-closed 拒执行。
+- **工具与开关收敛**：MCP 工具 **41 → 36**（移除 `team_wsl_discover` 与 4 个 review/merge 工具，保留 `team_playbook_list`/`team_playbook_run`），`appOnlyWrite` **17 → 15**，特性开关 **6 → 4**（3 个用户可见：`antigravityAcpTransport`、`doubaoAcpTransport`、`taskWatchdog`；1 个内部 env-only：`opencodeDaemonPool`）。
+- **可靠性与传输增强**：
+  - OpenCode `2.6.7` 错误白名单提取与 401/403/429/5xx 禁参数剥离重试栅栏（回退 `CLI_TEAM_ERROR_RETRY=0`）；
+  - `DirWatcher` 事件驱动目录监听（回退 `CLI_TEAM_STORE_WATCH=poll`）与每数据目录命名管道/Unix-Socket 独占写锁（回退 `CLI_TEAM_LOCK_BACKEND=legacy`）；
+  - Standalone 内容哈希 `immutable` 静态资源、`ETag`/`304`、`br`/`gzip`、`CLI_TEAM_STANDALONE_CACHE=off` 回退，以及 SSE 单调 `id:` + 256 环形缓冲 `Last-Event-ID` 断线重放 + 15s 心跳 + `BroadcastChannel` 跨标签同步；
+  - `index.ts` 增加 2s stdio `ppid` 监测与 `1800ms` shutdown 硬超时。
+- **UI 重构与硬预算**：3 套实色主题（`graphite` / `paper` / `mist`）+ `system`（兼容迁移旧 8 套主题及 `dark`/`light`），零 `backdrop-filter`，支持 `[data-contrast="high"]` 与 `@media (forced-colors: active)`；CSS 拆为 5 文件 `src/ui/styles/{tokens,layout,chat,settings,components}.css`；设置中心收敛为 3 分组 ARIA APG Tabs（`teams` / `appearance` / `safety`，`settings.ts <= 600` 行）。硬预算唯一源为 `scripts/check.mjs`：`dist <= 737,280B`、`app.js <= 235,520B`、`app.css <= 61,440B`、`tasks.ts <= 800`、`settings.ts <= 600`、`core/*.ts <= 500`。
+
+> 以下保留完整模块参考说明（旧 WSL / Worktree / 11 主题 / 41 工具条目以本节 0.26.0 摘要与 [`docs/agent/architecture.json`](docs/agent/architecture.json) 为准）。
 
 ## 目标
 
@@ -216,7 +234,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 17 个 appOnly 写工具显式 `appOnlyWrite: true`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 17 个 appOnly 写工具显式 `appOnlyWrite: true`。0.26.0 目标预算（见 `docs/agent/roadmap-0.26.json` `hardBudgets`，随各 stage 收紧并由 `check.mjs` 渐进强制）：`dist <= 720 KB`、`app.js <= 230 KB`、`app.css <= 60 KB`、MCP 工具 36、appOnlyWrite 15、开关 4。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

@@ -14,8 +14,7 @@ export const qoderEntry: ProviderCatalogEntry = {
   executable: "qodercli",
   color: "#27bd51",
   group: "core",
-  description:
-    "Qoder 官方 CLI（qoder.com）。推荐官方 PowerShell 安装器；npm 备选 @qoder-ai/qodercli。探测与调用统一用原生可执行 qodercli（`qoder` 只是指向 PowerShell 分发器的 .cmd，插件无法安全解析）。非交互用 -p（--print），可用 -o text|json|stream-json；CLI 默认自动升级，也可 qodercli update。",
+  description: "Qoder 官方 CLI：统一用原生 qodercli（非 PowerShell shim），非交互 -p，支持 -o json/stream-json。",
   installUrl: "https://docs.qoder.com/zh/cli/installation",
   homepageUrl: "https://qoder.com/cli",
   updateUrl: "https://docs.qoder.com/zh/cli/installation",

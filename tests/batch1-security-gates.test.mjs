@@ -193,8 +193,9 @@ test("V01: 所有 appOnly 写工具强制 strict sessionNonce，team_config_set 
   const appOnlyWriters = defs.filter((def) => def._meta?.ui?.visibility?.includes("app") && def.annotations?.readOnlyHint === false)
   assert.ok(appOnlyWriters.some((def) => def.name === "team_config_set"))
   assert.ok(appOnlyWriters.some((def) => def.name === "team_watchdog_decision"))
-  assert.ok(appOnlyWriters.some((def) => def.name === "team_merge_apply"))
-  assert.ok(appOnlyWriters.some((def) => def.name === "team_merge_undo"))
+  assert.ok(appOnlyWriters.some((def) => def.name === "team_task_retry"))
+  assert.ok(appOnlyWriters.some((def) => def.name === "team_task_takeover"))
+  assert.equal(appOnlyWriters.length, 15)
 
   for (const def of appOnlyWriters) {
     const res = await toolsMod.callTool(def.name, {}, { additionalDirectories: [] }, deps)
@@ -292,67 +293,35 @@ test("V09: validateCwd 在 roots 为空时 fail-closed，正常传入根仍放�
   assert.equal(await tasksMod.validateCwd(repo, { cwd: repo, additionalDirectories: [] }), repo)
 })
 
-test("V05: 只读会话切 edit 自动开启 worktree 并在 Git 仓库创建独立 worktree", { timeout: 60000 }, async (t) => {
-  const repo = path.join(tmpDir, "v05-repo")
-  await mkdir(repo, { recursive: true })
-  await execFileAsync("git", ["init"], { cwd: repo, windowsHide: true })
-  await execFileAsync("git", ["config", "user.name", "Test"], { cwd: repo, windowsHide: true })
-  await execFileAsync("git", ["config", "user.email", "test@local"], { cwd: repo, windowsHide: true })
-  await writeFile(path.join(repo, "a.txt"), "hello\n", "utf8")
-  await execFileAsync("git", ["add", "a.txt"], { cwd: repo, windowsHide: true })
-  await execFileAsync("git", ["commit", "-m", "init"], { cwd: repo, windowsHide: true })
+test("V05 (0.26.0): 内置 worktree 已移除，WorkspaceEditQueue 对同目录/父子目录 edit 串行化、不相交目录并行化", async () => {
+  const guardMod = await bundle("src/server/runtime/workspace-guard.ts", "workspace-guard")
+  const queue = new guardMod.WorkspaceEditQueue()
+  const parent = path.join(tmpDir, "weq-parent")
+  const child = path.join(parent, "sub")
+  const sibling = path.join(tmpDir, "weq-sibling")
+  await mkdir(child, { recursive: true })
+  await mkdir(sibling, { recursive: true })
 
-  const { store, tasks } = await createDeps("v05")
-  t.after(() => store.releaseWriterLock())
-  const cfg = store.config
-  const disabled = Object.fromEntries(Object.keys(cfg.providers).map((id) => [id, { enabled: false }]))
-  await store.setConfig({
-    ...cfg,
-    providers: {
-      ...disabled,
-      fakewrite: {
-        name: "Fake Write CLI",
-        executable: process.execPath,
-        enabled: true,
-        model: "",
-        color: "#123456",
-        custom: {
-          name: "Fake Write CLI",
-          executable: process.execPath,
-          args: [path.join(root, "tests/fixtures/fake-cli.mjs")],
-          promptMode: "arg",
-          outputFormat: "ndjson",
-          color: "#123456",
-        },
-      },
-    },
+  const releaseParent = await queue.acquire(parent)
+  assert.equal(queue.activeCount(), 1)
+
+  let childAcquired = false
+  const childPromise = queue.acquire(child).then((rel) => {
+    childAcquired = true
+    return rel
   })
-  const context = { cwd: repo, additionalDirectories: [] }
-  const delegated = await tasks.delegate(
-    {
-      title: "read then edit",
-      tasks: [{ providerId: "fakewrite", title: "r", prompt: "hello", mode: "read", worktree: false, cwd: repo }],
-    },
-    context,
-  )
-  const taskId = delegated.tasks[0].id
-  await waitFor(() => {
-    const task = store.getTask(taskId)
-    return task?.status === "succeeded" ? task : null
-  }, 20_000, "initial read task")
-  assert.equal(store.getTask(taskId).worktreePath, undefined)
+  // Disjoint sibling MUST acquire immediately in parallel
+  const releaseSibling = await queue.acquire(sibling)
+  assert.equal(queue.activeCount(), 2)
+  assert.equal(childAcquired, false, "parent/child edit paths must serialize")
 
-  await tasks.send(taskId, "switch to edit", context, { mode: "edit" })
-  const finished = await waitFor(() => {
-    const task = store.getTask(taskId)
-    return task && task.attempt >= 2 && ["succeeded", "failed", "cancelled", "interrupted"].includes(task.status) ? task : null
-  }, 30_000, "edit follow-up task")
-  assert.equal(finished.status, "succeeded", finished.error ?? "")
-  assert.equal(finished.mode, "edit")
-  assert.ok(finished.worktreePath, "read->edit must create a worktree")
-  assert.notEqual(path.resolve(finished.worktreePath), path.resolve(repo))
-  assert.equal(existsSync(finished.worktreePath), true)
-  assert.ok(finished.branch?.startsWith("cli-team/"))
+  releaseParent()
+  const releaseChild = await childPromise
+  assert.equal(childAcquired, true, "child must acquire once parent releases")
+  releaseChild()
+  releaseSibling()
+  assert.equal(queue.activeCount(), 0)
+  assert.equal(queue.totalWaiters(), 0)
 })
 
 test("V02/V08: 任务绑定 sessionId 后缺失或不匹配会话的敏感操作一律拒绝，双方均无则兼容放行", async (t) => {
