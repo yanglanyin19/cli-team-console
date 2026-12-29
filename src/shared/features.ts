@@ -1,9 +1,9 @@
 /**
  * Orthogonal runtime switches shared by the server, the UI and the tests.
  *
- * v0.26.0 convergence: legacy bridge and merge switches were removed with
- * their features, leaving 3 user-facing switches plus 1 internal env-only
- * switch (opencodeDaemonPool).
+ * v0.29.0 convergence: `opencodeAcpTransport` replaced the detached
+ * `opencodeDaemonPool` switch, giving 4 user-facing switches while preserving
+ * featureSwitchCount=4.
  */
 import type { FeatureFlags } from "./types.js"
 
@@ -18,7 +18,7 @@ export interface FeatureSwitchDescriptor {
   defaultEnabled: boolean
   /** Declared for a later phase; no read or write path consumes it yet. */
   reserved?: boolean
-  /** Controls whether the switch is surfaced in the Settings UI (<= 5 user-facing). */
+  /** Controls whether the switch is surfaced in the Settings UI (<= 4 user-facing). */
   tier?: "user" | "internal"
 }
 
@@ -50,12 +50,12 @@ export const FEATURE_SWITCHES: readonly FeatureSwitchDescriptor[] = [
     tier: "user",
   },
   {
-    name: "opencodeDaemonPool",
-    env: "CLI_TEAM_OPENCODE_DAEMON_POOL",
-    label: "OpenCode 守护进程池",
-    description: "内部 env-only 开关：v0.25.0 已解绑生产 acquire（认证模型与 TOCTOU 重构排期 v0.26），仅保留环境变量与模块隔离。",
+    name: "opencodeAcpTransport",
+    env: "CLI_TEAM_OPENCODE_ACP_TRANSPORT",
+    label: "OpenCode ACP 通道",
+    description: "关闭时走 headless；开启后启用 opencode acp stdio 单会话热复用，失败时显式回退 headless。",
     defaultEnabled: false,
-    tier: "internal",
+    tier: "user",
   },
 ]
 
@@ -63,9 +63,10 @@ export const USER_FACING_SWITCH_NAMES = [
   "antigravityAcpTransport",
   "doubaoAcpTransport",
   "taskWatchdog",
+  "opencodeAcpTransport",
 ] as const satisfies readonly FeatureSwitchName[]
 
-/** Settings UI exposes at most 3 user-facing switches. */
+/** Settings UI exposes at most 4 user-facing switches. */
 export function userFacingFeatureSwitches(): FeatureSwitchDescriptor[] {
   return USER_FACING_SWITCH_NAMES.map((name) => featureSwitch(name))
 }

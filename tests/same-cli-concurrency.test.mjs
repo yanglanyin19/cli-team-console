@@ -301,15 +301,19 @@ test("同 CLI 并发运行期间跟进任务强制禁用 -c / --continue", async
     (entry) => entry.id === quickId && entry.ev === "start" && entry.args.some((arg) => arg.includes("please continue")),
   )
   assert.ok(followUp, "应记录到跟进任务的命令行")
-  assert.ok(!followUp.args.includes("--continue"), "跟进命令行不得包含 --continue")
-  assert.ok(!followUp.args.includes("-c"), "跟进命令行不得包含 -c")
-  assert.ok(!followUp.args.includes("--session"), "跟进命令行不得包含 --session")
+  assert.ok(!followUp.args.includes("--continue"), "跟进命令行不得包含裸 --continue")
+  assert.ok(!followUp.args.includes("-c"), "跟进命令行不得包含裸 -c")
+  // F1: 精确 providerSessionId 与活跃 hold 任务不同，并发跟进必须保持 native 并携带 --session <id>
+  const quickSid = store.getTask(quickId)?.providerSessionId
+  const sessionFlagIdx = followUp.args.indexOf("--session")
+  assert.ok(sessionFlagIdx >= 0, "不同会话并发跟进应保持精确 --session 原生续接")
+  assert.equal(followUp.args[sessionFlagIdx + 1], quickSid, "应传递原 providerSessionId")
 
   const task = store.getTask(quickId)
-  assert.equal(task.resumeMode, "context")
+  assert.equal(task.resumeMode, "native")
   assert.ok(
-    task.events.some((event) => event.data?.kind === "continue_disabled_concurrent"),
-    "应产出 continue_disabled_concurrent 状态事件",
+    !task.events.some((event) => event.data?.kind === "continue_disabled_concurrent"),
+    "不同 sessionId 不应误触发 continue_disabled_concurrent",
   )
 
   await writeFile(releasePath, "go")

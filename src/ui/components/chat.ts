@@ -11,6 +11,7 @@ import{buildHostIsolationBanner,buildTokenHud,cliErrorNote,isHostOwnedInStandalo
 import{buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData}from"./task-session.js"
 import{detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView}from"../slash.js"
 import{createTeamComposerBar,type TeamComposerBarController,type WorkerOverridePatch}from"./conductor-bar.js"
+import{renderSafeMarkdown}from"./markdown.js"
 
 type HS=HTMLSelectElement;type HE=HTMLElement;type HB=HTMLButtonElement;type HI=HTMLInputElement;type Ico=Parameters<typeof icon>[0];type PV=Promise<void>;type PB=Promise<boolean>
 export interface ChatSkillItem{id:string;name:string;description:string;source:string;originLabel?:string;providerId?:string}
@@ -339,7 +340,18 @@ if(!blocks.length){if(!s.streamEmpty){s.stream.append(s.streamEmpty=s.emptyNode(
 if(ch)s.scheduleScroll()
 }
 row(task:TeamTask,text:string,tone:"user"|"assistant",roleText:string,at?:string){
-const r=el("article",`chat-msg is-${tone}`),h=box("chat-msg-head",icon(tone==="assistant"?"terminal":"user",13),span("chat-msg-role",roleText));r.append(h,el("p","chat-msg-text",text));return r
+const r=el("article",`chat-msg is-${tone}`),h=box("chat-msg-head",icon(tone==="assistant"?"terminal":"user",13),span("chat-msg-role",roleText))
+if(tone==="assistant"&&task.executionReceipt){
+const rc=task.executionReceipt,parts=[rc.effectiveModel||"默认",rc.transport.toUpperCase(),rc.resumeMode]
+if(rc.sessionDrifted)parts.push("ID漂移")
+else if(rc.fallbackReason)parts.push("已回退")
+const b=el("span",`chat-receipt-badge${rc.sessionDrifted||rc.fallbackReason?" is-warn":""}`,parts.join(" · "))
+b.dataset.executionReceipt="";b.title=rc.fallbackReason||rc.degradedReasons?.join("；")||"服务端权威执行回执"
+h.append(b)
+}
+if(tone==="assistant"){if(!isTaskActive(task))r.classList.add("is-settled");const body=el("div","chat-msg-text");body.append(renderSafeMarkdown(text,(m,t)=>this.app.notify(m,t)));r.append(h,body)}
+else r.append(h,el("p","chat-msg-text",text))
+return r
 }
 blockRow(task:TeamTask,b:ChatBlock):HE{
 if(b.kind==="user"||b.kind==="assistant"){const r=this.row(task,b.text,b.kind,b.kind==="user"?"用户":(task.providerName||task.providerId||"CLI"));if(b.isResult)r.classList.add("is-result");return r}

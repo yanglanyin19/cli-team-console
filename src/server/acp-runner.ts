@@ -103,7 +103,16 @@ export interface AcpPromptResult {
   usage?: Record<string, unknown>
 }
 
-export type AcpProviderProfile = "antigravity" | "doubao"
+/** Raised when an explicitly requested model is unavailable or cannot be applied over ACP (fail-closed). */
+export class AcpModelUnavailableError extends Error {
+  readonly isModelUnavailable = true
+  constructor(message: string) {
+    super(message)
+    this.name = "AcpModelUnavailableError"
+  }
+}
+
+export type AcpProviderProfile = "antigravity" | "doubao" | "opencode"
 
 export interface AcpRunnerOptions {
   providerProfile?: AcpProviderProfile
@@ -156,6 +165,9 @@ export function buildAcpArgs(opts: {
     args.push("--permission-mode", opts.mode === "edit" ? "auto" : "plan")
     return args
   }
+  if (opts.providerProfile === "opencode") {
+    return ["acp"]
+  }
   const args = ["acp", "--stdio"]
   const seen = new Set<string>()
   for (const dir of opts.addDirs ?? []) {
@@ -177,15 +189,9 @@ function asNonEmptyString(value: unknown): string | undefined {
 }
 
 function extractCommandString(toolCall: Record<string, unknown>): string | undefined {
-  const rawInput = isRecord(toolCall.rawInput) ? toolCall.rawInput : undefined
-  const args = isRecord(toolCall.args) ? toolCall.args : undefined
-  const direct =
-    asNonEmptyString(rawInput?.CommandLine) ??
-    asNonEmptyString(rawInput?.command) ??
-    asNonEmptyString(rawInput?.cmd) ??
-    asNonEmptyString(args?.CommandLine) ??
-    asNonEmptyString(args?.command) ??
-    asNonEmptyString(args?.cmd)
+  const sources = [isRecord(toolCall.rawInput) ? toolCall.rawInput : undefined, isRecord(toolCall.args) ? toolCall.args : undefined]
+  let direct: string | undefined
+  for (const src of sources) for (const k of ["CommandLine", "command", "cmd"] as const) if (!direct) direct = asNonEmptyString(src?.[k])
   if (direct) return direct.slice(0, 4000)
   const kind = asNonEmptyString(toolCall.kind)
   const title = asNonEmptyString(toolCall.title)
@@ -668,7 +674,11 @@ export class AcpSessionRunner extends EventEmitter {
         const code = typeof parsed.error.code === "number" ? parsed.error.code : undefined
         const message = typeof parsed.error.message === "string" ? parsed.error.message : "ACP RPC 错误"
         if (code === -32000 || /auth|login|unauthenticated/i.test(message)) {
-          const loginHint = this.opts.providerProfile === "doubao" ? "请先完成豆包 CLI 登录" : "请先运行 agy acp --login 完成登录"
+          const loginHint = this.opts.providerProfile === "doubao"
+            ? "请先完成豆包 CLI 登录"
+            : this.opts.providerProfile === "opencode"
+              ? "请先运行 opencode auth login 完成登录"
+              : "请先运行 agy acp --login 完成登录"
           entry.reject(new AcpAuthError(`${message}（${loginHint}）`))
         } else {
           entry.reject(new Error(code !== undefined ? `[${code}] ${message}` : message))
@@ -903,11 +913,11 @@ export class AcpSessionRunner extends EventEmitter {
       }
     }
 
-    // 2. 模型选择（优先 session/set_model，不支持时尝试 configOptions 中的 model 项）
+    // 2. 模型选择（优先 session/set_model，不支持时尝试 configOptions 中的 model 项；显式模型未确认生效即 fail-closed）
     const targetModel = prefs.model?.trim()
     if (targetModel) {
       if (session.availableModelIds && !session.availableModelIds.includes(targetModel)) {
-        warnings.push(`ACP 服务端可用模型列表不包含 ${targetModel}，保持默认模型`)
+        throw new AcpModelUnavailableError(`ACP 服务端可用模型列表不包含显式指定的模型 ${targetModel}，已拒绝静默使用默认模型`)
       } else {
         try {
           await this.sReq("session/set_model", { sessionId, modelId: targetModel }, 5_000)
@@ -921,10 +931,10 @@ export class AcpSessionRunner extends EventEmitter {
               await setOpt(modelOpt.id, targetModel)
               applied.push(`model=${targetModel}`)
             } catch (cfgErr) {
-              warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(cfgErr)}`)
+              throw new AcpModelUnavailableError(`ACP 模型设置（${targetModel}）未生效，已拒绝静默使用默认模型：${formatError(cfgErr)}`)
             }
           } else {
-            warnings.push(`ACP 模型设置（${targetModel}）未生效：${formatError(error)}`)
+            throw new AcpModelUnavailableError(`ACP 模型设置（${targetModel}）未生效，已拒绝静默使用默认模型：${formatError(error)}`)
           }
         }
       }

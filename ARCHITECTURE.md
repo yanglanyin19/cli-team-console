@@ -2,6 +2,14 @@
 
 # 架构说明（0.28.0）
 
+## 0.29.0 已落地规划变更（未升版，基线仍为 0.28.0）
+
+- **安全红线与续接稳态（M1）**：ACP 显式模型不可用/设置失败抛 `AcpModelUnavailableError`（fail-closed，严禁静默换默认模型）；`loadSession` 失败严禁静默 `newSession()`；F1 改为 `hasConcurrentSameSession()`（仅在非空且共享同一 `providerSessionId` 时降级 `context`），并在覆写前做漂移检测（保留原 `providerSessionId`、写入 `driftedSessionId` 与 `session_id_drifted`）；根治 `agy 1.6.4` 三大问题（`stripHarmlessAgyStderrWarnings()` 恢复 OD-11、`shouldRetryAntigravityTransientEof()` 1.2s 单次退避重试、MCP 拒绝附加 `extraAllowMcp`/ACP 操作指引）。
+- **外接模型稳态与执行回执（M2）**：F2 支持 `findProjectConfigRoot()` + `cwd` 感知实时发现 + 严格只读 JSONC 叠加（绝不读 `apiKey`、不污染全局磁盘桶，严格尊重 `skipRealtime`/`cachedOnly`/冷却）；F3 CodeBuddy 保留 `custom-local:<id>` 为 `cliArgId` 并双向兼容原名 `aliases`；F6 新增校验后的 `customModels`（拒绝前导 `-`/空白/控制字符，不提供 `allowUnlistedModels` 透传开关，未知字段由 `normalizeProvider` 忽略）全 CLI 合并放行；F7 `buildOpenCodeConfigInjection` 按 `providerVersion` 分派（默认/`>=2.5.1` 复数 `providers`，`<2.5.1` 单数 `provider`）；新增 `ExecutionReceipt` 权威执行回执（经 `store-codec.ts` 持久化白名单保留）与 `evidenceTierOf()` 能力矩阵分级（透出至 `team_doctor`）。
+- **硬预算同步（`scripts/check.mjs` 单源）**：`dist <= 798,720B`（780KiB）、`app.js <= 256,000B`（250KiB，warn `235,520B`）、`app.css <= 57,344B`（56KB，warn `51,609B`）、MCP 工具 `36`、`appOnlyWrite = 15`、特性开关 `= 4`。
+- **OpenCode ACP 与快照分舱（M3）**：以 `opencodeAcpTransport`（默认关闭、用户可见）替换已解绑的 `opencodeDaemonPool`，守住 4 开关红线，复用 `AcpHotPool`；`buildSnapshot()` 外围三件套改 `Promise.allSettled` 并返回精简 `degradedModules`（`skills`/`assets`/`avatars`）；`task-scheduler.ts` 并行纯读 `validateCwd` 与 `skillRootsForRequest`。
+- **UI 全面升级（M4）**：新增纯 DOM 零 `innerHTML` 的 `components/markdown.ts`（围栏代码块 + 复用 `copyText` 双路径 + 行内代码/标题/列表）、`is-settled` 的 `content-visibility: auto`、`executionReceipt` 回执微徽章、外围 6 点 `safeRun` 守卫（核心 render 不包）、`degradedModules` 通知条、232px 会话栏注意力收件箱（筛选 chips + `↑↓/Enter` + keyed DOM patch）、命令面板动作扩充与设置页 `customModels` 输入。
+
 ## 0.28.0 核心变更摘要（OD-05 ~ OD-13）
 
 - **硬预算同步（`scripts/check.mjs` 为唯一源，并由 `tests/phase0-gates.test.mjs` 交叉断言）**：`dist <= 737,280B`（720KB）、`app.css <= 57,344B`（56KB，90% 警告 `51,609B`）、`app.js <= 235,520B`（230KiB，警告 `215,040B`）。MCP 工具数 `36`、`appOnlyWrite = 15`、特性开关 `= 4` 保持不变。其余决策见 `docs/agent/roadmap-0.28.json`（OD-05 ~ OD-13）。
@@ -239,21 +247,19 @@
 
 ## 正交回退开关
 
-0.25.0 起开关收敛为 6 项（在 `src/shared/features.ts` 单点声明）：5 项设置页用户开关（读取环境变量与 `TeamConfig.featureOverrides`，环境变量优先）+ 1 项内部 env-only 开关 `opencodeDaemonPool`（忽略持久化配置覆盖，v0.25.0 已解绑生产 `acquire`）。多信号判活模式改为显式配置 `WatchdogConfig.multiSignalMode`（`off|shadow|enforce`，默认 `shadow`）；其余 20 个已稳定/历史开关已固化或移除。
+当前共 4 个正交用户开关（在 `src/shared/features.ts` 单点声明，读取环境变量与 `TeamConfig.featureOverrides`，环境变量优先）。`opencodeAcpTransport` 已替代 0.25 解绑的 `opencodeDaemonPool`（旧键由 `config.ts` `LEGACY_STRIPPED_KEYS` 静默忽略）；已移除的 `wslCliBridge` 与 `mergeWorktreeReview` 不再存在。多信号判活模式位于 `WatchdogConfig.multiSignalMode`（`off|shadow|enforce`，默认 `shadow`）。
 
 | 开关名 | 快照字段 | 环境变量 | 说明 / 默认值 |
 | --- | --- | --- | --- |
-| `antigravityAcpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；开启使用 Antigravity ACP，失败确定性回退 headless |
-| `doubaoAcpTransport` | `doubaoAcpTransport` | `CLI_TEAM_DOUBAO_ACP_TRANSPORT` | 默认关闭；开启使用 `doubao acp serve` 热复用，失败回退 headless |
+| `antigravityAcpTransport` | `antigravityAcpTransport` | `CLI_TEAM_AGY_ACP_TRANSPORT` | 默认关闭；开启使用 Antigravity ACP，失败按安全栅栏回退 headless |
+| `doubaoAcpTransport` | `doubaoAcpTransport` | `CLI_TEAM_DOUBAO_ACP_TRANSPORT` | 默认关闭；开启使用 `doubao acp serve` 热复用，失败按安全栅栏回退 headless |
 | `taskWatchdog` | `taskWatchdog` | `CLI_TEAM_TASK_WATCHDOG` | 默认开启；监控异常退出与长时无输出并启用提示与恢复动作 |
-| `wslCliBridge` | `wslCliBridge` | `CLI_TEAM_WSL_CLI_BRIDGE` | 默认关闭；开启探测并执行 WSL 本地路径 CLI（禁 `/mnt`） |
-| `mergeWorktreeReview` | `mergeWorktreeReview` | `CLI_TEAM_MERGE_WORKTREE_REVIEW` | 默认关闭；仅开放只读 Diff 审查，开启后允许 UI 安全 `--no-ff` 合并与 24h 撤销 |
-| `opencodeDaemonPool` | `opencodeDaemonPool` | `CLI_TEAM_OPENCODE_DAEMON_POOL` | 内部 env-only，默认关闭；v0.25.0 已解绑生产 `acquire` |
+| `opencodeAcpTransport` | `opencodeAcpTransport` | `CLI_TEAM_OPENCODE_ACP_TRANSPORT` | 默认关闭；开启使用 `opencode acp` stdio 热复用，失败显式回退 headless |
 
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块（`worktree-merge`、`playbooks`、`doctor`），UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；`check.mjs` 约束 `src <= 57,600` 行、`tasks.ts <= 800` 行（解耦目标，硬限 1,200）、`wsl.ts <= 250` 行、`server.mjs <= 420 KiB`、服务端全分块 `serverChunks <= 648,000 B`（`> 630,000 B` 告警）、`core-*.js <= 204,000 B`、`app.js <= 404 KiB`、`app.css <= 114 KiB`（`> 90%` 告警）与总 `dist <= 1,152,000 B`，可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 15 个 appOnly 写工具显式 `appOnlyWrite: true`。当前硬预算以 `scripts/check.mjs` 为唯一源（详见顶部 0.28.0 开发中变更摘要）：`dist <= 737,280B`、`app.js <= 235,520B`（warn `215,040B`）、`app.css <= 57,344B`（warn `51,609B`）、MCP 工具 36、appOnlyWrite 15、开关 4。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块，UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 15 个 appOnly 写工具显式 `appOnlyWrite: true`。当前硬预算以 `scripts/check.mjs` 为唯一源：`dist <= 798,720B`、`app.js <= 256,000B`（warn `235,520B`）、`app.css <= 57,344B`（warn `51,609B`）、`src <= 57,600` 行、`tasks.ts <= 800` 行、`settings.ts <= 600` 行、`core/*.ts <= 500` 行、`server.mjs <= 420 KiB`、`serverChunks <= 648,000 B`（warn `630,000 B`）、`core-*.js <= 204,000 B`、MCP 工具 `36`、`appOnlyWrite = 15`、开关 `4`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

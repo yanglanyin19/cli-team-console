@@ -472,7 +472,7 @@ try {
       && expandedAgy.options.filter((o) => o.checked === "true").length === 1
       && safetyNoAgyProfile.ok !== false && safetyNoAgyProfile.profilesInSafety === 0
       && safetyNoAgyProfile.profileOnlyInline
-      && safetyNoAgyProfile.switches.join(",") === "antigravityAcpTransport,doubaoAcpTransport,taskWatchdog"
+      && safetyNoAgyProfile.switches.join(",") === "antigravityAcpTransport,doubaoAcpTransport,opencodeAcpTransport,taskWatchdog"
       && safetyNoAgyProfile.hasWatchdog && safetyNoAgyProfile.hasDoctor && safetyNoAgyProfile.sections && safetyNoAgyProfile.mentionsInline,
     detail: { collapsedProviders, expandedAgy, safetyNoAgyProfile },
   })
@@ -577,16 +577,16 @@ try {
     })()`),
   })
 
-  // Safety tab: 3 user switches, no WSL/mergeWorktreeReview switches
+  // Safety tab: 4 user switches (opencodeAcpTransport replaced opencodeDaemonPool), no WSL/mergeWorktreeReview switches
   await evaluateApp(`(!document.querySelector('.settings-hub') && document.querySelector('.settings-btn')?.click(), true)`)
   await waitFor(`!!document.querySelector('.settings-hub-nav [data-settings-nav="safety"]')`)
   await evaluateApp(`document.querySelector('.settings-hub-nav [data-settings-nav="safety"]')?.click()`)
-  await waitFor(`document.querySelectorAll('input[data-feature-switch]').length === 3`)
+  await waitFor(`document.querySelectorAll('input[data-feature-switch]').length === 4`)
   report.cases.push({
-    name: "settings-exactly-three-user-switches",
+    name: "settings-exactly-four-user-switches",
     ok: await evaluateApp(`(() => {
       const names = [...document.querySelectorAll('input[data-feature-switch]')].map((i) => i.dataset.featureSwitch).sort();
-      return names.join(',') === 'antigravityAcpTransport,doubaoAcpTransport,taskWatchdog';
+      return names.join(',') === 'antigravityAcpTransport,doubaoAcpTransport,opencodeAcpTransport,taskWatchdog';
     })()`),
   })
 

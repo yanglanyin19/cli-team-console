@@ -137,13 +137,13 @@ test("every switch is declared with an env var, a default and a label", async (t
     "antigravityAcpTransport",
     "doubaoAcpTransport",
     "taskWatchdog",
-    "opencodeDaemonPool",
+    "opencodeAcpTransport",
   ])
   assert.equal(features.DEFAULT_FEATURE_FLAGS.antigravityAcpTransport, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.doubaoAcpTransport, false)
   assert.equal(features.DEFAULT_FEATURE_FLAGS.taskWatchdog, true)
-  assert.equal(features.DEFAULT_FEATURE_FLAGS.opencodeDaemonPool, false)
-  assert.equal(features.featureSwitch("opencodeDaemonPool").tier, "internal")
+  assert.equal(features.DEFAULT_FEATURE_FLAGS.opencodeAcpTransport, false)
+  assert.equal(features.featureSwitch("opencodeAcpTransport").tier, "user")
   for (const entry of features.FEATURE_SWITCHES) {
     assert.match(entry.env, /^CLI_TEAM_[A-Z_]+$/)
     assert.ok(entry.label.length > 0 && entry.description.length > 0)
@@ -240,7 +240,7 @@ test("flow.dataSource keeps both read projections available without touching tas
 
 // ---- integration: switch-off degradation ----
 
-test("the snapshot exposes the 4 converged switches and rejects persisting internal switches", async (t) => {
+test("the snapshot exposes the 4 converged switches and rejects unknown feature overrides", async (t) => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "cli-team-switch-snapshot-"))
   const client = createClient(temp)
   t.after(async () => {
@@ -253,16 +253,16 @@ test("the snapshot exposes the 4 converged switches and rejects persisting inter
   assert.deepEqual(Object.keys(features).sort(), [
     "antigravityAcpTransport",
     "doubaoAcpTransport",
-    "opencodeDaemonPool",
+    "opencodeAcpTransport",
     "taskWatchdog",
   ])
   assert.equal(features.taskWatchdog, true)
-  assert.equal(features.opencodeDaemonPool, false)
+  assert.equal(features.opencodeAcpTransport, false)
   const badPatch = await client.request("tools/call", {
     name: "team_config_set",
-    arguments: { patch: { featureOverrides: { opencodeDaemonPool: true } } },
+    arguments: { patch: { featureOverrides: { unknownInternalSwitch: true } } },
   })
-  assert.equal(badPatch.isError, true, "internal env-only switches must not be persistable via config patch")
+  assert.equal(badPatch.isError, true, "unknown switches must not be persistable via config patch")
 })
 
 test("upstream_summary context is injected even without memberSnapshot (decoupled from memberView)", async (t) => {

@@ -164,11 +164,15 @@ async function buildSnapshot(
     const withDigest = batchDigest && projected.status === "waiting_approval" ? withBatchDigest(projected, batchDigest) : projected
     return includeCross && !isSameSessionTask(task, currentSessionId) ? { ...withDigest, hostIsolated: true } : withDigest
   })
-  const [skillCatalog, snapshotAssets, snapshotAvatars] = await Promise.all([
+  const [skillsRes, assetsRes, avatarsRes] = await Promise.allSettled([
     skillCatalogEntries(deps.store.config),
     buildSnapshotAssets(deps.store, false),
     buildSnapshotAvatarsWithPocket(deps.store),
   ])
+  const degradedModules: string[] = []
+  const skillCatalog = skillsRes.status === "fulfilled" ? skillsRes.value : (degradedModules.push("skills"), [])
+  const snapshotAssets = assetsRes.status === "fulfilled" ? assetsRes.value : (degradedModules.push("assets"), { cats: {} })
+  const snapshotAvatars = avatarsRes.status === "fulfilled" ? avatarsRes.value : (degradedModules.push("avatars"), {})
   const runs = deps.store.runs.slice(-50)
   const perf = mkPerf(refreshMs, performance.now() - started, taskList.length)
   const mergedRoots = mergeUniquePaths(
@@ -189,6 +193,7 @@ async function buildSnapshot(
     crossSessionSlots,
     scheduler: deps.tasks.schedulerInfo(),
     skillCatalog,
+    ...(degradedModules.length ? { degradedModules: degradedModules.slice(0, 4) } : {}),
     ...(mergedRoots.length ? { workspaceRoots: mergedRoots } : {}),
     assets: { ...snapshotAssets, avatars: snapshotAvatars },
     features: featureFlags(),

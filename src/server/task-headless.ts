@@ -17,6 +17,7 @@ import {
   formatArgRetryRejectionText,
   shouldDeferStartupError,
   shouldRetryAntigravityEmptyExit1,
+  shouldRetryAntigravityTransientEof,
   shouldRetryStartupArgs,
 } from "./task-headless-retry.js"
 import { recordMetric } from "./metrics.js"
@@ -45,6 +46,8 @@ export async function runHeadlessProcess(input: {
   unrestricted: boolean
   allowArgRetry?: boolean
   allowAgyEmptyRetry?: boolean
+  /** Exact session id expected on a native resume turn; mismatch must NOT overwrite providerSessionId. */
+  expectedSessionId?: string
   /** Precomputed OpenCode context injection env from task-execution.ts (avoids duplicate calculation). */
   opencodeContextEnv?: Record<string, string>
   /** Shared accumulator across retried invocations within the same attempt. */
@@ -55,7 +58,7 @@ export async function runHeadlessProcess(input: {
   deferredRetry: boolean
   failureText: string
   rejectionText?: string
-  retryKind?: "startup_args" | "agy_empty_exit1"
+  retryKind?: "startup_args" | "agy_empty_exit1" | "agy_transient_eof"
 }> {
   const {
     store,
@@ -70,6 +73,7 @@ export async function runHeadlessProcess(input: {
     unrestricted,
     allowArgRetry = false,
     allowAgyEmptyRetry = false,
+    expectedSessionId,
     usageAccumulator: sharedUsageAccumulator,
     finalizeInterrupted,
     finalizeCancelled,
@@ -87,6 +91,8 @@ export async function runHeadlessProcess(input: {
   const runStartSeq = task.events.at(-1)?.seq ?? 0
   let stderrTail = ""
   let sessionRecorded = false
+  let sessionDriftReported = false
+  const expectedSid = typeof expectedSessionId === "string" && expectedSessionId.trim() ? expectedSessionId.trim() : undefined
   let firstOutput = true
   let hadSideEffects = false
   let hadToolCalls = false
@@ -335,9 +341,32 @@ export async function runHeadlessProcess(input: {
     drainUsageSamples()
     if (state.sessionId && !sessionRecorded) {
       sessionRecorded = true
-      void store.updateTask(task.id, (current) => {
-        current.providerSessionId = state.sessionId
-      })
+      if (expectedSid && state.sessionId !== expectedSid) {
+        if (!sessionDriftReported) {
+          sessionDriftReported = true
+          appendTaskEvent(ev("status", "system", `检测到原生会话 ID 漂移（预期 ${expectedSid}，实际返回 ${state.sessionId}），已保留原绑定未覆写`, {
+            kind: "session_id_drifted",
+            expectedSessionId: expectedSid,
+            actualSessionId: state.sessionId,
+          }))
+        }
+        void store.updateTask(task.id, (current) => {
+          current.driftedSessionId = state.sessionId
+          if (current.executionReceipt) {
+            current.executionReceipt = {
+              ...current.executionReceipt,
+              sessionDrifted: true,
+              expectedSessionId: expectedSid,
+              actualSessionId: state.sessionId,
+              updatedAt: nowIso(),
+            }
+          }
+        })
+      } else {
+        void store.updateTask(task.id, (current) => {
+          current.providerSessionId = state.sessionId
+        })
+      }
     }
     handleEvent(events)
     if (detectedApproval) requestApproval(store, task.id, runtime, detectedApproval)
@@ -486,7 +515,7 @@ export async function runHeadlessProcess(input: {
     suppressDeferredFlush = true
     return { deferredRetry: true, retryKind: "startup_args", failureText: failure, rejectionText }
   }
-  // OD-11：Antigravity 零副作用、空 stderr 的 exit 1 尝试 --no-server 单次重试
+  // OD-11：Antigravity 零副作用、无实质 stderr（剥离无害 warning）的 exit 1 尝试 --no-server 单次重试
   if (task.providerId === "antigravity" && shouldRetryAntigravityEmptyExit1({
     providerId: task.providerId,
     argRetryEnabled: process.env.CLI_TEAM_ERROR_RETRY !== "0",
@@ -502,7 +531,27 @@ export async function runHeadlessProcess(input: {
       deferredRetry: true,
       retryKind: "agy_empty_exit1",
       failureText: failure,
-      rejectionText: "Antigravity 零副作用空 stderr exit 1（准备 --no-server 单次重试）",
+      rejectionText: "Antigravity 零副作用无实质 stderr exit 1（准备 --no-server 单次重试）",
+    }
+  }
+  // AGY-FIX-2：Antigravity 零副作用 loadCodeAssist 瞬态 EOF 单次退避重试
+  if (task.providerId === "antigravity" && shouldRetryAntigravityTransientEof({
+    providerId: task.providerId,
+    argRetryEnabled: process.env.CLI_TEAM_ERROR_RETRY !== "0",
+    allowAgyEmptyRetry: allowAgyEmptyRetry === true,
+    failed: !succeeded,
+    hadSideEffects,
+    permissionDenied: denialCount > 0,
+    hasResultText: Boolean(resultText),
+    failureText: failure,
+    stderrText: stderrTail,
+  })) {
+    suppressDeferredFlush = true
+    return {
+      deferredRetry: true,
+      retryKind: "agy_transient_eof",
+      failureText: failure,
+      rejectionText: "Antigravity 上游资格校验瞬态 EOF（准备单次退避重试）",
     }
   }
   if (!succeeded && task.providerId === "antigravity") {
@@ -514,7 +563,10 @@ export async function runHeadlessProcess(input: {
       const tools = [...new Set(permissionDenials.map((item) => item.tool ?? item.action).filter(Boolean))].join(", ")
       const hasToolInFailure = permissionDenials.some((item) => failure.includes(item.tool ?? item.action))
       if (tools && !hasToolInFailure) {
-        failure = `${failure}；被拒工具：${tools}；请检查 read 模式只读权限策略或显式放行`
+        const mcpHint = /mcp_/i.test(tools)
+          ? "；可在设置页 Antigravity 卡片 extraAllowMcp 中放行只读 MCP 工具，或开启 Antigravity ACP 通道"
+          : ""
+        failure = `${failure}；被拒工具：${tools}；请检查 read 模式只读权限策略或显式放行${mcpHint}`
       }
     }
   }
@@ -560,7 +612,23 @@ export async function runHeadlessProcess(input: {
       current.watchdogPrompt = undefined
       if (outcome.watchdogTerminated) current.watchdogTerminated = true
       if (denialCount > 0) current.permissionDenials = [...permissionDenials]
-      if (state.sessionId) current.providerSessionId = state.sessionId
+      if (state.sessionId) {
+        if (expectedSid && state.sessionId !== expectedSid) {
+          // 漂移保护：收尾阶段同样严禁覆写原 providerSessionId
+          current.driftedSessionId = state.sessionId
+          if (current.executionReceipt) {
+            current.executionReceipt = {
+              ...current.executionReceipt,
+              sessionDrifted: true,
+              expectedSessionId: expectedSid,
+              actualSessionId: state.sessionId,
+              updatedAt: nowIso(),
+            }
+          }
+        } else {
+          current.providerSessionId = state.sessionId
+        }
+      }
       current.usage = finalUsage
       if (state.usage) {
         const lastStatus = [...current.events].reverse().find((event) => event.type === "status")

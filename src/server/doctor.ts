@@ -1,3 +1,4 @@
+import { evidenceTierOf, type EvidenceTier } from "../shared/provider-manifest.js"
 import type { ProviderHealth, ProviderId } from "../shared/types.js"
 import type { HealthService } from "./health.js"
 import { runCommand } from "./process.js"
@@ -26,6 +27,7 @@ export interface DoctorProviderSummary {
   auth: ProviderHealth["auth"]
   authDetail?: string
   source?: string
+  evidenceTier: EvidenceTier
 }
 
 export interface DoctorReport {
@@ -143,6 +145,7 @@ export async function runDoctorDiagnostics(input: {
       auth,
       ...(authDetail ? { authDetail } : {}),
       source: h?.source,
+      evidenceTier: evidenceTierOf(id),
     }
   })
 
@@ -150,7 +153,7 @@ export async function runDoctorDiagnostics(input: {
   const overallStatus = hasError ? "issues" : issues.length > 0 ? "degraded" : "healthy"
   const lines = [
     `环境诊断（${overallStatus}）：Node ${process.version}，Git ${gitVersion ?? "未检测到"}，写锁=${store.isReadOnly() ? "只读降级" : "主写"}`,
-    ...providers.map((p) => `- ${p.name} (${p.providerId}): ${p.installed ? `installed ${p.version ?? ""}`.trim() : "missing"} | auth=${p.auth}${p.authDetail ? ` (${p.authDetail})` : ""}`),
+    ...providers.map((p) => `- ${p.name} (${p.providerId}): ${p.installed ? `installed ${p.version ?? ""}`.trim() : "missing"} | auth=${p.auth} | evidence=${p.evidenceTier}${p.authDetail ? ` (${p.authDetail})` : ""}`),
     ...(issues.length ? ["发现项：", ...issues.map((i) => `  [${i.severity}] ${i.title} -> ${i.suggestion}`)] : ["所有检查项均正常，未发现异常。"]),
   ]
 

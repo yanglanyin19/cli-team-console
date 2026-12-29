@@ -4,6 +4,20 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [Unreleased]
+
+> 以下改动已合入当前工作区并经本地校验（**尚未升版，包版本仍保持 `0.28.0`**）。
+
+### 新增与改进
+- **OpenCode ACP 通道与 4 开关对齐**：以 `opencodeAcpTransport`（默认关闭、用户可见，开启后复用 `opencode acp` stdio 热会话池，失败显式回退）替代已解绑的 `opencodeDaemonPool`，开关总数保持 4。
+- **精确会话并发原生续接与漂移保护**：同 CLI 多开并发时，只要 `providerSessionId` 非空且互不相同即保持 `native` 原生续接；headless 与 ACP 双通道（含 `startup_args` 重试与热复用）在返回 ID 与预期不符时严禁覆写原绑定，改为写入 `driftedSessionId`、发送 `session_id_drifted` 并在 `executionReceipt` 标警告。
+- **ACP 安全红线 fail-closed**：显式模型不在 `availableModelIds` 或切换失败时抛出 `AcpModelUnavailableError`，严禁静默使用默认模型；`loadSession` 失败严禁静默 `newSession()`。
+- **外接模型稳态**：OpenCode 项目级 `opencode.json(c)` / `.opencode/opencode.json(c)` 向上查 `.git` 根并只读白名单叠加（不读取 `apiKey`、不污染全局磁盘桶、尊重 `skipRealtime`/`cachedOnly`/冷却）；CodeBuddy 支持 `custom-local:<id>` 与原名双向映射；全实时 CLI 统一支持经校验的 `customModels` 白名单与设置页输入入口；OpenCode `OPENCODE_CONFIG_CONTENT` 按版本分派复数 `providers`（`>=2.5.1`/默认）与单数 `provider`（`<2.5.1`）。
+- **可验证执行回执与证据分级**：新增 `ExecutionReceipt`（经 `store-codec.ts` 持久化白名单保留，热复用实时刷新）与 `team_doctor` 的 `evidenceTier` 档位提示。
+- **Antigravity (`agy 1.6.4`) 稳定性修复**：剥离已知无害 stderr warning（含 ANSI 色码）恢复 `read` 模式下的 OD-11 `--no-server` 自动重试；零副作用 `loadCodeAssist: EOF` 允许单次 1.2s 退避重试；MCP 工具拒绝附加 `extraAllowMcp`/ACP 操作指引。
+- **前端体验与故障隔离**：新增纯 DOM 零 `innerHTML` 最小安全 Markdown（围栏代码块 + 语言标签 + 双路径复制 + 复制失败反馈 + 行内代码/标题/列表）、已完成回合 `content-visibility: auto`、`executionReceipt` 回执微徽章、外围 6 点 `safeRun` 守卫、快照 `degradedModules` 降级提示、会话栏注意力收件箱（`全部/待审/运行/失败` chips + `↑↓/Enter` + keyed DOM patch）与命令面板动作扩展（跳转待审/取消运行/快切会话）。
+- **预算更新**：单源同步上调 `dist <= 798,720B`（780KiB）、`app.js <= 256,000B`（warn `235,520B`），`app.css` 硬顶维持 `57,344B`（warn `51,609B`）。
+
 ## [0.28.0] - 2026-12-27
 
 ### 热修并入（H1–H4）

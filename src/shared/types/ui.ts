@@ -148,20 +148,20 @@ export interface ServerIdentity {
 }
 
 /**
- * Orthogonal runtime switches (v0.26.0).
+ * Orthogonal runtime switches (v0.29.0).
  *
- * Converged to 3 user-facing switches + 1 internal env-only switch
- * (`opencodeDaemonPool`).
+ * Converged to 4 user-facing switches (`opencodeAcpTransport` replaced
+ * the detached `opencodeDaemonPool` switch while keeping featureSwitchCount=4).
  */
 export interface FeatureFlags {
   /** Antigravity ACP 通道：关闭时任务走 headless。 */
   antigravityAcpTransport: boolean
   /** 豆包 ACP 通道（`doubao acp serve`）：关闭时任务走 headless。 */
   doubaoAcpTransport: boolean
+  /** OpenCode ACP 通道（`opencode acp` stdio）：关闭时任务走 headless。 */
+  opencodeAcpTransport: boolean
   /** Headless process watchdog and user-triggered recovery tools. */
   taskWatchdog: boolean
-  /** 内部 env-only 开关：OpenCode 守护进程池（v0.25.0 已解绑生产 acquire）。 */
-  opencodeDaemonPool: boolean
 }
 
 export interface SnapshotPerf {

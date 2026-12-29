@@ -1,0 +1,105 @@
+/**
+ * 0.29.0 Minimal CSP-safe Markdown renderer (zero innerHTML, pure DOM API).
+ * Supports fenced code blocks (with language tag + dual-path copyText button),
+ * inline code spans, ATX headings (#..###), and simple unordered lists (- / *).
+ */
+import { copyText, el } from "../dom.js"
+
+const FENCE_RE = /^```([A-Za-z0-9_+-]*)\s*$/
+const HEADING_RE = /^(#{1,3})\s+(.+)$/
+const LIST_RE = /^[-*]\s+(.+)$/
+
+function appendInline(parent: HTMLElement, text: string): void {
+  const parts = text.split(/(`[^`\n]+`)/g)
+  for (const part of parts) {
+    if (!part) continue
+    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+      parent.append(el("code", "md-inline-code", part.slice(1, -1)))
+    } else {
+      parent.append(document.createTextNode(part))
+    }
+  }
+}
+
+export function renderSafeMarkdown(text: string, onNotify?: (msg: string, tone: "success" | "error") => void): DocumentFragment {
+  const frag = document.createDocumentFragment()
+  const lines = String(text ?? "").replace(/\r\n/g, "\n").split("\n")
+  let i = 0
+  let para: string[] = []
+  const flushPara = (): void => {
+    if (!para.length) return
+    const p = el("p", "md-p")
+    appendInline(p, para.join("\n"))
+    frag.append(p)
+    para = []
+  }
+
+  while (i < lines.length) {
+    const line = lines[i]
+    const fence = FENCE_RE.exec(line)
+    if (fence) {
+      flushPara()
+      const lang = fence[1] || "code"
+      const codeLines: string[] = []
+      i += 1
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+        codeLines.push(lines[i])
+        i += 1
+      }
+      if (i < lines.length) i += 1
+      const rawCode = codeLines.join("\n")
+      const wrap = el("div", "md-code-block")
+      const head = el("div", "md-code-head")
+      head.append(el("span", "md-code-lang", lang))
+      const copyBtn = el("button", "btn btn-quiet btn-small md-code-copy", "复制")
+      copyBtn.type = "button"
+      copyBtn.dataset.mdCopy = ""
+      copyBtn.onclick = () => {
+        void copyText(rawCode).then((ok) => {
+          copyBtn.textContent = ok ? "已复制" : "复制失败"
+          onNotify?.(ok ? "代码已复制" : "复制失败，请手动选中代码复制", ok ? "success" : "error")
+          window.setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = "复制" }, 1800)
+        })
+      }
+      head.append(copyBtn)
+      const pre = el("pre", "md-code-pre")
+      pre.append(el("code", "", rawCode))
+      wrap.append(head, pre)
+      frag.append(wrap)
+      continue
+    }
+    const hd = HEADING_RE.exec(line)
+    if (hd) {
+      flushPara()
+      const tag = hd[1].length === 1 ? "h3" : "h4"
+      const h = el(tag, "md-heading")
+      appendInline(h, hd[2])
+      frag.append(h)
+      i += 1
+      continue
+    }
+    if (LIST_RE.test(line)) {
+      flushPara()
+      const ul = el("ul", "md-list")
+      while (i < lines.length) {
+        const m = LIST_RE.exec(lines[i])
+        if (!m) break
+        const li = el("li", "")
+        appendInline(li, m[1])
+        ul.append(li)
+        i += 1
+      }
+      frag.append(ul)
+      continue
+    }
+    if (!line.trim()) {
+      flushPara()
+      i += 1
+      continue
+    }
+    para.push(line)
+    i += 1
+  }
+  flushPara()
+  return frag
+}

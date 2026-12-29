@@ -505,7 +505,10 @@ export async function prepareDelegateBatch(input: {
       if (!provider.enabled) throw new Error(`provider 已禁用: ${resolvedId}`)
     }
 
-    const cwd = await validateCwd(item.cwd || context.cwd || process.cwd(), context)
+    const [cwd, baseSkillRoots] = await Promise.all([
+      validateCwd(item.cwd || context.cwd || process.cwd(), context),
+      skillRootsForRequest(config, context.cwd, context.additionalDirectories),
+    ])
     const requestedModel = typeof item.model === "string"
       ? assertPlainText(item.model, `tasks[${index}].model`, 200).trim()
       : ""
@@ -514,6 +517,7 @@ export async function prepareDelegateBatch(input: {
       await assertProviderModelKnown(provider, model, {
         cacheFile: store.paths.modelsCache,
         cache: modelCache,
+        cwd,
       })
     }
     const titleSource = (item.title ?? "").trim() || rawPrompt.split(/\r?\n/).find((line) => line.trim()) || `${provider.name} 任务`
@@ -521,7 +525,7 @@ export async function prepareDelegateBatch(input: {
     const skillIds = filterStrings(item.skillIds)
     assertSkillIds(skillIds)
     const skillPaths = filterStrings(item.skillPaths)
-    const roots = [...(await skillRootsForRequest(config, context.cwd, context.additionalDirectories)), cwd]
+    const roots = [...baseSkillRoots, cwd]
     const skills = await resolveSelectedSkills({ skillIds, skillPaths }, config, roots)
     const taskId = taskIds[index]
     const scopePaths = parseScopePaths(item.scopePaths)
@@ -625,18 +629,29 @@ export function warnScopeOverlaps(store: Store, batch: TeamTask[], existing: Tea
   }
 }
 
-/** 是否存在其他同 providerId 的并发活跃任务（同管理器或在跑的同 cwd 任务）。 */
-export function hasConcurrentSameProvider(store: Store, active: ReadonlySet<string>, task: TeamTask): boolean {
-  const cwdKey = pathKey(task.cwd)
+/**
+ * F1: 仅当其他活跃任务“双方非空且共享同一 providerSessionId”时返回 true。
+ * 精确 sessionId 并发的不同会话彼此隔离，不应互相禁用原生续接。
+ */
+export function hasConcurrentSameSession(
+  store: Store,
+  active: ReadonlySet<string>,
+  task: TeamTask,
+  sessionId: string | undefined,
+): boolean {
+  const target = typeof sessionId === "string" ? sessionId.trim() : ""
+  if (!target) return false
   for (const id of active) {
     if (id === task.id) continue
     const other = store.getTask(id)
-    if (other && other.providerId === task.providerId) return true
+    if (other && other.providerId === task.providerId && (other.providerSessionId?.trim() ?? "") === target) {
+      return true
+    }
   }
   for (const other of store.listTasks()) {
     if (other.id === task.id || other.providerId !== task.providerId) continue
     if (other.status !== "running" && other.status !== "waiting_approval") continue
-    if (pathKey(other.cwd) === cwdKey) return true
+    if ((other.providerSessionId?.trim() ?? "") === target) return true
   }
   return false
 }

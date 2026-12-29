@@ -97,6 +97,8 @@ export interface TeamSnapshot {
     readOnlyReason?: string
   }
   skillCatalog: SkillCatalogEntry[]
+  /** 0.29.0 快照外围分舱降级枚举码（最多 4 项：skills / assets / avatars）。 */
+  degradedModules?: string[]
   /** Deduplicated workspace root directories known to the host MCP server. */
   workspaceRoots?: string[]
   assets: {

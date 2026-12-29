@@ -157,6 +157,19 @@ export interface PermissionDenial {
   at: string
 }
 
+export interface ExecutionReceipt {
+  requestedModel?: string
+  effectiveModel?: string
+  transport: "headless" | "acp"
+  resumeMode: "native" | "context" | "none"
+  sessionDrifted?: boolean
+  expectedSessionId?: string
+  actualSessionId?: string
+  fallbackReason?: string
+  degradedReasons?: string[]
+  updatedAt: string
+}
+
 export interface TeamTask {
   id: string
   runId: string
@@ -178,7 +191,11 @@ export interface TeamTask {
   worktreePath?: string
   branch?: string
   providerSessionId?: string
+  /** Returned session id when a native resume attempt drifted; original providerSessionId stays untouched. */
+  driftedSessionId?: string
   resumeMode: "native" | "context" | "none"
+  /** Authoritative runtime receipt recording requested vs effective model/transport/resume/degradations. */
+  executionReceipt?: ExecutionReceipt
   skillIds: string[]
   injectedSkills: string[]
   events: TaskEvent[]

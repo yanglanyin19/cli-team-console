@@ -333,7 +333,7 @@ export class TaskManager {
       : assertPlainText(overrides.model, "model", 200).trim()
     // 允许显式传空串表示“回到 CLI 默认模型”（清除任务级 model），而不是维持旧模型。
     if (nextModel && !provider.custom) {
-      await assertProviderModelKnown(provider, nextModel, { cacheFile: this.store.paths.modelsCache })
+      await assertProviderModelKnown(provider, nextModel, { cacheFile: this.store.paths.modelsCache, cwd: task.cwd })
     }
     let nextSkills: SelectedSkill[] | undefined
     if (overrides.skillIds !== undefined) {

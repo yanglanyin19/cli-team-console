@@ -26,5 +26,6 @@ export const buildOpenCodeContextEnv: (...args: Parameters<typeof import("./mode
 export const closeWarmAcp: typeof import("./task-acp.js").closeWarmAcp = call(mAcp, "closeWarmAcp")
 export const tryRunAntigravityAcp: typeof import("./task-acp.js").tryRunAntigravityAcp = call(mAcp, "tryRunAntigravityAcp")
 export const tryRunDoubaoAcp: typeof import("./task-acp.js").tryRunDoubaoAcp = call(mAcp, "tryRunDoubaoAcp")
+export const tryRunOpenCodeAcp: typeof import("./task-acp.js").tryRunOpenCodeAcp = call(mAcp, "tryRunOpenCodeAcp")
 export const buildAntigravitySession: typeof import("./task-acp.js").buildAntigravitySession = call(mAcp, "buildAntigravitySession")
 export const runHeadlessProcess: typeof import("./task-headless.js").runHeadlessProcess = call(mHead, "runHeadlessProcess")

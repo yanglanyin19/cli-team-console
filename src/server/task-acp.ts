@@ -289,6 +289,11 @@ export async function tryRunDoubaoAcp(input: AcpExecutionInput): Promise<"handle
   return tryRunAcpWithProfile("doubao", input)
 }
 
+export async function tryRunOpenCodeAcp(input: AcpExecutionInput): Promise<"handled" | "fallback"> {
+  if (!featureEnabled("opencodeAcpTransport")) return "fallback"
+  return tryRunAcpWithProfile("opencode", input)
+}
+
 async function tryRunAcpWithProfile(
   providerProfile: AcpProviderProfile,
   input: AcpExecutionInput,
@@ -356,6 +361,30 @@ async function tryRunAcpWithProfile(
   let handshake: Awaited<ReturnType<AcpSessionRunner["start"]>> | undefined
   let sessionInfo: AcpSessionInfo | undefined
   let hotReused = false
+  const expectedSid = typeof resumeSessionId === "string" && resumeSessionId.trim() ? resumeSessionId.trim() : undefined
+  let acpSessionDrifted = false
+  let acpDegradedReasons: string[] = []
+  const applyAcpSessionBinding = (current: TeamTask): void => {
+    if (expectedSid && sessionId && sessionId !== expectedSid) {
+      // P1-3: ACP 同样严守覆写前漂移保护，保留原 providerSessionId
+      current.driftedSessionId = sessionId
+      return
+    }
+    current.providerSessionId = sessionId
+  }
+  const writeAcpReceipt = (current: TeamTask, extraDegraded?: string[]): void => {
+    const reasons = extraDegraded?.length ? extraDegraded : (acpDegradedReasons.length ? acpDegradedReasons : undefined)
+    current.executionReceipt = {
+      requestedModel: model || undefined,
+      effectiveModel: model || undefined,
+      transport: "acp",
+      resumeMode: expectedSid ? "native" : "none",
+      ...(acpSessionDrifted ? { sessionDrifted: true } : {}),
+      ...(expectedSid ? { expectedSessionId: expectedSid, actualSessionId: sessionId } : {}),
+      ...(reasons ? { degradedReasons: reasons } : {}),
+      updatedAt: nowIso(),
+    }
+  }
 
   const pool = input.acpPool ?? acpHotPool
   let leasedPoolEntry: AcpHotPoolEntry | undefined = pool.acquire(task, nextBaselineKey, provider.id)
@@ -423,23 +452,45 @@ async function tryRunAcpWithProfile(
       handshake = await created.start()
       startupPhase = "session_setup"
       const sessionResult = resumeSessionId
-        ? await created.loadSession(resumeSessionId).catch(() => created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs }))
+        ? await created.loadSession(resumeSessionId).catch((loadError) => {
+            // 严禁 loadSession 失败时静默 newSession() 丢失原原生会话
+            const loadReason = formatError(loadError)
+            appendTaskEvent(ev("error", "system", `ACP 恢复会话 ${resumeSessionId} 失败，已阻止静默新建会话：${loadReason}`, {
+              kind: "session_load_failed",
+              expectedSessionId: resumeSessionId,
+              reason: loadReason,
+            }))
+            throw new Error(`ACP 恢复原会话 ${resumeSessionId} 失败（已阻止静默新建会话）：${loadReason}`)
+          })
         : await created.newSession({ cwd: effectiveCwd, additionalDirectories: addDirs })
       sessionId = sessionResult.sessionId
       sessionInfo = sessionResult
       runtime.acp.sessionId = sessionId
+      if (expectedSid && sessionId && sessionId !== expectedSid) {
+        acpSessionDrifted = true
+        appendTaskEvent(ev("status", "system", `ACP 检测到原生会话 ID 漂移（预期 ${expectedSid}，实际返回 ${sessionId}），已保留原绑定未覆写`, {
+          kind: "session_id_drifted",
+          expectedSessionId: expectedSid,
+          actualSessionId: sessionId,
+        }))
+      }
 
       const prefResult = await created.applySessionPreferences(sessionResult, {
         mode: task.mode,
         model,
         reasoningEffort: effort,
       })
+      acpDegradedReasons = prefResult.warnings
       if (prefResult.applied.length > 0 || prefResult.warnings.length > 0) {
         const parts: string[] = []
         if (prefResult.applied.length > 0) parts.push(`已应用 ACP 会话参数：${prefResult.applied.join(", ")}`)
         if (prefResult.warnings.length > 0) parts.push(prefResult.warnings.join("；"))
         appendTaskEvent(sev(parts.join(" | "), { kind: "acp_session_preferences", applied: prefResult.applied, warnings: prefResult.warnings }))
       }
+      await store.updateTask(task.id, (current) => {
+        applyAcpSessionBinding(current)
+        writeAcpReceipt(current, prefResult.warnings)
+      })
     } catch (error) {
       const reason = formatError(error)
       const authError = isAcpAuthError(error)
@@ -575,9 +626,19 @@ async function tryRunAcpWithProfile(
 
   let keepWarm = false
   try {
+    if (hotReused && expectedSid && sessionId && sessionId !== expectedSid) {
+      acpSessionDrifted = true
+      appendTaskEvent(ev("status", "system", `ACP 热复用检测到会话 ID 漂移（预期 ${expectedSid}，实际 ${sessionId}），已保留原绑定未覆写`, {
+        kind: "session_id_drifted",
+        expectedSessionId: expectedSid,
+        actualSessionId: sessionId,
+      }))
+    }
     await store.updateTask(task.id, (current) => {
-      current.providerSessionId = sessionId
-      current.resumeMode = "native"
+      applyAcpSessionBinding(current)
+      current.resumeMode = expectedSid ? "native" : "none"
+      // P1-3: 热复用回合同样刷新 executionReceipt，不残留上一轮旧回执
+      writeAcpReceipt(current)
       current.progress = { phase: "working", label: "执行中（ACP）" }
     })
     const agentVersion = handshake?.agentInfo?.version ?? "v1"
@@ -674,7 +735,8 @@ async function tryRunAcpWithProfile(
         current.status = failed ? "failed" : "succeeded"
         current.finishedAt = nowIso()
         current.exitCode = failed ? 1 : 0
-        current.providerSessionId = sessionId
+        applyAcpSessionBinding(current)
+        writeAcpReceipt(current)
         current.result = resultText ? truncateBytes(resultText, 512 * 1024) : undefined
         current.error = failedByRule ? ruleDeniedReason : failedByEmpty ? emptyFailureReason : undefined
         current.progress = { phase: "done", label: failed ? "失败" : "已完成" }

@@ -81,8 +81,9 @@ function providerCard(app:App,p:ProviderConfig,snap:TeamSnapshot):any{
  avPop.append(h("div","provider-avatar-popover-head",h("span","field-label","选择头像"),h("div","provider-avatar-popover-actions",rst,avClose)),av)
 
  const customModel=h("input","input input-compact",{type:"text",placeholder:"自定义模型 ID（留空则使用下拉/默认）",disabled:dis,ds:{providerModelInput:pid},onchange:()=>qp(app,pv(pid,{model:customModel.value.trim()}),`${p.name} 默认模型已保存`)});customModel.value=p.model??"";customModel.spellcheck=false
+ const customList=h("textarea","input textarea",{rows:2,placeholder:"逗号或换行分隔，例如 my-relay/qwen3-coder",disabled:dis,ds:{providerCustomModels:pid},onchange:()=>{const arr=customList.value.split(/[\r\n,]+/).map((x:string)=>x.trim()).filter((x:string)=>x&&!x.startsWith("-")&&!/\s/.test(x)).slice(0,64);qp(app,pv(pid,{customModels:arr}),`${p.name} 自定义外接模型列表已保存`)}});customList.value=(p.customModels??[]).join("\n");customList.spellcheck=false
  card.append(h("div","provider-head",h("div","provider-head-main",avBtn,tb),en),avPop,body,status)
- body.append(providerDefaultsBlock(app,p,hl,dis),field("手动模型 ID",customModel))
+ body.append(providerDefaultsBlock(app,p,hl,dis),field("手动模型 ID",customModel),field("自定义外接模型白名单",customList))
 
  const act=(label:string,fn:()=>Promise<unknown>,d=false)=>{const b=btn(label);b.disabled=d;b.onclick=async()=>{b.disabled=true;setSt(status,label+"中…");try{await fn();await app.refreshNow(true);setSt(status,"完成","success")}catch(e){setSt(status,errorText(e),"error")}finally{b.disabled=false}};return b}
  const iCmd=argvStr(p.commands.install??[]),uCmd=argvStr(p.commands.update),probe=(checkUpdate:boolean)=>app.tool("team_provider_probe",{providerId:pid,checkUpdate},"read").then(r=>{const n=healthFromToolResult(r,pid);if(n)app.setHealth(pid,n)})

@@ -23,6 +23,13 @@
 .session-rail-new{margin:10px 10px 8px;justify-content:center;border:1px solid var(--keycap-border);background:var(--keycap-bg)}
 .session-rail-filter{margin:0 10px 6px;min-width:0}
 .session-rail-check{display:flex;align-items:center;gap:6px;padding:0 12px 8px;color:var(--text-3);font-size:var(--fs-xs);white-space:nowrap}
+.session-rail-chips{display:flex;flex-wrap:wrap;gap:4px;padding:0 10px 6px}
+.session-rail-chip{padding:1px 6px;border:1px solid var(--keycap-border);border-radius:var(--r-pill);background:transparent;color:var(--text-3);font-size:10px;white-space:nowrap;cursor:pointer}
+.session-rail-chip.is-active{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent);font-weight:600}
+.session-rail-dot[data-status="waiting_approval"]{background:var(--warn)}
+.session-rail-dot[data-status="running"]{background:var(--accent)}
+.session-rail-dot[data-status="failed"]{background:var(--danger)}
+.session-rail-dot[data-status="succeeded"]{background:var(--success)}
 .session-rail-list{flex:1;min-height:0;overflow-y:auto;padding:0 8px 10px;display:flex;flex-direction:column;gap:2px}
 .session-rail-item{display:flex;align-items:center;gap:7px;width:100%;min-width:0;padding:7px 8px;border:1px solid transparent;border-radius:var(--r-md);background:transparent;color:var(--text-2);text-align:left;font-size:var(--fs-sm)}
 .session-rail-item:hover{background:var(--surface-2);color:var(--text)}

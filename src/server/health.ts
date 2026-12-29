@@ -61,13 +61,16 @@ export function deriveNpmPackage(argv: string[] | undefined): string | null {
   return null
 }
 
+const SEMVER_LOOSE = /(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)/
+const SEMVER_FULL = /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/
+
 function looksLikeVersion(text: string): string | undefined {
-  return /(\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?)/.exec(stripAnsi(text))?.[1]
+  return SEMVER_LOOSE.exec(stripAnsi(text))?.[1]
 }
 
 function extractVersion(text: string): string | undefined {
   const cleaned = stripAnsi(text)
-  const semver = /(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/.exec(cleaned)?.[1]
+  const semver = SEMVER_FULL.exec(cleaned)?.[1]
   if (semver) return semver
   const line = cleaned.split(/\r?\n/).map((item) => item.trim()).find(Boolean)
   return line ? oneLine(line, 120) : undefined
@@ -123,7 +126,7 @@ export function parseAuth(provider: ProviderConfig, stdout: string, stderr: stri
       if (parts.length) return mk("logged_in", `Qoder CLI 已登录（${parts.join("，")}）`)
       return mk("logged_in", oneLine(cleanAuthLines(output) || "Qoder CLI 已登录", 240))
     }
-    return mk("unknown", code === 0 ? "qodercli status 无输出，无法核实登录状态" : oneLine(cleanAuthLines(output) || `qodercli status 退出码 ${code ?? "null"}`, 240))
+    return mk("unknown", code === 0 ? "qodercli status 无输出，未核实登录" : oneLine(cleanAuthLines(output) || `qodercli status 退出码 ${code ?? "null"}`, 240))
   }
   if (output) {
     try {
@@ -134,14 +137,14 @@ export function parseAuth(provider: ProviderConfig, stdout: string, stderr: stri
       }
       if (provider.id === "opencode") {
         const list = Array.isArray(parsed) ? parsed : isRecord(parsed) && Array.isArray(parsed.providers) ? parsed.providers : null
-        if (list) return list.length ? mk("logged_in", `opencode auth list: ${list.length} 个已配置 provider`) : mk("unknown", "opencode 未配置认证；免费模型仍可能可用")
+        if (list) return list.length ? mk("logged_in", `opencode auth list: ${list.length} 个已配置 provider`) : mk("unknown", "opencode 未配置认证，免费模型仍可用")
       }
     } catch {
       // Text status formats handled below.
     }
   }
   if (GEN_LOGOUT_RE.test(output)) return mk("logged_out", oneLine(output || "CLI 未登录", 240))
-  if (code === 0) return output ? mk("logged_in", oneLine(output, 240)) : mk("unknown", "认证命令成功但无输出，无法核实登录")
+  if (code === 0) return output ? mk("logged_in", oneLine(output, 240)) : mk("unknown", "认证成功但无输出，未核实登录")
   return mk("unknown", oneLine(output || `认证命令退出码 ${code ?? "null"}`, 240))
 }
 
@@ -182,7 +185,8 @@ export function computeProtocolDrift(providerId: string, detectedVersion?: strin
     return { status: "unverified", ...base, detail: "暂无实机协议样本，保持未验证" }
   }
   if (!detected) return { status: "unverified", ...base, detail: `基线 ${fixtureAnchor}，未检测到当前版本` }
-  if (normalizeAnchorVersion(fixtureAnchor) && normalizeAnchorVersion(fixtureAnchor) === normalizeAnchorVersion(detected)) {
+  const anchorVersion = normalizeAnchorVersion(fixtureAnchor)
+  if (anchorVersion && anchorVersion === normalizeAnchorVersion(detected)) {
     return { status: "aligned", ...base }
   }
   return { status: "drift", ...base, detail: `CLI 版本 ${detected} 与基线 ${fixtureAnchor} 不一致（仅提示，不改写参数）` }
@@ -277,7 +281,7 @@ export class HealthService {
     const first = command.toLowerCase()
     if (!PYTHON_COMMANDS.has(first)) return { command, args }
     const python = await this.rP()
-    if (!python) return { command, args, note: "未找到可用 Python 解释器（py/python/uv 均不可用）" }
+    if (!python) return { command, args, note: "无可用 Python（py/python/uv 均不可用）" }
     const extra = first === "pip" ? ["-m", "pip"] : []
     return { command: python.prefix[0], args: [...python.prefix.slice(1), ...extra, ...args] }
   }
@@ -406,7 +410,7 @@ export class HealthService {
         ...(broken ? { repairable: true, packagePath: broken.packagePath } : {}),
         executablePath: executablePath || undefined,
         detectionNote: broken
-          ? executablePath ? "版本命令失败但 npm 包仍在，建议重跑安装修复启动器" : `npm 包 ${broken.packageName} 已装但启动器缺失，一键安装可修复`
+          ? executablePath ? "版本失败但 npm 包仍在，建议重装启动器" : `npm 包 ${broken.packageName} 已装但启动器缺失，一键安装可修复`
           : executablePath ? `命中 ${executablePath} 但版本失败(退出码 ${versionResult?.code ?? "null"})，疑似同名 shim` : undefined,
         auth: broken ? "unknown" : "unsupported",
         authDetail: broken ? "启动器不可用，未做认证检测" : executablePath ? "版本失败，未读凭证" : "未检测到可执行文件，未读凭证",
@@ -449,10 +453,11 @@ export class HealthService {
     }
     const resolved = await this.rA(argv.command, argv.args)
     if (resolved.note) return { status: "unsupported", detail: resolved.note }
-    let result = await runCommand(resolved.command, resolved.args, runOpts(provider.id, 30_000, 256 * 1024))
+    const opts = runOpts(provider.id, 30_000, 256 * 1024)
+    let result = await runCommand(resolved.command, resolved.args, opts)
     if (result.code !== 0) {
       const retryArgs = buildNpmNoUserconfigRetryArgs(resolved.command, resolved.args, `${result.stderr}\n${result.stdout}`)
-      if (retryArgs) result = await runCommand(resolved.command, retryArgs, runOpts(provider.id, 30_000, 256 * 1024))
+      if (retryArgs) result = await runCommand(resolved.command, retryArgs, opts)
     }
     const source = updateSourceLabel(argv)
     const channel = installChannel(provider)
@@ -590,7 +595,7 @@ export class HealthService {
           preflightErr = await trySpec()
         }
         if (preflightErr) {
-          failWithLine(`更新/安装预检失败：无法执行「${resolved.command}」（${formatError(preflightErr)}），请确认已安装并在 PATH 中，配置未修改`)
+          failWithLine(`更新/安装预检失败：无法执行「${resolved.command}」（${formatError(preflightErr)}），请确认在 PATH 中，未改配置`)
           return
         }
       }
@@ -603,7 +608,7 @@ export class HealthService {
       if (result.code !== 0 && !result.timedOut) {
         const retryArgs = buildNpmNoUserconfigRetryArgs(resolved.command, resolved.args, recentOutput)
         if (retryArgs) {
-          this.aL(job, "system", "npm userconfig 存在非法 HTTP 头，已跳过并重试一次；建议清理 ~/.npmrc 占位行。")
+          this.aL(job, "system", "npm userconfig 非法 HTTP 头，已跳过并重试一次；建议清理 ~/.npmrc。")
           job.command = [resolved.command, ...retryArgs].join(" ")
           result = await runCommandStreaming(resolved.command, retryArgs, streamOpts((stream, line) => this.aL(job, stream, line)))
         }
@@ -611,7 +616,7 @@ export class HealthService {
       job.exitCode = result.code
       if (result.error) job.error = result.error
       if (result.code !== 0 && !job.error) job.error = `命令退出码 ${result.code ?? "null"}`
-      if (result.timedOut) job.error = "安装或更新命令超时，已终止进程树"
+      if (result.timedOut) job.error = "安装/更新命令超时，已终止进程树"
       job.status = job.error ? "failed" : "succeeded"
       this.aL(job, "system", job.error ? `失败：${job.error}` : `${kind === "install" ? "安装" : "更新"}完成`)
       job.finishedAt = nowIso()

@@ -103,6 +103,23 @@ export function shouldRetryStartupArgs(input: StartupArgRetryInput): boolean {
     OPENCODE_UNEXPECTED_SERVER_ERROR_RE.test(combined)
 }
 
+/** 已知无害的 agy 1.6.4 stderr 提示行，先剥离 ANSI 转义序列后再判定 OD-11 空 stderr。 */
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g
+const HARMLESS_AGY_STDERR_WARNING_RE = /^warning:\s*--mode plan has no effect while slash command expansion is disabled\.?\s*$/i
+
+export function stripHarmlessAgyStderrWarnings(stderrText: string | undefined): string {
+  if (!stderrText) return ""
+  return stderrText
+    .replace(ANSI_ESCAPE_RE, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !HARMLESS_AGY_STDERR_WARNING_RE.test(line))
+    .join("\n")
+}
+
+/** agy 上游资格校验瞬态 EOF（零副作用时允许单次短退避重试）。 */
+const AGY_TRANSIENT_EOF_RE = /Eligibility check failed[\s\S]*loadCodeAssist[\s\S]*EOF/i
+
 export interface AntigravityEmptyExit1RetryInput {
   providerId?: string
   argRetryEnabled?: boolean
@@ -114,13 +131,34 @@ export interface AntigravityEmptyExit1RetryInput {
   hasResultText: boolean
 }
 
-/** OD-11：Antigravity 零副作用、空 stderr、无结果文本的 exit 1 才允许 --no-server 单次重试。 */
+/** OD-11：Antigravity 零副作用、无实质 stderr、无结果文本的 exit 1 才允许 --no-server 单次重试。 */
 export function shouldRetryAntigravityEmptyExit1(input: AntigravityEmptyExit1RetryInput): boolean {
   if (input.providerId !== "antigravity") return false
   if (input.argRetryEnabled === false || input.allowAgyEmptyRetry !== true) return false
   if (input.exitCode !== 1) return false
   if (input.hadSideEffects || input.permissionDenied || input.hasResultText) return false
-  return !(input.stderrText ?? "").trim()
+  return !stripHarmlessAgyStderrWarnings(input.stderrText)
+}
+
+export interface AntigravityTransientEofRetryInput {
+  providerId?: string
+  argRetryEnabled?: boolean
+  allowAgyEmptyRetry?: boolean
+  failed: boolean
+  hadSideEffects: boolean
+  permissionDenied?: boolean
+  hasResultText: boolean
+  failureText: string
+  stderrText?: string
+}
+
+/** 仅当 agy 零副作用遇到上游 loadCodeAssist EOF 时允许单次退避重试。 */
+export function shouldRetryAntigravityTransientEof(input: AntigravityTransientEofRetryInput): boolean {
+  if (input.providerId !== "antigravity") return false
+  if (input.argRetryEnabled === false || input.allowAgyEmptyRetry !== true) return false
+  if (!input.failed || input.hadSideEffects || input.permissionDenied || input.hasResultText) return false
+  const combined = `${input.failureText}\n${input.stderrText ?? ""}`
+  return AGY_TRANSIENT_EOF_RE.test(combined)
 }
 
 /** Strip premature terminal-failure wording before handing retry facts to task-execution. */

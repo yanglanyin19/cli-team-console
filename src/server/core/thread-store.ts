@@ -133,8 +133,7 @@ function parseTurnLine(line: string): ThreadTurnRecord | undefined {
     const raw: unknown = JSON.parse(line)
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
     const item = raw as Record<string, unknown>
-    if (typeof item.turnId !== "string" || typeof item.threadId !== "string") return undefined
-    if (typeof item.content !== "string" || typeof item.timestamp !== "string") return undefined
+    if (typeof item.turnId !== "string" || typeof item.threadId !== "string" || typeof item.content !== "string" || typeof item.timestamp !== "string") return undefined
     if (typeof item.role !== "string" || !ROLES.includes(item.role as ThreadTurnRecord["role"])) return undefined
     const kind = typeof item.kind === "string" && TURN_KINDS.includes(item.kind as ThreadTurnKind)
       ? (item.kind as ThreadTurnKind)

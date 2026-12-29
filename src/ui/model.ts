@@ -33,7 +33,7 @@ iu:["yes","conditional","no"],au:["logged_in","logged_out","unsupported"],hs:["i
 sr:["host","live","cache","stale-cache"],pd:["aligned","drift","unverified"],
 dl:["allow","deny"],rl2:["low_risk","high_risk"],
 ac:["host","user"],df:["completed","failed","cancelled"],pf:["assistant","user","system","tool"],
-og:["vendor","user","configured"],bl:["free","paid","unknown"],cs:["user","config","unknown"],sk:["trusted","host","cli"],
+og:["vendor","user","configured","custom"],bl:["free","paid","unknown"],cs:["user","config","unknown"],sk:["trusted","host","cli"],
 usg:["verified","partial","unreported"],dp:["reasoningEffort","contextWindow"],
 }
 function N(v:R,spec:string,defs:R={},fb?:R):any{
@@ -63,11 +63,12 @@ case"A":o[k]=Array.isArray(val)?comp(val,FN[a]):fv;break
 }
 return o
 }
-export const DEFAULT_UI_FEATURES:T.FeatureFlags={antigravityAcpTransport:false,doubaoAcpTransport:false,taskWatchdog:true,opencodeDaemonPool:false}
+export const DEFAULT_UI_FEATURES:T.FeatureFlags={antigravityAcpTransport:false,doubaoAcpTransport:false,opencodeAcpTransport:false,taskWatchdog:true}
 export const UI_USER_SWITCHES:ReadonlyArray<{name:keyof T.FeatureFlags;label:string;description:string;defaultEnabled:boolean}>=[
 {name:"antigravityAcpTransport",label:"Antigravity ACP 通道",description:"开启实时审批与单会话热复用。",defaultEnabled:false},
 {name:"doubaoAcpTransport",label:"豆包 ACP 通道",description:"开启单会话热复用，不支持时回退。",defaultEnabled:false},
 {name:"taskWatchdog",label:"任务看门狗与恢复",description:"静默只提示不自动杀，保留现场供重试或接盘。",defaultEnabled:true},
+{name:"opencodeAcpTransport",label:"OpenCode ACP 通道",description:"开启 opencode acp stdio 热复用，失败显式回退。",defaultEnabled:false},
 ]
 export class DataError extends Error{constructor(m:string){super(m);this.name="DataError"}}
 export const MAX_GLOBAL_PARALLEL=32
@@ -115,7 +116,8 @@ if(!Array.isArray(v))return
 return ne(v.filter(i=>ir(i)&&st(i.action)))as T.PermissionDenial[]|undefined
 }
 function nProvider(id:string,v:unknown):T.ProviderConfig{
-return{...N(rc(v),"name executable model reasoningEffort:? contextWindow:? color avatarAsset:? installUrl homepageUrl updateUrl individualUseNotice:? updateCheckNote:? avatar:o:av custom:o:cu permissionPolicy:o:pp commands:o:cmd"),id,name:st(rc(v).name,id),enabled:rc(v).enabled!==false,individualUse:one(rc(v).individualUse,EN.iu)}as T.ProviderConfig
+const r=rc(v),cm=strs(r.customModels).filter(s=>s.trim()&&!s.trim().startsWith("-")).slice(0,64)
+return put({...N(r,"name executable model reasoningEffort:? contextWindow:? color avatarAsset:? installUrl homepageUrl updateUrl individualUseNotice:? updateCheckNote:? avatar:o:av custom:o:cu permissionPolicy:o:pp commands:o:cmd"),id,name:st(r.name,id),enabled:r.enabled!==false,individualUse:one(r.individualUse,EN.iu)},{customModels:ne(cm)})as T.ProviderConfig
 }
 function nMs(v:unknown):T.MemberSnapshot|undefined{
 return ir(v)&&st(v.memberId)&&st(v.providerId)?Object.freeze({...memberFields(v,st(v.providerId)),frozenAt:st(v.frozenAt)}):undefined
@@ -146,6 +148,12 @@ function nDegr(v:unknown):T.TeamTask["degradedParams"]{
 if(!Array.isArray(v))return
 return ne(v.filter(i=>ir(i)&&one(i.field,EN.dp)&&st(i.from)))as T.TeamTask["degradedParams"]
 }
+function nReceipt(v:unknown):T.ExecutionReceipt|undefined{
+if(!ir(v))return
+const tr=one(v.transport,["headless","acp"]as const),rm=one(v.resumeMode,EN.rm)
+if(!tr||!rm)return
+return put({transport:tr,resumeMode:rm,updatedAt:st(v.updatedAt,new Date().toISOString())},{requestedModel:opt(v.requestedModel),effectiveModel:opt(v.effectiveModel),sessionDrifted:typeof v.sessionDrifted==="boolean"?v.sessionDrifted:undefined,expectedSessionId:opt(v.expectedSessionId),actualSessionId:opt(v.actualSessionId),fallbackReason:opt(v.fallbackReason),degradedReasons:ne(strs(v.degradedReasons))})as T.ExecutionReceipt
+}
 function nTask(value:unknown,fallback?:T.TeamTask):UiTask|null{
 if(!ir(value))return null
 const v=value,fb=rc(fallback),pg=rc(v.progress),pfb=rc(fb.progress)
@@ -153,7 +161,7 @@ const evs=comp(v.events,nEvent)
 if(!st(v.id,st(fb.id)))return null
 const defs={mode:st(fb.mode,"read"),status:st(fb.status,"queued"),resumeMode:st(fb.resumeMode,"none"),executionMode:"standalone",title:"未命名任务"}
 const wp=v.watchdogPrompt,wd=ir(wp)&&typeof wp.id==="string"?wp:wp==null?undefined:fb.watchdogPrompt||undefined
-const o={...N(v,"id:~ runId:~ providerId:~ providerName:~ prompt:~ model:~ createdAt:~ cwd:~ title:~ sessionId:?~ reasoningEffort:?~ contextWindow:?~ startedAt:? finishedAt:? worktreePath:? branch:? providerSessionId:? result:? error:? skillIds:[] injectedSkills:[] dependsOn:[] mode:E:rl status:E:ts resumeMode:E:rm executionMode:E:ex order:I instanceNumber:p approval:O:ap pendingApprovals:A:ap degradedParams:O:dp exitCode:= blockedByUpstream:[]? permissionDenials:O:pd memberSnapshot:O:ms usage:O:us promptTruncated:b~ resultTruncated:b~ watchdogTerminated:B hostIsolated:B",defs,fb),
+const o={...N(v,"id:~ runId:~ providerId:~ providerName:~ prompt:~ model:~ createdAt:~ cwd:~ title:~ sessionId:?~ reasoningEffort:?~ contextWindow:?~ startedAt:? finishedAt:? worktreePath:? branch:? providerSessionId:? driftedSessionId:? result:? error:? skillIds:[] injectedSkills:[] dependsOn:[] mode:E:rl status:E:ts resumeMode:E:rm executionMode:E:ex order:I instanceNumber:p approval:O:ap pendingApprovals:A:ap degradedParams:O:dp exitCode:= blockedByUpstream:[]? permissionDenials:O:pd memberSnapshot:O:ms usage:O:us promptTruncated:b~ resultTruncated:b~ watchdogTerminated:B hostIsolated:B",defs,fb),
 events:evs.length>0?evs.sort((a,b)=>a.seq-b.seq):Array.isArray(fb.events)?fb.events:[],
 attempt:Number.isInteger(v.attempt)&&v.attempt>=1?v.attempt:1,
 progress:{phase:pick(pg.phase,EN.ph,pick(pfb.phase,EN.ph,"queued")),label:st(pg.label,st(pfb.label))},
@@ -164,6 +172,7 @@ origin:v.origin==="chat"||v.origin==="delegate"?v.origin:opt(fb.origin),
 acpWarmActive:typeof v.acpWarmActive==="boolean"?v.acpWarmActive:fb.acpWarmActive,
 watchdogPrompt:wd,
 modelSnapshot:ir(v.modelSnapshot)&&typeof v.modelSnapshot.model==="string"?v.modelSnapshot:fb.modelSnapshot,
+executionReceipt:nReceipt(v.executionReceipt)??fb.executionReceipt,
 })as UiTask
 }
 function nRun(v:unknown):T.TeamRun|null{
@@ -200,7 +209,7 @@ export function normalizeSnapshot(value: unknown): T.TeamSnapshot {
     revision: Math.max(0, Math.trunc(nb(value.revision))), config, runs: comp(value.runs, nRun), tasks: comp(value.tasks, t => nTask(t)), health: mRec(value.health, (h, id) => nHealth(h, id)) as Record<string, T.ProviderHealth>,
     installJobs: comp(value.installJobs, nJob), scheduler: nScheduler(value.scheduler, config.maxParallel),
     _perf: Number.isFinite(nb(pf.totalMs, NaN)) ? {refreshMs: nb(pf.refreshMs), snapshotMs: nb(pf.snapshotMs), totalMs: nb(pf.totalMs), taskCount: nb(pf.taskCount)} : undefined,
-    skillCatalog, assets: {office: opt(assets.office), cats: mRec(assets.cats, x => typeof x === "string" ? x : undefined) as Record<string, string>, avatars: mRec(assets.avatars, x => nAvatar(x)) as Record<string, T.AvatarConfig>}, features: nUiFeatures(value.features), serverIdentity: nServerId(value.serverIdentity),
+    skillCatalog, degradedModules: ne(strs(value.degradedModules).slice(0, 4)), assets: {office: opt(assets.office), cats: mRec(assets.cats, x => typeof x === "string" ? x : undefined) as Record<string, string>, avatars: mRec(assets.avatars, x => nAvatar(x)) as Record<string, T.AvatarConfig>}, features: nUiFeatures(value.features), serverIdentity: nServerId(value.serverIdentity),
     workspaceRoots: wr.length ? wr : undefined, delta: nDelta(value.delta),
   } as T.TeamSnapshot
 }

@@ -111,6 +111,8 @@ export interface ProviderConfig {
   opencodeStandalone?: boolean
   /** 任务级自定义模型上下文档位覆盖（modelId → tokens），优先于 CLI 配置文件。 */
   modelContextOverrides?: Record<string, number>
+  /** F6: 用户显式登记的外部/中转模型 ID 列表（经字符集校验，无条件合并与放行）。 */
+  customModels?: string[]
   /** 显式运行环境声明（Windows 本机）。 */
   env?: ProviderEnv
   custom?: CustomProviderConfig
@@ -219,9 +221,13 @@ export interface ProviderHealth {
 
 export interface ProviderModelOption {
   id: string
+  /** Real model argument passed to CLI `--model` when it differs from display `id` (e.g. CodeBuddy `custom-local:`). */
+  cliArgId?: string
+  /** Accepted alias IDs for whitelist lookup (e.g. unprefixed user id in CodeBuddy models.json). */
+  aliases?: string[]
   name?: string
   source: string
-  origin?: "vendor" | "user" | "configured"
+  origin?: "vendor" | "user" | "configured" | "custom"
   isDefault?: boolean
   /** 计费分类：free/paid 必须有可核验来源；无法核验保持 unknown，不猜测。 */
   billing?: "free" | "paid" | "unknown"

@@ -23,7 +23,7 @@ import {
   buildMemberBlocks,
   buildUpstreamContextBlocks,
   environmentBlock,
-  hasConcurrentSameProvider,
+  hasConcurrentSameSession,
   MAX_PROMPT_BYTES,
   TaskCancelledError,
   type TaskRuntime,
@@ -37,6 +37,7 @@ import {
   runHeadlessProcess,
   tryRunAntigravityAcp,
   tryRunDoubaoAcp,
+  tryRunOpenCodeAcp,
 } from "./task-deps.js"
 import type { WorkspaceEditQueue } from "./runtime/workspace-guard.js"
 import {
@@ -212,6 +213,7 @@ export class TaskExecutor {
         enabled: true,
         modelSnapshot: task.modelSnapshot,
         existing: process.env.OPENCODE_CONFIG_CONTENT,
+        providerVersion: store.health[provider.id]?.version,
       })
       opencodeInjectedEnvPromise.catch(() => {})
 
@@ -263,20 +265,19 @@ export class TaskExecutor {
       let resumeMode: TeamTask["resumeMode"] = task.resumeMode
       let contextBlock = ""
       if (followUp) {
-        const concurrent = hasConcurrentSameProvider(store, this.host.active, task)
         const sessionId = typeof task.providerSessionId === "string" ? task.providerSessionId.trim() : ""
+        // F1: 精确 sessionId 彼此隔离，仅在“双方非空且共享同一 providerSessionId”时降级为上下文续接。
+        const concurrentSameSid = hasConcurrentSameSession(store, this.host.active, task, sessionId)
         // V20: bare -c/--continue fallback without a valid provider session id
         // could resume an unrelated session in the same cwd; use context instead.
-        if (!concurrent && adapter.supportsResume && sessionId) {
+        if (!concurrentSameSid && adapter.supportsResume && sessionId) {
           resumeSessionId = sessionId
           resumeMode = "native"
         } else {
           resumeMode = "context"
           contextBlock = buildContextBlock(task)
-          if (concurrent) {
-            store.appendEvent(taskId, sev(adapter.supportsResume || adapter.supportsContinue
-                ? "同 CLI 存在并发活跃任务，已禁用原生续接（--resume/-c/--continue），改为上下文续接"
-                : "同 CLI 存在并发活跃任务，改为上下文续接（该 CLI 无原生续接）", { kind: "continue_disabled_concurrent", providerId: task.providerId }))
+          if (concurrentSameSid) {
+            store.appendEvent(taskId, sev("存在另一活跃任务共享同一原生会话 ID，已改为上下文续接以防会话竞争", { kind: "continue_disabled_concurrent", providerId: task.providerId, sessionId }))
           }
         }
       }
@@ -318,9 +319,15 @@ export class TaskExecutor {
       // effectiveModel 已在进入准备阶段时计算；model 已随 injectedSkills 合并落盘，
       // 此处不再产生额外串行写盘。
       modelCheckMs = 0
+      const requestedModel = (task.model || provider.model || "").trim() || undefined
+      let acpFallbackReason: string | undefined
       const runAcp = task.providerId === "antigravity" && featureEnabled("antigravityAcpTransport")
         ? tryRunAntigravityAcp
-        : task.providerId === "doubao" && featureEnabled("doubaoAcpTransport") ? tryRunDoubaoAcp : undefined
+        : task.providerId === "doubao" && featureEnabled("doubaoAcpTransport")
+          ? tryRunDoubaoAcp
+          : task.providerId === "opencode" && featureEnabled("opencodeAcpTransport")
+            ? tryRunOpenCodeAcp
+            : undefined
       if (runAcp) {
         const acpOutcome = await runAcp({
           store,
@@ -337,6 +344,7 @@ export class TaskExecutor {
           resumeSessionId,
         })
         if (acpOutcome === "handled") return
+        acpFallbackReason = "ACP 通道不可用，已显式回退 headless"
       }
 
       const agy = task.providerId === "antigravity"
@@ -368,16 +376,19 @@ export class TaskExecutor {
       // env 已在准备阶段并行计算，此处直接取用。
       const opencodeInjectedEnv = await opencodeInjectedEnvPromise
       const opencodeContextInjected = Object.keys(opencodeInjectedEnv).length > 0
-      // OpenCode 守护进程池（v0.25.0 已解绑生产 acquire）：OpenCode 2.6.6 serve 的随机密码认证
-      // 与端口 TOCTOU 重构排期 v0.26，此处即便 env 显式开启也仅记录说明并确定性走 headless。
-      if (provider.id === "opencode" && featureEnabled("opencodeDaemonPool") && provider.opencodeStandalone !== true) {
-        store.appendEvent(taskId, sev("OpenCode 守护进程池在 v0.25.0 已解绑（认证模型与 TOCTOU 重构排期 v0.26），继续使用普通 headless", { kind: "opencode_daemon_disabled_v025" }))
+      let cliModelArg = effectiveModel
+      if (provider.id === "codebuddy" && effectiveModel && !effectiveModel.startsWith("custom-local:")) {
+        try {
+          const { discoverProviderModels, resolveCliModelArg } = await import("./models.js")
+          const discovered = await discoverProviderModels(provider, { cacheFile: store.paths.modelsCache, cwd: effectiveCwd, cachedOnly: true })
+          cliModelArg = resolveCliModelArg(provider, effectiveModel, discovered)
+        } catch { /* keep effectiveModel */ }
       }
       const invocation = adapter.build({
         provider,
         prompt,
         mode: task.mode,
-        model: effectiveModel,
+        model: cliModelArg,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
         contextWindow: task.contextWindow || provider.contextWindow,
         opencodeContextInjected,
@@ -391,11 +402,21 @@ export class TaskExecutor {
       if (resumeMode !== "native" && followUp && !contextBlock) {
         resumeMode = invocation.resumeMode
       }
-      // 合并落盘：resumeMode + degradedParams + progress 一次 updateTask 写入。
+      // 合并落盘：resumeMode + degradedParams + executionReceipt + progress 一次 updateTask 写入。
       await store.updateTask(taskId, (current) => {
         current.resumeMode = resumeMode
         if (invocation.degradedParams?.length) {
           current.degradedParams = invocation.degradedParams
+        }
+        current.executionReceipt = {
+          requestedModel,
+          effectiveModel: effectiveModel || undefined,
+          transport: "headless",
+          resumeMode,
+          ...(resumeSessionId ? { expectedSessionId: resumeSessionId } : {}),
+          ...(acpFallbackReason ? { fallbackReason: acpFallbackReason } : {}),
+          ...(invocation.degradedParams?.length ? { degradedReasons: invocation.degradedParams.map((item) => item.reason) } : {}),
+          updatedAt: nowIso(),
         }
         current.progress = { phase: "working", label: "执行中" }
       })
@@ -459,6 +480,7 @@ export class TaskExecutor {
         stdin: invocation.stdin,
         allowArgRetry: hadOptionalParams,
         allowAgyEmptyRetry: task.providerId === "antigravity" && !(agy as (typeof agy & { noServer?: boolean }) | undefined)?.noServer,
+        expectedSessionId: resumeMode === "native" ? resumeSessionId : undefined,
         opencodeContextEnv: opencodeInjectedEnv,
       })
       observeSpawn()
@@ -496,6 +518,25 @@ export class TaskExecutor {
             stdin: retryInvocation.stdin,
             allowArgRetry: false,
             allowAgyEmptyRetry: false,
+            expectedSessionId: resumeMode === "native" ? resumeSessionId : undefined,
+            opencodeContextEnv: opencodeInjectedEnv,
+          })
+        } else if (firstOutcome.retryKind === "agy_transient_eof") {
+          // AGY-FIX-2：上游 loadCodeAssist 瞬态 EOF 单次 1200ms 退避重试
+          appendStartupEvent(sev("Antigravity 资格校验出现瞬态 EOF，已退避 1.2s 执行单次重试", {
+            kind: "startup_arg_retry",
+            reason: firstOutcome.rejectionText ?? firstOutcome.failureText,
+            retryKind: "agy_transient_eof",
+          }))
+          await new Promise((resolve) => setTimeout(resolve, 1200))
+          this.ck(runtime)
+          await runHeadlessProcess({
+            ...headlessBase,
+            spec,
+            stdin: invocation.stdin,
+            allowArgRetry: false,
+            allowAgyEmptyRetry: false,
+            expectedSessionId: resumeMode === "native" ? resumeSessionId : undefined,
             opencodeContextEnv: opencodeInjectedEnv,
           })
         } else {
@@ -543,6 +584,7 @@ export class TaskExecutor {
           stdin: retryInvocation.stdin,
           allowArgRetry: false,
           allowAgyEmptyRetry: false,
+          expectedSessionId: resumeMode === "native" ? resumeSessionId : undefined,
           opencodeContextEnv: opencodeInjectedEnv,
         })
         }

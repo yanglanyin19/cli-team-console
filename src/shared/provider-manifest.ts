@@ -64,6 +64,7 @@ export interface ProviderUsagePolicy {
 }
 
 export type CapabilityVerificationStatus = "captured" | "documented" | "unverified"
+export type EvidenceTier = "live_verified" | "mock_only" | "unverified"
 
 export interface ProviderManifestEntry {
   id: string
@@ -204,6 +205,15 @@ export const CUSTOM_PROVIDER_MANIFEST: ProviderManifestEntry =
 
 export function providerManifest(providerId: string): ProviderManifestEntry | undefined {
   return PROVIDER_MANIFEST[providerId]
+}
+
+/** 0.29.0 证据分级能力矩阵：如实区分真机已验 / 仅 mock / 未验证。 */
+export function evidenceTierOf(providerId: string): EvidenceTier {
+  const entry = PROVIDER_MANIFEST[providerId]
+  if (!entry) return "unverified"
+  if (entry.capabilityVerified === "captured") return "live_verified"
+  if (entry.capabilityVerified === "documented") return "mock_only"
+  return "unverified"
 }
 
 /**

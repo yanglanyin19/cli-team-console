@@ -33,7 +33,7 @@ const DEFAULT_FEATURES = {
   antigravityAcpTransport: false,
   doubaoAcpTransport: false,
   taskWatchdog: true,
-  opencodeDaemonPool: false,
+  opencodeAcpTransport: false,
 }
 
 /** `?switches=flowDataSource:0,memberView:0` renders the degraded views. */

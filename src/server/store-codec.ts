@@ -1,4 +1,5 @@
 import type {
+  ExecutionReceipt,
   ParamDegradation,
   PermissionDenial,
   TaskApproval,
@@ -79,6 +80,7 @@ export function normalizeTask(raw: unknown): TeamTask | null {
     finishedAt: s(raw.finishedAt),
     cwd: raw.cwd,
     providerSessionId: s(raw.providerSessionId),
+    driftedSessionId: s(raw.driftedSessionId),
     resumeMode: raw.resumeMode === "native" || raw.resumeMode === "context" ? raw.resumeMode : "none",
     skillIds: strArr(raw.skillIds) ?? [],
     injectedSkills: strArr(raw.injectedSkills) ?? [],
@@ -140,7 +142,30 @@ export function normalizeTask(raw: unknown): TeamTask | null {
   // S2-3：旧任务没有 usage 字段时保持 undefined，不强填假零。
   const usage = normalizeTaskUsage(raw.usage)
   if (usage) task.usage = usage
+  const receipt = normalizeExecutionReceipt(raw.executionReceipt)
+  if (receipt) task.executionReceipt = receipt
   return task
+}
+
+/** 0.29.0 P1-2: 持久化白名单严格归一化 ExecutionReceipt，避免重启/驱逐重载丢证据。 */
+export function normalizeExecutionReceipt(raw: unknown): ExecutionReceipt | undefined {
+  if (!isRecord(raw)) return undefined
+  const transport = one(raw.transport, ["headless", "acp"] as const)
+  const resumeMode = one(raw.resumeMode, ["native", "context", "none"] as const)
+  if (!transport || !resumeMode) return undefined
+  const degradedReasons = strArr(raw.degradedReasons)
+  return stripU({
+    requestedModel: s(raw.requestedModel),
+    effectiveModel: s(raw.effectiveModel),
+    transport,
+    resumeMode,
+    sessionDrifted: typeof raw.sessionDrifted === "boolean" ? raw.sessionDrifted : undefined,
+    expectedSessionId: s(raw.expectedSessionId),
+    actualSessionId: s(raw.actualSessionId),
+    fallbackReason: s(raw.fallbackReason),
+    degradedReasons: degradedReasons?.length ? degradedReasons : undefined,
+    updatedAt: s(raw.updatedAt) ?? nowIso(),
+  }) as ExecutionReceipt
 }
 
 export function normalizePermissionDenials(raw: unknown): PermissionDenial[] | undefined {

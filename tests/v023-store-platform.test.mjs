@@ -314,11 +314,11 @@ test("F12: TaskManager.shutdown closes each active ACP runner only once", async 
 
 // ---- D1/D3/P1: features & bench -------------------------------------------
 
-test("D1/D3/D2: watchdog multi-signal config and 0.26.0 converged switches", () => {
+test("D1/D3/D2: watchdog multi-signal config and 0.29.0 converged switches", () => {
   assert.equal(mods.features.DEFAULT_FEATURE_FLAGS.taskWatchdog, true)
-  assert.equal(mods.features.USER_FACING_SWITCH_NAMES.length, 3)
+  assert.equal(mods.features.USER_FACING_SWITCH_NAMES.length, 4)
   assert.equal(mods.features.FEATURE_SWITCHES.length, 4)
-  assert.equal(mods.features.featureSwitch("opencodeDaemonPool").tier, "internal")
+  assert.equal(mods.features.featureSwitch("opencodeAcpTransport").tier, "user")
 
   assert.equal(mods.bench.parseArgs(["--evict"]).evict, true)
   assert.equal(mods.bench.parseArgs(["--tasks=250"]).tasks, 250)

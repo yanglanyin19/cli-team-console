@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from "node:fs/promises"
+import { readFile, readdir, realpath, stat } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
@@ -384,14 +384,27 @@ async function discoverBuiltinModels(provider: ProviderConfig, home: string, env
       const available = Array.isArray(parsed.availableModels) ? new Set(parsed.availableModels.map(cleanModel).filter(Boolean)) : undefined
       const userFile = src.endsWith("models.json")
       const tagId = (id: string, force = false) => id && !id.startsWith("custom-local:") && (userFile || force) ? `custom-local:${id}` : id
+      const addCb = (rawId: string, name?: unknown, force = false) => {
+        if (!rawId) return
+        const tagged = tagId(rawId, force)
+        add(tagged, name)
+        // F3: 保留前缀为真实 cliArgId，同时登记无前缀原名作为 aliases，实现双兼容
+        if (tagged !== rawId) {
+          const hit = models.get(tagged)
+          if (hit) {
+            hit.cliArgId = tagged
+            hit.aliases = [...new Set([...(hit.aliases ?? []), rawId])]
+          }
+        }
+      }
       if (Array.isArray(parsed.models)) {
         for (const entry of parsed.models) {
           const id = modelId(entry)
           if (available && !available.has(id)) continue
-          add(tagId(id, userFile || (isRecord(entry) && entry.vendor === "user")), isRecord(entry) ? entry.name : undefined)
+          addCb(id, isRecord(entry) ? entry.name : undefined, userFile || (isRecord(entry) && entry.vendor === "user"))
         }
       }
-      if (available) for (const id of available) add(tagId(id))
+      if (available) for (const id of available) addCb(id)
     } else if (providerId === "codex") {
       bothM(parsed.models)
     } else if (providerId === "antigravity") {
@@ -642,7 +655,151 @@ async function refreshPathForModels(): Promise<void> {
   await refreshWindowsPath().catch(() => false)
 }
 
-async function discoverModelsFromCommand(provider: ProviderConfig): Promise<RealtimeModels | null> {
+/** F6: 合并用户显式登记的 customModels（origin="custom"），适用于所有实时命令 CLI。 */
+function mergeCustomModels(provider: ProviderConfig, models: ProviderModelOption[]): ProviderModelOption[] {
+  const custom = provider.customModels ?? []
+  if (!custom.length) return models
+  const out = [...models]
+  const seen = new Set(out.map((m) => m.id))
+  for (const id of custom) {
+    const clean = id.trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push({ id: clean, source: "customModels", origin: "custom" })
+  }
+  return out
+}
+
+/** F3: 判断模型 ID 是否匹配任意规范 ID 或已登记 alias（支持 CodeBuddy 原名/前缀双向匹配）。 */
+function modelOptionMatches(entry: ProviderModelOption, candidate: string): boolean {
+  if (entry.id === candidate) return true
+  if (entry.cliArgId && entry.cliArgId === candidate) return true
+  return entry.aliases?.includes(candidate) === true
+}
+
+/** F3: 将 CodeBuddy 等用户别名解析为 CLI 真实可识别的 --model 实参。 */
+export function resolveCliModelArg(provider: ProviderConfig, model: string, discovery?: ProviderModels): string {
+  const clean = model.trim()
+  if (!clean || provider.id !== "codebuddy" || clean.startsWith("custom-local:")) return clean
+  const match = discovery?.models.find((entry) => entry.aliases?.includes(clean) && entry.cliArgId)
+  return match?.cliArgId ?? clean
+}
+
+/** F2: 从 cwd 向上查找到 .git 根或盘根（经 realpath 防 symlink 逃逸），收集项目级配置文件与 mtime/size 指纹。 */
+export interface ProjectConfigInfo {
+  projectRoot: string
+  files: string[]
+  fingerprint: string
+}
+
+const PROJECT_MODEL_CONFIG_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
+  opencode: ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"],
+  codebuddy: [".codebuddy/models.json"],
+}
+
+export async function findProjectConfigRoot(providerId: string, cwd: string | undefined): Promise<ProjectConfigInfo | null> {
+  const candidates = PROJECT_MODEL_CONFIG_CANDIDATES[providerId]
+  if (!candidates || !cwd || !cwd.trim()) return null
+  let current: string
+  try {
+    current = await realpath(path.resolve(cwd))
+  } catch {
+    return null
+  }
+  const foundFiles: string[] = []
+  const metaParts: string[] = []
+  let projectRoot = current
+  for (let depth = 0; depth < 32; depth += 1) {
+    let hitInDir = false
+    for (const rel of candidates) {
+      const full = path.join(current, rel)
+      try {
+        const info = await stat(full)
+        if (info.isFile() && info.size <= 4 * 1024 * 1024) {
+          foundFiles.push(full)
+          metaParts.push(`${full}:${info.mtimeMs}:${info.size}`)
+          hitInDir = true
+        }
+      } catch {
+        /* ignore missing */
+      }
+    }
+    if (hitInDir) projectRoot = current
+    let isGitRoot = false
+    try {
+      await stat(path.join(current, ".git"))
+      isGitRoot = true
+    } catch {
+      /* continue */
+    }
+    if (isGitRoot) break
+    const parent = path.dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  if (!foundFiles.length) return null
+  return {
+    projectRoot,
+    files: foundFiles,
+    fingerprint: createHash("sha1").update(metaParts.join("|")).digest("hex").slice(0, 12),
+  }
+}
+
+/** F2: 严格只读 JSONC 白名单解析项目级模型（仅取 provider.*.models / providers.*.models，绝不读取 apiKey/token/secret）。 */
+async function readProjectOverlayModels(providerId: string, project: ProjectConfigInfo): Promise<ProviderModelOption[]> {
+  const models: ProviderModelOption[] = []
+  const seen = new Set<string>()
+  const push = (entry: ProviderModelOption): void => {
+    if (!entry.id || seen.has(entry.id)) return
+    seen.add(entry.id)
+    models.push(entry)
+  }
+  for (const file of project.files) {
+    const raw = await readConfig(file)
+    const parsed = raw ? parseJson(raw) : undefined
+    if (!isRecord(parsed)) continue
+    const label = `project:${path.basename(file)}`
+    if (providerId === "opencode") {
+      const provs = isRecord(parsed.providers) ? parsed.providers : isRecord(parsed.provider) ? parsed.provider : undefined
+      if (!provs) continue
+      for (const [provName, prov] of Object.entries(provs)) {
+        if (!isRecord(prov) || !isRecord(prov.models)) continue
+        for (const [modelKey, val] of Object.entries(prov.models)) {
+          const mo = isRecord(val) ? val : undefined
+          const rawId = mo ? (cleanModel(mo.id) || cleanModel(mo.model) || cleanModel(mo.slug) || cleanModel(modelKey)) : cleanModel(val)
+          if (!rawId) continue
+          const id = rawId.includes("/") ? rawId : `${provName}/${rawId}`
+          const lim = mo && isRecord(mo.limit) ? mo.limit : undefined
+          const ctx = lim && typeof lim.context === "number" && Number.isFinite(lim.context) && lim.context >= 1024 ? Math.round(lim.context) : undefined
+          push({
+            id,
+            ...(typeof mo?.name === "string" && mo.name.trim() ? { name: mo.name.trim() } : {}),
+            source: label,
+            origin: "user",
+            ...(ctx ? { contextMax: ctx, contextSource: "config" as const } : {}),
+          })
+        }
+      }
+    } else if (providerId === "codebuddy" && Array.isArray(parsed.models)) {
+      for (const entry of parsed.models) {
+        const rawId = modelId(entry)
+        if (!rawId) continue
+        const tagged = rawId.startsWith("custom-local:") ? rawId : `custom-local:${rawId}`
+        push({
+          id: tagged,
+          cliArgId: tagged,
+          ...(tagged !== rawId ? { aliases: [rawId] } : {}),
+          ...(isRecord(entry) && typeof entry.name === "string" ? { name: entry.name } : {}),
+          source: label,
+          origin: "user",
+        })
+      }
+    }
+  }
+  return models
+}
+
+async function discoverModelsFromCommand(provider: ProviderConfig, cwd?: string): Promise<RealtimeModels | null> {
   const argv = provider.commands.models ?? []
   if (!argv.length) return null
   const source = `${provider.executable} ${argv.join(" ")}`
@@ -651,7 +808,12 @@ async function discoverModelsFromCommand(provider: ProviderConfig): Promise<Real
     await refreshPathForModels()
     if (!(await which(executable))) return { models: [], source, error: `未找到可执行文件 ${executable}` }
   }
-  const result = await runCommand(executable, argv, { timeoutMs: REALTIME_MODEL_TIMEOUT_MS, maxOutputBytes: 512 * 1024, env: providerSpawnEnv(provider.id) })
+  const result = await runCommand(executable, argv, {
+    ...(cwd ? { cwd } : {}),
+    timeoutMs: REALTIME_MODEL_TIMEOUT_MS,
+    maxOutputBytes: 512 * 1024,
+    env: providerSpawnEnv(provider.id),
+  })
   if (result.error) return { models: [], source, error: result.error }
   if (result.code !== 0) return { models: [], source, error: `退出码 ${result.code ?? "null"}` }
   const text = provider.id === "codebuddy" && !result.stdout.trim() ? result.stderr : result.stdout
@@ -670,6 +832,8 @@ export interface DiscoverModelsOptions {
   homeDir?: string
   env?: NodeJS.ProcessEnv
   cacheFile?: string
+  /** Optional task cwd for project-level config discovery (never written to global disk bucket). */
+  cwd?: string
   force?: boolean
   cachedOnly?: boolean
   skipRealtime?: boolean
@@ -677,13 +841,15 @@ export interface DiscoverModelsOptions {
 
 const realtimeDiscoveryInflight = new Map<string, Promise<RealtimeModels | null>>()
 const modelSwrInflight = new Map<string, Promise<void>>()
-const realtimeDiscoveryKey = (provider: ProviderConfig, cacheFile?: string): string => `${provider.id}\u0000${cacheFile ?? ""}`
+const projectOverlayCache = new Map<string, { at: number; models: ProviderModelOption[]; detail: string; stale: boolean }>()
+const realtimeDiscoveryKey = (provider: ProviderConfig, cacheFile?: string, scopeKey = ""): string =>
+  `${provider.id}\u0000${cacheFile ?? ""}\u0000${scopeKey}`
 
-function discoverModelsFromCommandShared(provider: ProviderConfig, cacheFile?: string): Promise<RealtimeModels | null> {
-  const key = realtimeDiscoveryKey(provider, cacheFile)
+function discoverModelsFromCommandShared(provider: ProviderConfig, cacheFile?: string, cwd?: string, scopeKey = ""): Promise<RealtimeModels | null> {
+  const key = realtimeDiscoveryKey(provider, cacheFile, scopeKey)
   const existing = realtimeDiscoveryInflight.get(key)
   if (existing) return existing
-  const promise = discoverModelsFromCommand(provider).finally(() => {
+  const promise = discoverModelsFromCommand(provider, cwd).finally(() => {
     if (realtimeDiscoveryInflight.get(key) === promise) realtimeDiscoveryInflight.delete(key)
   })
   realtimeDiscoveryInflight.set(key, promise)
@@ -713,19 +879,67 @@ export async function discoverProviderModels(provider: ProviderConfig, options: 
   const respond = (models: ProviderModelOption[], detail: string, extra: Partial<ProviderModels>): ProviderModels => ({
     providerId: provider.id,
     configuredModel: provider.model || undefined,
-    models: withConfiguredModel(provider, models),
+    models: withConfiguredModel(provider, mergeCustomModels(provider, models)),
     detail,
     ...extra,
   })
 
   if (provider.custom) {
-    return respond([], "自定义 CLI 未配置模型文件路径，可手动输入。", { cached: false, stale: false })
+    return respond([], "自定义 CLI 未配置模型路径，可手动输入", { cached: false, stale: false })
   }
 
   const cached = bucket?.entries.get(provider.id)
   const cooldownUntil = bucket?.cooldownUntil.get(provider.id) ?? 0
   const inCooldown = !options.force && cooldownUntil > now
   const hasRealtimeCommand = (provider.commands.models?.length ?? 0) > 0
+
+  // F2/P1-4: 存在项目级配置文件时独立走内存隔离叠加层，绝不污染全局磁盘桶，
+  // 且严格尊重 skipRealtime / cachedOnly / cooldown 契约，不产生契约外子进程。
+  const project = await findProjectConfigRoot(provider.id, options.cwd)
+  const projectScope = project ? `${project.projectRoot}:${project.fingerprint}` : ""
+  if (project) {
+    const overlayKey = realtimeDiscoveryKey(provider, cacheFile, projectScope)
+    const overlayHit = !options.force ? projectOverlayCache.get(overlayKey) : undefined
+    if (overlayHit && now - overlayHit.at < MODEL_CACHE_TTL_MS && (!overlayHit.stale || options.cachedOnly || options.skipRealtime || inCooldown)) {
+      return respond(overlayHit.models, overlayHit.detail, { cached: true, stale: overlayHit.stale })
+    }
+    const overlayModels = await readProjectOverlayModels(provider.id, project)
+    const baseLocal = await discoverBuiltinModels(provider, home, env)
+    const skipLive = options.skipRealtime === true || options.cachedOnly === true || inCooldown || !hasRealtimeCommand
+    if (skipLive) {
+      const combined = mergeModelLists(
+        cached?.models ?? [],
+        mergeModelLists(overlayModels, baseLocal),
+      )
+      const detail = `项目级配置叠加（${path.basename(project.projectRoot)}）：${combined.length} 个模型${inCooldown ? "（冷却中）" : ""}`
+      return respond(combined, detail, {
+        cached: !!cached,
+        stale: hasRealtimeCommand && !options.skipRealtime,
+      })
+    }
+    const baseRealtime = await discoverModelsFromCommandShared(provider, cacheFile, project.projectRoot, projectScope)
+    const combined = mergeModelLists(
+      baseRealtime?.models ?? [],
+      mergeModelLists(overlayModels, baseLocal),
+    )
+    const isStale = !baseRealtime?.models.length && !!baseRealtime?.error
+    if (bucket && cacheFile && isStale) {
+      bucket.cooldownUntil.set(provider.id, now + MODEL_COOLDOWN_MS)
+      persistBucket(cacheFile, bucket)
+    } else if (bucket && cacheFile && baseRealtime?.models.length) {
+      bucket.cooldownUntil.delete(provider.id)
+      bucket.forcedCooldownUntil.delete(provider.id)
+    }
+    const detail = baseRealtime && baseRealtime.models.length
+      ? `项目级列表（${path.basename(project.projectRoot)}）：${combined.length} 个模型`
+      : `项目级配置叠加（${path.basename(project.projectRoot)}）：${combined.length} 个模型`
+    if (projectOverlayCache.size >= 32) {
+      const oldest = projectOverlayCache.keys().next().value
+      if (oldest) projectOverlayCache.delete(oldest)
+    }
+    projectOverlayCache.set(overlayKey, { at: now, models: combined, detail, stale: isStale })
+    return respond(combined, detail, { cached: false, stale: isStale })
+  }
   const sourcesKey = await modelSourcesKey(provider.id, home, env)
   const cacheFresh = !!cached && now - cached.updatedAt < MODEL_CACHE_TTL_MS && (cached.sourcesKey === undefined || cached.sourcesKey === sourcesKey)
   const liveStale = hasRealtimeCommand && !options.skipRealtime
@@ -740,7 +954,7 @@ export async function discoverProviderModels(provider: ProviderConfig, options: 
     }
     const local = await discoverBuiltinModels(provider, home, env)
     const stale = liveStale && !inCooldown
-    return respond(local, local.length ? `配置/内置快照 ${local.length} 个模型（未缓存实时列表）。` : "未发现模型，可手动输入。", { cached: false, stale })
+    return respond(local, local.length ? `配置快照 ${local.length} 个模型（未缓存实时列表）` : "未发现模型，可手动输入", { cached: false, stale })
   }
 
   if (!options.force && cacheFresh && cached) {
@@ -751,7 +965,7 @@ export async function discoverProviderModels(provider: ProviderConfig, options: 
     const local = await discoverBuiltinModels(provider, home, env)
     const models = mergeModelLists(cached?.models ?? [], local)
     const detail = inCooldown
-      ? `实时模型命令冷却中，回退配置发现（${models.length}个）${cached ? `（缓存${cached.models.length}个 ${cachedAt}）` : ""}`
+      ? `实时命令冷却中，回退配置发现（${models.length}个）${cached ? `（缓存${cached.models.length}个 ${cachedAt}）` : ""}`
       : `发现 ${models.length} 个模型（跳过实时检测${cached ? "，含缓存" : ""}）。`
     return respond(models, detail, cacheMeta)
   }
@@ -839,12 +1053,24 @@ export async function resolveModelSnapshot(
 
 /**
  * Build minimal OPENCODE_CONFIG_CONTENT deep-merging limit.context without modifying user files.
+ * F7: OpenCode >=2.5.1 (e.g. 2.6.7) uses plural "providers"; legacy <2.5.1 (e.g. 1.19.6) uses singular "provider".
  * Returns null (skip injection) rather than clobbering an unparseable existing env JSON.
  */
+function openCodeProvidersRootKey(providerVersion?: string): "providers" | "provider" {
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(providerVersion ?? "")
+  if (!m) return "providers"
+  const major = Number(m[1])
+  const minor = Number(m[2])
+  const patch = Number(m[3] ?? 0)
+  if (major < 2 || (major === 2 && (minor < 5 || (minor === 5 && patch < 1)))) return "provider"
+  return "providers"
+}
+
 export function buildOpenCodeConfigInjection(input: {
   model: string
   contextMax?: number
   existing?: string
+  providerVersion?: string
 }): Record<string, string> | null {
   if (typeof input.contextMax !== "number" || !Number.isFinite(input.contextMax) || input.contextMax < 1024) return null
   const slash = input.model.indexOf("/")
@@ -860,8 +1086,9 @@ export function buildOpenCodeConfigInjection(input: {
       return null
     }
   }
+  const rootKey = openCodeProvidersRootKey(input.providerVersion)
   let cur = base
-  for (const key of ["providers", input.model.slice(0, slash), "models", input.model.slice(slash + 1), "limit"]) {
+  for (const key of [rootKey, input.model.slice(0, slash), "models", input.model.slice(slash + 1), "limit"]) {
     const next = cur[key]
     if (next !== undefined && !isRecord(next)) return null
     const copy = next === undefined ? {} : { ...next }
@@ -879,49 +1106,60 @@ export function buildOpenCodeContextEnv(input: {
   enabled: boolean
   modelSnapshot?: TaskModelSnapshot
   existing?: string
+  providerVersion?: string
 }): Record<string, string> {
   if (input.providerId !== "opencode" || !input.standalone || !input.enabled) return {}
   const snap = input.modelSnapshot
   if (!snap || snap.contextSource !== "user" || typeof snap.contextMax !== "number") return {}
-  return buildOpenCodeConfigInjection({ model: snap.model, contextMax: snap.contextMax, existing: input.existing }) ?? {}
+  return buildOpenCodeConfigInjection({
+    model: snap.model,
+    contextMax: snap.contextMax,
+    existing: input.existing,
+    providerVersion: input.providerVersion,
+  }) ?? {}
 }
 
 export async function assertProviderModelKnown(
   provider: ProviderConfig,
   model: string,
-  options: { cacheFile?: string; cache?: Map<string, ProviderModels>; homeDir?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { cacheFile?: string; cache?: Map<string, ProviderModels>; homeDir?: string; env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): Promise<void> {
   if (!model || provider.custom) return
+  // F6: 显式登记在 customModels 中的模型无条件通过白名单校验
+  if (provider.customModels?.includes(model)) return
+  const cacheKey = options.cwd ? `${provider.id}\u0000${options.cwd}` : provider.id
   const discover = (force: boolean): Promise<ProviderModels> =>
-    discoverProviderModels(provider, { cacheFile: options.cacheFile, homeDir: options.homeDir, env: options.env, force, cachedOnly: !force })
+    discoverProviderModels(provider, { cacheFile: options.cacheFile, homeDir: options.homeDir, env: options.env, cwd: options.cwd, force, cachedOnly: !force })
   const reject = (): never => {
     throw new Error(`模型 "${model}" 不在 ${provider.name} 的本机模型列表中。请在设置页重新选择或确认模型 ID；插件不会静默改用其他模型。`)
   }
-  let discovery = options.cache?.get(provider.id)
+  let discovery = options.cache?.get(cacheKey)
   if (!discovery) {
     discovery = await discover(false)
-    options.cache?.set(provider.id, discovery)
+    options.cache?.set(cacheKey, discovery)
   }
-  if (!discovery.stale && discovery.models.some((entry) => entry.origin !== "configured" && entry.id === model)) return
+  if (!discovery.stale && discovery.models.some((entry) => entry.origin !== "configured" && modelOptionMatches(entry, model))) return
 
   const bucket = options.cacheFile ? await ensureBucketLoaded(options.cacheFile) : null
   const persist = () => { if (bucket && options.cacheFile) persistBucket(options.cacheFile, bucket) }
   const known = (list: ProviderModels) => list.models.filter((entry) => entry.origin !== "configured")
-  const notListed = (list: ProviderModels) => { const k = known(list); return k.length > 0 && !k.some((entry) => entry.id === model) }
-  const cooldownKey = realtimeDiscoveryKey(provider, options.cacheFile)
-  const forcedCooldownUntil = Math.max(forcedDiscoveryRetryAt.get(cooldownKey) ?? 0, bucket?.forcedCooldownUntil.get(provider.id) ?? 0)
+  const notListed = (list: ProviderModels) => { const k = known(list); return k.length > 0 && !k.some((entry) => modelOptionMatches(entry, model)) }
+  const cooldownKey = realtimeDiscoveryKey(provider, options.cacheFile, options.cwd ?? "")
+  const forcedCooldownUntil = Math.max(forcedDiscoveryRetryAt.get(cooldownKey) ?? 0, options.cwd ? 0 : (bucket?.forcedCooldownUntil.get(provider.id) ?? 0))
   let live: ProviderModels | undefined
   if (forcedCooldownUntil <= Date.now()) {
     live = await discover(true)
-    options.cache?.set(provider.id, live)
+    options.cache?.set(cacheKey, live)
     if (live.stale) {
       const until = Date.now() + FORCED_DISCOVERY_COOLDOWN_MS
       forcedDiscoveryRetryAt.set(cooldownKey, until)
-      bucket?.forcedCooldownUntil.set(provider.id, until)
-      persist()
+      if (!options.cwd) {
+        bucket?.forcedCooldownUntil.set(provider.id, until)
+        persist()
+      }
     } else {
       forcedDiscoveryRetryAt.delete(cooldownKey)
-      if (bucket?.forcedCooldownUntil.delete(provider.id)) persist()
+      if (!options.cwd && bucket?.forcedCooldownUntil.delete(provider.id)) persist()
     }
   }
   if (live && !live.stale) {
@@ -929,6 +1167,6 @@ export async function assertProviderModelKnown(
     return
   }
   // Realtime unavailable: trust config/builtin only, never stale disk cache.
-  const localOnly = await discoverProviderModels(provider, { homeDir: options.homeDir, env: options.env, skipRealtime: true })
+  const localOnly = await discoverProviderModels(provider, { homeDir: options.homeDir, env: options.env, cwd: options.cwd, skipRealtime: true })
   if (notListed(localOnly)) reject()
 }

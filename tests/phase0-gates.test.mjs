@@ -127,16 +127,16 @@ test("bench parses valid arguments and keeps an absent limit distinct from expli
   assert.ok(valid.output.endsWith("metrics-after.json"))
 })
 
-test("check budget constants stay pinned to the 0.28.0 hard budgets and mirror architecture.json/package.json", async () => {
+test("check budget constants stay pinned to the 0.29.0 hard budgets and mirror architecture.json/package.json", async () => {
   assert.equal(SRC_LINE_LIMIT, 57600)
   assert.equal(SRC_BYTES_BASELINE, 1650000)
   assert.equal(SRC_BYTES_LIMIT, Math.floor(1650000 * 1.38))
   assert.equal(SERVER_LIMIT, 420 * 1024)
-  assert.equal(APP_JS_LIMIT, 230 * 1024)
-  assert.equal(APP_JS_WARN_LIMIT, 215_040)
+  assert.equal(APP_JS_LIMIT, 250 * 1024)
+  assert.equal(APP_JS_WARN_LIMIT, 235_520)
   assert.equal(APP_CSS_LIMIT, 57_344)
   assert.equal(APP_CSS_WARN_LIMIT, Math.floor(57_344 * 0.9))
-  assert.equal(DIST_TOTAL_LIMIT, 737_280)
+  assert.equal(DIST_TOTAL_LIMIT, 798_720)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
   const archPath = path.join(root, "docs/agent/architecture.json")
   if (existsSync(archPath)) {

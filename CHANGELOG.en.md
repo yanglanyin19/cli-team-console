@@ -4,6 +4,20 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [Unreleased]
+
+> The following changes are implemented in the current working tree (**version intentionally kept at `0.28.0`**).
+
+### Added & Improved
+- **OpenCode ACP Transport (4 Switches Preserved)**: Replaced the detached `opencodeDaemonPool` switch with user-facing `opencodeAcpTransport` (default OFF; reuses `opencode acp` stdio via `AcpHotPool` with explicit headless fallback).
+- **Exact Session Concurrency & Drift Guard**: Concurrent follow-ups with distinct non-empty `providerSessionId` stay `native`; headless (including `startup_args` retry) and ACP (including hot reuse) never overwrite the original binding on session ID drift, recording `driftedSessionId`, `session_id_drifted`, and receipt warnings instead.
+- **ACP Fail-Closed Red Lines**: Explicit model unavailability/switch failure throws `AcpModelUnavailableError` instead of silently falling back to the default model; `loadSession` failure refuses to silently call `newSession()`.
+- **External Model Stability**: OpenCode walks up to the `.git` root for read-only JSONC model overlays (never reading secrets, never polluting the global disk bucket, honoring `skipRealtime`/`cachedOnly`/cooldown); CodeBuddy maps `custom-local:<id>` and unprefixed aliases bidirectionally; validated `customModels` is merged across all realtime CLIs with a Settings input; `OPENCODE_CONFIG_CONTENT` branches plural `providers` (`>=2.5.1`/default) vs singular `provider` (`<2.5.1`).
+- **Execution Receipt & Evidence Matrix**: Added `ExecutionReceipt` (persisted via `store-codec.ts` and refreshed on ACP hot reuse) plus `evidenceTier` in `team_doctor`.
+- **Antigravity (`agy 1.6.4`) Stability Fixes**: Strips known harmless stderr warnings (including ANSI escapes) to restore OD-11 `--no-server` retry in `read` mode; allows a single 1.2s backoff retry on zero-side-effect `loadCodeAssist: EOF`; enriches MCP denial errors with `extraAllowMcp`/ACP hints.
+- **UI & Isolation Upgrades**: Minimal pure-DOM zero-`innerHTML` Markdown renderer (fenced code blocks + dual-path copy with failure feedback, inline code, headings, lists), `content-visibility: auto` on settled turns, `executionReceipt` badge, 6 outer `safeRun` guards, snapshot `degradedModules` banner, attention inbox chips with `↑↓/Enter` and keyed DOM patch, and extended command palette actions.
+- **Budget Sync**: Raised single-source limits to `dist <= 798,720B` (780KiB) and `app.js <= 256,000B` (warn `235,520B`); `app.css` remains `<= 57,344B` (warn `51,609B`).
+
 ## [0.28.0] - 2026-12-27
 
 ### Hotfixes Merged (H1–H4)

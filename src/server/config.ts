@@ -74,7 +74,7 @@ export function defaultProviders(): Record<string, ProviderConfig> {
   return providers
 }
 
-const LEGACY_STRIPPED_KEYS = new Set(["wsl", "wslCliBridge"])
+const LEGACY_STRIPPED_KEYS = new Set(["wsl", "wslCliBridge", "opencodeDaemonPool"])
 
 function stripLegacyKeys<T extends Record<string, unknown>>(raw: T): T {
   const out: Record<string, unknown> = { ...raw }
@@ -336,6 +336,25 @@ function normalizePermissionPolicy(raw: unknown): ProviderPermissionPolicy | und
   return policy
 }
 
+/** F6: 严格校验用户登记的自定义模型 ID（<=64 项、去重、1..160 字符、拒前导 `-`/空白/控制字符）。 */
+const CUSTOM_MODEL_BAD_RE = /[\s\u0000-\u001f\u007f]/
+export function normalizeCustomModels(raw: unknown, fallback?: string[]): string[] | undefined {
+  if (raw === undefined) return fallback?.length ? [...fallback] : undefined
+  if (!Array.isArray(raw)) return fallback?.length ? [...fallback] : undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== "string") continue
+    const trimmed = item.trim()
+    if (!trimmed || trimmed.length > 160 || trimmed.startsWith("-") || CUSTOM_MODEL_BAD_RE.test(trimmed)) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= 64) break
+  }
+  return out.length ? out : undefined
+}
+
 export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderConfig): ProviderConfig | null {
   if (!isRecord(raw)) return fallback ? { ...fallback, commands: { ...fallback.commands } } : null
   const base = fallback ?? {
@@ -361,6 +380,7 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
   // Built-in providers take install/update/executable/links from catalog; user prefs are preserved.
   const executable = catalogEntry ? catalogEntry.executable : (asString(raw.executable, base.executable).trim() || base.executable)
   const mco = normalizeModelContextOverrides(raw.modelContextOverrides, base.modelContextOverrides)
+  const customModels = normalizeCustomModels(raw.customModels, base.customModels)
   const sliceStr = (v: unknown, fb: string | undefined, max: number) => asString(v, fb ?? "").slice(0, max)
   const provider: ProviderConfig = {
     id,
@@ -386,6 +406,7 @@ export function normalizeProvider(id: string, raw: unknown, fallback?: ProviderC
       ? { opencodeStandalone: raw.opencodeStandalone !== undefined ? raw.opencodeStandalone === true : base.opencodeStandalone === true }
       : {}),
     ...(mco ? { modelContextOverrides: mco } : {}),
+    ...(customModels ? { customModels } : {}),
   }
   for (const k of ["installUrl", "homepageUrl", "updateUrl"] as const) {
     provider[k] = (catalogEntry ? catalogEntry[k] : asString(raw[k], base[k])).slice(0, 1024)
@@ -531,21 +552,7 @@ export async function backupConfigFile(configFile: string, at = new Date()): Pro
   return target
 }
 
-const configPatchKeys = new Set([
-  "selectionMode",
-  "maxParallel",
-  "maxParallelPerProvider",
-  "defaultView",
-  "dialogLayout",
-  "chatSendKey",
-  "watchdog",
-  "trustedSkillDirectories",
-  "appearance",
-  "featureOverrides",
-  "providers",
-  "members",
-  "conductorProviderId",
-])
+const configPatchKeys = new Set("selectionMode,maxParallel,maxParallelPerProvider,defaultView,dialogLayout,chatSendKey,watchdog,trustedSkillDirectories,appearance,featureOverrides,providers,members,conductorProviderId".split(","))
 
 function bad(message: string): never { throw new Error(message) }
 
