@@ -4,9 +4,7 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
-## [Unreleased]
-
-> The following changes are implemented in the current working tree (**version intentionally kept at `0.28.0`**).
+## [0.29.0] - 2026-12-29
 
 ### Added & Improved
 - **OpenCode ACP Transport (4 Switches Preserved)**: Replaced the detached `opencodeDaemonPool` switch with user-facing `opencodeAcpTransport` (default OFF; reuses `opencode acp` stdio via `AcpHotPool` with explicit headless fallback).

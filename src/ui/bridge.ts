@@ -230,7 +230,7 @@ export class HostBridge {
       "ui/initialize",
       {
         protocolVersion: PROTOCOL_VERSION,
-        appInfo: { name: "cli-team-console", version: "0.28.0" },
+        appInfo: { name: "cli-team-console", version: "0.29.0" },
         appCapabilities: {
           tools: { listChanged: false },
         },

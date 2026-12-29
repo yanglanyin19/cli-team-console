@@ -4,9 +4,7 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
-## [Unreleased]
-
-> 以下改动已合入当前工作区并经本地校验（**尚未升版，包版本仍保持 `0.28.0`**）。
+## [0.29.0] - 2026-12-29
 
 ### 新增与改进
 - **OpenCode ACP 通道与 4 开关对齐**：以 `opencodeAcpTransport`（默认关闭、用户可见，开启后复用 `opencode acp` stdio 热会话池，失败显式回退）替代已解绑的 `opencodeDaemonPool`，开关总数保持 4。

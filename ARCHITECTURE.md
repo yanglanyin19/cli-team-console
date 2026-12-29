@@ -1,8 +1,8 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.28.0）
+# 架构说明（0.29.0）
 
-## 0.29.0 已落地规划变更（未升版，基线仍为 0.28.0）
+## 0.29.0 核心变更摘要
 
 - **安全红线与续接稳态（M1）**：ACP 显式模型不可用/设置失败抛 `AcpModelUnavailableError`（fail-closed，严禁静默换默认模型）；`loadSession` 失败严禁静默 `newSession()`；F1 改为 `hasConcurrentSameSession()`（仅在非空且共享同一 `providerSessionId` 时降级 `context`），并在覆写前做漂移检测（保留原 `providerSessionId`、写入 `driftedSessionId` 与 `session_id_drifted`）；根治 `agy 1.6.4` 三大问题（`stripHarmlessAgyStderrWarnings()` 恢复 OD-11、`shouldRetryAntigravityTransientEof()` 1.2s 单次退避重试、MCP 拒绝附加 `extraAllowMcp`/ACP 操作指引）。
 - **外接模型稳态与执行回执（M2）**：F2 支持 `findProjectConfigRoot()` + `cwd` 感知实时发现 + 严格只读 JSONC 叠加（绝不读 `apiKey`、不污染全局磁盘桶，严格尊重 `skipRealtime`/`cachedOnly`/冷却）；F3 CodeBuddy 保留 `custom-local:<id>` 为 `cliArgId` 并双向兼容原名 `aliases`；F6 新增校验后的 `customModels`（拒绝前导 `-`/空白/控制字符，不提供 `allowUnlistedModels` 透传开关，未知字段由 `normalizeProvider` 忽略）全 CLI 合并放行；F7 `buildOpenCodeConfigInjection` 按 `providerVersion` 分派（默认/`>=2.5.1` 复数 `providers`，`<2.5.1` 单数 `provider`）；新增 `ExecutionReceipt` 权威执行回执（经 `store-codec.ts` 持久化白名单保留）与 `evidenceTierOf()` 能力矩阵分级（透出至 `team_doctor`）。
