@@ -12,6 +12,7 @@ import { buildSnapshotAvatarsWithPocket } from "../avatars.js"
 import { computeApprovalBatchDigest } from "../approval-policy.js"
 import { collectPendingSeed } from "../task-approvals.js"
 import { featureFlags } from "../features.js"
+import { healthMapWithReaperGuard } from "../health.js"
 import { recordMetric } from "../metrics.js"
 import { saveSnapshotCache } from "../snapshot-cache.js"
 import { serverIdentity } from "../process-identity.js"
@@ -19,6 +20,7 @@ import { skillCatalogEntries } from "../skills.js"
 import { buildTakeoverRelay, validateTakeoverTarget } from "../task-recovery.js"
 import type { DelegateResult, RequestContext } from "../tasks.js"
 import { taskSummary } from "../tasks.js"
+export { REAPER_EPOCH } from "../runtime/circuit-breaker.js"
 import { buildFlowDiagnostics } from "../../shared/flow-projection.js"
 import { listPlaybooks, buildPlaybookDelegateInput } from "../../shared/playbooks.js"
 import { publicTask } from "../store.js"
@@ -186,7 +188,7 @@ async function buildSnapshot(
     config: deps.store.config,
     runs,
     tasks: taskList,
-    health: deps.store.health,
+    health: healthMapWithReaperGuard(deps.store.health),
     installJobs: deps.health.listInstallJobs(40),
     flowDiagnostics: buildFlowDiagnostics(visible, runs.flatMap((run) => run.taskIds)),
     ...(deltaOptions?.standaloneMode ? { standaloneMode: true } : {}),

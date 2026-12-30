@@ -45,6 +45,7 @@ import { validateCwd, WorkspaceEditQueue } from "./runtime/workspace-guard.js"
 import { AcpHotPool, acpHotPool } from "./runtime/acp-pool.js"
 import { CircuitBreaker, circuitBreaker } from "./runtime/circuit-breaker.js"
 import { OrphanReaper } from "./runtime/orphan-reaper.js"
+import { ChildLedger, childLedgerEnabled } from "./runtime/child-ledger.js"
 import { ev, assertPlainText, formatError, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 const E = ev
@@ -67,31 +68,44 @@ export class TaskManager {
   private readonly acpPool: AcpHotPool
   private readonly breaker: CircuitBreaker
   private readonly orphanReaper: OrphanReaper
+  private readonly childLedger: ChildLedger
 
   constructor(
     store: Store,
     health: HealthService,
-    options: { acpPool?: AcpHotPool; circuitBreaker?: CircuitBreaker; startOrphanReaper?: boolean } = {},
+    options: { acpPool?: AcpHotPool; circuitBreaker?: CircuitBreaker; startOrphanReaper?: boolean; childLedger?: ChildLedger } = {},
   ) {
     this.store = store
     this.health = health
     this.acpPool = options.acpPool ?? acpHotPool
     this.breaker = options.circuitBreaker ?? circuitBreaker
+    this.childLedger = options.childLedger ?? new ChildLedger({ dataDir: store.paths.data })
     const reaperStartedAt = Date.now()
     this.orphanReaper = new OrphanReaper({
       acpPool: this.acpPool,
       getActiveChildren: () => [...this.r.values()].map((rt) => rt.child).filter((c): c is ChildProcess => !!c),
       getActivePids: () => [...this.r.values()].map((rt) => rt.acp?.runner.pid()),
       sweep: async (whitelist) => {
-        const exclude = [...whitelist]
+        // Never sweep live whitelisted PIDs as roots: whitelist is exclude-only.
+        const excludePids = [...whitelist]
         await Promise.all(
           Object.values(this.store.config.providers)
             .filter((provider) => provider.enabled)
-            .map((provider) => sweepProviderOrphanPids(provider, exclude, reaperStartedAt, 800).catch(() => undefined)),
+            .map((provider) => sweepProviderOrphanPids(provider, [], reaperStartedAt, 800, excludePids).catch(() => undefined)),
         )
       },
     })
     if (options.startOrphanReaper !== false) this.orphanReaper.start()
+    if (childLedgerEnabled()) {
+      const bootLedgerTimer = setTimeout(() => {
+        if (this.store.isReadOnly()) return
+        const excludePids = [...this.r.values()]
+          .flatMap((rt) => [rt.child?.pid, rt.acp?.runner.pid()])
+          .filter((pid): pid is number => typeof pid === "number" && pid > 0)
+        void this.childLedger.sweepDeadOwnerChildren({ excludePids }).catch(() => undefined)
+      }, 50)
+      bootLedgerTimer.unref?.()
+    }
     this.recovery = new TaskRecovery(store, () => this.pump(), (taskId) => this.rR(taskId))
     this.e = new TaskExecutor({
       store,
@@ -102,6 +116,7 @@ export class TaskManager {
       isShuttingDown: () => this.s,
       runtimeFor: (taskId) => this.rF(taskId),
       consumeContext: (taskId) => this.recovery.consumeContext(taskId),
+      childLedger: this.childLedger,
     })
   }
 
@@ -666,13 +681,13 @@ export class TaskManager {
     if (this.s) return
     this.s = true
     this.orphanReaper.stop()
+    // One unified 1700ms sub-budget across pre-kill persist, tree cleanup and final flush.
+    const shutdownDeadline = Date.now() + 1700
     const mainReason = "MCP Server 已停止，任务中断（不会自动恢复）"
     const unfinished: TeamTask[] = []
     const pending: ChildProcess[] = []
     const activeAcps: Array<NonNullable<TaskRuntime["acp"]>> = []
     const warmRunners: Array<NonNullable<TaskRuntime["warmAcp"]>["runner"]> = []
-    const orphanSweeps: Array<Promise<void>> = []
-    const sweepStart = Date.now()
 
     for (const task of this.store.listTasks()) {
       if (isTerminal(task.status)) continue
@@ -680,14 +695,7 @@ export class TaskManager {
       const runtime = this.rF(task.id)
       runtime.interruptReason = mainReason
       runtime.cancelRequested = true
-      if (runtime.child) {
-        pending.push(runtime.child)
-        if (runtime.child.pid) {
-          orphanSweeps.push(
-            sweepProviderOrphanPids(this.store.config.providers[task.providerId], [runtime.child.pid], sweepStart, 800),
-          )
-        }
-      }
+      if (runtime.child) pending.push(runtime.child)
     }
     for (const runtime of this.r.values()) {
       const activeAcp = runtime.acp
@@ -707,7 +715,6 @@ export class TaskManager {
     const raceDeadline = (work: Promise<unknown>, ms: number): Promise<boolean> =>
       new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(false), ms)
-        timer.unref?.()
         const done = (): void => {
           clearTimeout(timer)
           resolve(true)
@@ -716,8 +723,12 @@ export class TaskManager {
       })
 
     // Mark interrupted and persist state BEFORE killing trees so terminal status is never lost.
-    await Promise.all(unfinished.map((task) => this.e.finalizeInterrupted(task, this.rF(task.id)).catch(() => {})))
-    await this.store.flushAll().catch(() => {})
+    await raceDeadline(
+      Promise.all(unfinished.map((task) => this.e.finalizeInterrupted(task, this.rF(task.id)).catch(() => {})))
+        .then(() => this.store.flushAll())
+        .catch(() => {}),
+      Math.max(0, shutdownDeadline - Date.now()),
+    )
 
     const acpCloses: Array<Promise<unknown>> = []
     for (const acp of activeAcps) {
@@ -732,20 +743,23 @@ export class TaskManager {
       )
     }
 
+    // Tree kill uses TTL-cached single-flight listWindowsProcesses internally (no 8x CIM sweeps).
+    const remaining = shutdownDeadline - Date.now()
+    const treeGraceMs = remaining > 0 ? Math.min(800, remaining) : 0
     const cleaned = await raceDeadline(
       Promise.all([
-        ...pending.map((child) => killProcessTree(child, 800).catch(() => {})),
+        ...pending.map((child) => killProcessTree(child, treeGraceMs).catch(() => {})),
         ...acpCloses,
         this.acpPool.closeAll(800).catch(() => {}),
-        ...orphanSweeps,
       ]),
-      1200,
+      Math.max(0, shutdownDeadline - Date.now()),
     )
     if (!cleaned) {
       for (const task of unfinished) {
         this.store.appendEvent(task.id, ev("status", "system", "关闭超时，进程树清理未完全核实", { kind: "shutdown_unverified" }))
       }
     }
-    await raceDeadline(this.store.flushAll().catch(() => {}), 250)
+    await raceDeadline(this.store.flushAll().catch(() => {}), Math.max(0, shutdownDeadline - Date.now()))
+    await raceDeadline(this.childLedger.flush().catch(() => {}), Math.max(0, shutdownDeadline - Date.now()))
   }
 }

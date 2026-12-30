@@ -4,6 +4,17 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.30.0] - 2026-12-30
+
+### Added & Fixed
+- **P0-0 `sweepOrphans` / `OrphanReaper` Protection**: Split `{ rootPids, excludePids }` contract, always skipping self and active whitelists, disabling global `byName` sweeps by default, and rejecting `startedAt <= 0 / NaN` on both `byName` and `byParent`. `OrphanReaper` 30s ticks and task `finally` exits no longer kill live sibling or user-launched `agy.exe` processes.
+- **OpenCode 2.6.7 ACP Fixes**: Allow `authMethods: []` and tighten word-bound auth regex; preserve `configOptions.currentValue` and derive mode/model; map `edit` mode to `build` fail-closed (`CLI_TEAM_ACP_OPENCODE_LEGACY_PREFS=1` rollback); skip `session/set_model` when a `model` configOption exists; silence metadata update frames; omit `additionalDirectories`; bound `session/close` to `<=250ms` with re-entry guard.
+- **Shutdown Budget, Child Ledger & Parent Watchdog**: Removed `.unref()` from `raceDeadline` and `hardTimeout` with a unified 1700ms dynamic shutdown sub-budget; added `<data>/runtime/children.json` bidirectional ledger (`0o600`, `CLI_TEAM_CHILD_LEDGER=0` rollback) verifying dead/reused owner, `startedAtIso` (±2s), and `exePath`; `killProcessTree` snapshots and verifies Windows descendants; `startParentWatchdog` implements D1 (`2×ESRCH`, `EPERM` alive, one-shot startup sanity check, standalone strictly opt-in via `--watch-ppid`/`CTC_PARENT_PID`).
+- **Hot-Path Performance & Dead Code Removal**: Memoized `pluginRoot()` and `recentWorkspaceRoots` (with injectable `{ tmpRoot }`), lowering 15-task `warmSnapshotMedianMs` from 2.61ms to 0.75ms; single-pass `session-store.ts` normalization; deleted dead `src/server/opencode-daemon.ts` and its tests.
+- **UI Resilience, Light-Palette AA & Readability**: Upgraded `safeRun`/`render()` to offscreen atomic swap with visible fallback and removed dead `dataset.optics`; separated `--ok-ink`/`--warn-ink`/`--danger-ink` and tuned light-palette `--accent: #4858d6; --accent-ink: #ffffff` for WCAG AA; styled 5 missing live classes and fixed `.optical-degrade-banner` positioning; added pure-DOM GFM pipe tables in `markdown.ts` (zero `innerHTML`, zero auto-linking); added 320px/440px `.topbar` element-level overflow checks.
+- **Delivery Trust & Role Independence**: Deduplicated `playbooks.ts` providers, blocked single-CLI self-review/PK, differentiated 3 review perspectives, and enforced `reviewer != author`; surfaced single-source read-only `DONE/UNCERTAIN/FAIL` delivery verdict badges (`computeDeliveryVerdict`); routed `recoveredOnStartup` receipts to `previewTakeover`/`takeoverTask` and relabeled retry as "重新运行"; added concise Antigravity headless `read` MCP guard without silent prompt truncation; added `REAPER_EPOCH` defensive invalidation and non-intrusive `retestPending: true` badge.
+- **Gates & Test Hygiene**: Synced `package-lock.json` to `0.29.0` with a `scripts/check.mjs` lock-sync check; updated `APP_CSS_WARN_LIMIT` to `53,000B` (D3; hard cap remains `57,344B`); fixed T3.2/T3.3/T3.4 deterministically and added `tests/v030-roadmap-gates.test.mjs`.
+
 ## [0.29.0] - 2026-12-29
 
 ### Added & Improved

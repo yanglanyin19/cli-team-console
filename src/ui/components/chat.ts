@@ -8,7 +8,7 @@ import{isTaskActive,sessionScope}from"../model.js"
 import{buildStickyApprovalBar,collectStickyApprovalItems}from"./flow.js"
 import{planStreamUpdate}from"../stream-diff.js"
 import{buildHostIsolationBanner,buildTokenHud,cliErrorNote,isHostOwnedInStandalone,isRateLimitTask}from"./shared.js"
-import{buildTaskRecoveryBar,buildWatchdogPromptBar,type TakeoverPreviewData}from"./task-session.js"
+import{buildDeliveryVerdictBadge,buildTaskRecoveryBar,buildWatchdogPromptBar,hasCrashRecoveryEvent,type TakeoverPreviewData}from"./task-session.js"
 import{detectSlashToken,filterSlashItems,slashSkillItems,type SlashItemView}from"../slash.js"
 import{createTeamComposerBar,type TeamComposerBarController,type WorkerOverridePatch}from"./conductor-bar.js"
 import{renderSafeMarkdown}from"./markdown.js"
@@ -203,7 +203,7 @@ resolveEditConfirm(kind:"once"|"session"|"always"|"cancel"){const s=this;s.mode=
 onSwitchProvider(nextId:string){const s=this;s.providerId=nextId;const p=s.app.providers.find(x=>x.id===nextId);s.model=p?.model??"";s.effort=p?.reasoningEffort??"";s.context=p?.contextWindow??"";s.resourcesSig="";s.loadModels();s.requestResources();s.syncCli();s.syncCwd();s.syncParams();s.syncResources();s.syncBanner();s.syncComposer()}
 syncSelected(){const s=this,t=s.task();if(!t){s.syncedTaskKey="";if(!s.providerId)s.providerId=s.app.providers.find(p=>p.enabled)?.id??"";return}if(s.syncedTaskKey===t.id)return;s.syncedTaskKey=t.id;s.providerId=t.providerId||s.providerId;s.mode=t.mode;s.cwd=t.cwd||s.cwd;s.model=t.model||"";s.effort=t.reasoningEffort??"";s.context=t.contextWindow??"";s.loadModels()}
 syncSessions(){const s=this,all=s.scoped().filter(t=>t.events.length>0||t.id===s.selectedTaskId),ts=s.showDelegateTasks?all:all.filter(t=>t.origin==="chat"||t.id===s.selectedTaskId);sync(s.sessionSelect,[["",ts.length?"新对话":"暂无"],...ts.map(t=>[t.id,t.title.slice(0,24)] as Opt)],s.selectedTaskId??"")}
-syncCli(){const s=this,en=s.app.providers.filter(p=>p.enabled);if(!en.some(p=>p.id===s.providerId))s.providerId=en[0]?.id??"";sync(s.providerSelect,en.map(p=>[p.id,p.name||p.id]),s.providerId,!en.length);sync(s.modeSelect,[["read","只读"],["edit","可写"]],s.mode);s.providerHint.hidden=en.length>0}
+syncCli(){const s=this,en=s.app.providers.filter(p=>p.enabled),h=s.snap.health;if(!en.some(p=>p.id===s.providerId))s.providerId=en[0]?.id??"";sync(s.providerSelect,en.map(p=>[p.id,`${p.name||p.id}${h[p.id]?.retestPending?" · 待复测":""}`]),s.providerId,!en.length);sync(s.modeSelect,[["read","只读"],["edit","可写"]],s.mode);s.providerHint.hidden=en.length>0}
 syncCwd(){
 const s=this,seen=new Set<string>(),roots:string[]=[]
 const push=(r?:string)=>{const v=(r??"").trim();if(!v)return;const k=v.toLowerCase();if(!seen.has(k)){seen.add(k);roots.push(v)}}
@@ -285,8 +285,10 @@ if(k===s.bannerKey)return;s.bannerKey=k;s.banner.replaceChildren()
 if(!t){s.banner.append(span("chat-badge is-idle","新对话"));s.banner.dataset.resume="none";return}
 const m=t.resumeMode;s.banner.dataset.resume=m
 s.banner.append(span("chat-badge",m==="native"?"原生":"摘要"),span("chat-banner-meta is-tabular",t.providerName||t.providerId),buildContextBudgetBar(t))
+const vd=buildDeliveryVerdictBadge(t);if(vd)s.banner.append(vd)
+if(s.snap.health[t.providerId]?.retestPending){const rp=span("retest-pending-pill","待复测");rp.dataset.retestPending=t.providerId;rp.title="该 CLI 健康信息待复测，仍可正常选择使用";s.banner.append(rp)}
 if(ho)s.banner.append(buildHostIsolationBanner())
-if(t.status==="cancelled"||isRateLimitTask(t)||t.status==="failed"&&s.snap.features?.taskWatchdog)s.banner.append(buildTaskRecoveryBar(s.app,t))
+if(hasCrashRecoveryEvent(t)||t.status==="cancelled"||isRateLimitTask(t)||t.status==="failed"&&s.snap.features?.taskWatchdog)s.banner.append(buildTaskRecoveryBar(s.app,t))
 }
 syncApprovals(){
 const s=this,it=collectStickyApprovalItems(s.scoped()),wd=s.scoped().filter(t=>t.watchdogPrompt),key=it.map(i=>i.id).join()+wd.map(t=>t.id).join()

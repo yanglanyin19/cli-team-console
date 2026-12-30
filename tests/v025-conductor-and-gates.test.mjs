@@ -9,8 +9,6 @@
  *   HEAD support, Origin evil.com -> 403, idle session untouched.
  * - Health updater preflight: missing binary fails fast without mutating config or
  *   clearing probeFailures; WSL update fails fast with guidance.
- * - OpenCode daemon stopgap: delay() wakes immediately on exited child; ensureSlot()
- *   never kills busy (inUse > 0) daemon on probe timeout.
  * - Store composite signature: same-second utimes directory mtime detects external
  *   create/delete of task JSON files.
  */
@@ -354,7 +352,7 @@ test("transport matrix rejects invalid --mode, keeps --mode=mcp on stdio, and ex
   assert.equal(healthJson.ok, true)
   assert.equal(healthJson.ready, true)
   assert.equal(healthJson.mode, "standalone")
-  assert.equal(healthJson.version, "0.29.0")
+  assert.equal(healthJson.version, "0.30.0")
   assert.equal(typeof healthJson.uptimeMs, "number")
   assert.equal("sessionActive" in healthJson, false, "must not expose sessionActive unauthenticated")
 
@@ -404,54 +402,6 @@ test("updater preflight fails fast on missing binary and preserves probeFailures
     assert.ok(health.probeFailures.has("opencode"), "failed update must not clear probe backoff")
   } finally {
     await store.releaseWriterLock()
-  }
-})
-
-test("opencode-daemon never kills busy slot (inUse > 0) on probe timeout and wakes on exited child", async () => {
-  const daemonMod = await bundleMod("daemon-v025", "src/server/opencode-daemon.ts")
-  const { EventEmitter } = await import("node:events")
-  let killed = false
-  const ws = await mkdtemp(path.join(tmpRoot, "daemon-busy-"))
-  const spawnFn = () => {
-    const child = new EventEmitter()
-    child.pid = 999999
-    child.exitCode = 1
-    child.signalCode = null
-    child.kill = () => { killed = true; return true }
-    return child
-  }
-  const pool = new daemonMod.OpenCodeDaemonPool({ spawnFn, startupTimeoutMs: 500, idleTimeoutMs: 60_000, maxDaemons: 1 })
-  try {
-    const t0 = Date.now()
-    const failLease = await pool.acquire(ws)
-    assert.ok(Date.now() - t0 < 400, "exited child must fail fast instead of waiting full startup timeout")
-    assert.equal(failLease.url, "")
-
-    // Inject a busy unresponsive slot and ensure acquire falls back WITHOUT killing it.
-    const fakeChild = new EventEmitter()
-    fakeChild.pid = 888888
-    fakeChild.exitCode = null
-    fakeChild.signalCode = null
-    fakeChild.kill = () => { killed = true; return true }
-    const key = process.platform === "win32" ? path.resolve(ws).toLowerCase() : path.resolve(ws)
-    pool.slots.set(key, {
-      key,
-      cwd: ws,
-      port: 1, // unreachable port -> probe fails
-      url: "http://127.0.0.1:1",
-      child: fakeChild,
-      exited: false,
-      inUse: 1,
-      lastUsedAt: Date.now(),
-      idleTimer: null,
-    })
-    const busyLease = await pool.acquire(ws)
-    assert.equal(busyLease.url, "")
-    assert.match(busyLease.fallbackReason ?? "", /忙碌中/)
-    assert.equal(killed, false, "busy daemon must NOT be killed on probe timeout")
-  } finally {
-    pool.slots.clear()
-    await pool.shutdown()
   }
 })
 

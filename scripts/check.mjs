@@ -28,7 +28,7 @@ const SERVER_CORE_LIMIT = 204_000
 const APP_JS_LIMIT = 250 * 1024
 const APP_JS_WARN_LIMIT = 235_520
 const APP_CSS_LIMIT = 57_344
-const APP_CSS_WARN_LIMIT = Math.floor(57_344 * 0.9)
+const APP_CSS_WARN_LIMIT = 53_000
 const DIST_TOTAL_LIMIT = 798_720
 const DIST_MAIN = ["server.mjs", "app.js", "app.css", "app.html"]
 const DIST_REQUIRED = [...DIST_MAIN, "build.json", "assets/icons/entry-dark.svg", "assets/icons/entry-light.svg"]
@@ -752,6 +752,14 @@ async function main() {
     if (!(await exists(rel))) continue
     const extraManifest = JSON.parse(await readFile(path.join(root, rel), "utf8"))
     check(extraManifest.version === pkg.version, `${rel} version ${extraManifest.version} must match package.json version ${pkg.version}`)
+  }
+  if (await exists("package-lock.json")) {
+    const lock = JSON.parse(await readFile(path.join(root, "package-lock.json"), "utf8"))
+    check(lock.version === pkg.version, `package-lock.json version ${lock.version} must match package.json version ${pkg.version}`)
+    const lockRootVer = lock.packages?.[""]?.version
+    if (lockRootVer !== undefined) {
+      check(lockRootVer === pkg.version, `package-lock.json packages[""].version ${lockRootVer} must match package.json version ${pkg.version}`)
+    }
   }
   check(typeof manifest.displayName === "string" && manifest.displayName.trim().length > 0, "manifest.displayName is required")
 

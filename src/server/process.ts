@@ -505,7 +505,8 @@ export interface ProcessTreeKillResult {
   method: "none" | "taskkill" | "posix"
 }
 
-function processIsAlive(pid: number): boolean {
+/** Unified liveness check: EPERM means the process exists (access denied to signal), ESRCH means dead. */
+export function processIsAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -513,6 +514,58 @@ function processIsAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM"
   }
+}
+
+/** Collect descendant PIDs of `roots` (excluding the roots themselves) from a process table snapshot. */
+function collectDescendantPids(rows: WindowsProcessRow[], roots: ReadonlySet<number>): Set<number> {
+  const byParent = new Map<number, number[]>()
+  for (const row of rows) {
+    const list = byParent.get(row.parentPid) ?? []
+    list.push(row.pid)
+    byParent.set(row.parentPid, list)
+  }
+  const found = new Set<number>()
+  const queue = [...roots]
+  while (queue.length) {
+    const current = queue.shift() as number
+    for (const childPid of byParent.get(current) ?? []) {
+      if (found.has(childPid) || roots.has(childPid) || childPid === process.pid) continue
+      found.add(childPid)
+      queue.push(childPid)
+    }
+  }
+  return found
+}
+
+function runTaskkill(pid: number, timeoutMs: number): Promise<{ code: number | null; error?: string }> {
+  return new Promise((resolve) => {
+    let finished = false
+    let timer: NodeJS.Timeout | undefined
+    const done = (code: number | null, error?: string): void => {
+      if (finished) return
+      finished = true
+      if (timer) clearTimeout(timer)
+      resolve({ code, ...(error ? { error } : {}) })
+    }
+    let killer: ChildProcess
+    try {
+      killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        shell: false,
+        windowsHide: true,
+        stdio: "ignore",
+      })
+    } catch (error) {
+      done(null, formatError(error))
+      return
+    }
+    timer = setTimeout(() => {
+      try { killer.kill("SIGKILL") } catch { /* ignore */ }
+      done(null, "taskkill 超时")
+    }, timeoutMs)
+    timer.unref()
+    killer.on("error", (error) => done(null, formatError(error)))
+    killer.on("close", (code) => done(code))
+  })
 }
 
 /** Kill a child and its descendants. Windows uses taskkill /T, POSIX kills the process group. */
@@ -527,61 +580,49 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     }
   }
   if (process.platform === "win32") {
-    let taskkillCode: number | null = null
-    let taskkillError: string | undefined
-    await new Promise<void>((resolve) => {
-      let finished = false
-      let timer: NodeJS.Timeout
-      const done = (): void => {
-        if (finished) return
-        finished = true
-        clearTimeout(timer)
-        resolve()
-      }
-      let killer: ChildProcess
-      try {
-        killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-          shell: false,
-          windowsHide: true,
-          stdio: "ignore",
-        })
-      } catch (error) {
-        taskkillError = formatError(error)
-        try { child.kill("SIGKILL") } catch { /* ignore */ }
-        done()
-        return
-      }
-      timer = setTimeout(() => {
-        taskkillError = taskkillError ?? "taskkill 超时"
-        try { child.kill("SIGKILL") } catch { /* ignore */ }
-        done()
-      }, graceMs)
-      timer.unref()
-      killer.on("error", (error) => {
-        taskkillError = formatError(error)
-        try { child.kill("SIGKILL") } catch { /* ignore */ }
-        done()
-      })
-      killer.on("close", (code) => {
-        taskkillCode = code
-        if (code !== 0) {
-          try { child.kill("SIGKILL") } catch { /* ignore */ }
-        }
-        done()
-      })
-    })
-    // V12: never silently swallow taskkill failure; verify the target really exited.
-    let alive = processIsAlive(pid)
-    if (alive && taskkillCode === 0) {
+    // Snapshot descendants BEFORE killing the root: once the root exits, taskkill /T on a
+    // dead root cannot find its orphan subtree (P0-0 dead-root false verified:true bug).
+    let knownDescendants = new Set<number>()
+    try {
+      knownDescendants = collectDescendantPids(await listWindowsProcesses(), new Set([pid]))
+      knownDescendants.delete(pid)
+    } catch {
+      knownDescendants = new Set()
+    }
+    const first = await runTaskkill(pid, graceMs)
+    const taskkillCode = first.code
+    const taskkillError = first.error
+    if (taskkillCode !== 0) {
       try { child.kill("SIGKILL") } catch { /* ignore */ }
     }
+    // Root already dead (or taskkill failed on it): still terminate surviving known descendants.
+    for (const dpid of knownDescendants) {
+      if (dpid === process.pid || !processIsAlive(dpid)) continue
+      try { process.kill(dpid, "SIGKILL") } catch { /* already gone */ }
+    }
     const deadline = Date.now() + Math.min(graceMs, 2000)
-    while (alive && Date.now() < deadline) {
+    let alive = processIsAlive(pid)
+    let survivingDesc = [...knownDescendants].filter((d) => d !== process.pid && processIsAlive(d))
+    if ((alive || survivingDesc.length) && taskkillCode === 0) {
+      try { child.kill("SIGKILL") } catch { /* ignore */ }
+    }
+    while ((alive || survivingDesc.length) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 40))
       alive = processIsAlive(pid)
+      survivingDesc = [...knownDescendants].filter((d) => d !== process.pid && processIsAlive(d))
+    }
+    if (!alive && survivingDesc.length === 0) {
+      return { ok: true, verified: true, pid, exitCode: taskkillCode, method: "taskkill" }
     }
     if (!alive) {
-      return { ok: true, verified: true, pid, exitCode: taskkillCode, method: "taskkill" }
+      return {
+        ok: false,
+        verified: false,
+        pid,
+        exitCode: taskkillCode,
+        error: `根进程 pid=${pid} 已退出，但已知子进程仍存活（pid=${survivingDesc.join(", ")}），无法确认进程树已清理`,
+        method: "taskkill",
+      }
     }
     const reason = taskkillError ?? `taskkill exit ${taskkillCode === null ? "null" : taskkillCode}`
     return {
@@ -589,7 +630,7 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
       verified: true,
       pid,
       exitCode: taskkillCode,
-      error: `终止进程树失败（${reason}），目标进程 pid=${pid} 仍存活`,
+      error: `终止进程树失败（${reason}），目标进程 pid=${pid} 仍存活${survivingDesc.length ? `，另有 ${survivingDesc.length} 个子进程仍存活` : ""}`,
       method: "taskkill",
     }
   }
@@ -744,9 +785,19 @@ export async function canExecute(file: string): Promise<boolean> {
 }
 
 export interface OrphanSweepOptions {
-  /** PIDs of children we spawned; only their direct children are swept. */
-  parentPids: number[]
-  /** Optional image-name allow-list (extra safety). */
+  /** Root PIDs we spawned; their surviving descendants may be swept. Never treat excludePids as roots. */
+  rootPids?: number[]
+  /** Backward-compatible alias for rootPids (used only when rootPids is undefined). */
+  parentPids?: number[]
+  /** PIDs that must NEVER be killed (e.g. live sibling CLI tasks). */
+  excludePids?: number[]
+  /** Explicit opt-in to legacy global image-name kill branch (default OFF). */
+  allowGlobalByName?: boolean
+  /** Injectable process table provider (defaults to TTL-cached listWindowsProcesses). */
+  listProcesses?: () => Promise<WindowsProcessRow[]>
+  /** Injectable killer returning true when the target was terminated. */
+  killPid?: (pid: number) => Promise<boolean>
+  /** Optional image-name allow-list (narrows root-descendant sweep). */
   imageNames?: string[]
   /** Only processes started at/after this timestamp are considered. */
   since: number
@@ -756,15 +807,18 @@ export interface OrphanSweepOptions {
   onLog?: (message: string) => void
 }
 
-interface WindowsProcessRow {
+export interface WindowsProcessRow {
   pid: number
   parentPid: number
   startedAt: number
   name: string
 }
 
-/** List processes via CIM (no shell), tolerating PowerShell unavailability. */
-async function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
+const WINDOWS_PROCESS_CACHE_TTL_MS = 1500
+let windowsProcessCache: { at: number; rows: WindowsProcessRow[] } | null = null
+let windowsProcessInflight: Promise<WindowsProcessRow[]> | null = null
+
+async function listWindowsProcessesUncached(): Promise<WindowsProcessRow[]> {
   if (process.platform !== "win32") return []
   const script =
     "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name | ConvertTo-Json -Compress"
@@ -801,53 +855,76 @@ async function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
   return output
 }
 
+/** List Windows processes via CIM (single-flight + short TTL cache, avoiding parallel CIM storms). */
+export function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
+  if (process.platform !== "win32") return Promise.resolve([])
+  const cached = windowsProcessCache
+  if (cached && Date.now() - cached.at < WINDOWS_PROCESS_CACHE_TTL_MS) return Promise.resolve(cached.rows)
+  if (windowsProcessInflight) return windowsProcessInflight
+  windowsProcessInflight = listWindowsProcessesUncached()
+    .then((rows) => {
+      windowsProcessCache = { at: Date.now(), rows }
+      return rows
+    })
+    .catch(() => [])
+    .finally(() => {
+      windowsProcessInflight = null
+    })
+  return windowsProcessInflight
+}
+
 /**
- * Kill late children of a CLI process we spawned (agy is known to leave
- * background processes after its parent exits). Safety rules: only direct
- * children of the PIDs we spawned, only processes started at/after our spawn
- * time; an optional image-name allow-list narrows it further. Every kill is
- * logged for audit.
+ * Kill late children/descendants of root PIDs we spawned (never by global name
+ * unless explicitly opted in, and never PIDs in excludePids or this process).
+ * Every kill is logged for audit.
  */
 export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[]> {
-  if (process.platform !== "win32") return []
+  if (process.platform !== "win32" && !options.listProcesses) return []
   const { since } = options
-  const parentPids = new Set(options.parentPids.filter((pid) => Number.isFinite(pid) && pid > 0))
-  if (!parentPids.size) return []
-  const windowMs = Math.max(1000, Math.min(options.windowMs ?? 4000, 15_000))
-  const intervalMs = Math.max(250, Math.min(options.intervalMs ?? 1000, 3000))
+  const rootsList = options.rootPids ?? options.parentPids ?? []
+  const roots = new Set(rootsList.filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid))
+  const excludeSet = new Set((options.excludePids ?? []).filter((pid) => Number.isFinite(pid)))
+  excludeSet.add(process.pid)
+  const allowByName = options.allowGlobalByName === true || process.env.CLI_TEAM_ORPHAN_SWEEP_LEGACY === "1"
   const wanted = options.imageNames?.length
     ? new Set(options.imageNames.map((name) => name.toLowerCase()))
     : null
+  if (!roots.size && !(allowByName && wanted?.size)) return []
+  const windowMs = Math.max(200, Math.min(options.windowMs ?? 4000, 15_000))
+  const intervalMs = Math.max(50, Math.min(options.intervalMs ?? 1000, 3000))
+  const listProcesses = options.listProcesses ?? listWindowsProcesses
   const killed = new Set<number>()
   const deadline = Date.now() + windowMs
   while (Date.now() < deadline) {
-    const rows = await listWindowsProcesses()
+    const rows = await listProcesses().catch(() => [] as WindowsProcessRow[])
+    const descendants = collectDescendantPids(rows, roots)
     for (const row of rows) {
-      // Safety: either a direct child of a process we spawned, or an image we
-      // explicitly declared leaky (e.g. agy.exe) that started after this spawn.
-      // Never touches unrelated user processes of other images.
-      const byParent = parentPids.has(row.parentPid)
-      const byName = !!wanted && wanted.has(row.name) && (!row.startedAt || row.startedAt >= since - 1000)
-      if (!byParent && !byName) continue
-      if (byParent && wanted && !wanted.has(row.name) && options.imageNames?.length) continue
-      if (row.startedAt && row.startedAt < since - 1000) continue
+      if (row.pid === process.pid || excludeSet.has(row.pid) || roots.has(row.pid)) continue
       if (killed.has(row.pid)) continue
-      if (row.pid === process.pid) continue
+      const byParent = descendants.has(row.pid)
+      const byName =
+        allowByName &&
+        !!wanted &&
+        wanted.has(row.name) &&
+        Number.isFinite(row.startedAt) &&
+        row.startedAt > 0 &&
+        row.startedAt >= since - 1000
+      if (!byParent && !byName) continue
+      if (byParent && !byName && wanted && options.imageNames?.length && !wanted.has(row.name)) continue
+      if (byParent && (!Number.isFinite(row.startedAt) || row.startedAt <= 0 || row.startedAt < since - 1000)) continue
       try {
-        const killer = spawn("taskkill", ["/PID", String(row.pid), "/T", "/F"], {
-          shell: false,
-          windowsHide: true,
-          stdio: "ignore",
-        })
-        const exitCode = await new Promise<number | null>((resolve) => {
-          killer.on("close", (code) => resolve(code))
-          killer.on("error", () => resolve(null))
-        })
-        if (exitCode === 0 || !processIsAlive(row.pid)) {
+        let ok = false
+        if (options.killPid) {
+          ok = (await options.killPid(row.pid)) === true
+        } else {
+          const res = await runTaskkill(row.pid, Math.max(1000, intervalMs * 2))
+          ok = res.code === 0 || !processIsAlive(row.pid)
+        }
+        if (ok || (!options.killPid && !processIsAlive(row.pid))) {
           killed.add(row.pid)
           options.onLog?.(`已清理延迟残留进程 ${row.name} pid=${row.pid} parent=${row.parentPid}`)
         } else {
-          options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：taskkill exit ${exitCode === null ? "null" : exitCode}`)
+          options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败`)
         }
       } catch (error) {
         options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：${formatError(error)}`)

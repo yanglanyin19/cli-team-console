@@ -157,6 +157,8 @@ export interface PermissionDenial {
   at: string
 }
 
+export type DeliveryVerdict = "DONE" | "UNCERTAIN" | "FAIL"
+
 export interface ExecutionReceipt {
   requestedModel?: string
   effectiveModel?: string
@@ -167,6 +169,7 @@ export interface ExecutionReceipt {
   actualSessionId?: string
   fallbackReason?: string
   degradedReasons?: string[]
+  failureAttribution?: "permission_denied" | "runtime_exit_1" | "timeout" | "cancelled"
   updatedAt: string
 }
 

@@ -4,6 +4,17 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.30.0] - 2026-12-30
+
+### 新增与修复
+- **P0-0 `sweepOrphans` / `OrphanReaper` 误杀止血**：拆分 `{ rootPids, excludePids }` 契约，循环顶部强制跳过自身与活跃白名单，默认关闭全局 `byName` 盲扫，拒绝 `startedAt <= 0 / NaN`（含 `byParent`）；`OrphanReaper` 30s 定时任务与任务 `finally` 退出不再误杀同级并行活跃 `agy.exe` 或用户自启进程。
+- **OpenCode 2.6.7 ACP 4 项错位修复**：允许 `authMethods: []` 并收紧词边界认证正则；保留 `configOptions.currentValue` 并推导 mode/model；`edit` 模式改映射 `build` 且切换失败/停留 `plan` 时 fail-closed（支持 `CLI_TEAM_ACP_OPENCODE_LEGACY_PREFS=1` 回滚）；存在 `model` configOption 时跳过 `session/set_model`；静默 3 类元数据帧；省略 `additionalDirectories`；`session/close` 等待上限 ≤250ms 并防重入。
+- **关机预算、双向子进程账本与父进程看门狗**：移除 `raceDeadline` 与 `hardTimeout` 的 `.unref()`，统一 1700ms 动态关机子预算；新增 `<data>/runtime/children.json` 双向身份账本（`0o600`、`CLI_TEAM_CHILD_LEDGER=0` 回滚，严格校验属主死亡/复用与 ±2s 启动时间/路径）；`killProcessTree` 在 Windows 先快照后代并双重验证；`startParentWatchdog` 按 D1 实现 `2×ESRCH` + 一次性启动校验（standalone 仅 `--watch-ppid` / `CTC_PARENT_PID` opt-in）。
+- **热路径性能与死代码清理**：缓存 `pluginRoot()` 与 `recentWorkspaceRoots`（支持第 4 参 `{ tmpRoot }` 虚拟注入），15 任务 `warmSnapshotMedianMs` 由 2.61ms 降至 0.75ms；单次遍历优化 `session-store.ts` 加载；彻底删除已失效的 `src/server/opencode-daemon.ts` 及其死测试。
+- **UI 稳态、亮色 AA 与可读性**：升级 `safeRun` / `render()` 为离屏构建后原子替换并修复 `dataset.optics` 死属性；浅色板拆分 `--ok-ink` / `--warn-ink` / `--danger-ink` 与 `--accent: #4858d6; --accent-ink: #ffffff` 满足 WCAG AA（软底文字 ≥4.5:1、accent ≥3:1）；补齐 5 类缺失样式与 `.optical-degrade-banner` 定位；`markdown.ts` 新增纯 DOM GFM 管道表（零 `innerHTML`、零自动链接）；新增 320px/440px `.topbar` 元素级零溢出检查。
+- **交付可信度与角色独立性**：`playbooks.ts` 去重并阻止单 CLI 自审/自比、`pipeline` 确保 `reviewer != author`、分化 3 视角重点；终端任务显示只读 `DONE/UNCERTAIN/FAIL` 交付徽章（共享单一实现 `computeDeliveryVerdict`）；`recoveredOnStartup` 崩溃恢复回执路由至 `previewTakeover`/`takeoverTask`，重试文案明确改为「重新运行」；Antigravity headless `read` 追加简洁 MCP 约束提示（保留完整提示词上限）；`REAPER_EPOCH` 防御性失效旧记录并标注 `retestPending: true`（保持可选）。
+- **门禁与测试卫生**：同步 `package-lock.json` 至 `0.29.0` 并在 `scripts/check.mjs` 新增锁文件版本一致性门禁；`APP_CSS_WARN_LIMIT` 调为 `53,000B`（D3，硬上限维持 `57,344B`）；完成 T3.2/T3.3/T3.4 去波动化修复并新增 `tests/v030-roadmap-gates.test.mjs`。
+
 ## [0.29.0] - 2026-12-29
 
 ### 新增与改进

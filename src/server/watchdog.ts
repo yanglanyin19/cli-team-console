@@ -68,6 +68,8 @@ export interface WatchdogOptions {
   shadowMultiSignal?: boolean
   /** 显式多信号判活模式（off / shadow / enforce，默认 shadow）。 */
   multiSignalMode?: "off" | "shadow" | "enforce"
+  /** Injectable PID liveness probe (default isPidAlive; EPERM is treated as alive). */
+  isPidAlive?: (pid: number) => boolean
 }
 
 export interface ProcessWatchdog {
@@ -200,8 +202,8 @@ export function isPidAlive(pid: number): boolean {
   if (!pid) return false
   try {
     process.kill(pid, 0)
-  } catch {
-    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "EPERM"
   }
   if (process.platform === "linux") {
     // 容器或父进程未及时回收时，僵尸（Z）/死亡（X）态仍会让 kill(pid, 0) 返回成功。
@@ -331,6 +333,14 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
     return (usage.user + usage.system) / 1000
   }
 
+  function probeLiveness(pid: number): boolean {
+    try {
+      return options.isPidAlive ? options.isPidAlive(pid) : isPidAlive(pid)
+    } catch (error) {
+      return (error as NodeJS.ErrnoException | null)?.code === "EPERM"
+    }
+  }
+
   const cleanup = async (): Promise<string | undefined> => {
     if (!groupPid) return undefined
     if (options.kill) return await options.kill(groupPid, platform)
@@ -383,7 +393,7 @@ export function createProcessWatchdog(child: ChildProcess, options: WatchdogOpti
     const logMtimeChanged = logMtime !== undefined && lastLogMtime !== undefined && logMtime !== lastLogMtime
     const taskMtimeChanged = taskMtime !== undefined && lastTaskMtime !== undefined && taskMtime !== lastTaskMtime
     const outputChanged = outputBytes > lastSignalOutputBytes
-    const alive = groupPid ? isPidAlive(groupPid) : false
+    const alive = groupPid ? probeLiveness(groupPid) : false
     const signals: WatchdogLivenessSignals = shadowEnabled
       ? evaluateLivenessSignals({
           alive,

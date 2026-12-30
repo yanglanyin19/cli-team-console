@@ -217,6 +217,9 @@ export interface ProviderHealth {
     detectedVersion?: string
     detail?: string
   }
+  retestPending?: boolean
+  healthNote?: string
+  reaperEpoch?: string
 }
 
 export interface ProviderModelOption {

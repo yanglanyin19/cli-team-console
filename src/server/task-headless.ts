@@ -9,6 +9,8 @@ import { createTaskEventSink } from "./event-coalescer.js"
 import { featureEnabled } from "./features.js"
 import type { HealthService } from "./health.js"
 import { LineSplitter, type SpawnSpec } from "./process.js"
+import { processStartTime } from "./process-identity.js"
+import { childLedgerEnabled, sharedChildLedger, type ChildLedger } from "./runtime/child-ledger.js"
 import type { Store } from "./store.js"
 import { detectApprovalPrompt, requestApproval } from "./task-approvals.js"
 import type { TaskRuntime } from "./task-scheduler.js"
@@ -52,6 +54,7 @@ export async function runHeadlessProcess(input: {
   opencodeContextEnv?: Record<string, string>
   /** Shared accumulator across retried invocations within the same attempt. */
   usageAccumulator?: UsageAccumulator
+  childLedger?: ChildLedger
   finalizeInterrupted: (task: TeamTask, runtime: TaskRuntime) => Promise<void>
   finalizeCancelled: (task: TeamTask, runtime: TaskRuntime, reason: string | undefined, exitCode?: number | null) => Promise<void>
 }): Promise<{
@@ -202,6 +205,20 @@ export async function runHeadlessProcess(input: {
     throw new Error(`无法启动 ${task.providerName}: ${formatError(error)}`)
   }
   runtime.child = child
+  const ledger = input.childLedger ?? sharedChildLedger
+  const ledgerPid = child.pid
+  if (ledgerPid && childLedgerEnabled()) {
+    ledger.register({
+      pid: ledgerPid,
+      exePath: spec.file,
+      startedAtIso: new Date().toISOString(),
+      ownerPid: process.pid,
+      ownerStartToken: processStartTime(),
+      providerId: task.providerId,
+      taskId: task.id,
+    })
+    child.once("exit", () => ledger.unregister(ledgerPid))
+  }
   const watchdogSettings = resolveWatchdogSettings(store.config.watchdog)
   const watchdog = featureEnabled("taskWatchdog")
     ? createProcessWatchdog(child, {
@@ -443,6 +460,14 @@ export async function runHeadlessProcess(input: {
   if (runtime.cancelRequested) {
     task.usage = usageAccumulator.finalize("cancelled")
     flushDeferredErrors()
+    await store.updateTask(task.id, (current) => {
+      const base = current.executionReceipt ?? { transport: "headless" as const, resumeMode: current.resumeMode ?? "none", updatedAt: nowIso() }
+      current.executionReceipt = {
+        ...base,
+        failureAttribution: outcome.timedOut && outcome.watchdogReason !== "user" ? "timeout" : "cancelled",
+        updatedAt: nowIso(),
+      }
+    })
     await finalizeCancelled(task, runtime, runtime.cancelReason ?? "任务已取消", outcome.code)
     return { deferredRetry: false, failureText: "" }
   }
@@ -612,6 +637,15 @@ export async function runHeadlessProcess(input: {
       current.watchdogPrompt = undefined
       if (outcome.watchdogTerminated) current.watchdogTerminated = true
       if (denialCount > 0) current.permissionDenials = [...permissionDenials]
+      if (!succeeded || outcome.timedOut) {
+        const failureAttribution = outcome.timedOut || state.cliError?.category === "timeout"
+          ? "timeout"
+          : denialCount > 0 || current.error?.includes("权限被拒")
+            ? "permission_denied"
+            : "runtime_exit_1"
+        const base = current.executionReceipt ?? { transport: "headless" as const, resumeMode: current.resumeMode ?? "none", updatedAt: nowIso() }
+        current.executionReceipt = { ...base, failureAttribution, updatedAt: nowIso() }
+      }
       if (state.sessionId) {
         if (expectedSid && state.sessionId !== expectedSid) {
           // 漂移保护：收尾阶段同样严禁覆写原 providerSessionId
@@ -651,6 +685,7 @@ export async function runHeadlessProcess(input: {
     if (!suppressDeferredFlush) flushDeferredErrors()
     throw error
   } finally {
+    if (ledgerPid && childLedgerEnabled()) ledger.unregister(ledgerPid)
     runtime.watchdog = undefined
     runtime.pendingApprovals = []
     try { eventSink.close() } catch { /* ignore */ }

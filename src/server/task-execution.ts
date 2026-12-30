@@ -40,6 +40,8 @@ import {
   tryRunOpenCodeAcp,
 } from "./task-deps.js"
 import type { WorkspaceEditQueue } from "./runtime/workspace-guard.js"
+import { childLedgerEnabled, sharedChildLedger, type ChildLedger } from "./runtime/child-ledger.js"
+import { processStartTime } from "./process-identity.js"
 import {
   failTask as failTaskTerminal,
   finalizeCancelled as finalizeCancelledTask,
@@ -59,22 +61,29 @@ export interface TaskExecutionHost {
   isShuttingDown: () => boolean
   runtimeFor: (taskId: string) => TaskRuntime
   consumeContext: (taskId: string) => string
+  childLedger?: ChildLedger
 }
 
-/** V10: sweep late orphans for a provider that opted into orphanSweep. */
+/** Concise non-intrusive MCP guard for Antigravity headless read mode (M4). */
+export const AGY_HEADLESS_MCP_GUARD =
+  "\n\n[安全约束] 当前为只读任务：除非已在 extraAllowMcp 中显式放行，否则请勿调用任何未批准的外部/全局 MCP 工具（mcp_* / global MCP）。"
+
+/** V10: sweep late orphans for a provider that opted into orphanSweep (root descendants only; global byName stays off). */
 export async function sweepProviderOrphanPids(
   provider: ProviderConfig | undefined,
-  parentPids: number[],
+  rootPids: number[],
   since: number,
   windowMs = 1200,
+  excludePids: number[] = [],
 ): Promise<void> {
   if (!provider) return
   if (provider.orphanSweep !== true && provider.custom?.orphanSweep !== true) return
-  const pids = parentPids.filter((pid) => Number.isInteger(pid) && pid > 0)
-  if (!pids.length) return
+  const roots = rootPids.filter((pid) => Number.isInteger(pid) && pid > 0)
+  if (!roots.length) return
   const images = provider.orphanImages ?? provider.custom?.orphanImages
   await sweepOrphans({
-    parentPids: pids,
+    rootPids: roots,
+    excludePids: excludePids.filter((pid) => Number.isInteger(pid) && pid > 0),
     imageNames: images,
     since,
     windowMs,
@@ -311,10 +320,22 @@ export class TaskExecutor {
       const memberBlocks = buildMemberBlocks(store, task)
       const hasReadonlyContext = memberBlocks.some((block) => block.includes("<team-readonly-context"))
       const upstreamBlocks = hasReadonlyContext ? [] : buildUpstreamContextBlocks(store, task)
-      const prompt = truncateBytes(
+      const basePrompt = truncateBytes(
         [contextBlock, threadContextBlock, this.host.consumeContext(task.id), ...memberBlocks, ...upstreamBlocks, userPrompt, env, plan.promptAppendix].filter(Boolean).join("\n\n"),
         MAX_PROMPT_BYTES + 64 * 1024,
       )
+      let headlessPrompt = basePrompt
+      if (task.providerId === "antigravity" && task.mode === "read") {
+        const guardBytes = Buffer.byteLength(AGY_HEADLESS_MCP_GUARD, "utf8")
+        const maxBodyBytes = MAX_PROMPT_BYTES - guardBytes
+        const body = Buffer.byteLength(basePrompt, "utf8") > maxBodyBytes
+          ? truncateBytes(basePrompt, maxBodyBytes)
+          : basePrompt
+        if (body !== basePrompt) {
+          store.appendEvent(taskId, sev(`Antigravity 只读提示词超出全局预算（${MAX_PROMPT_BYTES} 字节），已截断正文并保留 MCP 安全约束`, { kind: "prompt_truncated", maxBytes: MAX_PROMPT_BYTES }))
+        }
+        headlessPrompt = `${body}${AGY_HEADLESS_MCP_GUARD}`
+      }
 
       // effectiveModel 已在进入准备阶段时计算；model 已随 injectedSkills 合并落盘，
       // 此处不再产生额外串行写盘。
@@ -338,7 +359,7 @@ export class TaskExecutor {
           task,
           runtime,
           provider,
-          prompt,
+          prompt: basePrompt,
           effectiveCwd,
           addDirs: [...plan.pluginDirs, ...plan.addDirs],
           resumeSessionId,
@@ -386,7 +407,7 @@ export class TaskExecutor {
       }
       const invocation = adapter.build({
         provider,
-        prompt,
+        prompt: headlessPrompt,
         mode: task.mode,
         model: cliModelArg,
         reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
@@ -451,8 +472,28 @@ export class TaskExecutor {
       childStartedAt = Date.now()
       invocationEventSeq = task.events.at(-1)?.seq ?? 0
       let invocationDone = false
+      const ledger = this.host.childLedger ?? sharedChildLedger
+      const ledgerRegistered = new Set<number>()
+      const registerChild = (proc: NonNullable<TaskRuntime["child"]>): void => {
+        if (!proc.pid || ledgerRegistered.has(proc.pid) || !childLedgerEnabled()) return
+        ledgerRegistered.add(proc.pid)
+        ledger.register({
+          pid: proc.pid,
+          exePath: spec.file,
+          startedAtIso: new Date(childStartedAt).toISOString(),
+          ownerPid: process.pid,
+          ownerStartToken: processStartTime(),
+          providerId: task.providerId,
+          taskId: task.id,
+        })
+        proc.once("exit", () => {
+          ledger.unregister(proc.pid!)
+          ledgerRegistered.delete(proc.pid!)
+        })
+      }
       const observeSpawn = (): void => {
         if (runtime.child) {
+          registerChild(runtime.child)
           if (!spawnObservedAtPerf) spawnObservedAtPerf = performance.now()
           if (!spawnObservedEpochMs) spawnObservedEpochMs = Date.now()
           return
@@ -471,6 +512,7 @@ export class TaskExecutor {
         keepStdinOpen,
         unrestricted: agyUnrestricted,
         usageAccumulator,
+        ...(this.host.childLedger ? { childLedger: this.host.childLedger } : {}),
         finalizeInterrupted: finI,
         finalizeCancelled: finC,
       }
@@ -497,7 +539,7 @@ export class TaskExecutor {
           }))
           const retryInvocation = adapter.build({
             provider,
-            prompt,
+            prompt: headlessPrompt,
             mode: task.mode,
             model: effectiveModel,
             reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
@@ -562,7 +604,7 @@ export class TaskExecutor {
           }))
         const retryInvocation = adapter.build({
           provider,
-          prompt,
+          prompt: headlessPrompt,
           mode: task.mode,
           model: effectiveModel,
           reasoningEffort: task.reasoningEffort || provider.reasoningEffort,
@@ -615,11 +657,25 @@ export class TaskExecutor {
         await this.finalizeCancelled(task, runtime, error instanceof TaskCancelledError ? error.message : runtime.cancelReason)
       } else {
         if (task.usage) task.usage = usageAccumulator.finalize("failed")
-        await this.failTask(task, formatError(error))
+        const msg = formatError(error)
+        const attribution = /permission|denied|权限被拒/i.test(msg)
+          ? "permission_denied"
+          : /timeout|timed out|超时/i.test(msg)
+            ? "timeout"
+            : "runtime_exit_1"
+        await store.updateTask(taskId, (current) => {
+          const base = current.executionReceipt ?? { transport: "headless" as const, resumeMode: current.resumeMode ?? "none", updatedAt: nowIso() }
+          current.executionReceipt = { ...base, failureAttribution: attribution, updatedAt: nowIso() }
+        })
+        await this.failTask(task, msg)
       }
     } finally {
       const finishedChild = runtime.child
       runtime.child = undefined
+      const ledger = this.host.childLedger ?? sharedChildLedger
+      if (childLedgerEnabled()) {
+        if (finishedChild?.pid) ledger.unregister(finishedChild.pid)
+      }
       if (releaseLock) releaseLock()
       if (agyUnrestricted) {
         store.appendEvent(taskId, sev("Antigravity 高权限免审会话结束", { kind: "unrestricted_finished", unrestricted: true }))
@@ -632,8 +688,17 @@ export class TaskExecutor {
         runtime.cancelRequested = false
         runtime.cancelReason = undefined
       }
-      if (finishedChild?.pid) {
-        await sweepProviderOrphanPids(providerForSweep, [finishedChild.pid], childStartedAt)
+      if (finishedChild?.pid && !this.host.isShuttingDown()) {
+        const excludePids = new Set<number>()
+        for (const rt of this.host.runtimes.values()) {
+          const childPid = rt.child?.pid
+          if (typeof childPid === "number" && childPid > 0 && childPid !== finishedChild.pid) excludePids.add(childPid)
+          const acpPid = rt.acp?.runner.pid()
+          if (typeof acpPid === "number" && acpPid > 0 && acpPid !== finishedChild.pid) excludePids.add(acpPid)
+          const warmPid = rt.warmAcp?.runner.pid()
+          if (typeof warmPid === "number" && warmPid > 0 && warmPid !== finishedChild.pid) excludePids.add(warmPid)
+        }
+        await sweepProviderOrphanPids(providerForSweep, [finishedChild.pid], childStartedAt, 1200, [...excludePids])
       }
       recordStages()
     }

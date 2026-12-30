@@ -223,6 +223,8 @@ test("watchdog signal snapshot records child pids, CPU, file mtimes and shadow c
     idleTimeoutMs: 100,
     platform: "linux",
     clock,
+    // Fake PIDs 333/334 must never probe live OS PIDs (PID 333 may be a real daemon on some hosts).
+    isPidAlive: () => false,
     files: () => ({ logFile, taskFile }),
     listChildren: async () => childPids,
     cpuUsageMs: () => (cpu += 9),
@@ -250,6 +252,26 @@ test("watchdog signal snapshot records child pids, CPU, file mtimes and shadow c
   assert.ok(signals[1].signals.shadowReasons.includes("child_set"))
   watchdog.stop()
   void waiting
+})
+
+test("watchdog liveness helper treats EPERM as alive and ESRCH as dead", () => {
+  const originalKill = process.kill
+  try {
+    process.kill = () => {
+      const error = new Error("operation not permitted")
+      error.code = "EPERM"
+      throw error
+    }
+    assert.equal(mod.watchdog.isPidAlive(424242), true, "EPERM means the process exists but is protected and must count as alive")
+    process.kill = () => {
+      const error = new Error("no such process")
+      error.code = "ESRCH"
+      throw error
+    }
+    assert.equal(mod.watchdog.isPidAlive(424243), false, "ESRCH must be treated as dead")
+  } finally {
+    process.kill = originalKill
+  }
 })
 
 // ---- config / migration -----------------------------------------------------

@@ -17,16 +17,29 @@ function looksLikePluginRoot(dir: string): boolean {
   )
 }
 
-/** Resolve the installed plugin root for both `dist/server.mjs` and source execution. */
+let pluginRootMemo: { keyA: string | undefined; keyB: string | undefined; value: string } | null = null
+
+/** Resolve the installed plugin root for both `dist/server.mjs` and source execution (memoized per env). */
 export function pluginRoot(): string {
-  const fromEnv = process.env.CLI_TEAM_PLUGIN_ROOT || process.env.QODER_PLUGIN_ROOT
-  if (fromEnv && existsSync(fromEnv)) return path.resolve(fromEnv)
-  if (looksLikePluginRoot(moduleDir)) return moduleDir
-  const parent = path.dirname(moduleDir)
-  if (looksLikePluginRoot(parent)) return parent
-  const grandParent = path.dirname(parent)
-  if (looksLikePluginRoot(grandParent)) return grandParent
-  return parent
+  const keyA = process.env.CLI_TEAM_PLUGIN_ROOT
+  const keyB = process.env.QODER_PLUGIN_ROOT
+  if (pluginRootMemo && pluginRootMemo.keyA === keyA && pluginRootMemo.keyB === keyB) return pluginRootMemo.value
+  const fromEnv = keyA || keyB
+  let value: string | undefined
+  if (fromEnv && existsSync(fromEnv)) value = path.resolve(fromEnv)
+  if (!value) {
+    if (looksLikePluginRoot(moduleDir)) value = moduleDir
+    else {
+      const parent = path.dirname(moduleDir)
+      if (looksLikePluginRoot(parent)) value = parent
+      else {
+        const grandParent = path.dirname(parent)
+        value = looksLikePluginRoot(grandParent) ? grandParent : parent
+      }
+    }
+  }
+  pluginRootMemo = { keyA, keyB, value }
+  return value
 }
 
 /**

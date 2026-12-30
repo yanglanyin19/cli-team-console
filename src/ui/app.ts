@@ -9,7 +9,7 @@ import { renderSettings } from "./components/settings.js"
 import { buildWatchdogPromptBar, renderTaskSession, type TakeoverPreviewData } from "./components/task-session.js"
 import { confirmAction } from "./components/confirm.js"
 import { bindCommandPaletteShortcut, type CommandItem } from "./components/command-palette.js"
-import { applyTheme, isLightTheme, resolveMaterial, THEME_OPTIONS } from "./theme.js"
+import { applyTheme, isLightTheme, THEME_OPTIONS } from "./theme.js"
 import { startOpticalGuard, stopOpticalGuard, lockManualMaterial, getEffectiveMaterialOverride, type OpticalGuardState } from "./optical-guard.js"
 
 type Tone="success"|"warn"|"error"|"info";type AppView="flow"|"chat";type AS="idle"|"dirty"|"saving"|"saved"|"error";type WO=Record<string,{model?:string;reasoningEffort?:string;contextWindow?:string}>
@@ -40,7 +40,7 @@ function brandSvg(light:boolean):SVGSVGElement{
 }
 const syncBrandIcon=(el:SVGSVGElement,light:boolean)=>{const m=light?"light":"dark";if(el.dataset.tone===m)return;el.dataset.tone=m;const p=el.children,bg=light?"#f7f6f2":"#1c1d20",bd=light?"#cfcbc2":"#3b3d43";for(const i of[0,1]){p[i].setAttribute("fill",bg);p[i].setAttribute("stroke",bd)}p[2].setAttribute("stroke",light?"#0f7a58":"#5fd6ae");p[3].setAttribute("stroke",light?"#34322d":"#d8d6d0")}
 
-const safeRun=(label:string,fn:()=>void,fb?:()=>void):void=>{try{fn()}catch(err){console.error(`[ui-guard:${label}]`,err);try{fb?.()}catch{}}}
+const safeRun=(label:string,fn:()=>void,fb?:(err:unknown)=>void):void=>{try{fn()}catch(err){console.error(`[ui-guard:${label}]`,err);try{fb?.(err)}catch(e){console.error(`[ui-guard:${label}:fb]`,e)}}}
 const DEGRADED_LABELS:Record<string,string>={skills:"技能目录",assets:"静态资源",avatars:"头像"}
 type RailFilter="all"|"waiting_approval"|"running"|"failed"
 const RAIL_FILTERS:Array<[RailFilter,string]>=[["all","全部"],["waiting_approval","待审"],["running","运行"],["failed","失败"]]
@@ -105,7 +105,14 @@ export class App implements ChatHost {
   this.mq=window.matchMedia?window.matchMedia("(prefers-color-scheme: light)"):null;this.mq?.addEventListener?.("change",this.onTh)
   document.addEventListener("visibilitychange",this.onVis);document.addEventListener("keydown",this.onKey)
   this.bridge=new HostBridge({onConnection:(s,d)=>{if(this.dead)return;this.conn=s;this.cdet=d??"";this.renderHeader()},onHostContext:c=>this.handleHostContext(c),onToolResult:p=>this.handleToolResult(p),onToolCancelled:()=>this.handleToolCancelled(),onTeamChanged:()=>this.handleTeamChanged(),onTeardown:()=>this.teardown(),onSessionExpired:d=>this.handleSessionExpired(d)})
-  this.applyTheme();this.renderHeader();this.renderNotice();this.renderSessionRail();this.cpU=bindCommandPaletteShortcut(()=>this.commandItems())
+  this.guard("theme",()=>this.applyTheme(),()=>{document.documentElement.dataset.theme="dark";document.documentElement.dataset.material="solid"})
+  this.guard("header",()=>this.renderHeader());this.guard("notice",()=>this.renderNotice());this.guard("rail",()=>this.renderSessionRail())
+  this.cpU=bindCommandPaletteShortcut(()=>this.commandItems())
+ }
+ private guard(label:string,fn:()=>void,fb?:(err:unknown)=>void):void{safeRun(label,fn,err=>{if(fb)fb(err);else this.renderFallback(label,err)})}
+ private renderFallback(label:string,err:unknown):void{
+  const retry=btn("btn btn-primary","重试",()=>{retry.disabled=true;this.guard("retry",()=>this.render(),()=>{retry.disabled=false})})
+  this.mainEl.replaceChildren(h("div","state-panel fatal-panel",{role:"alert"},h("div","fatal-mark",icon("alert",22)),h("h2","","界面渲染失败"),h("p","",`${label}：${errorText(err)}`),h("div","state-actions",retry)))
  }
 
  customAvatarSource(pid:string){const a=this.snapshot?.config.providers[pid]?.avatar??this.snapshot?.assets?.avatars?.[pid];if(!a||a.source!=="custom"||!a.customFile){this.avCache.delete(pid);return null}if(this.bridge.isStandalone)return `/avatars/${encodeURIComponent(a.customFile)}${a.contentHash?`?v=${a.contentHash}`:""}`;const hash=a.contentHash,c=this.avCache.get(pid);if(!hash){this.avCache.delete(pid);return null}if(c?.hash===hash)return c.src;if(!this.avFail.has(`${pid}:${hash}`))void this.loadAvatar(pid,hash);return null}
@@ -122,7 +129,7 @@ export class App implements ChatHost {
   }catch(e){if(this.dead||this.bridge.sessionExpired)return false;this.sErr=errorText(e);this.load=false;this.bridge.markDegraded(errorText(e));if(!this.snapshot)this.render();else{this.renderNotice();this.renderHeader()}return false}
   finally{this.pFly=false;if(this.polling&&!this.dead&&!document.hidden){const d=this.recon||this.evQ?0:undefined,r=this.recon?"action":"poll";this.recon=this.evQ=false;this.scheduleNextPoll(d,r)}}}
  deferDom(){const a=document.activeElement;return a instanceof HTMLElement&&this.mainEl.contains(a)&&edit(a)}
- applySnap(snap:Snap,prev:Snap|null,force:boolean,defer:boolean){if((!prev||prev.cached)&&!this.vUser)this.view=snap.config.defaultView==="flow"?"flow":"chat";const fp=snap.tasks.map(t=>`${t.id}:${t.status}:${t.events.at(-1)?.seq??0}:${t.approval?.status??""}:${t.pendingApprovals?.length??0}`).join("|"),ch=!prev||prev.revision!==snap.revision||fp!==this.lastFp||force;this.snapshot=snap;this.lastFp=fp;this.syncAt=new Date();this.sErr="";this.load=false;if(this.view==="chat"&&!this.settingsOpen&&this.chatController?.root.isConnected){if(ch){this.chatController.patch(snap);this.flowDrawer?.sync(snap,this.view,this.settingsOpen);this.renderSessionRail()}this.renderHeader()}else if(!ch)this.renderHeader();else if(defer)this.renderHeader();else this.render();if(this.view==="chat"&&!this.settingsOpen&&(!this.chatResources||!prev)){void this.loadChatResources();if(!prev)void this.loadProviderModels()}}
+ applySnap(snap:Snap,prev:Snap|null,force:boolean,defer:boolean){if((!prev||prev.cached)&&!this.vUser)this.view=snap.config.defaultView==="flow"?"flow":"chat";const fp=snap.tasks.map(t=>`${t.id}:${t.status}:${t.events.at(-1)?.seq??0}:${t.approval?.status??""}:${t.pendingApprovals?.length??0}`).join("|"),ch=!prev||prev.revision!==snap.revision||fp!==this.lastFp||force;this.snapshot=snap;this.lastFp=fp;this.syncAt=new Date();this.sErr="";this.load=false;if(this.view==="chat"&&!this.settingsOpen&&this.chatController?.root.isConnected){if(ch){this.guard("patch",()=>this.chatController?.patch(snap));this.guard("drawer",()=>this.flowDrawer?.sync(snap,this.view,this.settingsOpen));this.guard("rail",()=>this.renderSessionRail())}this.renderHeader()}else if(!ch)this.renderHeader();else if(defer)this.renderHeader();else this.render();if(this.view==="chat"&&!this.settingsOpen&&(!this.chatResources||!prev)){void this.loadChatResources();if(!prev)void this.loadProviderModels()}}
  eventDriven(){return this.bridge.isStandalone&&this.bridge.connectionState==="connected"&&this.bridge.eventStreamHealthy}
  pollMs(){const s=this.snapshot;if(!s)return PA;const ed=this.eventDriven(),act=s.tasks.some(t=>t.status==="queued"||t.status==="running"||t.status==="waiting_approval")||s.installJobs.some(j=>j.status==="running");return act?(ed?EPA:PA):(ed?EPI:PI)}
  clearT(k:TK){if(this[k]!==null){window.clearTimeout(this[k]!);this[k]=null}}
@@ -201,22 +208,37 @@ export class App implements ChatHost {
  toggleFlowDrawer(open?:boolean):void{if(this.dead||!this.snapshot)return;const want=open??!this.flowDrawer.isOpen();if(want&&(this.view!=="chat"||this.settingsOpen)){this.vUser=true;this.view="chat";this.settingsOpen=false;this.render()}this.flowDrawer.toggle(want);this.flowDrawer.sync(this.snapshot,this.view,this.settingsOpen);this.renderHeader()}
  render(){
   if(this.dead)return
-  safeRun("theme",()=>this.applyTheme(),()=>{document.documentElement.dataset.theme="dark";document.documentElement.dataset.optics="solid"})
-  this.renderHeader()
-  safeRun("notice",()=>this.renderNotice())
-  safeRun("watchdog",()=>this.renderWatchdogStrip())
-  this.renderViewTabs()
-  safeRun("rail",()=>this.renderSessionRail())
+  this.guard("theme",()=>this.applyTheme(),()=>{document.documentElement.dataset.theme="dark";document.documentElement.dataset.material="solid"})
+  this.guard("header",()=>this.renderHeader())
+  this.guard("notice",()=>this.renderNotice())
+  this.guard("watchdog",()=>this.renderWatchdogStrip())
+  this.guard("view-tabs",()=>this.renderViewTabs())
+  this.guard("rail",()=>this.renderSessionRail())
   const s=this.snapshot,m=this.mainEl
-  if(this.view==="chat"&&!this.settingsOpen&&s&&this.chatController?.root.isConnected){this.chatController.patch(s);safeRun("dialog",()=>this.renderFullTaskDialog());safeRun("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen));return}
-  if(this.settingsOpen&&s&&m.querySelector(".settings-hub")&&this.deferDom()){safeRun("dialog",()=>this.renderFullTaskDialog());safeRun("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen));return}
-  this.chatController=null;this.popoverClosers.clear();const st=m.scrollTop,fk=(document.activeElement as HTMLElement|null)?.closest?.("[data-focus-key]")?.getAttribute("data-focus-key");m.replaceChildren();sa(m,"aria-label",this.settingsOpen?"团队设置":!s?(this.load?"正在连接":"连接错误"):this.view==="chat"?"CLI 对话":"任务流程");if(this.settingsOpen&&s)renderSettings(this,s,m);else if(!s)m.append(this.load?this.renderLoading():this.renderFatal());else if(this.view==="chat")this.chatController=renderChat(this,s,m);else renderFlow(this,s,m);m.scrollTop=st;safeRun("dialog",()=>this.renderFullTaskDialog());safeRun("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen));const t=(fk?m.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fk)}"]`):null)||(!this.settingsOpen&&!this.fullTaskId&&this.flowFocusTaskId?m.querySelector<HTMLElement>(`.flow-canvas [data-task-id="${CSS.escape(this.flowFocusTaskId)}"]`):null);t?.focus({preventScroll:true})
+  if(this.view==="chat"&&!this.settingsOpen&&s&&this.chatController?.root.isConnected){this.guard("patch",()=>this.chatController?.patch(s));this.guard("dialog",()=>this.renderFullTaskDialog());this.guard("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen));return}
+  if(this.settingsOpen&&s&&m.querySelector(".settings-hub")&&this.deferDom()){this.guard("dialog",()=>this.renderFullTaskDialog());this.guard("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen));return}
+  this.popoverClosers.clear();const st=m.scrollTop,fk=(document.activeElement as HTMLElement|null)?.closest?.("[data-focus-key]")?.getAttribute("data-focus-key")
+  sa(m,"aria-label",this.settingsOpen?"团队设置":!s?(this.load?"正在连接":"连接错误"):this.view==="chat"?"CLI 对话":"任务流程")
+  const off=document.createElement("div");let ctrl:ChatViewController|null=null,built=false
+  safeRun("view",()=>{
+   if(this.settingsOpen&&s)renderSettings(this,s,off)
+   else if(!s)off.append(this.load?this.renderLoading():this.renderFatal())
+   else if(this.view==="chat")ctrl=renderChat(this,s,off)
+   else renderFlow(this,s,off)
+   if(!off.childNodes.length)throw new Error("视图内容为空")
+   built=true
+  },err=>this.renderFallback("view",err))
+  if(!built)return
+  safeRun("swap",()=>{m.replaceChildren(...Array.from(off.childNodes));this.chatController=ctrl},err=>this.renderFallback("swap",err))
+  m.scrollTop=st;this.guard("dialog",()=>this.renderFullTaskDialog());this.guard("drawer",()=>this.flowDrawer?.sync(s,this.view,this.settingsOpen))
+  const t=(fk?m.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(fk)}"]`):null)||(!this.settingsOpen&&!this.fullTaskId&&this.flowFocusTaskId?m.querySelector<HTMLElement>(`.flow-canvas [data-task-id="${CSS.escape(this.flowFocusTaskId)}"]`):null);t?.focus({preventScroll:true})
  }
  renderFullTaskDialog(){const t=this.fullTaskId?this.snapshot?.tasks.find(i=>i.id===this.fullTaskId):undefined;if(!t){this.fullTaskId=null;this.root.querySelectorAll(".task-dialog-backdrop").forEach(n=>n.remove());this.dSig="";return}const sig=`${t.id}|${t.status}|${t.events.length}`,ex=this.root.querySelector<HTMLElement>(".task-dialog-backdrop");if(ex&&this.dSig===sig)return;ex?.remove();const close=iconButton("关闭完整会话","close","icon-btn");close.onclick=()=>this.closeFullTaskSession();const bd=h("div","task-dialog-backdrop",{},h("section","task-dialog",{role:"dialog","aria-modal":"true"},h("div","task-dialog-head",h("div","task-dialog-title",h("span","eyebrow",`完整会话 · ${t.providerName||t.providerId}`),h("h2","",t.title)),close),renderTaskSession(this,t,this.providers.find(i=>i.id===t.providerId))));bd.onclick=(e:MouseEvent)=>{if(e.target===bd)this.closeFullTaskSession()};this.root.append(bd);this.dSig=sig}
  renderViewTabs(){const s=this.snapshot,c=s?summaryCounts(this.scopedTasks):null,cnt=s?this.scopedTasks.filter(t=>t.events.length>0).length:0,items:Array<[AppView,string,IconName,string]>=[["chat","对话","dialogs",String(cnt)],["flow","流程","branch",String((c?.running??0)+(c?.queued??0))]];this.vtEl.replaceChildren(...items.map(([key,label,ic,badge])=>{const act=!this.settingsOpen&&this.view===key;return h("button",`view-tab${act?" is-active":""}`,{type:"button","data-view-tab":key,role:"tab","aria-selected":String(act),disabled:!s,onclick:()=>this.switchView(key)},icon(ic,13),h("span","view-tab-label",label),h("span","stat-badge is-tabular",badge))}))}
  renderLoading(){const items=[["监听",true,false],["连接",this.bOk,!this.bOk],["快照",this.snapshot!==null,this.bOk&&!this.snapshot]]as const;return h("div","state-panel loading-panel",icon("terminal",24),h("h2","","正在连接"),h("p","",{role:"status"},this.cdet||"…"),h("div","loading-track",{"aria-hidden":"true"},h("span","")),h("ol","boot-steps",...items.map(([t,d,a])=>h("li",d?"is-done":a?"is-active":"",h("span","boot-mark",icon(d?"check":a?"clock":"terminal",10)),t))))}
  renderFatal(){const msg=this.sErr||this.cdet||"桥接未就绪",br=this.bOk,retry=btn("btn btn-primary",br?"重试":"重连",()=>{retry.disabled=true;if(br)void this.refreshNow(true).then(()=>{retry.disabled=false});else void this.start()});return h("div","state-panel fatal-panel",{role:"alert"},h("div","fatal-mark",icon("alert",22)),h("h2","",br?"读取失败":"未连接宿主"),h("p","",msg),h("div","state-actions",retry,btn("btn btn-quiet","设置",()=>this.openSettings())))}
- private renderHeader(): void {
+ private renderHeader(): void {this.guard("header",()=>this.paintHeader())}
+ private paintHeader(): void {
     this.cEl.dataset.state = this.conn
     this.drawerBtn.disabled = !this.snapshot; sa(this.drawerBtn, "aria-expanded", String(this.flowDrawer?.isOpen() ?? false)); this.drawerBtn.classList.toggle("is-active", this.flowDrawer?.isOpen() ?? false)
     const pulseActive = this.snapshot?.tasks.some((t) => t.status === "running" || t.status === "queued" || t.status === "waiting_approval") ?? false
@@ -281,7 +303,6 @@ export class App implements ChatHost {
  private applyTheme(): void {
     const cfg = this.effectiveConfig()
     applyTheme(cfg, this.hTheme, this.mq?.matches ?? false, this.opticalOverride === "solid" ? "solid" : undefined)
-    document.documentElement.dataset.optics = resolveMaterial(cfg, this.opticalOverride) === "solid" ? "solid" : "optical"
     const theme = document.documentElement.dataset.theme as ThemePreset | undefined
     syncBrandIcon(this.bIcon, Boolean(theme && isLightTheme(theme)))
   }

@@ -6,6 +6,10 @@
  * raw keys belong only inside collapsed `<details>` or `title` attributes.
  */
 
+import type { DeliveryVerdict, ExecutionReceipt } from "./types.js"
+
+export type { DeliveryVerdict }
+
 export type ReceiptResumeMode = "native" | "context" | "none"
 export type ReceiptCapabilityVerified = "captured" | "documented" | "unverified"
 
@@ -124,4 +128,94 @@ export function buildReceiptDetailLines(input: ReceiptCopyInput & {
     lines.push(`protocolDrift: ${parts.join(" · ")}`)
   }
   return lines
+}
+
+export interface DeliveryVerdictResult {
+  verdict: DeliveryVerdict
+  label: string
+  reason: string
+  observedOk: boolean
+}
+
+/** Minimal structural task facts needed by computeDeliveryVerdict (satisfied by TeamTask). */
+export interface DeliveryVerdictTaskInput {
+  status: string
+  result?: string
+  error?: string
+  exitCode?: number
+  driftedSessionId?: string
+  permissionDenials?: ReadonlyArray<{ kind?: string }>
+  events?: ReadonlyArray<{ data?: Record<string, unknown> }>
+  executionReceipt?: Partial<Pick<ExecutionReceipt, "sessionDrifted" | "failureAttribution">>
+}
+
+const TERMINAL_FAILURE_STATUSES = new Set([
+  "failed",
+  "cancelled",
+  "interrupted",
+  "timed_out",
+  "blocked_by_upstream",
+])
+
+/**
+ * Pure delivery verdict derived from observed runtime evidence only.
+ * Never upgrades self-reported success text over exit/denial/drift facts,
+ * and never triggers an implicit LLM call.
+ */
+export function computeDeliveryVerdict(
+  task: DeliveryVerdictTaskInput | null | undefined,
+): DeliveryVerdictResult | null {
+  if (!task) return null
+  const status = task.status
+
+  if (TERMINAL_FAILURE_STATUSES.has(status)) {
+    const detail = task.error?.trim()
+    const exitPart = typeof task.exitCode === "number" ? `，退出码 ${task.exitCode}` : ""
+    return {
+      verdict: "FAIL",
+      label: "FAIL",
+      reason: `任务终态为 ${status}${exitPart}${detail ? `：${detail}` : ""}，未形成成功交付`,
+      observedOk: false,
+    }
+  }
+
+  if (status !== "succeeded") {
+    return null
+  }
+
+  const uncertainReasons: string[] = []
+  if (!task.result || !task.result.trim()) {
+    uncertainReasons.push("状态为成功但结果正文为空或仅含空白")
+  }
+
+  const hasDenialEvent = (task.events ?? []).some((event) => event.data?.kind === "permission_denied")
+  const hasDenialRecord = (task.permissionDenials ?? []).some((d) => !d.kind || d.kind === "permission_denied")
+  if (hasDenialEvent || hasDenialRecord) {
+    uncertainReasons.push("执行过程或结果中确认存在权限拒绝（permission_denied）")
+  }
+
+  if (task.executionReceipt?.sessionDrifted || Boolean(task.driftedSessionId?.trim())) {
+    uncertainReasons.push("检测到会话 ID 漂移（sessionDrifted / driftedSessionId）")
+  }
+
+  const attribution = task.executionReceipt?.failureAttribution
+  if (attribution) {
+    uncertainReasons.push(`执行回执记录了失败归因（${attribution}）`)
+  }
+
+  if (uncertainReasons.length > 0) {
+    return {
+      verdict: "UNCERTAIN",
+      label: "UNCERTAIN",
+      reason: uncertainReasons.join("；"),
+      observedOk: false,
+    }
+  }
+
+  return {
+    verdict: "DONE",
+    label: "DONE",
+    reason: "已观察到终态成功与非空结果，无拒绝或漂移信号",
+    observedOk: true,
+  }
 }

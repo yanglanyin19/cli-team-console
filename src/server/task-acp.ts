@@ -737,6 +737,12 @@ async function tryRunAcpWithProfile(
         current.exitCode = failed ? 1 : 0
         applyAcpSessionBinding(current)
         writeAcpReceipt(current)
+        if (failed && current.executionReceipt) {
+          current.executionReceipt = {
+            ...current.executionReceipt,
+            failureAttribution: failedByRule || permissionDenials.length > 0 ? "permission_denied" : "runtime_exit_1",
+          }
+        }
         current.result = resultText ? truncateBytes(resultText, 512 * 1024) : undefined
         current.error = failedByRule ? ruleDeniedReason : failedByEmpty ? emptyFailureReason : undefined
         current.progress = { phase: "done", label: failed ? "失败" : "已完成" }

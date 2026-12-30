@@ -1,6 +1,14 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.29.0）
+# 架构说明（0.30.0）
+
+## 0.30.0 核心变更摘要
+
+- **P0-0 孤儿清理止血与双向账本**：`sweepOrphans` 拆分 `{ rootPids, excludePids }`，默认禁用全局 `byName` 盲扫，`byName`/`byParent` 均拒绝 `startedAt <= 0 / NaN`；`OrphanReaper` 与任务 `finally` 严禁将活跃白名单当根；`killProcessTree`（win32）先快照后代并双重验证；`listWindowsProcesses` 单飞 + 1500ms TTL；新增 `src/server/runtime/child-ledger.ts`（`<data>/runtime/children.json`，`0o600`、`load()` 合并防竞态、`CLI_TEAM_CHILD_LEDGER=0` 回滚）。
+- **OpenCode 2.6.7 ACP 4 项错位修复**：允许 `authMethods: []` 并收紧词边界认证正则（匹配 `authentication`/`authorization`，排除 `author`）；保留 `configOptions.currentValue` 并推导 mode/model；`edit` 映射 `build` 且切换失败/停留 `plan`（含 50ms 迟到 `current_mode_update` 等待）时 fail-closed；有 `model` configOption 时跳过 `session/set_model`；静默 3 类元数据帧；省略 `additionalDirectories`；`close()` 单飞且 `session/close` 等待 ≤250ms。
+- **关机预算、D1 父进程看门狗与热路径**：移除 `raceDeadline` 与 `hardTimeout` 的 `.unref()`，统一 1700ms 动态关机子预算（`treeGraceMs` 无下限溢出）；`startParentWatchdog` 实现 `2×ESRCH` + `EPERM` 判活 + 启动期 `startTime` 校验（standalone 仅 `--watch-ppid` / `CTC_PARENT_PID` opt-in）；`pluginRoot()` 与 `recentWorkspaceRoots(..., { tmpRoot })` 缓存（15 任务 `warmSnapshotMedianMs` 2.61ms → 0.76–0.85ms）；删除已失效的 `src/server/opencode-daemon.ts`。
+- **UI 稳态、亮色 AA 与交付可信度**：`render()` 离屏构建后原子替换并移除死 `dataset.optics`；浅色板拆分 `--ok-ink`/`--warn-ink`/`--danger-ink` 并调整 `--accent: #4858d6; --accent-ink: #ffffff` 满足 WCAG AA；补齐 5 类缺失样式与 `.optical-degrade-banner` 定位；`markdown.ts` 新增纯 DOM GFM 管道表（零 `innerHTML`、零 `<a>`）；`playbooks.ts` 防单 CLI 自审/自比并保证 `reviewer != author`；终端任务复用单一来源 `computeDeliveryVerdict` 徽章；崩溃恢复路由接盘、`重试` 改标「重新运行」；Antigravity headless `read` 追加简洁 MCP 约束（不静默截断正文）；`REAPER_EPOCH` 防御性清理与 `retestPending: true`。
+- **门禁与测试**：`package-lock.json` 同步至 `0.30.0` 并在 `scripts/check.mjs` 新增锁文件版本一致性校验；`APP_CSS_WARN_LIMIT = 53_000`（硬顶维持 `57,344B`）；`ui-check.mjs` 新增 320px/440px `.topbar` 元素级零溢出检查；新增 `tests/v030-roadmap-gates.test.mjs`。
 
 ## 0.29.0 核心变更摘要
 
@@ -121,7 +129,7 @@
 - `src/server/store-audit.ts`：0.24.0 抽出的审计日志模块，`approvals.jsonl` / `merges.jsonl` 4MB 串行写前轮转（保留 `.1.jsonl`）、256KB 尾读与 fail-closed，从 `store.ts` 拆分以控制热点文件体积。
 - `src/server/store-codec.ts`：0.24.0 抽出的任务序列化编解码模块，单行紧凑 JSON 写出、旧美化 JSON 兼容读，承接 `store.ts` 的读写细节。
 - `src/server/tools/`（`schemas.ts` / `dispatch.ts` / `review.ts` / `admin.ts` / `shared.ts`）：0.24.0 按职责拆分的 MCP 工具层，`tools.ts` 保留 `toolDefinitions`/`TOOL_POLICIES`/`callTool` 门面并由 `check.mjs` 校验定义/策略/分派三者一致。
-- `src/server/opencode-daemon.ts`：OpenCode 守护进程池（`opencodeDaemonPool` 内部 env-only 开关，默认关闭）；0.25.0 已修复 `delay()` 已退出子进程唤醒、`ensureSlot()` 忙碌时防误杀与 Windows `spawnSync` 清理，并在 `task-execution.ts` 解绑生产 `acquire()`（OpenCode 2.6.6 认证与 TOCTOU 重构排期 v0.26）。
+- `src/server/runtime/child-ledger.ts`：（0.30.0 新增）`<data>/runtime/children.json` 双向子进程身份账本（`0o600`、防抖原子写、`CLI_TEAM_CHILD_LEDGER=0` 回滚），启动后台仅在属主已死/属主 PID 复用且目标启动时间（±2s）与路径匹配、不在 `excludePids` 内时清理孤儿，取代全局 `byName` 盲扫。
 - `src/server/worktree-pool.ts`：0.24.0 新增预留的 `WorktreeWarmPool` 工作树预热池（尚未自动调用 `warm()` 预热，`claim` 恒定/失败回退标准 `prepareExecutionWorktree`）。
 - `src/server/checkpoints.ts`：0.24.0 新增预留独立模块，提供无副作用 Git 检查点原语 `createGitCheckpoint` / `diffGitCheckpoints` / `restoreGitCheckpoint`（`git stash create` 不入 stash 栈，拒绝 `-` 开头标签，主工作区恢复 fail-closed，十六进制 OID 校验；尚未接入 MCP 工具或 UI）。
 

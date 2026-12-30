@@ -7,8 +7,40 @@ import { detectSandboxCapability } from "./antigravity-policy.js"
 import { providerSpawnEnv } from "./cli-env.js"
 import { providerManifest } from "../shared/provider-manifest.js"
 import { buildSpawnSpec, clearWhichCache, runCommand, runCommandStreaming, refreshWindowsPath, which } from "./process.js"
+import { REAPER_EPOCH } from "./runtime/circuit-breaker.js"
 import type { Store } from "./store.js"
 import { formatError, isRecord, nowIso, oneLine, truncateBytes } from "./util.js"
+
+export { REAPER_EPOCH } from "./runtime/circuit-breaker.js"
+
+const PRE_FIX_FAILURE_FIELDS = [
+  "cooldownUntil", "cooldownUntilMs", "cooldownMs", "consecutiveFailures",
+  "failureCount", "failures", "circuitState", "failureBackoffUntil", "lastFailureAt",
+] as const
+
+/**
+ * Strip persisted pre-fix failure/cooldown penalties lacking matching `reaperEpoch`
+ * and attach non-intrusive `retestPending` metadata on `antigravity` (D6: still selectable).
+ */
+export function decorateHealthSnapshot(health: ProviderHealth): ProviderHealth {
+  if (!health || typeof health !== "object") return health
+  const next: Record<string, unknown> = { ...(health as unknown as Record<string, unknown>) }
+  if (next.reaperEpoch !== REAPER_EPOCH) {
+    for (const field of PRE_FIX_FAILURE_FIELDS) delete next[field]
+  }
+  if (health.providerId === "antigravity") {
+    next.reaperEpoch = REAPER_EPOCH
+    next.retestPending = true
+    next.healthNote = "P0-0 误杀修复后待复测"
+  }
+  return next as unknown as ProviderHealth
+}
+
+export function healthMapWithReaperGuard(map: Record<string, ProviderHealth>): Record<string, ProviderHealth> {
+  const out: Record<string, ProviderHealth> = {}
+  for (const [id, health] of Object.entries(map ?? {})) out[id] = decorateHealthSnapshot(health)
+  return out
+}
 
 const STANDALONE_COMMANDS = new Set([
   "npm", "npx", "pnpm", "yarn", "bun", "brew", "git", "curl", "powershell", "pwsh", "cmd", "winget", "python", "python3", "pip", "pipx", "uv",
@@ -221,6 +253,8 @@ export class HealthService {
 
   constructor(store: Store) {
     this.store = store
+    // In-memory guard on load: never penalize antigravity with pre-reaper-fix records.
+    this.store.health = healthMapWithReaperGuard(this.store.health)
   }
 
   listInstallJobs(tailLines = 40): ProviderInstallJob[] {
@@ -301,7 +335,7 @@ export class HealthService {
 
   private cH(providerId: string, source: "cache" | "stale-cache"): ProviderHealth | undefined {
     const cached = this.store.health[providerId]
-    return cached ? { ...cached, source, cachedAt: cached.checkedAt } : undefined
+    return cached ? decorateHealthSnapshot({ ...cached, source, cachedAt: cached.checkedAt }) : undefined
   }
 
   async probeProvider(providerId: string, options: ProbeOptions = {}): Promise<ProviderHealth> {
@@ -440,7 +474,7 @@ export class HealthService {
       }
     }
     this.lA.set(providerId, Date.now())
-    return this.store.updateHealth(providerId, health)
+    return this.store.updateHealth(providerId, decorateHealthSnapshot(health))
   }
 
   private async cU(provider: ProviderConfig, currentVersion: string | undefined): Promise<ProviderHealth["update"]> {

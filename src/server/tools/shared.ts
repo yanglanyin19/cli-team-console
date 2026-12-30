@@ -138,8 +138,22 @@ export function mergeUniquePaths(...lists: ReadonlyArray<ReadonlyArray<string>>)
   return result
 }
 
-export function recentWorkspaceRoots(tasks: readonly TeamTask[], dataDir?: string, max = 8): string[] {
-  const tmpRoot = path.resolve(os.tmpdir())
+const RECENT_ROOTS_TTL_MS = 2000
+let recentRootsCache: { key: string; at: number; value: string[] } | null = null
+
+export function recentWorkspaceRoots(
+  tasks: readonly TeamTask[],
+  dataDir?: string,
+  max = 8,
+  options?: { tmpRoot?: string },
+): string[] {
+  const tmpRoot = options?.tmpRoot?.trim() ? path.resolve(options.tmpRoot) : path.resolve(os.tmpdir())
+  const last = tasks[tasks.length - 1]
+  const cacheKey = [tasks.length, last?.id ?? "", last?.cwd ?? "", dataDir ?? "", max, tmpRoot].join("\u0000")
+  const now = Date.now()
+  if (recentRootsCache && recentRootsCache.key === cacheKey && now - recentRootsCache.at < RECENT_ROOTS_TTL_MS) {
+    return [...recentRootsCache.value]
+  }
   const dataRoot = dataDir?.trim() ? path.resolve(dataDir) : ""
   const seen = new Set<string>()
   const result: string[] = []
@@ -161,7 +175,8 @@ export function recentWorkspaceRoots(tasks: readonly TeamTask[], dataDir?: strin
     seen.add(key)
     result.push(resolved)
   }
-  return result
+  recentRootsCache = { key: cacheKey, at: now, value: result }
+  return [...result]
 }
 
 export function workspaceRootsFromContext(context?: RequestContext): string[] {

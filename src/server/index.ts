@@ -10,6 +10,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs"
 import * as nodeModule from "node:module"
 import path from "node:path"
 import { freezeDataDirInfo, serverPaths } from "./paths.js"
+import { startParentWatchdog } from "./process-identity.js"
 import type { CoreApi } from "./core.js"
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -34,6 +35,7 @@ const inFlightRequests = new Map<string, AbortController>()
 const responseSinks = new Map<string | number, (message: Record<string, unknown>) => void>()
 let broadcaster: ((message: Record<string, unknown>) => void) | null = null
 let closing = false
+let stopParentWatchdog: (() => void) | undefined
 let initializeServedAt: number | null = null
 let clientSupportsRoots = false
 let rootsInitialized = false
@@ -46,7 +48,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.29.0"
+  return "0.30.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -550,14 +552,26 @@ function handleLine(rawLine: string): void {
   void handleRequest(parsed)
 }
 
+function installParentWatchdog(targetPpid: number): void {
+  if (!Number.isInteger(targetPpid) || targetPpid <= 1) return
+  if ((process.env.CLI_TEAM_DISABLE_PPID_WATCH ?? "") === "1") return
+  stopParentWatchdog?.()
+  stopParentWatchdog = startParentWatchdog({
+    ppid: targetPpid,
+    intervalMs: 2000,
+    onParentExited: () => void shutdown("parent exited"),
+  }).stop
+}
+
 async function shutdown(reason: string): Promise<void> {
   if (closing) return
   closing = true
+  stopParentWatchdog?.()
+  stopParentWatchdog = undefined
   process.stderr.write(`cli-team-console: shutting down (${reason}) at ${new Date().toISOString()}\n`)
   let timer: ReturnType<typeof setTimeout> | undefined
   const hardTimeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new Error(`shutdown timed out after 1800ms (${reason})`)), 1800)
-    timer.unref()
   })
   try {
     await Promise.race([
@@ -613,6 +627,10 @@ async function main(): Promise<void> {
     void loadCore().catch(() => undefined)
     process.stderr.write(`cli-team-console standalone: ${handle.url}\ncli-team-console standalone: optional Chromium window -> chromium --app="${handle.url}"\n`)
     installExitHandlers()
+    // Standalone is detached from any single shell by default: strictly opt-in parent watch.
+    const watchArg = process.argv.find((arg) => arg.startsWith("--watch-ppid="))
+    const rawWatchPid = watchArg ? watchArg.slice("--watch-ppid=".length) : process.env.CTC_PARENT_PID
+    if (rawWatchPid && rawWatchPid.trim()) installParentWatchdog(Number(rawWatchPid.trim()))
     return
   }
   // Attach stdin listeners immediately so MCP initialize/ping/tools/list
@@ -652,26 +670,8 @@ async function main(): Promise<void> {
     void shutdown("stdout error")
   })
   installExitHandlers()
-  // Orphan guard: in stdio mode the host owns this child's stdin; if the host
-  // dies without closing the pipe and the parent vanishes, exit on our own.
-  if (process.ppid > 1 && (process.env.CLI_TEAM_DISABLE_PPID_WATCH ?? "") !== "1") {
-    const ppid = process.ppid
-    const ppidTimer = setInterval(() => {
-      if (closing) {
-        clearInterval(ppidTimer)
-        return
-      }
-      try {
-        process.kill(ppid, 0)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-          clearInterval(ppidTimer)
-          void shutdown("parent exited")
-        }
-      }
-    }, 2000)
-    ppidTimer.unref()
-  }
+  // Orphan guard: in stdio mode parent watch is on by default (2x ESRCH + startup startTime check).
+  installParentWatchdog(process.ppid)
   // Keep the process alive while stdin is open, even if no other handles remain.
   process.stdin.resume()
 }

@@ -129,6 +129,40 @@ function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, "")
 }
 
+/** Resolve palette tokens: palette block first, then :root bridge, then default accent block. */
+function paletteTokenReader(css, paletteName) {
+  const rootTokens = parseTokens(css.match(/(?:^|\n):root\s*\{([\s\S]*?)\}/)?.[1] || "")
+  const accentTokens = parseTokens(css.match(/\[data-accent="cobalt"\][^{]*\{([\s\S]*?)\}/)?.[1] || "")
+  const paletteTokens = parseTokens(paletteBlock(css, paletteName))
+  const read = (token) => paletteTokens[token] ?? rootTokens[token] ?? accentTokens[token]
+  const resolve = (token, depth = 0) => {
+    if (depth > 8) throw new Error(`circular CSS token reference: ${token}`)
+    const raw = read(token)
+    if (raw === undefined) return undefined
+    const ref = raw.trim().match(/^var\((--[a-z0-9-]+)\)$/i)
+    return ref ? resolve(ref[1], depth + 1) : raw.trim()
+  }
+  return { read, resolve }
+}
+
+/** Parse a token paint value (hex/rgb/rgba, var(), or color-mix(in srgb, <color> N%, transparent)). */
+function parsePaint(value, resolve, depth = 0) {
+  if (depth > 8) throw new Error(`circular paint reference: ${value}`)
+  const text = String(value).trim()
+  const ref = text.match(/^var\((--[a-z0-9-]+)\)$/i)
+  if (ref) {
+    const resolved = resolve(ref[1])
+    assert.ok(resolved !== undefined, `unresolved CSS token ${ref[1]}`)
+    return parsePaint(resolved, resolve, depth + 1)
+  }
+  const mix = text.match(/^color-mix\(\s*in\s+srgb\s*,\s*(.+?)\s+([\d.]+)%\s*,\s*transparent\s*\)$/i)
+  if (mix) {
+    const base = parsePaint(mix[1], resolve, depth + 1)
+    return { rgb: base.rgb, a: base.a * (Number.parseFloat(mix[2]) / 100) }
+  }
+  return parseColor(text)
+}
+
 function leafRules(css, fileName) {
   const clean = stripCssComments(css)
   const rules = []
@@ -268,6 +302,63 @@ test("SPEC-FIX-04: crystal and alabaster --ink-3 explicitly meet WCAG 4.5:1 on b
     }
   }
   assert.deepEqual(violations, [], `SPEC-FIX-04 --ink-3 violations:\n  ${violations.join("\n  ")}`)
+})
+
+test("WCAG AA matrix: --ok-ink / --warn-ink / --danger-ink on *-soft composites >= 4.5:1 and accent on accent-soft >= 3:1", () => {
+  const violations = []
+  for (const name of PALETTES) {
+    const tokens = paletteTokenReader(cssText, name)
+    const surfaces = {
+      "--bg-canvas": parseColor(tokens.resolve("--bg-canvas")).rgb,
+      "--surface": parseTriplet(tokens.resolve("--surface-rgb")),
+      "--bg-rail": parseColor(tokens.resolve("--bg-rail")).rgb,
+    }
+    for (const [role, inkToken, softCandidates] of [
+      ["ok", "--ok-ink", ["--ok-soft", "--success-soft"]],
+      ["warn", "--warn-ink", ["--warn-soft"]],
+      ["danger", "--danger-ink", ["--danger-soft"]],
+    ]) {
+      const inkRaw = tokens.resolve(inkToken)
+      if (inkRaw === undefined) {
+        violations.push(`${name} is missing semantic text token ${inkToken} (role ${role})`)
+        continue
+      }
+      const ink = parseColor(inkRaw).rgb
+      const softToken = softCandidates.find((candidate) => tokens.read(candidate) !== undefined)
+      if (!softToken) {
+        violations.push(`${name} is missing soft background token ${softCandidates[0]} (role ${role})`)
+        continue
+      }
+      const softPaint = parsePaint(tokens.read(softToken), tokens.resolve)
+      for (const [surfaceLabel, surfaceRgb] of Object.entries(surfaces)) {
+        const softBg = compositeOver(softPaint, surfaceRgb)
+        const ratio = contrast(ink, softBg)
+        if (ratio < 4.5) {
+          violations.push(
+            `${name} ${inkToken} (${inkRaw}) on ${softToken} over ${surfaceLabel} ${rgbLabel(softBg)} = ${ratio.toFixed(2)}:1 (< 4.5:1)`,
+          )
+        }
+      }
+    }
+    const accentRaw = tokens.resolve("--accent")
+    const accentSoftRaw = tokens.read("--accent-soft")
+    if (accentRaw === undefined || accentSoftRaw === undefined) {
+      violations.push(`${name} is missing --accent (${accentRaw === undefined ? "missing" : accentRaw}) or --accent-soft`)
+      continue
+    }
+    const accent = parseColor(accentRaw).rgb
+    const accentSoft = parsePaint(accentSoftRaw, tokens.resolve)
+    for (const [surfaceLabel, surfaceRgb] of Object.entries(surfaces)) {
+      const softBg = compositeOver(accentSoft, surfaceRgb)
+      const ratio = contrast(accent, softBg)
+      if (ratio < 3) {
+        violations.push(
+          `${name} --accent (${accentRaw}) on --accent-soft over ${surfaceLabel} ${rgbLabel(softBg)} = ${ratio.toFixed(2)}:1 (< 3:1 non-text contrast for bordered accent chips)`,
+        )
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `soft-background contrast matrix violations (${violations.length}):\n  ${violations.join("\n  ")}`)
 })
 
 test("accent preset --accent / --accent-ink pairs in tokens.css meet WCAG 4.5:1", () => {

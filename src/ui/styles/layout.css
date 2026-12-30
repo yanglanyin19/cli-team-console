@@ -43,9 +43,14 @@
 .stage-body{position:relative;flex:1;min-height:0;min-width:0;display:flex;overflow:hidden}
 .main-view{flex:1 1 auto;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;padding:12px 16px 16px;scrollbar-gutter:stable}
 .main-view:focus{outline:none}
-.chat-view{width:100%;max-width:var(--content-w);margin-inline:auto}
-.settings-view{width:100%;max-width:960px;margin-inline:auto}
 .sync-notice,.watchdog-strip,.host-isolation-bar{margin:6px 16px 0;padding:6px 10px;border:1px solid var(--warn-line);border-radius:var(--r-md);background:var(--warn-soft);font-size:var(--fs-sm)}
+.sync-notice-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; color: var(--warn-ink); }
+.sync-notice-text p { font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
+.boot-steps { list-style: none; display: flex; justify-content: center; flex-wrap: wrap; gap: 14px; margin-top: 14px; padding: 0; color: var(--text-3); font-size: var(--fs-xs); }
+.boot-steps li { display: inline-flex; align-items: center; gap: 5px; }
+.boot-steps li.is-done { color: var(--ok-ink); }
+.boot-steps li.is-active { color: var(--warn-ink); }
+.boot-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--line-strong); background: var(--surface-2); color: inherit; }
 .state-panel{max-width:520px;margin:48px auto;padding:20px;border:1px solid var(--line);border-radius:var(--r-md);background:var(--surface);text-align:center}
 .state-actions,.empty-actions{display:flex;justify-content:center;gap:8px;margin-top:14px;flex-wrap:wrap}
 .loading-track{height:4px;margin-top:14px;border-radius:var(--r-xs);background:var(--accent-soft)}
@@ -59,17 +64,9 @@
 .flow-drawer-badge{padding:0 3px;font-size:10px}
 .flow-drawer-head{display:flex;align-items:center;justify-content:space-between;padding:4px 4px 8px;border-bottom:1px solid var(--line);margin-bottom:6px}
 .flow-drawer-body{flex:1;min-width:0;overflow:auto;padding:8px}
-.optical-degrade-banner{position:fixed;bottom:32px;z-index:280}
+.optical-degrade-banner{position:fixed;bottom:32px;left:16px;right:16px;z-index:280;max-width:480px;margin:0 auto}
 @keyframes pulse-dot{50%{opacity:.35}}
 [data-pulse="running"] .connection-dot{animation:pulse-dot 1.2s infinite}
-@media (max-width:759px){
-  .connection-text{display:none}
-  .topbar{padding-inline:10px;gap:6px}
-  .topbar-left,.topbar-right{gap:5px}
-  .main-view{padding:8px 8px 12px;scrollbar-gutter:auto}
-  .session-rail-backdrop{display:block;position:absolute;inset:0;z-index:47;background:var(--overlay)}
-  .session-rail{position:absolute;top:0;bottom:0;left:0;z-index:48;box-shadow:var(--shadow)}
-}
 @media (max-width:480px){
   .brand-title,.view-tab-label,.stat-badge{display:none}
   .view-tab{padding:0 8px}

@@ -6,9 +6,9 @@ import os from "node:os"
 import path from "node:path"
 import test from "node:test"
 import { build } from "esbuild"
-import { pathToFileURL } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
-const root = process.cwd()
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 async function bundleMod(entry, tempDir) {
   const out = path.join(tempDir, `${path.basename(entry, path.extname(entry))}-${Math.random().toString(16).slice(2)}.mjs`)
@@ -368,10 +368,12 @@ test("Stage 4: standalone ETag/304, br/gzip, immutable hashed assets, cache=off 
 })
 
 test("0.26.0 UI fix: recentWorkspaceRoots keeps existing non-tmp/non-data dirs and skips missing/tmp/data/plugin dirs", async () => {
-  // Keep bundle/temp artifacts outside os.tmpdir() so an os.tmpdir()-polluted fixture
-  // can never be mistaken for the /tmp-filtering subject; tmpTaskDir is filtered by production.
-  const temp = await mkdtemp(path.join(root, ".ctc-roots-"))
-  const tmpTaskDir = path.join(os.tmpdir(), `ctc-v026-tmp-task-${process.pid}-${Math.random().toString(16).slice(2)}`)
+  // Scratch dir lives under os.tmpdir() (never inside the repo root). The tmp-filter
+  // root is injected explicitly via { tmpRoot } so the fixture stays deterministic
+  // even when the repo itself sits inside /tmp (containers/CI).
+  const temp = await mkdtemp(path.join(os.tmpdir(), "ctc-roots-"))
+  const fakeTmpRoot = path.join(temp, "fake-tmp-root")
+  const tmpTaskDir = path.join(fakeTmpRoot, `ctc-v026-tmp-task-${process.pid}-${Math.random().toString(16).slice(2)}`)
   await mkdir(tmpTaskDir, { recursive: true })
   try {
     const { mergeUniquePaths, recentWorkspaceRoots } = await bundleMod("src/server/tools/shared.ts", temp)
@@ -389,7 +391,7 @@ test("0.26.0 UI fix: recentWorkspaceRoots keeps existing non-tmp/non-data dirs a
       { cwd: dirB },
       { cwd: dirA },
     ]
-    const roots = recentWorkspaceRoots(tasks, fakeDataDir)
+    const roots = recentWorkspaceRoots(tasks, fakeDataDir, 8, { tmpRoot: fakeTmpRoot })
     assert.deepEqual(roots, [dirA, dirB])
     const merged = mergeUniquePaths([dirA], [dirB, dirA])
     assert.equal(merged.length, 2)

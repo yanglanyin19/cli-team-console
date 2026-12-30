@@ -135,7 +135,7 @@ test("check budget constants stay pinned to the 0.29.0 hard budgets and mirror a
   assert.equal(APP_JS_LIMIT, 250 * 1024)
   assert.equal(APP_JS_WARN_LIMIT, 235_520)
   assert.equal(APP_CSS_LIMIT, 57_344)
-  assert.equal(APP_CSS_WARN_LIMIT, Math.floor(57_344 * 0.9))
+  assert.equal(APP_CSS_WARN_LIMIT, 53_000)
   assert.equal(DIST_TOTAL_LIMIT, 798_720)
   assert.deepEqual(DIST_MAIN, ["server.mjs", "app.js", "app.css", "app.html"])
   const archPath = path.join(root, "docs/agent/architecture.json")

@@ -192,3 +192,100 @@ export async function resolveProcessStartTime(pid: number): Promise<string | nul
   }
   return null
 }
+
+export interface ParentWatchdogOptions {
+  ppid: number
+  intervalMs?: number
+  onParentExited: () => void | Promise<void>
+  isPidAlive?: (pid: number) => boolean | Promise<boolean>
+  resolveStartTime?: (pid: number) => Promise<string | null>
+}
+
+/**
+ * Locked Decision D1 parent liveness watchdog:
+ * - `kill(pid, 0)` liveness every `intervalMs` (default 2000ms); fires only after
+ *   2 consecutive ESRCH. EPERM and transient/null errors fail open (never exit).
+ * - One-shot async startup `startTime` sanity check ONLY; ZERO steady-state
+ *   PowerShell / subprocess probes on the interval loop.
+ */
+export function startParentWatchdog(options: ParentWatchdogOptions): { stop: () => void } {
+  const ppid = options.ppid
+  const intervalMs = Math.max(10, Math.trunc(options.intervalMs ?? 2000))
+  let stopped = false
+  let ticking = false
+  let esrchStreak = 0
+  let fired = false
+
+  const stop = (): void => {
+    if (stopped) return
+    stopped = true
+    clearInterval(timer)
+  }
+
+  const isAliveCheck = async (pid: number): Promise<"alive" | "esrch" | "error"> => {
+    try {
+      if (options.isPidAlive) {
+        const ok = await options.isPidAlive(pid)
+        return ok === false ? "esrch" : "alive"
+      }
+      process.kill(pid, 0)
+      return "alive"
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code === "ESRCH") return "esrch"
+      // EPERM and any transient/unknown error are fail-open.
+      return code === "EPERM" ? "alive" : "error"
+    }
+  }
+
+  // One-shot startup sanity check of parent start token (never repeated on ticks).
+  const resolveStart = options.resolveStartTime ?? resolveProcessStartTime
+  void Promise.resolve()
+    .then(() => (Number.isInteger(ppid) && ppid > 0 ? resolveStart(ppid) : null))
+    .then((startIso) => {
+      if (stopped || typeof startIso !== "string") return
+      const parentStartMs = Date.parse(startIso)
+      if (!Number.isFinite(parentStartMs)) return
+      const childStartMs = Date.parse(PID_START_TIME)
+      if (Number.isFinite(childStartMs) && parentStartMs > childStartMs + 5000) {
+        process.stderr.write(
+          `cli-team-console: parent watchdog stopped: ppid ${ppid} start time ${startIso} is after child start time (${new Date(childStartMs).toISOString()}); possible PID reuse.\n`,
+        )
+        stop()
+      }
+    })
+    .catch(() => undefined)
+
+  const tick = async (): Promise<void> => {
+    if (stopped || ticking || fired) return
+    if (!Number.isInteger(ppid) || ppid <= 0) return
+    ticking = true
+    try {
+      const state = await isAliveCheck(ppid)
+      if (stopped || fired) return
+      if (state === "esrch") {
+        esrchStreak += 1
+        if (esrchStreak >= 2) {
+          fired = true
+          stop()
+          try {
+            await options.onParentExited()
+          } catch {
+            // Callback failure must never leave timer running.
+          }
+        }
+      } else {
+        // Alive, EPERM, or transient error breaks consecutive-ESRCH streak.
+        esrchStreak = 0
+      }
+    } finally {
+      ticking = false
+    }
+  }
+
+  const timer = setInterval(() => {
+    void tick()
+  }, intervalMs)
+  timer.unref?.()
+  return { stop }
+}

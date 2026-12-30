@@ -69,24 +69,33 @@ export function buildPlaybookDelegateInput(
     throw new Error("没有可用的已启用 CLI，请先在设置中启用至少一个 CLI")
   }
 
-  const pickProvider = (index: number): ProviderId => providers[index % providers.length]
   const optionalModel = (providerId: ProviderId): { model?: string } => {
     const model = input.modelOverrides?.[providerId]?.trim()
     return model ? { model } : {}
   }
 
   if (spec.id === "code-review-panel") {
-    const count = Math.min(Math.max(providers.length, 2), 3)
+    if (providers.length < 2) {
+      throw new Error("多 CLI 代码审查评审席至少需要 2 个不同 CLI，已阻止单 CLI 自审")
+    }
+    const REVIEW_FOCUS = [
+      "正确性、边界条件与安全漏洞",
+      "架构边界、并发/生命周期与资源泄漏风险",
+      "可维护性、测试覆盖与回归风险",
+    ] as const
+    const count = Math.min(providers.length, 3)
     const tasks: DelegateTaskInput[] = Array.from({ length: count }, (_, idx) => {
-      const providerId = pickProvider(idx)
+      const providerId = providers[idx]
+      const focus = REVIEW_FOCUS[idx] ?? REVIEW_FOCUS[0]
       return {
         providerId,
-        title: `${spec.title} · 视角 ${idx + 1}`,
+        title: `${spec.title} · 视角 ${idx + 1}（${focus}）`,
         mode: "read",
         ...(input.cwd ? { cwd: input.cwd } : {}),
         ...optionalModel(providerId),
         prompt: [
           `[Playbook: code-review-panel | 审查视角 #${idx + 1}]`,
+          `本席审查重点：${focus}。请聚焦该视角深入核查，避免泛泛而谈。`,
           cleanPrompt,
           "请输出结构化只读审查结论：1) 核心发现与问题级别；2) 潜在边界/回归风险；3) 最小改动修复建议（不直接修改文件）。",
         ].join("\n\n"),
@@ -100,9 +109,12 @@ export function buildPlaybookDelegateInput(
   }
 
   if (spec.id === "plan-pk") {
-    const count = Math.min(Math.max(providers.length, 2), 3)
+    if (providers.length < 2) {
+      throw new Error("多 CLI 方案对比 PK 至少需要 2 个不同 CLI，已阻止单 CLI 自比")
+    }
+    const count = Math.min(providers.length, 3)
     const tasks: DelegateTaskInput[] = Array.from({ length: count }, (_, idx) => {
-      const providerId = pickProvider(idx)
+      const providerId = providers[idx]
       return {
         providerId,
         title: `${spec.title} · 方案 ${String.fromCharCode(65 + idx)}`,
@@ -124,9 +136,12 @@ export function buildPlaybookDelegateInput(
   }
 
   // pipeline: 规划 (read) -> 实现 (edit) -> 审查 (read)
-  const p0 = pickProvider(0)
-  const p1 = pickProvider(1)
-  const p2 = pickProvider(2)
+  if (providers.length < 2) {
+    throw new Error("流水线验收审查至少需要 2 个不同 CLI，已阻止实现者自审")
+  }
+  const p0 = providers[0]
+  const p1 = providers[1]
+  const p2 = providers.length >= 3 ? providers[2] : providers[0]
   const tasks: DelegateTaskInput[] = [
     {
       providerId: p0,

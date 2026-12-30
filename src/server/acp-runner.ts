@@ -46,7 +46,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.29.0"
+  return "0.30.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =
@@ -81,6 +81,7 @@ export interface AcpHandshake {
 export interface AcpSessionConfigOption {
   id: string
   category?: string
+  currentValue?: string
   /** 服务端声明的可选值；存在时用于校验降级档位确实可下发。 */
   values?: string[]
 }
@@ -375,6 +376,11 @@ export function mapAcpSessionUpdate(params: unknown): AcpUpdateMapped {
     }
   }
 
+  // Pure session metadata frames carry no user-visible transcript content.
+  if (kind === "available_commands_update" || kind === "config_option_update" || kind === "current_mode_update") {
+    return { events: [] }
+  }
+
   return {
     events: [
       ev("raw", "system", truncateBytes(serializeBounded(update), MAX_ACP_TEXT_BYTES), { source: "acp", sessionUpdate: kind }),
@@ -453,7 +459,10 @@ export class AcpSessionRunner extends EventEmitter {
   private pending = new Map<string, PendingRpc>()
   private handshake: AcpHandshake | null = null
   private sessId: string | undefined
+  private lastModeUpdateId: string | undefined
+  private modeUpdateSeq = 0
   private closed = false
+  private closePromise: Promise<void> | null = null
   private exited = false
   private iTimer: NodeJS.Timeout | null = null
   private errTail = ""
@@ -653,6 +662,17 @@ export class AcpSessionRunner extends EventEmitter {
     // Server -> Client notification.
     if (typeof parsed.method === "string") {
       if (parsed.method === "session/update") {
+        const updateKind = isRecord(parsed.params) && isRecord(parsed.params.update)
+          ? parsed.params.update.sessionUpdate
+          : undefined
+        if (updateKind === "current_mode_update" && isRecord(parsed.params) && isRecord(parsed.params.update)) {
+          const modeId = asNonEmptyString(parsed.params.update.modeId)
+          this.modeUpdateSeq += 1
+          if (modeId) this.lastModeUpdateId = modeId
+        }
+        if (updateKind === "available_commands_update" || updateKind === "config_option_update" || updateKind === "current_mode_update") {
+          return
+        }
         if (this.tDone && this.turnGen === null) {
           this.staleN += 1
           this.emit("stale", { method: "session/update", generation: this.gen })
@@ -673,7 +693,7 @@ export class AcpSessionRunner extends EventEmitter {
       if (isRecord(parsed.error)) {
         const code = typeof parsed.error.code === "number" ? parsed.error.code : undefined
         const message = typeof parsed.error.message === "string" ? parsed.error.message : "ACP RPC 错误"
-        if (code === -32000 || /auth|login|unauthenticated/i.test(message)) {
+        if (code === -32000 || /\b(?:auth(?:entication|orization)?|login|unauthenticated|unauthorized)\b/i.test(message)) {
           const loginHint = this.opts.providerProfile === "doubao"
             ? "请先完成豆包 CLI 登录"
             : this.opts.providerProfile === "opencode"
@@ -776,7 +796,7 @@ export class AcpSessionRunner extends EventEmitter {
       ? { name: asNonEmptyString(raw.agentInfo.name), version: asNonEmptyString(raw.agentInfo.version) }
       : undefined
     const agentCapabilities = isRecord(raw.agentCapabilities) ? raw.agentCapabilities : {}
-    if (authMethods.length === 0) {
+    if (authMethods.length === 0 && this.opts.providerProfile !== "opencode") {
       const loginHint = this.opts.providerProfile === "doubao" ? "请先完成豆包 CLI 登录" : "请先运行 agy acp --login"
       throw new AcpAuthError(`ACP 未返回可用认证方式，${loginHint}`)
     }
@@ -797,12 +817,6 @@ export class AcpSessionRunner extends EventEmitter {
 
     const idList = (arr: unknown, pick: (o: Record<string, unknown>) => string | undefined): string[] | undefined =>
       Array.isArray(arr) ? arr.filter(isRecord).map(pick).filter((x): x is string => !!x) : undefined
-    const modes = isRecord(rec.modes) ? rec.modes : undefined
-    const currentModeId = asNonEmptyString(modes?.currentModeId)
-    const availableModeIds = idList(modes?.availableModes, (m) => asNonEmptyString(m.id))
-    const models = isRecord(rec.models) ? rec.models : undefined
-    const availableModelIds = idList(models?.availableModels, (m) => asNonEmptyString(m.modelId) ?? asNonEmptyString(m.id))
-
     const configOptions = Array.isArray(rec.configOptions)
       ? rec.configOptions.filter(isRecord).flatMap((opt) => {
           const id = asNonEmptyString(opt.id)
@@ -819,15 +833,25 @@ export class AcpSessionRunner extends EventEmitter {
                 return []
               })
             : []
+          const currentValue = typeof opt.currentValue === "string" ? opt.currentValue : undefined
           return [
             {
               id,
               category: asNonEmptyString(opt.category),
+              ...(currentValue !== undefined ? { currentValue } : {}),
               ...(values.length ? { values } : {}),
             },
           ]
         })
       : undefined
+
+    const modeOpt = configOptions?.find((o) => o.category === "mode" || o.id === "mode")
+    const modelOpt = configOptions?.find((o) => o.category === "model" || o.id === "model")
+    const modes = isRecord(rec.modes) ? rec.modes : undefined
+    const currentModeId = asNonEmptyString(modes?.currentModeId) ?? (!modes ? asNonEmptyString(modeOpt?.currentValue) : undefined)
+    const availableModeIds = idList(modes?.availableModes, (m) => asNonEmptyString(m.id)) ?? (!modes ? modeOpt?.values : undefined)
+    const models = isRecord(rec.models) ? rec.models : undefined
+    const availableModelIds = idList(models?.availableModels, (m) => asNonEmptyString(m.modelId) ?? asNonEmptyString(m.id)) ?? (!models ? modelOpt?.values : undefined)
 
     return {
       sessionId,
@@ -843,7 +867,7 @@ export class AcpSessionRunner extends EventEmitter {
       cwd: opts.cwd,
       mcpServers: [],
     }
-    if (opts.additionalDirectories?.length) {
+    if (opts.additionalDirectories?.length && this.opts.providerProfile !== "opencode") {
       params.additionalDirectories = opts.additionalDirectories
     }
     const raw = await this.sReq("session/new", params)
@@ -893,39 +917,107 @@ export class AcpSessionRunner extends EventEmitter {
     const setOpt = (configId: string, value: string): Promise<unknown> =>
       this.sReq("session/set_config_option", { sessionId, configId, value }, 5_000)
 
-    // 1. 会话模式（read -> plan；edit -> accept-edits）
-    const targetModeId =
-      prefs.mode === "read"
-        ? "plan"
-        : prefs.mode === "edit" && (!session.availableModeIds || session.availableModeIds.includes("accept-edits"))
-          ? "accept-edits"
-          : undefined
-    if (
-      targetModeId &&
-      session.currentModeId !== targetModeId &&
-      (!session.availableModeIds || session.availableModeIds.includes(targetModeId))
-    ) {
-      try {
-        await this.sReq("session/set_mode", { sessionId, modeId: targetModeId }, 5_000)
-        applied.push(`mode=${targetModeId}`)
-      } catch (error) {
-        warnings.push(`ACP 模式切换（${targetModeId}）未生效：${formatError(error)}`)
+    const opencodeModern = this.opts.providerProfile === "opencode" && process.env.CLI_TEAM_ACP_OPENCODE_LEGACY_PREFS !== "1"
+
+    // 1. 会话模式（read -> plan；opencode edit -> build；其他 edit -> accept-edits）
+    if (opencodeModern) {
+      const modeOpt = session.configOptions?.find((opt) => opt.category === "mode" || opt.id === "mode")
+      const modeIds = session.availableModeIds?.length ? session.availableModeIds : modeOpt?.values
+      if (prefs.mode === "edit") {
+        const writable = (modeIds ?? []).filter((id) => !/^(?:plan|read|readonly|read-only|accept-edits)$/i.test(id))
+        const targetMode =
+          writable.find((id) => id.toLowerCase() === "build") ??
+          writable.find((id) => /build|edit|code|agent|accept/i.test(id)) ??
+          (modeIds?.length ? undefined : "build")
+        const seqBefore = this.modeUpdateSeq
+        try {
+          if (!targetMode || targetMode === "plan" || (modeIds?.length ? !modeIds.includes(targetMode) : false)) {
+            throw new Error(`无可用写入模式（可选：${(modeIds ?? []).join("/") || "无"}）`)
+          }
+          if (session.currentModeId !== targetMode || this.lastModeUpdateId === "plan") {
+            try {
+              await this.sReq("session/set_mode", { sessionId, modeId: targetMode }, 5_000)
+              applied.push(`mode=${targetMode}`)
+            } catch (setModeErr) {
+              if (!modeOpt) throw setModeErr
+              try {
+                await setOpt(modeOpt.id, targetMode)
+                applied.push(`mode=${targetMode}`)
+              } catch {
+                throw setModeErr
+              }
+            }
+          } else if (session.currentModeId === targetMode) {
+            // Already in the requested writable mode.
+          }
+          if (this.modeUpdateSeq === seqBefore) {
+            const modeWaitDeadline = Date.now() + 50
+            while (this.modeUpdateSeq === seqBefore && Date.now() < modeWaitDeadline) {
+              await new Promise((resolve) => setTimeout(resolve, 5))
+            }
+          }
+          const reportedAfter = this.modeUpdateSeq > seqBefore ? this.lastModeUpdateId : undefined
+          const declaredPlan = session.currentModeId === "plan" || this.lastModeUpdateId === "plan"
+          const effectiveMode = reportedAfter ?? (declaredPlan ? "plan" : targetMode)
+          if (effectiveMode === "plan" || effectiveMode !== targetMode) {
+            throw new Error(`模式仍为 ${effectiveMode ?? "未知"}（只读 plan），未切换到 ${targetMode}`)
+          }
+        } catch (error) {
+          // FAIL-CLOSED: an edit task must never run on OpenCode stuck in read-only plan mode.
+          throw new Error(`OpenCode ACP 编辑模式切换未生效（目标 ${targetMode ?? "build"}），已拒绝以只读 plan 模式继续：${formatError(error)}`)
+        }
+      } else if (prefs.mode === "read") {
+        const targetMode = !modeIds?.length || modeIds.includes("plan") ? "plan" : undefined
+        if (targetMode && session.currentModeId !== targetMode) {
+          try {
+            await this.sReq("session/set_mode", { sessionId, modeId: targetMode }, 5_000)
+            applied.push(`mode=${targetMode}`)
+          } catch (error) {
+            warnings.push(`ACP 模式切换（${targetMode}）未生效：${formatError(error)}`)
+          }
+        }
+      }
+    } else {
+      const targetModeId =
+        prefs.mode === "read"
+          ? "plan"
+          : prefs.mode === "edit" && (!session.availableModeIds || session.availableModeIds.includes("accept-edits"))
+            ? "accept-edits"
+            : undefined
+      if (
+        targetModeId &&
+        session.currentModeId !== targetModeId &&
+        (!session.availableModeIds || session.availableModeIds.includes(targetModeId))
+      ) {
+        try {
+          await this.sReq("session/set_mode", { sessionId, modeId: targetModeId }, 5_000)
+          applied.push(`mode=${targetModeId}`)
+        } catch (error) {
+          warnings.push(`ACP 模式切换（${targetModeId}）未生效：${formatError(error)}`)
+        }
       }
     }
 
-    // 2. 模型选择（优先 session/set_model，不支持时尝试 configOptions 中的 model 项；显式模型未确认生效即 fail-closed）
+    // 2. 模型选择（opencode 有 model configOption 时直走 set_config_option；显式模型未确认生效即 fail-closed）
     const targetModel = prefs.model?.trim()
     if (targetModel) {
+      const modelOpt = session.configOptions?.find(
+        (opt) => opt.category === "model" || opt.id.toLowerCase() === "model",
+      )
       if (session.availableModelIds && !session.availableModelIds.includes(targetModel)) {
         throw new AcpModelUnavailableError(`ACP 服务端可用模型列表不包含显式指定的模型 ${targetModel}，已拒绝静默使用默认模型`)
+      } else if (opencodeModern && modelOpt) {
+        try {
+          await setOpt(modelOpt.id, targetModel)
+          applied.push(`model=${targetModel}`)
+        } catch (cfgErr) {
+          throw new AcpModelUnavailableError(`ACP 模型设置（${targetModel}）未生效，已拒绝静默使用默认模型：${formatError(cfgErr)}`)
+        }
       } else {
         try {
           await this.sReq("session/set_model", { sessionId, modelId: targetModel }, 5_000)
           applied.push(`model=${targetModel}`)
         } catch (error) {
-          const modelOpt = session.configOptions?.find(
-            (opt) => opt.category === "model" || opt.id.toLowerCase() === "model",
-          )
           if (modelOpt) {
             try {
               await setOpt(modelOpt.id, targetModel)
@@ -1011,24 +1103,29 @@ export class AcpSessionRunner extends EventEmitter {
     })
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise
+    if (this.closed) return Promise.resolve()
+    this.closePromise = this.closeOnce()
+    return this.closePromise
+  }
+
+  private async closeOnce(): Promise<void> {
+    const child = this.child
+    // Bound session/close RPC round-trip to <= 250ms before stdin EOF / tree kill.
+    if (this.sessId && child && child.exitCode === null && child.signalCode === null && child.stdin?.writable) {
+      const rpc = this.sReq("session/close", { sessionId: this.sessId }, 250).catch(() => undefined)
+      let timer: NodeJS.Timeout | undefined
+      const bound = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 250)
+      })
+      await Promise.race([rpc.then(() => undefined), bound]).finally(() => {
+        if (timer) clearTimeout(timer)
+      })
+    }
     this.closed = true
     this.clearIT()
-    if (this.sessId && this.child?.stdin?.writable) {
-      try {
-        this.wFrame({
-          jsonrpc: "2.0",
-          id: ++this.msgId,
-          method: "session/close",
-          params: { sessionId: this.sessId },
-        })
-      } catch {
-        // Best-effort close notification.
-      }
-    }
     this.rejAll("ACP 会话已关闭")
-    const child = this.child
     this.child = null
     if (child && child.exitCode === null && child.signalCode === null) {
       try {

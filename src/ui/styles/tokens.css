@@ -3,7 +3,7 @@
   --font-sans: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
   --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 14px; --fs-xl: 16px;
-  --r-xs: 4px; --r-sm: 8px; --r-md: 12px; --r-lg: 16px; --r-xl: 20px; --r-pill: 999px;
+  --r-xs: 4px; --r-sm: 8px; --r-md: 12px; --r-xl: 20px; --r-pill: 999px;
   --rail-w: 232px; --topbar-h: 46px; --content-w: 780px;
   --aurora-1-rgb: 124 140 255; --aurora-2-rgb: 56 189 248; --aurora-3-rgb: 192 132 252; --aurora-opacity: 0.45;
   --surface-alpha: 0.78; --glass-blur: 24px; --prism-intensity: 0.85;
@@ -11,7 +11,6 @@
   --accent-ink: #101512;
   --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
   --accent-line: color-mix(in srgb, var(--accent) 38%, transparent);
-  --accent-color: var(--accent);
   --mat-rim: color-mix(in srgb, var(--accent) calc(var(--prism-rim-opacity) * 28%), transparent);
   /* Legacy semantic bridge (all old components keep working unchanged). */
   --bg: var(--bg-canvas); --bg-raised: var(--bg-rail);
@@ -20,6 +19,7 @@
   --line: var(--hairline); --line-strong: var(--hairline-strong);
   --text: var(--ink-1); --text-2: var(--ink-2); --text-3: var(--ink-3); --text-4: var(--ink-3); --text-muted: var(--ink-3);
   --success: var(--ok); --success-soft: color-mix(in srgb, var(--ok) 16%, transparent); --success-line: color-mix(in srgb, var(--ok) 42%, transparent);
+  --ok-ink: var(--ok); --warn-ink: var(--warn); --danger-ink: var(--danger);
   --danger-soft: color-mix(in srgb, var(--danger) 16%, transparent); --danger-line: color-mix(in srgb, var(--danger) 42%, transparent);
   --warn-soft: color-mix(in srgb, var(--warn) 16%, transparent); --warn-line: color-mix(in srgb, var(--warn) 42%, transparent);
   --queued: var(--ink-3); --queued-soft: rgb(var(--surface-raised-rgb)); --queued-line: var(--hairline-strong);
@@ -56,6 +56,8 @@
   --aurora-opacity: 0.4;
   --overlay: rgba(15, 28, 52, 0.28); --shadow-deep: rgba(15, 28, 52, 0.12);
   --ok: #059669; --warn: #d97706; --danger: #dc2626;
+  --ok-ink: #065f46; --warn-ink: #7c2d12; --danger-ink: #991b1b;
+  --accent: #4858d6; --accent-ink: #ffffff;
 }
 
 [data-palette="alabaster"] {
@@ -67,6 +69,8 @@
   --aurora-opacity: 0.4;
   --overlay: rgba(40, 32, 18, 0.26); --shadow-deep: rgba(40, 32, 18, 0.11);
   --ok: #15803d; --warn: #b45309; --danger: #dc2626;
+  --ok-ink: #065f46; --warn-ink: #7c2d12; --danger-ink: #991b1b;
+  --accent: #4858d6; --accent-ink: #ffffff;
 }
 
 /* 4 materials: 3 optical + 1 solid fallback. */
@@ -125,6 +129,7 @@
 [data-accent="amber"] { --accent: #fbbf24; --accent-2: #fb923c; --accent-3: #f472b6; --accent-ink: #101512; }
 [data-accent="emerald"] { --accent: #34d399; --accent-2: #2dd4bf; --accent-3: #a3e635; --accent-ink: #101512; }
 [data-accent="iris"] { --accent: #a78bfa; --accent-2: #818cf8; --accent-3: #f0abfc; --accent-ink: #101512; }
+[data-palette="crystal"][data-accent="cobalt"], [data-palette="alabaster"][data-accent="cobalt"] { --accent: #4858d6; --accent-ink: #ffffff; }
 
 [data-contrast="high"] {
   --line: #6E7A90; --line-strong: #98A4BC; --hairline: #6E7A90; --hairline-strong: #98A4BC;

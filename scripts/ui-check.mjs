@@ -550,7 +550,7 @@ try {
     await waitFor(`document.documentElement.dataset.theme === ${JSON.stringify(themeId)}`)
     const measured = await evaluateApp(themeContrastExpr)
     const backdropScan = await evaluateApp(visibleBackdropScanExpr)
-    const optical = await evaluateApp(`document.documentElement.dataset.optics === 'optical'`)
+    const optical = await evaluateApp(`document.documentElement.dataset.material !== 'solid'`)
     const backdropOk = optical
       ? backdropScan.count <= OPTICAL_THEME_MAX_BACKDROP && backdropScan.maxDepth <= 1
       : backdropScan.count === SOLID_THEME_MAX_BACKDROP
@@ -705,7 +705,7 @@ try {
     await evaluateApp(`document.querySelector('[data-flow-drawer-toggle]')?.click()`)
     await waitFor(`document.querySelector('#flow-drawer')?.dataset.open === 'true' && !!document.querySelector('#flow-drawer .flow-root')`)
     const scan = await evaluateApp(visibleBackdropScanExpr)
-    const optical = await evaluateApp(`document.documentElement.dataset.optics === 'optical'`)
+    const optical = await evaluateApp(`document.documentElement.dataset.material !== 'solid'`)
     const expectOptical = material !== "solid"
     const ok = optical === expectOptical
       && (expectOptical
@@ -1386,6 +1386,21 @@ try {
     await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, w, 800)
     await waitFor(`!!document.querySelector('.chat-view')`)
     const chatBase = await noOverflow()
+    const topbarOverflow = (w === 320 || w === 440) ? await evaluateApp(`(() => {
+      const top = document.querySelector('.topbar');
+      if (!top) return false;
+      const tr = top.getBoundingClientRect();
+      if (top.scrollWidth > top.clientWidth + 1) return false;
+      for (const el of top.querySelectorAll('*')) {
+        if (el.hidden || el.closest('[hidden]')) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.right > tr.right + 1 || r.left < tr.left - 1) return false;
+      }
+      return true;
+    })()`) : true
     let railOverlay = true
     if (w < 760) {
       await evaluateApp(`(() => {
@@ -1399,9 +1414,12 @@ try {
     await navigate(`${preview.url}/?theme=dark&view=flow&material=solid&palette=obsidian&accent=cobalt`, w, 800)
     await waitFor(`!!document.querySelector('.flow-root')`)
     const flowBase = await noOverflow()
-    viewportResults.push({ width: w, chatBase, railOverlay, flowBase, ok: chatBase && railOverlay && flowBase })
-    report.cases.push({ name: `narrow-chat-${w}-no-overflow`, ok: chatBase && railOverlay, noOverflow: chatBase && railOverlay })
+    viewportResults.push({ width: w, chatBase, topbarOverflow, railOverlay, flowBase, ok: chatBase && topbarOverflow && railOverlay && flowBase })
+    report.cases.push({ name: `narrow-chat-${w}-no-overflow`, ok: chatBase && railOverlay && topbarOverflow, noOverflow: chatBase && railOverlay && topbarOverflow })
     report.cases.push({ name: `narrow-flow-${w}-no-overflow`, ok: flowBase, noOverflow: flowBase })
+    if (w === 320 || w === 440) {
+      report.cases.push({ name: `topbar-${w}-element-no-overflow`, ok: topbarOverflow, noOverflow: topbarOverflow })
+    }
   }
   report.cases.push({
     name: "multi-viewport-no-overflow-320-360-440-480-1100",
@@ -1449,7 +1467,7 @@ try {
     } catch {}
     const scan = await evaluateApp(visibleBackdropScanExpr)
     const nonGlass = await evaluateApp(nonGlassCheckExpr)
-    const optical = await evaluateApp(`document.documentElement.dataset.optics === 'optical'`)
+    const optical = await evaluateApp(`document.documentElement.dataset.material !== 'solid'`)
     const allSolidNoBlur = Object.values(nonGlass).every(v => v.allNone)
     const quotaOk = optical
       ? scan.count >= 1 && scan.count <= OPTICAL_THEME_MAX_BACKDROP && scan.maxDepth <= 1

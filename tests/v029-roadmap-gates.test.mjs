@@ -2,7 +2,7 @@
  * v0.29.0 roadmap regression gates (covers 0.29 core + merged 0.30 pillars + agy 1.6.4 fixes).
  */
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
@@ -196,9 +196,20 @@ test("evidenceTierOf, explicit skills fail-closed, and zero-innerHTML markdown g
     "explicit unknown skill must remain fail-closed",
   )
 
-  const mdSrc = (await readFile(path.join(root, "src/ui/components/markdown.ts"), "utf8"))
-    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "")
-  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|\beval\(/.test(mdSrc), false, "markdown renderer must never use innerHTML/eval")
+  // Directory scan: every markdown*.ts renderer module under src/ui/components/
+  // (not just markdown.ts) must stay free of HTML-string injection sinks.
+  const componentsDir = path.join(root, "src/ui/components")
+  const markdownFiles = (await readdir(componentsDir)).filter((name) => /^markdown.*\.ts$/i.test(name)).sort()
+  assert.ok(markdownFiles.includes("markdown.ts"), "markdown.ts renderer must exist under src/ui/components/")
+  for (const file of markdownFiles) {
+    const mdSrc = (await readFile(path.join(componentsDir, file), "utf8"))
+      .replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "")
+    assert.equal(
+      /innerHTML|outerHTML|insertAdjacentHTML|\beval\(/.test(mdSrc),
+      false,
+      `${file} renderer must never use innerHTML/outerHTML/insertAdjacentHTML/eval`,
+    )
+  }
 })
 
 test("P1-1: startup_args retry path passes expectedSessionId for drift protection", async () => {

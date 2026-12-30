@@ -30,6 +30,19 @@ export interface SessionStoreOptions {
 const REFRESH_DEBOUNCE_MS = 250
 const DIR_WATCH_FALLBACK_MS = 2500
 
+function boundTailEvents(events: TaskEvent[]): TaskEvent[] {
+  const tail = events.length > MAX_EVENTS ? events.slice(-MAX_EVENTS) : events
+  return tail.map(boundEvent)
+}
+
+/** Normalize once and bound events in a single pass on the retained tail (no double map/bound pass). */
+function normalizeLoadedTask(raw: unknown): TeamTask | undefined {
+  const task = normalizeTask(raw)
+  if (!task) return undefined
+  task.events = boundTailEvents(task.events)
+  return task
+}
+
 export class SessionStore {
   readonly paths: ServerPaths
   readonly bus: EventBus
@@ -125,9 +138,8 @@ export class SessionStore {
 
   private hT(id: string): TeamTask | undefined {
     try {
-      const task = normalizeTask(JSON.parse(readFileSync(path.join(this.paths.tasks, `${id}.json`), "utf8")))
+      const task = normalizeLoadedTask(JSON.parse(readFileSync(path.join(this.paths.tasks, `${id}.json`), "utf8")))
       if (!task) { this.eI.delete(id); return undefined }
-      task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
       this.eI.delete(id)
       this.tasks.set(id, task)
       this.tR(id)
@@ -158,9 +170,8 @@ export class SessionStore {
       )
       for (const { entry, raw, stamp } of batch) {
         this.taskStamps.set(entry, stamp)
-        const task = normalizeTask(raw)
+        const task = normalizeLoadedTask(raw)
         if (!task) continue
-        task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
         this.tasks.set(task.id, task)
         this.tR(task.id)
         this.rM.set(task.id, this.bus.revision)
@@ -258,14 +269,13 @@ export class SessionStore {
         changedFiles.slice(index, index + 12).map(async ({ entry, file, stamp }) => {
           this.taskStamps.set(entry, stamp)
           this.tRC += 1
-          return normalizeTask(await readJsonFile<unknown>(file))
+          return normalizeLoadedTask(await readJsonFile<unknown>(file))
         }),
       )
       for (const external of loaded) {
         if (!external) continue
         const local = this.tasks.get(external.id)
         if (!local) {
-          external.events = external.events.map(boundEvent).slice(-MAX_EVENTS)
           this.eI.delete(external.id)
           this.tasks.set(external.id, external)
           this.tR(external.id)
@@ -307,9 +317,8 @@ export class SessionStore {
       for (const id of [...this.eI]) {
         if (byId.has(id)) continue
         try {
-          const task = normalizeTask(JSON.parse(readFileSync(path.join(this.paths.tasks, `${id}.json`), "utf8")))
+          const task = normalizeLoadedTask(JSON.parse(readFileSync(path.join(this.paths.tasks, `${id}.json`), "utf8")))
           if (!task) { this.eI.delete(id); continue }
-          task.events = task.events.map(boundEvent).slice(-MAX_EVENTS)
           byId.set(id, task)
         } catch { this.eI.delete(id) }
       }

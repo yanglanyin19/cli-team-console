@@ -510,11 +510,26 @@ test("team_playbook_run 与 team_delegate cwd 兜底口径一致（无有效宿�
           color: "#123456",
         },
       },
+      fakewrite2: {
+        name: "Fake Write CLI 2",
+        executable: process.execPath,
+        enabled: true,
+        model: "",
+        color: "#654321",
+        custom: {
+          name: "Fake Write CLI 2",
+          executable: process.execPath,
+          args: [path.join(root, "tests/fixtures/fake-cli.mjs")],
+          promptMode: "arg",
+          outputFormat: "ndjson",
+          color: "#654321",
+        },
+      },
     },
   })
   const ran = await toolsMod.callTool(
     "team_playbook_run",
-    { playbookId: "code-review-panel", prompt: "review", cwd: repo, providerIds: ["fakewrite"] },
+    { playbookId: "code-review-panel", prompt: "review", cwd: repo, providerIds: ["fakewrite", "fakewrite2"] },
     { additionalDirectories: [], workspaceRoots: [] },
     deps,
   )

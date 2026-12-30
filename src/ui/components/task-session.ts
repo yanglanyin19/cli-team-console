@@ -5,6 +5,7 @@ import { contextStats } from "../context.js"
 import { asString, el, fmtTime, icon, isRecord, mkDiv, onEvt, type IconName } from "../dom.js"
 import { errorText } from "../bridge.js"
 import { STATUS_META } from "../status.js"
+import { computeDeliveryVerdict } from "../../shared/receipt-copy.js"
 import {
   buildHostIsolationBanner,
   buildReceiptBar,
@@ -197,6 +198,23 @@ export function buildWatchdogPromptBar(
   return bar
 }
 
+export { computeDeliveryVerdict }
+
+export function buildDeliveryVerdictBadge(task: TeamTask): HTMLElement | null {
+  const v = computeDeliveryVerdict(task)
+  if (!v) return null
+  const tone = v.verdict === "DONE" ? "done" : v.verdict === "FAIL" ? "failed" : "warn"
+  const badge = el("span", `delivery-verdict-badge tone-${tone}`, `交付裁决 ${v.label}`)
+  badge.dataset.deliveryVerdict = v.verdict
+  badge.setAttribute("role", "status")
+  badge.title = v.reason
+  return badge
+}
+
+export function hasCrashRecoveryEvent(task: TeamTask): boolean {
+  return task.events.some((e) => e.data?.recoveredOnStartup === true)
+}
+
 export interface TakeoverPreviewData {
   text: string
   contextDigest: string
@@ -222,8 +240,14 @@ export function buildTaskRecoveryBar(host: RecoveryHost, task: TeamTask): HTMLEl
   const bar = mkDiv("chat-recovery-bar")
   bar.dataset.taskRecovery = ""
   const readOnly = host.snapshot?.scheduler?.readOnlyMode === true, hostOwned = isHostOwnedInStandalone(host, task)
-  const blocked = readOnly || hostOwned, cancelled = task.status === "cancelled"
-  const retry = btn(QUIET, cancelled ? "再试一次" : "原地重试", () => void host.retryTask?.(task, retry), "refresh")
+  const blocked = readOnly || hostOwned, cancelled = task.status === "cancelled", crashed = hasCrashRecoveryEvent(task)
+  if (crashed) {
+    const receipt = el("p", "crash-recovery-note", "崩溃恢复回执：宿主重启后已找回事件记录，不承诺断点续跑；「重新运行」将从头执行，或预览脱敏接力后换 CLI 接盘。")
+    receipt.dataset.crashRecovery = task.id
+    receipt.setAttribute("role", "status")
+    bar.append(receipt)
+  }
+  const retry = btn(QUIET, "重新运行", () => void host.retryTask?.(task, retry), "refresh")
   retry.dataset.taskRetry = task.id
   retry.disabled = blocked
   bar.append(retry)
@@ -264,7 +288,7 @@ export function buildTaskRecoveryBar(host: RecoveryHost, task: TeamTask): HTMLEl
     if (blocked && !host.previewTakeover) takeover.disabled = true
     bar.append(select, takeover, previewArea)
   }
-  bar.append(el("span", "chat-recovery-note", cancelled ? "任务已取消，现场已保留；可再试一次或换个 CLI 继续。" : "已保留完整日志与现场；不承诺断点续跑（仅 CLI 原生续接，否则换人接盘或重开）。"))
+  bar.append(el("span", "chat-recovery-note", crashed ? "事件已恢复但无法确认续跑；请重新运行或换 CLI 接盘。" : cancelled ? "任务已取消，现场已保留；可重新运行或换个 CLI 继续。" : "已保留完整日志与现场；不承诺断点续跑（仅 CLI 原生续接，否则换人接盘或重开）。"))
   return bar
 }
 
@@ -279,6 +303,14 @@ export function renderTaskSession(app: App, task: TeamTask, provider: ProviderCo
   state.style.cssText = live.style.cssText = "animation:none"
   live.setAttribute("aria-hidden", "true")
   left.append(state, live)
+  const verdict = buildDeliveryVerdictBadge(task)
+  if (verdict) left.append(verdict)
+  if (app.snapshot?.health?.[task.providerId]?.retestPending) {
+    const retest = el("span", "retest-pending-pill", "待复测")
+    retest.dataset.retestPending = task.providerId
+    retest.title = "该 CLI 健康信息待复测，仍可正常选择使用"
+    left.append(retest)
+  }
   if (findEvent("unrestricted_enabled")) {
     const badge = el("span", "", "高权限免审")
     badge.dataset.unrestrictedBadge = ""
@@ -293,7 +325,7 @@ export function renderTaskSession(app: App, task: TeamTask, provider: ProviderCo
   const hostOwned = isHostOwnedInStandalone(app, task)
   if (hostOwned) section.append(buildHostIsolationBanner())
   section.append(buildReceiptBar(task, provider, app.snapshot?.health?.[task.providerId], { hostOwnedInStandalone: hostOwned }))
-  const recovery = task.status === "cancelled" || ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog)
+  const recovery = hasCrashRecoveryEvent(task) || task.status === "cancelled" || ((task.status === "failed" || task.status === "interrupted") && app.features.taskWatchdog)
   if (recovery || isRateLimitTask(task)) {
     section.append(buildTaskRecoveryBar(app, task))
     if (recovery) {
