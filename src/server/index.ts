@@ -48,7 +48,7 @@ function readServerVersion(root: string): string {
   } catch {
     // Fall through to the manifest default.
   }
-  return "0.30.0"
+  return "0.31.0"
 }
 
 // Freeze the data directory before any path helper runs; the cached snapshot
@@ -488,7 +488,14 @@ async function handleRequest(request: unknown): Promise<void> {
             replyError(id, -32800, "请求已取消")
             return
           }
-          const meta = isRecord(params._meta) ? params._meta : {}
+          const meta = isRecord(params._meta) ? { ...params._meta } : {}
+          // MCP progress opt-in token: forward only string | finite number tokens.
+          const rawToken = meta.progressToken
+          if (typeof rawToken === "string" || (typeof rawToken === "number" && Number.isFinite(rawToken))) {
+            meta.progressToken = rawToken
+          } else {
+            delete meta.progressToken
+          }
           const result = await api.callToolWithMeta(params.name, params.arguments, meta, controller.signal)
           if (controller.signal.aborted) {
             replyError(id, -32800, "请求已取消")

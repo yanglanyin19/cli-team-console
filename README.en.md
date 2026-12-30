@@ -4,7 +4,7 @@
 
 Keep your primary agent in the current conversation while delegating tasks to multiple local coding CLIs, and monitor task flows, streaming chats, approvals, and tool health in one lightweight sidebar.
 
-Current version: `0.30.0`.
+Current version: `0.31.0`.
 
 ## Core Features
 
@@ -21,7 +21,8 @@ Current version: `0.30.0`.
 - **Notify-only Watchdog**: On idle thresholds it records signal snapshots and prompts Continue / Extend / Terminate (thresholds configurable, auto hard cap off by default) while preserving logs and scene; multi-signal liveness starts in shadow mode.
 - **Relay Preview & Plain-Language Receipt**: Taking over a task with another CLI supports a read-only preview of the relayed context (redacted, escaped, truncated, and digest-bound to prevent tampering), paired with a collapsible receipt bar and session-isolation notice.
 - **Tiered Approvals & Safety**: Pinned approval bar and sensitive console actions protected by a runtime session nonce, rotating independent write-ahead audit logs, and `WorkspaceEditQueue` same-directory write serialization (never auto-stashes, commits, or pushes).
-- **First-screen & Hot-path Optimizations**: Disk snapshot cache, incremental snapshots with full-reconcile fallback, event-driven standalone refresh, crash-safe store flushes, and rolling index rebuilds.
+- **First-screen & Hot-path Optimizations**: Disk snapshot cache plus Index v2 write-through index with lazy terminal-task loading, incremental snapshots with full-reconcile fallback, event-driven standalone refresh, and crash-safe store flushes.
+- **Reversible Session Archive & High-Density Reading**: Project-grouped collapsible session rail with one-click archive and restore (thread transcripts and approval audit logs always retained and never deleted); deduplicated chat header, structured tool rows, lightweight Diff tinting, single-pass streaming Markdown, and WCAG AA contrast across all 5 accents on light palettes.
 - **Multi-Host & Standalone Mode**: One MCP server works across Qoder, Antigravity, Claude Code, Codex, any standard MCP client, or directly in a local browser via `--mode=standalone`.
 
 ## Installation

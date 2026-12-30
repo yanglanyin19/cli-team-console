@@ -31,6 +31,7 @@ description: 当用户明确要求使用外部本地 CLI 团队、指定 Claude 
 18. **看门狗只提示不自动杀与接盘预览**：任务长时无输出时默认不会自动终止，而是记录信号快照并在控制台弹出「继续等待 / 延长 / 终止」。`team_watchdog_decision`、`team_task_retry`、`team_task_takeover`、`team_approve`、`team_approve_batch` 均为 `appOnly` UI 写工具，仅限控制台用户在 UI 触发，模型侧不得调用；如 `team_snapshot` / `team_task_detail` 显示任务带有 `watchdogPrompt`，请如实告知用户前往控制台决定。需要只读预览换人接盘上下文与摘要时，可调用 `team_task_detail({ taskId, takeoverPreview: true })`（无需 `sessionNonce`，只读模式可用）；确认接盘需带 `contextDigest` 在 UI 触发以防 TOCTOU。终止后保留完整日志与现场；插件不承诺 checkpoint/resume，仅当 CLI 自带原生 resume 时续接，否则建议换 CLI 或重开。
 19. 更新检测优先调用 `team_provider_probe({ checkUpdate: true })`（`team_provider_check_updates` 为已弃用兼容只读入口）；离线或查询失败时说明降级状态，不阻断任务。
 20. iFlow、Crush、Amp、Cursor CLI、Continue 等已下线工具不要尝试派发或重新添加。
+21. **会话可逆归档与恢复**：`team_session_manage`（入参 `action: "archive" | "unarchive"` 与 `taskId`）为 `appOnlyWrite` 写工具（需运行期 `sessionNonce`），仅限用户在控制台侧栏点击「归档」/「恢复」触发，**模型侧不得直接调用**。归档为可逆迁移（写入 `runs.deletedIds` 墓碑并保留完整线程与审批审计，审计日志永不删除，不做物理删除）；`unarchive` 可完整恢复会话。需要只读查看归档列表时调用 `team_snapshot({ includeArchived: true, archivedLimit, archivedOffset })`（返回 `archivedCount` 与 `archivedSessions`）。当前 MCP 工具共 35 个（其中 `appOnlyWrite` 15 个），`team_avatar_read` 与头像 `resources/read` 读取保持不变。
 
 ## 宿主主导的多轮讨论与总结协议
 

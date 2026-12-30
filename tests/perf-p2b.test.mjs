@@ -164,15 +164,15 @@ describe("tasks-index.json generation / hit / rebuild / corrupt fallback", () =>
     const storeA = new mod.Store(pathsFor(dataDir))
     await storeA.init()
     const indexA = JSON.parse(await readFile(indexPath, "utf8"))
-    assert.equal(indexA.version, 1)
+    assert.equal(indexA.version, 2)
     assert.equal(typeof indexA.dirMtimeMs, "number")
     assert.equal(indexA.entries.length, 3, "index must contain every task file")
     assert.equal(storeA.getTasksIndexRebuildCount(), 1, "first init builds the index")
     assert.equal(storeA.getTasksIndexHitCount(), 0)
     const entry = indexA.entries.find((item) => item.id === "idx-0")
     assert.ok(entry, "entry for idx-0 exists")
-    assert.ok(JSON.stringify(entry).length < 400, `single entry must stay < 400B: ${JSON.stringify(entry)}`)
-    for (const field of ["runId", "providerId", "providerName", "title", "mode", "model", "status", "createdAt", "cwd", "attempt", "executionMode", "dependsOn", "taskRevision", "eventCount", "lastSeq"]) {
+    assert.ok(JSON.stringify(entry).length < 520, `single entry must stay < 520B with Index v2 stamps: ${JSON.stringify(entry)}`)
+    for (const field of ["runId", "providerId", "providerName", "title", "mode", "model", "status", "createdAt", "cwd", "attempt", "executionMode", "dependsOn", "taskRevision", "eventCount", "lastSeq", "fileMtimeMs", "fileSize"]) {
       assert.ok(field in entry, `entry must include ${field}`)
     }
     await storeA.releaseWriterLock()
@@ -210,7 +210,7 @@ describe("tasks-index.json generation / hit / rebuild / corrupt fallback", () =>
     try {
       assert.equal(storeD.getTasksIndexRebuildCount(), 1, "corrupt index falls back and rebuilds")
       const indexD = JSON.parse(await readFile(indexPath, "utf8"))
-      assert.equal(indexD.version, 1, "rebuilt index is valid again")
+      assert.equal(indexD.version, 2, "rebuilt index is valid again")
       assert.equal(indexD.entries.length, 4)
     } finally {
       await storeD.releaseWriterLock()

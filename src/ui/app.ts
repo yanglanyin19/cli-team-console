@@ -2,7 +2,7 @@ import type { ChatSendKey, ProviderHealth, ProviderModels, TeamConfig, TeamSnaps
 import { normalizeViewport } from "../shared/flow-canvas.js"
 import { HostBridge, configFailureLabel, errorIsTimeout, errorText, extractCallToolError, unwrapStructured, type ConnectionState, type HostContext } from "./bridge.js"
 import { copyText as copyToClipboard, el, fmtTime, icon, iconButton, isRecord, asString, type IconName } from "./dom.js"
-import { DEFAULT_UI_FEATURES, DataError, applySnapshotDelta, normalizeSnapshot, providerList, providerModelsFromToolResult, sessionScope, snapshotFromToolResult, summaryCounts, taskDetailFromToolResult } from "./model.js"
+import { DEFAULT_UI_FEATURES, DataError, applySnapshotDelta, normalizeSnapshot, isTaskActive, providerList, providerModelsFromToolResult, sessionScope, snapshotFromToolResult, summaryCounts, taskDetailFromToolResult } from "./model.js"
 import { renderFlow, createFlowDrawer, type FlowCanvasController, type FlowDrawerController } from "./components/flow.js"
 import { renderChat, type ChatHost, type ChatMcpItem, type ChatResources, type ChatSkillItem, type ChatViewController } from "./components/chat.js"
 import { renderSettings } from "./components/settings.js"
@@ -20,6 +20,7 @@ type BatchIn={items:Array<{taskId:string;approvalId:string;command?:string}>;dec
 const PR=new Set(["checked","disabled","hidden","tabIndex","rows","value"])
 function h<K extends keyof HTMLElementTagNameMap>(tag:K,cls:string,...xs:Kid[]):HTMLElementTagNameMap[K]{const n=document.createElement(tag);if(cls)n.className=cls;for(const x of xs){if(x===null||x===undefined||x===false)continue;if(typeof x==="object"&&!(x instanceof Node)){for(const k in x){const v=(x as Obj)[k];if(v===undefined||v===null||v===false)continue;if(k.startsWith("on")||PR.has(k))(n as unknown as Obj)[k]=v;else n.setAttribute(k,String(v))}}else n.append(typeof x==="number"?String(x):x as Node|string)}return n}
 const btn=(cls:string,label:string,onclick?:()=>void)=>h("button",cls,{type:"button",onclick},label)
+function placeNodes(parent:HTMLElement,nodes:Node[]){const keep=new Set<Node>(nodes);for(const c of Array.from(parent.childNodes))if(!keep.has(c))c.remove();let cur=parent.firstChild;for(const n of nodes){if(n!==cur)parent.insertBefore(n,cur);else cur=cur.nextSibling}}
 const sa=(n:Element,k:string,v:unknown)=>n.setAttribute(k,String(v))
 const opt=(k:string,v:unknown,c:unknown=true):Obj=>(c?{[k]:v}:{})
 const edit=(n:Element|null)=>n instanceof HTMLInputElement||n instanceof HTMLTextAreaElement||n instanceof HTMLSelectElement||(n instanceof HTMLElement&&n.isContentEditable)
@@ -59,8 +60,9 @@ export class App implements ChatHost {
  get skillNames(){return new Map((this.snapshot?.skillCatalog??[]).map(e=>[e.id,e.name]))}
  providerModels:Record<string,ProviderModels>={};expandedProviders=new Set<string>()
  mainEl:HTMLElement;cEl:HTMLElement;ctEl:HTMLElement;nEl:HTMLElement;wEl:HTMLElement;vtEl:HTMLElement;stageBody:HTMLElement
- sessionRail:HTMLElement;srBackdrop:HTMLElement;srNewBtn:HTMLButtonElement;srFilter:HTMLInputElement;srDelegate:HTMLInputElement;srChips:HTMLElement;srList:HTMLElement;sessionRailToggle:HTMLButtonElement
+ sessionRail:HTMLElement;srBackdrop:HTMLElement;srNewBtn:HTMLButtonElement;srFilter:HTMLInputElement;srDelegate:HTMLInputElement;srChips:HTMLElement;srList:HTMLElement;sessionRailToggle:HTMLButtonElement;srArchived:HTMLDetailsElement;srArchivedSummary:HTMLElement;srArchivedList:HTMLElement
  railFilter:RailFilter="all"
+ collapsedGroups=new Set<string>();railRowCache=new Map<string,HTMLElement>();archivedRows:Obj[]=[];archivedCount:NN=null;archBusy=false
  rBtn:HTMLButtonElement;sBtn:HTMLButtonElement;bIcon:SVGSVGElement;toEl:HTMLElement;liveEl:HTMLElement;mq:MediaQueryList|null
  chatState={teamMode:"solo" as "solo"|"team",teamMeetingMode:"parallel" as "parallel"|"roundtable",selectedWorkerIds:[] as string[],workerOverrides:{} as WO,draftText:"",showDelegateTasks:false,sessionFilter:""}
  popoverClosers=new Set<()=>void>()
@@ -94,7 +96,11 @@ export class App implements ChatHost {
    else if(e.key==="ArrowUp"){e.preventDefault();items[(idx<=0?items.length:idx)-1].focus()}
    else if(e.key==="Enter"&&idx>=0){e.preventDefault();items[idx].click()}
   }})
-  this.sessionRail=h("aside","session-rail",{"aria-label":"会话列表"},this.srNewBtn,this.srFilter,this.srChips,h("label","session-rail-check",this.srDelegate,"显示派发任务"),this.srList)
+  this.srArchivedSummary=h("summary","session-rail-archived-summary","已归档（0）")
+  this.srArchivedList=h("div","session-rail-archived-list")
+  this.srArchived=h("details","session-rail-archived",this.srArchivedSummary,this.srArchivedList)
+  this.srArchived.ontoggle=()=>{if(this.srArchived.open)void this.loadArchived()}
+  this.sessionRail=h("aside","session-rail",{"aria-label":"会话列表"},this.srNewBtn,this.srFilter,this.srChips,h("label","session-rail-check",this.srDelegate,"显示派发任务"),this.srList,this.srArchived)
   this.srBackdrop=h("div","session-rail-backdrop",{onclick:()=>{this.sessionRailOpen=false;this.renderSessionRail();this.renderHeader()}})
   this.toEl=h("div","toast-stack",{"aria-label":"操作通知"});this.liveEl=h("div","sr-only",{role:"status","aria-live":"polite","aria-atomic":"true"})
   this.degradeEl=h("div","chat-cwd-banner optical-degrade-banner",{role:"status","data-optical-degrade":"",hidden:true})
@@ -251,40 +257,79 @@ export class App implements ChatHost {
     syncBrandIcon(this.bIcon, Boolean(theme && isLightTheme(theme)))
   }
  renderSessionRail(){const open=this.sessionRailOpen&&!this.settingsOpen;this.stageBody.dataset.railOpen=String(open);this.sessionRail.hidden=!open;this.srBackdrop.hidden=!open;sa(this.sessionRailToggle,"aria-expanded",String(open));if(this.srFilter.value!==this.chatState.sessionFilter)this.srFilter.value=this.chatState.sessionFilter;this.srDelegate.checked=this.chatState.showDelegateTasks;this.renderSessionList()}
+ async loadArchived(){
+  if(this.dead||this.archBusy)return;this.archBusy=true
+  try{const r=unwrapStructured(await this.tool("team_snapshot",{includeArchived:true,archivedLimit:30},"read"));if(isRecord(r)){this.archivedRows=Array.isArray(r.archivedSessions)?r.archivedSessions.filter(isRecord):[];const n=Number(r.archivedCount);this.archivedCount=Number.isFinite(n)?n:this.archivedRows.length}}
+  catch(e){this.notify("读取已归档失败："+errorText(e),"warn")}finally{this.archBusy=false;this.renderSessionList(true)}
+ }
+ async sessionManage(action:"archive"|"unarchive",taskId:string){
+  if(this.dead)return
+  try{await this.w("team_session_manage",{action,taskId});this.notify(action==="archive"?"已归档会话":"已恢复会话","success");if(action==="archive"&&this.activeChatTaskId===taskId)this.activeChatTaskId=null;await this.refreshNow(true);if(this.srArchived.open)await this.loadArchived();else this.renderSessionList(true)}
+  catch(e){this.notify((action==="archive"?"归档":"恢复")+"失败："+errorText(e),"warn");this.renderSessionList(true)}
+ }
  renderSessionList(force=false){
   const f=this.chatState.sessionFilter.trim().toLowerCase(),all=this.scopedTasks.filter(t=>t.events.length>0||t.id===this.activeChatTaskId)
   const vis=this.chatState.showDelegateTasks?all:all.filter(t=>t.origin==="chat"||t.id===this.activeChatTaskId)
   const cnt=(rf:RailFilter)=>rf==="all"?vis.length:vis.filter(t=>t.status===rf).length
-  const cSig=RAIL_FILTERS.map(([k])=>`${k}:${cnt(k)}`).join(",")+"|"+this.railFilter
+  const cSig=RAIL_FILTERS.map(([k])=>k+":"+cnt(k)).join(",")+"|"+this.railFilter
   if(this.srChips.dataset.sig!==cSig){
    this.srChips.dataset.sig=cSig
-   this.srChips.replaceChildren(...RAIL_FILTERS.map(([k,label])=>{const n=cnt(k),b=btn(`session-rail-chip${this.railFilter===k?" is-active":""}`,`${label}${n?` ${n}`:""}`,()=>{this.railFilter=k;this.renderSessionList(true)});b.dataset.railFilter=k;return b}))
+   this.srChips.replaceChildren(...RAIL_FILTERS.map(([k,label])=>{const n=cnt(k),b=btn("session-rail-chip"+(this.railFilter===k?" is-active":""),label+(n?" "+n:""),()=>{this.railFilter=k;this.renderSessionList(true)});b.dataset.railFilter=k;return b}))
   }
   const ts=vis.filter(t=>(this.railFilter==="all"||t.status===this.railFilter)&&(!f||t.title.toLowerCase().includes(f)||t.providerId.toLowerCase().includes(f)))
-  const sig=`${this.activeChatTaskId}|${this.railFilter}|${this.chatState.sessionFilter}|${this.chatState.showDelegateTasks}|${ts.map(t=>`${t.id}:${t.providerId}:${t.title}:${t.status}`).join(",")}`
+  const rawCount=Number((this.snapshot as unknown as Obj)?.archivedCount??0),archTotal=Number.isFinite(this.archivedCount)?this.archivedCount!:(Number.isFinite(rawCount)?rawCount:0),summaryText="已归档（"+archTotal+"）"
+  if(this.srArchivedSummary.textContent!==summaryText)this.srArchivedSummary.textContent=summaryText
+  const groups=new Map<string,Task[]>()
+  for(const t of ts){const k=t.cwd||"",g=groups.get(k);if(g)g.push(t);else groups.set(k,[t])}
+  const gState=[...groups.keys()].map(k=>this.collapsedGroups.has(k)?"1":"0").join("")
+  const sig=this.activeChatTaskId+"|"+this.railFilter+"|"+this.chatState.sessionFilter+"|"+this.chatState.showDelegateTasks+"|"+gState+"|"+archTotal+"|"+this.archivedRows.map(t=>t.id+":"+t.title+":"+t.status).join(",")+"|"+ts.map(t=>t.id+":"+t.providerId+":"+t.title+":"+t.status+":"+t.cwd).join(",")
   if(!force&&this.srList.dataset.sig===sig)return;this.srList.dataset.sig=sig
-  if(!ts.length){this.srList.replaceChildren(h("p","session-rail-empty",f||this.railFilter!=="all"?"无匹配会话":"暂无会话"));return}
-  // Keyed DOM patch: reuse existing button nodes by data-session-id instead of wholesale replaceChildren.
-  this.srList.querySelectorAll(".session-rail-empty").forEach(n=>n.remove())
-  const byId=new Map<string,HTMLButtonElement>()
-  for(const n of Array.from(this.srList.querySelectorAll<HTMLButtonElement>("button.session-rail-item"))){const id=n.dataset.sessionId;if(id)byId.set(id,n)}
-  const keep=new Set(ts.map(t=>t.id))
-  for(const[id,node]of byId)if(!keep.has(id))node.remove()
-  let cursor:ChildNode|null=this.srList.firstChild
-  for(const t of ts){
-   let node=byId.get(t.id)
-   if(!node){
-    node=h("button","session-rail-item",{type:"button","data-session-id":t.id,onclick:()=>{this.activeChatTaskId=t.id;this.vUser=true;this.settingsOpen=false;if(window.innerWidth<760)this.sessionRailOpen=false;this.switchView("chat")}},h("span","session-rail-dot"),h("span","session-rail-title"),h("span","session-rail-tag"))
-   }
-   node.classList.toggle("is-active",t.id===this.activeChatTaskId)
-   node.title=t.title
-   const dot=node.children[0] as HTMLElement|undefined,ti=node.children[1] as HTMLElement|undefined,tg=node.children[2] as HTMLElement|undefined
-   if(dot&&dot.dataset.status!==t.status)dot.dataset.status=t.status
-   if(ti&&ti.textContent!==t.title)ti.textContent=t.title
-   if(tg&&tg.textContent!==t.providerId)tg.textContent=t.providerId
-   if(node!==cursor)this.srList.insertBefore(node,cursor)
-   else cursor=cursor.nextSibling
+  const items=new Map<string,HTMLButtonElement>(),heads=new Map<string,HTMLButtonElement>(),rows=new Map<string,HTMLElement>()
+  for(const el of Array.from(this.srList.children)){
+   if(!(el instanceof HTMLElement))continue
+   if(el.dataset.railGroup!==undefined)heads.set(el.dataset.railGroup,el as HTMLButtonElement)
+   else if(el.dataset.rowId){rows.set(el.dataset.rowId,el);const b=el.querySelector<HTMLButtonElement>("button.session-rail-item");if(b&&b.dataset.sessionId)items.set(b.dataset.sessionId,b)}
   }
+  const desired:HTMLElement[]=[]
+  for(const[cwd,list]of groups){
+   let head=heads.get(cwd)
+   if(!head)head=h("button","session-rail-group-head",{type:"button","data-rail-group":cwd},h("span",""),h("span","session-rail-title"),h("span",""))
+   head.dataset.railGroup=cwd;head.onclick=()=>{if(this.collapsedGroups.has(cwd))this.collapsedGroups.delete(cwd);else this.collapsedGroups.add(cwd);this.renderSessionList(true)};sa(head,"aria-expanded",String(!this.collapsedGroups.has(cwd)));head.title=cwd||"未设置目录"
+   const kids=head.children,short=cwd?cwd.replace(/[\\/]+$/,"").split(/[\\/]/).pop()||cwd:"未设置目录",collapsed=this.collapsedGroups.has(cwd)
+   kids[0].textContent=collapsed?"▸":"▾";kids[1].textContent=short;kids[2].textContent=String(list.length)
+   desired.push(head)
+   if(collapsed)continue
+   for(const t of list){
+     let row=rows.get(t.id)??this.railRowCache.get(t.id)
+     let node=items.get(t.id)??row?.querySelector<HTMLButtonElement>("button.session-rail-item")
+    if(!node)node=h("button","session-rail-item",{type:"button","data-session-id":t.id,onclick:()=>{this.activeChatTaskId=t.id;this.vUser=true;this.settingsOpen=false;if(window.innerWidth<760)this.sessionRailOpen=false;this.switchView("chat")}},h("span","session-rail-dot"),h("span","session-rail-title"),h("span","session-rail-tag"))
+    node.classList.toggle("is-active",t.id===this.activeChatTaskId);node.title=t.title
+    const dot=node.children[0] as HTMLElement|undefined,ti=node.children[1] as HTMLElement|undefined,tg=node.children[2] as HTMLElement|undefined
+    if(dot&&dot.dataset.status!==t.status)dot.dataset.status=t.status
+    if(ti&&ti.textContent!==t.title)ti.textContent=t.title
+    if(tg&&tg.textContent!==t.providerId)tg.textContent=t.providerId
+    if(!row){const ab=h("button","session-rail-archive",{type:"button",title:"归档","aria-label":"归档会话"},"归档");row=h("div","session-rail-row",node,ab)}
+    const ab=row.lastElementChild as HTMLButtonElement;ab.disabled=isTaskActive(t);ab.onclick=()=>void this.sessionManage("archive",t.id)
+    row.dataset.rowId=t.id;if(node.parentElement!==row)row.replaceChildren(node,ab);if(this.railRowCache.size<400)this.railRowCache.set(t.id,row)
+    desired.push(row)
+   }
+  }
+  if(!groups.size){let p=this.srList.querySelector<HTMLElement>("[data-rail-empty]");if(!p)p=h("p","session-rail-empty",{"data-rail-empty":""});p.textContent=f||this.railFilter!=="all"?"无匹配会话":"暂无会话";desired.push(p)}
+  placeNodes(this.srList,desired)
+  this.renderArchivedList()
+ }
+ renderArchivedList(){
+  const nodes:HTMLElement[]=[],old=new Map<string,HTMLElement>()
+  for(const el of Array.from(this.srArchivedList.children))if(el instanceof HTMLElement&&el.dataset.rowId)old.set(el.dataset.rowId,el)
+  for(const r of this.archivedRows){
+   const id=String(r.id??"");if(!id)continue
+   const title=String(r.title??id),pid=String(r.providerId??"")
+   let row=old.get(id)
+   if(!row)row=h("div","session-rail-row is-archived",h("div","session-rail-item",h("span","session-rail-dot"),h("span","session-rail-title",title),h("span","session-rail-tag",pid)),h("button","session-rail-archive session-rail-restore",{type:"button",title:"恢复","aria-label":"恢复会话"},"恢复"))
+   const ab=row.lastElementChild as HTMLButtonElement;ab.onclick=()=>void this.sessionManage("unarchive",id);row.dataset.rowId=id;nodes.push(row)
+  }
+  if(!nodes.length)nodes.push(h("p","session-rail-empty",this.archBusy?"正在读取…":"暂无已归档会话"))
+  placeNodes(this.srArchivedList,nodes)
  }
  renderWatchdogStrip(){const s=this.snapshot,ids=new Set(sessionScope(s).tasks.map(t=>t.id)),others=s?s.tasks.filter(t=>t.watchdogPrompt&&!ids.has(t.id)):[],w=this.wEl;if(!others.length){w.hidden=true;w.replaceChildren();w.dataset.key="";return}const key=others.map(t=>`${t.id}:${t.watchdogPrompt?.id}`).join("|");if(w.dataset.key===key)return;w.dataset.key=key;w.hidden=false;w.replaceChildren(el("p","watchdog-strip-head",`其他会话 ${others.length} 个看门狗提示`));for(const t of others){const b=buildWatchdogPromptBar(this,t);if(b)w.append(b)}}
  renderNotice(){

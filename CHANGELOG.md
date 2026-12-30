@@ -4,6 +4,16 @@
 
 本文件记录 `cli-team-console` 各正式版本的用户可见变更，格式参考 Keep a Changelog，版本号遵循语义化版本规范。
 
+## [0.31.0] - 2026-12-30
+
+### 新增与修复
+- **工具面收敛至 35 个（`appOnlyWrite` 15 个）**：移除零引用旧工具（保留 `team_avatar_read` 与头像资源读取），新增仅限控制台 UI 触发的 `team_session_manage` 会话管理工具（需运行期 `sessionNonce`，模型侧不可调用）；4 个用户可见开关保持不变。
+- **可逆会话归档与恢复**：会话侧栏支持一键「归档」与「恢复」（底部默认折叠「已归档」分组），归档写入 `runs.deletedIds` 墓碑并配崩溃恢复日志；完整保留线程记录，审批审计日志（`approvals.jsonl`）永不删除，不做物理删除（内部回滚 `CLI_TEAM_SESSION_ARCHIVE=0`）。
+- **Index v2 快照提速（默认开启）**：任务索引写穿更新、按文件 `fileMtimeMs`/`fileSize` 校验一致性、终态任务按需水化与活跃任务定向扫描；100 任务 21 样本实测（剥离磁盘快照缓存后）索引首快照 P50 `45.04ms` / P95 `51.60ms`（较冷扫 P50 `55.44ms` / P95 `63.06ms` 提速约 18%；内部回滚 `CLI_TEAM_INDEX_V2=0`）。
+- **高密度侧栏与 Markdown / Diff 阅读升级**：聊天页头部去重与目录框合并；侧栏按项目目录分组折叠（保留原位增量 DOM 更新，归档/恢复为独立兄弟按钮）；结构化工具行与轻量 `+`/`-`/`@@` Diff 着色；Markdown 升级为单趟 O(n) 纯 DOM 渲染（新增粗体/斜体/删除线/有序列表/引用块，零自动链接）与流式尾块就地更新。
+- **浅色板 5 强调色全部满足 WCAG AA**：补齐 `crystal` / `alabaster` 浅色色板下 cyan / amber / emerald / iris 强调色对比度覆写（连同 cobalt 共 5 色文字 ≥4.5:1），完整保留 4 材质 × 4 色板 × 5 强调色矩阵。
+- **可靠性与安全加固**：子进程账本（ChildLedger）模块级路径串行队列 + 跨进程锁修复并发写丢失；孤儿清理改为真实活跃根驱动、写锁获取后显式启动清扫、POSIX `ps` 进程枚举与 ACP 子进程入账；`assertTaskOwner` 写路径 fail-closed；MCP `notifications/progress` 仅在客户端传入 `_meta.progressToken` 时发送（`CLI_TEAM_PROGRESS_NOTIFY=0` 可关）。
+
 ## [0.30.0] - 2026-12-30
 
 ### 新增与修复

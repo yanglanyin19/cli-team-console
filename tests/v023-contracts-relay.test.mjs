@@ -207,9 +207,9 @@ test("P0-4: persistRelaySnapshot writes mode 0o600 & TOCTOU digest mismatch is r
   await store.flushAll()
 })
 
-test("P0-3/D4: tool count (36), appOnlyWrite markers (15), READ_POLICY visibility & deprecated labels", async () => {
+test("P0-3/D4: tool count (35), appOnlyWrite markers (15), READ_POLICY visibility & deprecated labels", async () => {
   const defs = toolsMod.toolDefinitions()
-  assert.equal(defs.length, 36, "tool count must be 36 in 0.26.0")
+  assert.equal(defs.length, 35, "tool count must be 35 in 0.31.0")
 
   // team_provider_models and team_provider_check_updates are READ_POLICY and NOT hidden behind appOnlyMeta
   const modelsDef = defs.find((d) => d.name === "team_provider_models")
@@ -219,17 +219,21 @@ test("P0-3/D4: tool count (36), appOnlyWrite markers (15), READ_POLICY visibilit
   assert.equal(checkUpdatesDef?.annotations?.readOnlyHint, true)
   assert.equal(checkUpdatesDef?._meta?.ui?.visibility?.includes("app") ?? false, false)
 
-  // Deprecated overlapping tools clearly marked
-  for (const name of ["team_config_get", "team_provider_check_updates", "team_avatar_read", "team_asset_upload"]) {
+  // Deprecated overlapping tools clearly marked (0.31.0: team_config_get & team_asset_upload retired)
+  for (const name of ["team_provider_check_updates", "team_avatar_read"]) {
     const def = defs.find((d) => d.name === name)
     assert.ok(def, `missing tool ${name}`)
     assert.match(def.description, /已弃用/, `${name} must be marked deprecated`)
+  }
+  for (const name of ["team_config_get", "team_asset_upload"]) {
+    assert.equal(defs.some((d) => d.name === name), false, `${name} must be removed from toolDefinitions in 0.31.0`)
   }
 
   // Every appOnly write tool explicitly declares _meta.appOnlyWrite: true AND TOOL_POLICIES has appOnlyWrite: true
   const appOnlyWriters = defs.filter((d) => d._meta?.ui?.visibility?.includes("app") && d.annotations?.readOnlyHint === false)
   assert.equal(appOnlyWriters.length, 15)
   assert.ok(appOnlyWriters.some((d) => d.name === "team_conductor_meeting"))
+  assert.ok(appOnlyWriters.some((d) => d.name === "team_session_manage"), "team_session_manage must stay appOnlyWrite")
   for (const def of appOnlyWriters) {
     assert.equal(def._meta?.appOnlyWrite, true, `${def.name} missing _meta.appOnlyWrite: true`)
   }
@@ -255,7 +259,7 @@ test("P0-3: ALL appOnly write tools reject missing nonce; read-only relay previe
   store.addTask(makeTask({ id: "t_owned_ro", sessionId: "sess_A", status: "failed", providerId: "qoder" }))
   await store.flushAll()
 
-  // Missing nonce rejected on ALL 16 appOnly write tools
+  // Missing nonce rejected on ALL 15 appOnly write tools
   const defs = toolsMod.toolDefinitions()
   const appOnlyWriters = defs.filter((d) => d._meta?.appOnlyWrite === true)
   for (const def of appOnlyWriters) {

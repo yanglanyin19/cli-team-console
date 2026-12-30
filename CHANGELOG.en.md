@@ -4,6 +4,16 @@
 
 All notable user-facing changes to `cli-team-console` are documented in this file. Format follows Keep a Changelog and Semantic Versioning.
 
+## [0.31.0] - 2026-12-30
+
+### Added & Fixed
+- **Tool Surface Trimmed to 35 (`appOnlyWrite` 15)**: Removed zero-reference legacy tools (keeping `team_avatar_read` and avatar resource reads) and added `team_session_manage` for console UI use only (requires runtime `sessionNonce`; never callable by models). All 4 user-facing switches remain unchanged.
+- **Reversible Session Archive & Restore**: One-click Archive / Restore in the session rail (with a default-collapsed Archived footer group) backed by `runs.deletedIds` tombstones and a crash-recovery intent journal. Thread transcripts are retained and approval audit logs (`approvals.jsonl`) are never deleted; no physical deletion (internal rollback `CLI_TEAM_SESSION_ARCHIVE=0`).
+- **Index v2 Snapshot Speedup (Default ON)**: Write-through task index updates, per-file `fileMtimeMs`/`fileSize` validation, lazy terminal-task hydration, and active-only scans. Measured on 100 tasks across 21 samples (with disk snapshot cache cleared): indexed first snapshot P50 `45.04ms` / P95 `51.60ms` (~18% faster than cold scan P50 `55.44ms` / P95 `63.06ms`; internal rollback `CLI_TEAM_INDEX_V2=0`).
+- **High-Density Rail & Markdown / Diff Reading Upgrade**: Deduplicated chat header and merged directory boxes; project-grouped collapsible sidebar preserving keyed DOM updates with archive/restore as sibling buttons (never nested in row buttons); structured tool rows and lightweight `+`/`-`/`@@` Diff tinting; single-pass O(n) pure-DOM Markdown adding bold/italic/strikethrough/ordered lists/blockquotes (zero auto-linking) plus in-place streaming tail-block updates.
+- **WCAG AA Across All 5 Light-Palette Accents**: Added cyan / amber / emerald / iris contrast overrides for light palettes `crystal` and `alabaster` (alongside cobalt, text >=4.5:1), preserving the full 4 materials x 4 palettes x 5 accents matrix.
+- **Reliability & Security Hardening**: Fixed ChildLedger lost updates with a module-level per-path serial queue plus cross-process lock; OrphanReaper driven by real active roots, explicit boot ledger sweep after writer lock, POSIX `ps` process listing, and ACP child registration; fail-closed `assertTaskOwner` on mutating paths; MCP `notifications/progress` emitted only when the client supplies `_meta.progressToken` (`CLI_TEAM_PROGRESS_NOTIFY=0` to disable).
+
 ## [0.30.0] - 2026-12-30
 
 ### Added & Fixed

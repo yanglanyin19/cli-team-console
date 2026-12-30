@@ -148,7 +148,10 @@ async function buildSnapshot(
   currentSessionId?: string,
   refreshMs = 0,
   workspaceRoots?: string[],
-  deltaOptions?: { sinceRevision?: number; incremental?: boolean; includeCrossSession?: boolean; standaloneMode?: boolean },
+  deltaOptions?: {
+    sinceRevision?: number; incremental?: boolean; includeCrossSession?: boolean; standaloneMode?: boolean
+    includeArchived?: boolean; archivedLimit?: number; archivedOffset?: number
+  },
 ): Promise<TeamSnapshot> {
   const started = performance.now()
   const allRecent = deps.store.listTasks().slice(-100)
@@ -188,6 +191,10 @@ async function buildSnapshot(
     config: deps.store.config,
     runs,
     tasks: taskList,
+    archivedCount: deps.store.archivedSessionCount(),
+    ...(deltaOptions?.includeArchived === true
+      ? { archivedSessions: deps.store.listArchivedSessions({ limit: deltaOptions.archivedLimit ?? 50, offset: deltaOptions.archivedOffset ?? 0 }) }
+      : {}),
     health: healthMapWithReaperGuard(deps.store.health),
     installJobs: deps.health.listInstallJobs(40),
     flowDiagnostics: buildFlowDiagnostics(visible, runs.flatMap((run) => run.taskIds)),
@@ -282,11 +289,13 @@ async function handleTeamSnapshot(args: Args, context: RequestContext, deps: Dep
   const a = parseParams(args, {
     refreshHealth: vb(), sessionId: vs(200, false, true), includeCrossSession: vb(), sinceRevision: vn(0, Infinity, undefined),
     sinceEpoch: vs(120, false, true), incremental: vb(), eventLimit: vn(1, 200, 80),
+    includeArchived: vb(), archivedLimit: vn(1, 200, 50), archivedOffset: vn(0, Infinity, 0),
   }, "team_snapshot")
   const { sessionId, sinceRevision, eventLimit } = a as { sessionId?: string; sinceRevision?: number; eventLimit: number }
-  if (sinceRevision !== undefined && !a.refreshHealth && (a.sinceEpoch === undefined || a.sinceEpoch === deps.store.epoch) && deps.store.revision === sinceRevision) {
+  if (a.includeArchived !== true && sinceRevision !== undefined && !a.refreshHealth && (a.sinceEpoch === undefined || a.sinceEpoch === deps.store.epoch) && deps.store.revision === sinceRevision) {
     return ok(`团队快照无变化（revision=${deps.store.revision}）。`, {
       unchanged: true, revision: deps.store.revision, epoch: deps.store.epoch,
+      archivedCount: deps.store.archivedSessionCount(),
       _perf: mkPerf(refreshMs, 0, deps.store.listTasks().length),
     })
   }
@@ -296,6 +305,7 @@ async function handleTeamSnapshot(args: Args, context: RequestContext, deps: Dep
   }
   const snapshot = await buildSnapshot(deps, eventLimit, sessionId || context.sessionId, refreshMs, workspaceRootsFromContext(context), {
     sinceRevision, incremental: a.incremental === true, includeCrossSession: a.includeCrossSession === true, standaloneMode: isStandaloneContext(context),
+    includeArchived: a.includeArchived === true, archivedLimit: a.archivedLimit as number, archivedOffset: a.archivedOffset as number,
   })
   const perf = snapshot._perf
   recordMetric(deps.store.paths, "team_snapshot_served", {

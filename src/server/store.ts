@@ -9,8 +9,8 @@ import type { ProviderHealth, TaskEvent, TeamConfig, TeamRun, TeamTask, ThreadTu
 import { estimateTokens, parseContextWindowTokens } from "../shared/team-context.js"
 import type { TaskUsageSummary } from "../shared/usage.js"
 import { isPidAlive } from "./concurrency-guard.js"
-import { ConfigStore, EventBus, foldThreadTurns as foldThreadTurnList, SessionStore, ThreadStore } from "./core/index.js"
-import type { FoldThreadOptions, ThreadTurnInput } from "./core/index.js"
+import { ArchiveStore, ConfigStore, EventBus, foldThreadTurns as foldThreadTurnList, SessionStore, ThreadStore } from "./core/index.js"
+import type { ArchivedTaskMeta, ArchiveListOptions, FoldThreadOptions, ThreadTurnInput } from "./core/index.js"
 import { mtimeOf, tasksDirSignature } from "./core/task-persistence.js"
 import { ensureServerDirs, serverPaths, type ServerPaths } from "./paths.js"
 import { isThisProcess, processStartTime } from "./process-identity.js"
@@ -36,6 +36,16 @@ export { COMPACT_PROMPT_CHARS, COMPACT_RESULT_CHARS, isTerminalStatus, MAX_STORE
 export { appendAuditJsonlRotating, AUDIT_LOG_MAX_BYTES, AUDIT_LOG_TAIL_BYTES, auditArchivePath, readAuditJsonlTail } from "./store-audit.js"
 export { boundEvent, MAX_EVENTS, TASK_LOG_TAIL_BYTES, WATCHDOG_SIGNAL_LOG_MAX_BYTES, DEFER_SIGNAL_MIN_INTERVAL_MS } from "./store-task-log.js"
 const REFRESH_DEBOUNCE_MS = 250
+type RunWithDeletedIds = TeamRun & { deletedIds?: string[] }
+
+function normalizeStoredRun(raw: unknown): TeamRun | null {
+  const run = normalizeRun(raw)
+  if (!run) return null
+  if (isRecord(raw) && Array.isArray(raw.deletedIds)) {
+    ;(run as RunWithDeletedIds).deletedIds = raw.deletedIds.filter((id): id is string => typeof id === "string")
+  }
+  return run
+}
 
 export class Store {
   readonly paths: ServerPaths
@@ -44,6 +54,8 @@ export class Store {
   readonly cS: ConfigStore
   readonly session: SessionStore
   readonly threadStore: ThreadStore
+  readonly archiveStore: ArchiveStore
+  private archiveChain: Promise<unknown> = Promise.resolve()
   private readonly checkpointNotified = new Set<string>()
   runs: TeamRun[] = []
   health: Record<string, ProviderHealth> = {}
@@ -72,6 +84,7 @@ export class Store {
       threadsDir: paths.threads || path.join(paths.data, "threads"),
       assertWritable: () => this.assertWritable(),
     })
+    this.archiveStore = new ArchiveStore(paths.data)
   }
 
   /** Compatibility accessor for diagnostics/tests inspecting loaded file stamps. */
@@ -129,13 +142,15 @@ export class Store {
       readJsonFile<unknown>(this.paths.runs),
       readJsonFile<unknown>(this.paths.health),
     ])
-    this.runs = Array.isArray(rawRuns) ? rawRuns.map(normalizeRun).filter((run): run is TeamRun => !!run) : []
+    this.runs = Array.isArray(rawRuns) ? rawRuns.map(normalizeStoredRun).filter((run): run is TeamRun => !!run) : []
     this.health = isRecord(rawHealth) ? (rawHealth as Record<string, ProviderHealth>) : {}
     let healthPruned = false
     for (const key of Object.keys(this.health)) {
       if (!this.config.providers[key]) { delete this.health[key]; healthPruned = true }
     }
     if (healthPruned && !this.rM) await atomicWriteJson(this.paths.health, this.health)
+    if (this.rM) await this.archiveStore.loadManifest()
+    else await this.archiveStore.recoverPendingIntent()
     await Promise.all([
       this.loadTasks(),
       this.rM ? Promise.resolve() : this.cA(),
@@ -171,8 +186,8 @@ export class Store {
 
   private async rT(): Promise<void> {
     const recoveredIds: string[] = []
-    const allIds = new Set<string>(this.session.allTaskIds())
-    for (const id of allIds) {
+    // Only inspect active tasks: never hydrate terminal Index v2 stubs here.
+    for (const id of this.session.activeTaskIdsForRecovery()) {
       const task = this.getTask(id)
       if (!task || !["running", "queued", "waiting_approval"].includes(task.status)) continue
       if (
@@ -223,7 +238,7 @@ export class Store {
       const rawRuns = await readJsonFile<unknown>(this.paths.runs)
       if (Array.isArray(rawRuns)) {
         const merged = new Map(this.runs.map((run) => [run.id, run]))
-        for (const run of rawRuns.map(normalizeRun).filter((item): item is TeamRun => !!item)) merged.set(run.id, run)
+        for (const run of rawRuns.map(normalizeStoredRun).filter((item): item is TeamRun => !!item)) merged.set(run.id, run)
         this.runs = [...merged.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         this.rS = runsStamp
         changed = true
@@ -333,6 +348,87 @@ export class Store {
   ensureTaskLogLoaded(taskId: string): Promise<TeamTask | undefined> { return this.session.ensureTaskLogLoaded(taskId) }
   async flushTask(id: string): Promise<void> { await this.session.flushTask(id) }
   async flushAll(): Promise<void> { await this.session.flushAll() }
+
+  // --- M2 reversible session archive (never touches audit/approvals.jsonl or thread JSONL) ---
+  getArchivedTaskMeta(taskId: string): ArchivedTaskMeta | undefined { return this.archiveStore.getMeta(taskId) }
+  listArchivedSessions(options: ArchiveListOptions = {}): ArchivedTaskMeta[] { return this.archiveStore.listMeta(options) }
+  archivedSessionCount(): number { return this.archiveStore.count() }
+
+  private assertArchiveEnabled(): void {
+    if (process.env.CLI_TEAM_SESSION_ARCHIVE === "0") throw new Error("会话归档已禁用（CLI_TEAM_SESSION_ARCHIVE=0）")
+  }
+
+  private serializeArchive<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.archiveChain.then(work, work)
+    this.archiveChain = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private async updateRunTombstone(runId: string, taskId: string, archived: boolean): Promise<void> {
+    const run = this.getRun(runId) as RunWithDeletedIds | undefined
+    if (!run) return
+    const prev = Array.isArray(run.deletedIds) ? run.deletedIds : []
+    const next = archived ? [...new Set([...prev, taskId])] : prev.filter((id) => id !== taskId)
+    if (next.length === prev.length && next.every((id, i) => id === prev[i])) return
+    run.deletedIds = next
+    await atomicWriteJson(this.paths.runs, this.runs)
+    this.rS = await mtimeOf(this.paths.runs)
+    this.bus.increment()
+  }
+
+  async archiveSession(taskId: string): Promise<ArchivedTaskMeta> {
+    this.assertArchiveEnabled()
+    this.assertWritable()
+    return this.serializeArchive(async () => {
+      const existingMeta = this.archiveStore.getMeta(taskId)
+      const task = this.getTask(taskId)
+      if (!task) {
+        if (existingMeta) return existingMeta
+        throw new Error(`任务不存在: ${taskId}`)
+      }
+      if (["running", "queued", "waiting_approval"].includes(task.status)) {
+        throw new Error(`任务处于活跃状态（${task.status}），禁止归档`)
+      }
+      await this.session.flushTask(taskId)
+      const taskFile = path.join(this.paths.tasks, `${taskId}.json`)
+      await this.archiveStore.writeIntent({ action: "archive", taskId, taskFile })
+      try {
+        const meta = await this.archiveStore.archiveTaskFile(task, taskFile)
+        await this.updateRunTombstone(task.runId, taskId, true)
+        this.session.removeTaskForArchive(taskId)
+        await this.archiveStore.clearIntent()
+        return meta
+      } catch (error) {
+        await this.archiveStore.recoverPendingIntent().catch(() => undefined)
+        throw error
+      }
+    })
+  }
+
+  async unarchiveSession(taskId: string): Promise<TeamTask> {
+    this.assertArchiveEnabled()
+    this.assertWritable()
+    return this.serializeArchive(async () => {
+      const meta = this.archiveStore.getMeta(taskId)
+      if (!meta) {
+        const existing = this.getTask(taskId)
+        if (existing) return existing
+        throw new Error(`归档任务不存在: ${taskId}`)
+      }
+      const destFile = path.join(this.paths.tasks, `${taskId}.json`)
+      await this.archiveStore.writeIntent({ action: "unarchive", taskId, taskFile: destFile })
+      try {
+        const task = await this.archiveStore.unarchiveTaskFile(taskId, destFile)
+        await this.updateRunTombstone(task.runId || meta.runId, taskId, false)
+        this.session.restoreTaskFromArchive(task)
+        await this.archiveStore.clearIntent()
+        return task
+      } catch (error) {
+        await this.archiveStore.recoverPendingIntent().catch(() => undefined)
+        throw error
+      }
+    })
+  }
   flushAllSync(): void { this.session.flushAllSync() }
   appendWatchdogSignal(record: Record<string, unknown>): Promise<void> { return this.session.appendWatchdogSignal(record) }
 

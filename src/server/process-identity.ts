@@ -205,8 +205,9 @@ export interface ParentWatchdogOptions {
  * Locked Decision D1 parent liveness watchdog:
  * - `kill(pid, 0)` liveness every `intervalMs` (default 2000ms); fires only after
  *   2 consecutive ESRCH. EPERM and transient/null errors fail open (never exit).
- * - One-shot async startup `startTime` sanity check ONLY; ZERO steady-state
- *   PowerShell / subprocess probes on the interval loop.
+ * - One-shot async startup `startTime` sanity check (fires onParentExited on PID
+ *   reuse) plus one-shot recheck ONLY on ESRCH->alive or clock jump; steady-state
+ *   ticks themselves stay kill(0)-only with ZERO PowerShell probes.
  */
 export function startParentWatchdog(options: ParentWatchdogOptions): { stop: () => void } {
   const ppid = options.ppid
@@ -215,11 +216,26 @@ export function startParentWatchdog(options: ParentWatchdogOptions): { stop: () 
   let ticking = false
   let esrchStreak = 0
   let fired = false
+  let prevState: "alive" | "esrch" | "error" | undefined
+  let initialParentStartIso: string | null = null
+  let lastWallAt = Date.now()
+  let lastMonoAt = performance.now()
 
   const stop = (): void => {
     if (stopped) return
     stopped = true
     clearInterval(timer)
+  }
+
+  const triggerParentExit = async (): Promise<void> => {
+    if (fired) return
+    fired = true
+    stop()
+    try {
+      await options.onParentExited()
+    } catch {
+      // Callback failure must never leave timer running.
+    }
   }
 
   const isAliveCheck = async (pid: number): Promise<"alive" | "esrch" | "error"> => {
@@ -238,20 +254,40 @@ export function startParentWatchdog(options: ParentWatchdogOptions): { stop: () 
     }
   }
 
-  // One-shot startup sanity check of parent start token (never repeated on ticks).
   const resolveStart = options.resolveStartTime ?? resolveProcessStartTime
+  const recheckStartTime = async (): Promise<void> => {
+    try {
+      const startIso = await resolveStart(ppid)
+      if (stopped || fired || typeof startIso !== "string" || !initialParentStartIso) return
+      if (!sameProcessStartTime(startIso, initialParentStartIso)) {
+        process.stderr.write(
+          `cli-team-console: parent watchdog exiting: ppid ${ppid} start token changed (possible PID reuse after resume/ESRCH transition).\n`,
+        )
+        await triggerParentExit()
+      }
+    } catch {
+      // Transient lookup failure must never kill on speculation.
+    } finally {
+      lastWallAt = Date.now()
+      lastMonoAt = performance.now()
+    }
+  }
+
+  // One-shot startup sanity check of parent start token; steady state stays kill(0)-only
+  // and only re-resolves startTime on ESRCH->alive transition or wall/monotonic clock jump.
   void Promise.resolve()
     .then(() => (Number.isInteger(ppid) && ppid > 0 ? resolveStart(ppid) : null))
-    .then((startIso) => {
-      if (stopped || typeof startIso !== "string") return
+    .then(async (startIso) => {
+      if (stopped || fired || typeof startIso !== "string") return
+      initialParentStartIso = startIso
       const parentStartMs = Date.parse(startIso)
       if (!Number.isFinite(parentStartMs)) return
       const childStartMs = Date.parse(PID_START_TIME)
       if (Number.isFinite(childStartMs) && parentStartMs > childStartMs + 5000) {
         process.stderr.write(
-          `cli-team-console: parent watchdog stopped: ppid ${ppid} start time ${startIso} is after child start time (${new Date(childStartMs).toISOString()}); possible PID reuse.\n`,
+          `cli-team-console: parent watchdog exiting: ppid ${ppid} start time ${startIso} is after child start time (${new Date(childStartMs).toISOString()}); possible PID reuse.\n`,
         )
-        stop()
+        await triggerParentExit()
       }
     })
     .catch(() => undefined)
@@ -260,23 +296,30 @@ export function startParentWatchdog(options: ParentWatchdogOptions): { stop: () 
     if (stopped || ticking || fired) return
     if (!Number.isInteger(ppid) || ppid <= 0) return
     ticking = true
+    const wallNow = Date.now()
+    const monoNow = performance.now()
+    const wallDelta = wallNow - lastWallAt
+    const monoDelta = monoNow - lastMonoAt
+    lastWallAt = wallNow
+    lastMonoAt = monoNow
+    const clockJump = Math.abs(wallDelta - monoDelta) > 30_000 || wallDelta > Math.max(intervalMs * 5, 30_000)
     try {
       const state = await isAliveCheck(ppid)
+      const previous = prevState
+      prevState = state
       if (stopped || fired) return
       if (state === "esrch") {
         esrchStreak += 1
         if (esrchStreak >= 2) {
-          fired = true
-          stop()
-          try {
-            await options.onParentExited()
-          } catch {
-            // Callback failure must never leave timer running.
-          }
+          await triggerParentExit()
+          return
         }
       } else {
         // Alive, EPERM, or transient error breaks consecutive-ESRCH streak.
         esrchStreak = 0
+      }
+      if ((previous === "esrch" && state === "alive") || clockJump) {
+        await recheckStartTime()
       }
     } finally {
       ticking = false

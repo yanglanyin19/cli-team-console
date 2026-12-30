@@ -1,5 +1,6 @@
 import type { RequestContext } from "../tasks.js"
 import { taskSummary } from "../tasks.js"
+import { isTerminal } from "../task-scheduler.js"
 import { assertId, isRecord, oneLine } from "../util.js"
 import {
   assertKeys,
@@ -34,7 +35,51 @@ export async function handleTeamWait(args: Args, context: RequestContext, deps: 
   for (const [key, value] of Object.entries(rawSinceSeq ?? {})) {
     if (typeof value === "number" && Number.isFinite(value)) sinceSeq[key] = value
   }
-  const waited = await deps.tasks.wait(taskIds, runId, timeoutMs, waitFor, context.signal)
+  const onProgress = (context as RequestContext & { onProgress?: (update: { progress: number; total: number; message: string }) => void }).onProgress
+  let lastProgressSig = ""
+  const emitProgress = (force = false): void => {
+    if (!onProgress) return
+    try {
+      const watchedIds = taskIds?.length
+        ? taskIds
+        : runId
+          ? (typeof deps.store.tasksForRun === "function" ? deps.store.tasksForRun(runId).map((task) => task.id) : deps.store.getRun(runId)?.taskIds ?? [])
+          : deps.store.listTasks().slice(-1).map((task) => task.id)
+      const current = watchedIds
+        .map((id) => deps.store.getTask(id))
+        .filter((task): task is NonNullable<typeof task> => !!task)
+      if (!current.length) return
+      const signature = current.map((task) => `${task.id}:${task.status}:${task.events.at(-1)?.seq ?? 0}`).join("|")
+      if (!force && signature === lastProgressSig) return
+      lastProgressSig = signature
+      const done = current.filter((task) => isTerminal(task.status)).length
+      const detail = current.map((task) => `${task.id}=${task.status}#${task.events.at(-1)?.seq ?? 0}`).join(", ")
+      onProgress({
+        progress: done,
+        total: current.length,
+        message: `team_wait 进度 ${done}/${current.length}：${detail}`.slice(0, 300),
+      })
+    } catch {
+      // Progress reporting must never affect the wait itself.
+    }
+  }
+
+  let unsubscribeProgress: (() => void) | undefined
+  let progressTimer: ReturnType<typeof setInterval> | undefined
+  if (onProgress) {
+    emitProgress(true)
+    if (typeof deps.store.onRevision === "function") unsubscribeProgress = deps.store.onRevision(() => emitProgress())
+    progressTimer = setInterval(() => emitProgress(), 500)
+    progressTimer.unref?.()
+  }
+  let waited: Awaited<ReturnType<Deps["tasks"]["wait"]>>
+  try {
+    waited = await deps.tasks.wait(taskIds, runId, timeoutMs, waitFor, context.signal)
+  } finally {
+    unsubscribeProgress?.()
+    if (progressTimer) clearInterval(progressTimer)
+  }
+  emitProgress()
   const tasks = waited.tasks.map((task) => ({ ...taskSummary(task), events: task.events.filter((event) => event.seq > (sinceSeq[task.id] ?? 0)).slice(-200) }))
   const approvalLines = waited.tasks.flatMap((task) => {
     if (task.status !== "waiting_approval") return []

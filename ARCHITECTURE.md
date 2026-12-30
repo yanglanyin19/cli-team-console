@@ -1,6 +1,21 @@
 > 面向 Agent 的结构化机读版本：[`docs/agent/architecture.json`](docs/agent/architecture.json)
 
-# 架构说明（0.30.0）
+# 架构说明（0.31.0）
+
+## 0.31.0 核心变更摘要
+
+- **工具面 36 → 35（`appOnlyWrite` 15、开关 4 不变）**：移除零引用的 `team_config_get` 与 `team_asset_upload`（保留在用的 `team_avatar_read` 与 `catAssetResourceUri` 资源读取路径；`team_provider_check_updates` 弃用别名延至 0.32 移除）；新增 `appOnlyWrite` 工具 `team_session_manage({ action: "archive" | "unarchive", taskId })`（`owner: "task"`，仅限控制台 UI 经 `sessionNonce` 调用，模型侧不得调用）。`team_snapshot` 新增 `includeArchived` / `archivedLimit`（默认 50，上限 200）/ `archivedOffset` 只读分页参数，返回 `archivedCount` 与 `archivedSessions`。
+- **可逆归档 `src/server/core/archive-store.ts`（Layer 2，行预算 `<= 500`）**：在 `<data>/archive/` 下维护 `intent.json` 崩溃恢复事务日志、`manifest.json` 元数据清单与 `tasks/<taskId>.json` 完整正文（均原子写入、`0o600`）；归档/恢复同步维护 `runs.json` 的 `deletedIds` 墓碑，启动时 `recoverPendingIntent()` 按任务正文实际所在位置对账墓碑并清除 `intent`。线程记录（`threads/*.jsonl`）完整保留，`<data>/audit/approvals.jsonl` 永不改写或删除；不做物理删除（延至 0.32），内部环境变量 `CLI_TEAM_SESSION_ARCHIVE=0` 回滚。上层 `tasks.archiveSession`/`unarchiveSession` 负责持久化队列排空与 ACP 热会话驱逐，`tools.ts` 的 `assertTaskOwner` 对未找到任务查询归档元数据兜底。
+- **Index v2 写穿加速（默认开启，`CLI_TEAM_INDEX_V2=0` 回滚，不占 4 个特性开关）**：`tasks-index.json` 升级 `version: 2`，`TaskPersistor` 写入时防抖原子写穿内存索引镜像；逐条校验 `fileMtimeMs`/`fileSize`（与磁盘 `stat` 不一致即判失效），活跃状态任务强制全量读取，终态任务仅存索引存根按需水化；`store.rT()` 只扫描活跃任务不再触发终态存根水化，索引损坏或校验失败回退全目录扫描。
+- **`ChildLedger` 并发写止血**：引入模块级按文件路径串行写链 `fileWriteChains`（`enqueueFileWrite`）消除同进程多实例并发 `flush()` lost update，并在写临界区内叠加跨进程 `open(lockFile, "wx", 0o600)` 独占锁（token 校验释放 + 陈旧锁超时回收）保护「读最新盘 → 合并 → 原子临时文件 rename」；`register()` 不再提前置 `loaded = true`。
+- **孤儿清理真实闭环与归属 fail-closed**：`OrphanReaper` 由真实活跃根 PID 驱动并联动 `ChildLedger`；写锁获取后由 `core.ts` 显式调用 `tasks.runBootLedgerSweep()`（替代原先易与写锁竞争的 50ms 定时器）；`process.ts` 新增跨平台 `listProcesses({ fresh: true })`（补齐 POSIX `ps` 进程表枚举，核验时绕过 1500ms 缓存 TTL），移除 `sweepOrphans` 命中即 `break` 的提前退出，`task-acp.ts` 将 ACP 子进程注册/注销入账；`tools.ts` `assertTaskOwner` 在变更路径（`mutating`）对不存在/未索引且非归档任务直接抛错，对归档任务按归档元数据 `sessionId` 校验归属，绑定会话任务在缺失或不匹配调用方 `sessionId` 时一律拒绝（只读路径保留早退）。
+- **MCP `notifications/progress` 门控与父进程看门狗**：`core.ts` 仅在客户端请求 `_meta.progressToken` 为非空字符串或有限数值、且 `CLI_TEAM_PROGRESS_NOTIFY !== "0"` 时发送服务端进度通知（无 token 不发、零 UI 字节成本）；`index.ts` 对工具调用 `_meta.progressToken` 做白名单类型保留/剔除；`process-identity.ts` 父进程看门狗启动期 PID 复用防护只触发一次回调并带重入保护，稳态零 PowerShell 轮询。
+- **单趟 O(n) Markdown、流式尾块就地更新与高密度 UI**：
+  - `components/markdown.ts` 改为单趟 O(n) 查找表扫描器（行内代码优先匹配使代码内部字符不充当定界符，兼容 CJK 标点并保护 `snake_case`），新增粗体、斜体、删除线（`<del>`）、有序列表、引用块渲染并保留 GFM 表格与 Diff 前缀着色；全程纯 DOM 构建，零 `innerHTML`、零自动链接（不生成 `<a>`）。
+  - `components/chat.ts` 对对话内层头部去重精简（移除重复会话选择器、合并双 cwd 输入框为单一目录框），新增结构化工具行与零 LCS 的 `+`/`-`/`@@` Diff 轻量着色；流式输出采用尾块就地更新复用已定稿前缀 DOM 节点，避免 O(n²) 全量重建。
+  - `app.ts` 会话栏按项目 `cwd` 分组折叠（内存态 `collapsedGroups` + `railRowCache` 键控 DOM 复用），归档/恢复按钮放在会话项 `<button>` 之外的兄弟节点（`.session-rail-row` 内，`:focus-within` 与 `@media (hover:none)` 可达，无嵌套交互元素），底部 `<details class="session-rail-archived">` 默认折叠并按需加载归档列表及兄弟恢复按钮，统一调用 `team_session_manage`。
+  - `styles/tokens.css` 补齐浅色色板（`crystal` / `alabaster`）下 cyan/amber/emerald/iris 四个强调色的墨色安全覆写并修正级联顺序（连同 cobalt 实现 4 色板 × 5 强调色全矩阵文字 `>= 4.5:1` / 控件 `>= 3.0:1` WCAG AA），保留全部 4 材质 × 4 色板 × 5 强调色。
+- **预算不变说明**：`scripts/check.mjs` 硬预算全部未改（`dist <= 798,720B`、`app.js <= 256,000B` / warn `235,520B`、`app.css <= 57,344B` / warn `53,000B`），仅在 `CORE_FILE_LINE_LIMITS` 显式登记 `archive-store.ts: 500`。实测（Node v26.13.1）：`dist=779,923B`、`app.js=227,300B`（≤233,500B 双闸门）、`app.css=56,039B`（≤56,200B 双闸门）；`ui:check` mock 70/70 PASS、`securityErrors=0`（非真机证据）。
 
 ## 0.30.0 核心变更摘要
 
@@ -129,7 +144,8 @@
 - `src/server/store-audit.ts`：0.24.0 抽出的审计日志模块，`approvals.jsonl` / `merges.jsonl` 4MB 串行写前轮转（保留 `.1.jsonl`）、256KB 尾读与 fail-closed，从 `store.ts` 拆分以控制热点文件体积。
 - `src/server/store-codec.ts`：0.24.0 抽出的任务序列化编解码模块，单行紧凑 JSON 写出、旧美化 JSON 兼容读，承接 `store.ts` 的读写细节。
 - `src/server/tools/`（`schemas.ts` / `dispatch.ts` / `review.ts` / `admin.ts` / `shared.ts`）：0.24.0 按职责拆分的 MCP 工具层，`tools.ts` 保留 `toolDefinitions`/`TOOL_POLICIES`/`callTool` 门面并由 `check.mjs` 校验定义/策略/分派三者一致。
-- `src/server/runtime/child-ledger.ts`：（0.30.0 新增）`<data>/runtime/children.json` 双向子进程身份账本（`0o600`、防抖原子写、`CLI_TEAM_CHILD_LEDGER=0` 回滚），启动后台仅在属主已死/属主 PID 复用且目标启动时间（±2s）与路径匹配、不在 `excludePids` 内时清理孤儿，取代全局 `byName` 盲扫。
+- `src/server/runtime/child-ledger.ts`：（0.30.0 新增）`<data>/runtime/children.json` 双向子进程身份账本（`0o600`、防抖原子写、`CLI_TEAM_CHILD_LEDGER=0` 回滚），启动后台仅在属主已死/属主 PID 复用且目标启动时间（±2s）与路径匹配、不在 `excludePids` 内时清理孤儿，取代全局 `byName` 盲扫。0.31.0 增加模块级按文件路径串行写链 `fileWriteChains` + 跨进程 `open("wx")` 锁保护读-合并-原子替换临界区，修复多实例并发 `flush()` lost update，并由 `runBootLedgerSweep()` 在写锁获取后显式触发启动清扫。
+- `src/server/core/archive-store.ts`：（0.31.0 新增，Layer 2，≤500 行）可逆会话归档存储：`<data>/archive/{intent.json,manifest.json,tasks/<id>.json}` 原子 `0o600` 落盘、`runs.deletedIds` 墓碑与崩溃恢复对账；线程 JSONL 保留，`approvals.jsonl` 永不删除；配 `appOnlyWrite` `team_session_manage` 工具（MCP 工具 36→35）。
 - `src/server/worktree-pool.ts`：0.24.0 新增预留的 `WorktreeWarmPool` 工作树预热池（尚未自动调用 `warm()` 预热，`claim` 恒定/失败回退标准 `prepareExecutionWorktree`）。
 - `src/server/checkpoints.ts`：0.24.0 新增预留独立模块，提供无副作用 Git 检查点原语 `createGitCheckpoint` / `diffGitCheckpoints` / `restoreGitCheckpoint`（`git stash create` 不入 stash 栈，拒绝 `-` 开头标签，主工作区恢复 fail-closed，十六进制 OID 校验；尚未接入 MCP 工具或 UI）。
 
@@ -267,7 +283,7 @@
 ## 启动、快照与日志性能
 
 - **非阻塞初始化**：stdin 监听在启动最早期挂载；`initialize`、`tools/list`、`resources/list` 不等待 Store 磁盘初始化。工具调用在后台就绪后执行。
-- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块，UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 15 个 appOnly 写工具显式 `appOnlyWrite: true`。当前硬预算以 `scripts/check.mjs` 为唯一源：`dist <= 798,720B`、`app.js <= 256,000B`（warn `235,520B`）、`app.css <= 57,344B`（warn `51,609B`）、`src <= 57,600` 行、`tasks.ts <= 800` 行、`settings.ts <= 600` 行、`core/*.ts <= 500` 行、`server.mjs <= 420 KiB`、`serverChunks <= 648,000 B`（warn `630,000 B`）、`core-*.js <= 204,000 B`、MCP 工具 `36`、`appOnlyWrite = 15`、开关 `4`。
+- **双层打包预算与宿主 CSP 兼容**：服务端采用 ESM + splitting 构建按需动态加载重模块，UI 采用单文件自包含 IIFE 内联进 HTML（严禁 `importmap` / `data:` 模块 URI 以兼容 Antigravity/Qoder 严格 `script-src 'unsafe-inline'` 沙箱 CSP）；可选 `--release` / `CLI_TEAM_RELEASE_CHECK=1` 强制 `build.json.dirty === false`，同时校验单一 `SKILL.md` 源一致性、版本一致性与 15 个 appOnly 写工具显式 `appOnlyWrite: true`。当前硬预算以 `scripts/check.mjs` 为唯一源：`dist <= 798,720B`、`app.js <= 256,000B`（warn `235,520B`）、`app.css <= 57,344B`（warn `53,000B`）、`src <= 57,600` 行、`tasks.ts <= 800` 行、`settings.ts <= 600` 行、`core/*.ts <= 500` 行、`server.mjs <= 420 KiB`、`serverChunks <= 648,000 B`（warn `630,000 B`）、`core-*.js <= 204,000 B`、MCP 工具 `35`（0.31.0 起；0.26.0–0.30.0 为 `36`）、`appOnlyWrite = 15`、开关 `4`。
 - **紧凑快照**：`team_snapshot` 默认每个任务返回 80 条尾部事件，UI 轮询请求 20 条；完整历史通过 `team_task_detail` 按偏移与字节上限分页读取，存储上限提升至 512 KB。`_perf.totalMs` 覆盖整个快照对象构建（含 flowDiagnostics、scheduler、素材与身份信息），不低估冷路径。
 - **资源按需读取**：UI HTML、图标、头像与动物素材通过 MCP resources 获取，避免把大块素材内联到快照。
 - **防抖刷新**：UI 合并短时间内的重复刷新，使用 `sinceRevision` 条件轮询；活跃 1 秒、空闲 4 秒、隐藏暂停，无变化返回 unchanged。

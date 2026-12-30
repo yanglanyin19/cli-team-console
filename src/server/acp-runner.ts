@@ -19,6 +19,8 @@ import type { ParsedEvent } from "./adapters.js"
 import { resolveEffortDegradation } from "../shared/capabilities.js"
 import { buildSpawnSpec, killProcessTree, LineSplitter } from "./process.js"
 import { providerSpawnEnv } from "./cli-env.js"
+import { childLedgerEnabled, sharedChildLedger, type ChildLedger } from "./runtime/child-ledger.js"
+import { processStartTime } from "./process-identity.js"
 import { ev, formatError, isRecord, truncateBytes } from "./util.js"
 
 const MAX_ACP_TEXT_BYTES = 64 * 1024
@@ -46,7 +48,7 @@ function bundledPackageVersion(): string {
     if (parent === dir) break
     dir = parent
   }
-  return "0.30.0"
+  return "0.31.0"
 }
 
 const PERMISSION_DENIED_TEXT_RE =
@@ -129,6 +131,10 @@ export interface AcpRunnerOptions {
   idleTimeoutMs?: number
   rpcTimeoutMs?: number
   clientVersion?: string
+  /** ChildLedger ownership registration (HD-02); defaults to sharedChildLedger. */
+  childLedger?: ChildLedger
+  taskId?: string
+  providerId?: string
 }
 
 export interface AcpUpdateMapped {
@@ -471,6 +477,17 @@ export class AcpSessionRunner extends EventEmitter {
   private tDone = false
   private staleN = 0
   private readonly pendKeys = new Set<string>()
+  private ledgerPid: number | undefined
+  private ledgerRef: ChildLedger | undefined
+
+  private unregisterLedger(): void {
+    const pid = this.ledgerPid
+    if (pid === undefined) return
+    this.ledgerPid = undefined
+    const ledger = this.ledgerRef
+    this.ledgerRef = undefined
+    try { ledger?.unregister(pid) } catch { /* best effort */ }
+  }
 
   private constructor(opts: AcpRunnerOptions) {
     super()
@@ -743,6 +760,23 @@ export class AcpSessionRunner extends EventEmitter {
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
+    // HD-02: register immediately on child PID creation; unregister on exit/close.
+    if (child.pid && childLedgerEnabled()) {
+      const ledger = this.opts.childLedger ?? sharedChildLedger
+      this.ledgerPid = child.pid
+      this.ledgerRef = ledger
+      ledger.register({
+        pid: child.pid,
+        exePath: spec.file,
+        startedAtIso: new Date().toISOString(),
+        ownerPid: process.pid,
+        ownerStartToken: processStartTime(),
+        providerId: this.opts.providerId ?? this.opts.providerProfile ?? "acp",
+        ...(this.opts.taskId ? { taskId: this.opts.taskId } : {}),
+      })
+      child.once("exit", () => this.unregisterLedger())
+      child.once("close", () => this.unregisterLedger())
+    }
     child.stdin?.on("error", () => {})
     child.stdout?.setEncoding("utf8")
     child.stderr?.setEncoding("utf8")
@@ -1148,5 +1182,6 @@ export class AcpSessionRunner extends EventEmitter {
         await killProcessTree(child, 800).catch(() => {})
       }
     }
+    this.unregisterLedger()
   }
 }

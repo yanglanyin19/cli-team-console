@@ -3,6 +3,7 @@ import { constants } from "node:fs"
 import { access, lstat, open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { assertArgvBounds } from "../shared/provider-manifest.js"
+import { parseDarwinPsLstart } from "./process-identity.js"
 import { formatError } from "./util.js"
 
 export interface SpawnSpec {
@@ -584,12 +585,13 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
     // dead root cannot find its orphan subtree (P0-0 dead-root false verified:true bug).
     let knownDescendants = new Set<number>()
     try {
-      knownDescendants = collectDescendantPids(await listWindowsProcesses(), new Set([pid]))
+      knownDescendants = collectDescendantPids(await listWindowsProcesses({ fresh: true }), new Set([pid]))
       knownDescendants.delete(pid)
     } catch {
       knownDescendants = new Set()
     }
     const first = await runTaskkill(pid, graceMs)
+    invalidateWindowsProcessCache()
     const taskkillCode = first.code
     const taskkillError = first.error
     if (taskkillCode !== 0) {
@@ -610,6 +612,19 @@ export async function killProcessTree(child: ChildProcess, graceMs = 6000): Prom
       await new Promise((resolve) => setTimeout(resolve, 40))
       alive = processIsAlive(pid)
       survivingDesc = [...knownDescendants].filter((d) => d !== process.pid && processIsAlive(d))
+    }
+    // Verification bypasses the 1500ms TTL cache so post-kill state is never stale.
+    invalidateWindowsProcessCache()
+    if (alive || survivingDesc.length > 0) {
+      const postRows = await listWindowsProcesses({ fresh: true }).catch(() => [] as WindowsProcessRow[])
+      const lateDesc = collectDescendantPids(postRows, new Set([pid]))
+      for (const dpid of lateDesc) {
+        if (dpid === process.pid || !processIsAlive(dpid)) continue
+        try { process.kill(dpid, "SIGKILL") } catch { /* already gone */ }
+        if (!survivingDesc.includes(dpid)) survivingDesc.push(dpid)
+      }
+      alive = processIsAlive(pid)
+      survivingDesc = survivingDesc.filter((d) => processIsAlive(d))
     }
     if (!alive && survivingDesc.length === 0) {
       return { ok: true, verified: true, pid, exitCode: taskkillCode, method: "taskkill" }
@@ -793,7 +808,7 @@ export interface OrphanSweepOptions {
   excludePids?: number[]
   /** Explicit opt-in to legacy global image-name kill branch (default OFF). */
   allowGlobalByName?: boolean
-  /** Injectable process table provider (defaults to TTL-cached listWindowsProcesses). */
+  /** Injectable process table provider (defaults to fresh cross-platform listProcesses). */
   listProcesses?: () => Promise<WindowsProcessRow[]>
   /** Injectable killer returning true when the target was terminated. */
   killPid?: (pid: number) => Promise<boolean>
@@ -815,8 +830,17 @@ export interface WindowsProcessRow {
 }
 
 const WINDOWS_PROCESS_CACHE_TTL_MS = 1500
-let windowsProcessCache: { at: number; rows: WindowsProcessRow[] } | null = null
-let windowsProcessInflight: Promise<WindowsProcessRow[]> | null = null
+let windowsProcessCache: { at: number; generation: number; rows: WindowsProcessRow[] } | null = null
+let windowsProcessInflight: { generation: number; promise: Promise<WindowsProcessRow[]> } | null = null
+let windowsProcessGeneration = 0
+let posixProcessCache: { at: number; rows: WindowsProcessRow[] } | null = null
+
+/** Drop cached process-table rows and fence off in-flight pre-invalidation snapshots. */
+export function invalidateWindowsProcessCache(): void {
+  windowsProcessCache = null
+  posixProcessCache = null
+  windowsProcessGeneration += 1
+}
 
 async function listWindowsProcessesUncached(): Promise<WindowsProcessRow[]> {
   if (process.platform !== "win32") return []
@@ -855,22 +879,64 @@ async function listWindowsProcessesUncached(): Promise<WindowsProcessRow[]> {
   return output
 }
 
-/** List Windows processes via CIM (single-flight + short TTL cache, avoiding parallel CIM storms). */
-export function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
+/** List Windows processes via CIM (single-flight per cache generation; `fresh` bypasses TTL). */
+export function listWindowsProcesses(options?: { fresh?: boolean }): Promise<WindowsProcessRow[]> {
   if (process.platform !== "win32") return Promise.resolve([])
+  const generation = windowsProcessGeneration
   const cached = windowsProcessCache
-  if (cached && Date.now() - cached.at < WINDOWS_PROCESS_CACHE_TTL_MS) return Promise.resolve(cached.rows)
-  if (windowsProcessInflight) return windowsProcessInflight
-  windowsProcessInflight = listWindowsProcessesUncached()
+  if (!options?.fresh && cached && cached.generation === generation && Date.now() - cached.at < WINDOWS_PROCESS_CACHE_TTL_MS) {
+    return Promise.resolve(cached.rows)
+  }
+  if (windowsProcessInflight && windowsProcessInflight.generation === generation) {
+    return windowsProcessInflight.promise
+  }
+  const promise = listWindowsProcessesUncached()
     .then((rows) => {
-      windowsProcessCache = { at: Date.now(), rows }
+      if (generation === windowsProcessGeneration) windowsProcessCache = { at: Date.now(), generation, rows }
       return rows
     })
-    .catch(() => [])
+    .catch(() => [] as WindowsProcessRow[])
     .finally(() => {
-      windowsProcessInflight = null
+      if (windowsProcessInflight?.promise === promise) windowsProcessInflight = null
     })
-  return windowsProcessInflight
+  windowsProcessInflight = { generation, promise }
+  return promise
+}
+
+const PS_LSTART_ROW_RE =
+  /^\s*(\d+)\s+(\d+)\s+((?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/
+
+async function listPosixProcessesUncached(): Promise<WindowsProcessRow[]> {
+  const result = await runCommand("ps", ["-eo", "pid=,ppid=,lstart=,comm="], {
+    timeoutMs: 10_000,
+    maxOutputBytes: 2 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: "C" },
+  })
+  if (result.code !== 0 || !result.stdout.trim()) return []
+  const rows: WindowsProcessRow[] = []
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = PS_LSTART_ROW_RE.exec(line)
+    if (!match) continue
+    const pid = Number(match[1])
+    const parentPid = Number(match[2])
+    const iso = parseDarwinPsLstart(match[3])
+    const startedAt = iso ? Date.parse(iso) : 0
+    const comm = (match[4] ?? "").trim()
+    if (!Number.isInteger(pid) || pid <= 0 || !comm) continue
+    rows.push({ pid, parentPid: Number.isFinite(parentPid) ? parentPid : 0, startedAt: Number.isFinite(startedAt) ? startedAt : 0, name: path.basename(comm).toLowerCase() })
+  }
+  return rows
+}
+
+/** Cross-platform process table: Windows CIM or POSIX `ps -eo pid=,ppid=,lstart=,comm=` (LC_ALL=C). */
+export async function listProcesses(options?: { fresh?: boolean }): Promise<WindowsProcessRow[]> {
+  if (process.platform === "win32") return listWindowsProcesses(options)
+  if (process.platform !== "darwin" && process.platform !== "linux") return []
+  const cached = posixProcessCache
+  if (!options?.fresh && cached && Date.now() - cached.at < WINDOWS_PROCESS_CACHE_TTL_MS) return cached.rows
+  const rows = await listPosixProcessesUncached().catch(() => [] as WindowsProcessRow[])
+  if (!options?.fresh) posixProcessCache = { at: Date.now(), rows }
+  return rows
 }
 
 /**
@@ -879,7 +945,6 @@ export function listWindowsProcesses(): Promise<WindowsProcessRow[]> {
  * Every kill is logged for audit.
  */
 export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[]> {
-  if (process.platform !== "win32" && !options.listProcesses) return []
   const { since } = options
   const rootsList = options.rootPids ?? options.parentPids ?? []
   const roots = new Set(rootsList.filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid))
@@ -892,15 +957,14 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
   if (!roots.size && !(allowByName && wanted?.size)) return []
   const windowMs = Math.max(200, Math.min(options.windowMs ?? 4000, 15_000))
   const intervalMs = Math.max(50, Math.min(options.intervalMs ?? 1000, 3000))
-  const listProcesses = options.listProcesses ?? listWindowsProcesses
+  const listTable = options.listProcesses ?? (() => listProcesses({ fresh: true }))
   const killed = new Set<number>()
   const deadline = Date.now() + windowMs
   while (Date.now() < deadline) {
-    const rows = await listProcesses().catch(() => [] as WindowsProcessRow[])
+    const rows = await listTable().catch(() => [] as WindowsProcessRow[])
     const descendants = collectDescendantPids(rows, roots)
-    for (const row of rows) {
-      if (row.pid === process.pid || excludeSet.has(row.pid) || roots.has(row.pid)) continue
-      if (killed.has(row.pid)) continue
+    const candidates = rows.filter((row) => {
+      if (row.pid === process.pid || excludeSet.has(row.pid) || roots.has(row.pid) || killed.has(row.pid)) return false
       const byParent = descendants.has(row.pid)
       const byName =
         allowByName &&
@@ -909,17 +973,23 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
         Number.isFinite(row.startedAt) &&
         row.startedAt > 0 &&
         row.startedAt >= since - 1000
-      if (!byParent && !byName) continue
-      if (byParent && !byName && wanted && options.imageNames?.length && !wanted.has(row.name)) continue
-      if (byParent && (!Number.isFinite(row.startedAt) || row.startedAt <= 0 || row.startedAt < since - 1000)) continue
+      if (!byParent && !byName) return false
+      if (byParent && !byName && wanted && options.imageNames?.length && !wanted.has(row.name)) return false
+      if (byParent && (!Number.isFinite(row.startedAt) || row.startedAt <= 0 || row.startedAt < since - 1000)) return false
+      return true
+    })
+    for (const row of candidates) {
       try {
         let ok = false
         if (options.killPid) {
           ok = (await options.killPid(row.pid)) === true
-        } else {
+        } else if (process.platform === "win32") {
           const res = await runTaskkill(row.pid, Math.max(1000, intervalMs * 2))
           ok = res.code === 0 || !processIsAlive(row.pid)
+        } else {
+          try { process.kill(row.pid, "SIGKILL"); ok = true } catch { ok = !processIsAlive(row.pid) }
         }
+        invalidateWindowsProcessCache()
         if (ok || (!options.killPid && !processIsAlive(row.pid))) {
           killed.add(row.pid)
           options.onLog?.(`已清理延迟残留进程 ${row.name} pid=${row.pid} parent=${row.parentPid}`)
@@ -927,11 +997,14 @@ export async function sweepOrphans(options: OrphanSweepOptions): Promise<number[
           options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败`)
         }
       } catch (error) {
+        invalidateWindowsProcessCache()
         options.onLog?.(`清理残留进程 ${row.name} pid=${row.pid} 失败：${formatError(error)}`)
       }
     }
-    if (killed.size) break
-    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+    // Keep polling until the deadline even when a pass has no candidates, so
+    // late-spawned siblings/children within the window are still caught.
+    const remainingMs = deadline - Date.now()
+    if (remainingMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remainingMs)))
   }
   return [...killed]
 }

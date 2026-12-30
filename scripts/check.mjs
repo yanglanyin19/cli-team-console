@@ -40,6 +40,7 @@ const FILE_LINE_LIMITS = {
 // must stay small so the runtime layer can grow without re-bloating the core.
 const CORE_FILE_LINE_LIMIT = 500
 const CORE_FILE_LINE_LIMITS = {
+  "src/server/core/archive-store.ts": 500,
   "src/server/core/config-store.ts": 500,
   "src/server/core/session-store.ts": 500,
   "src/server/core/dir-watcher.ts": 500,

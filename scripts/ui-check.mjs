@@ -123,6 +123,58 @@ async function noOverflow() {
   return await evaluateApp(`document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1`)
 }
 
+// 0.31.0 archive mock inside ui-check (preview.mjs untouched). Outbound postMessage wrapper
+// intercepts archive and includeArchived snapshot calls before preview's listener runs.
+async function installArchiveMock() {
+  return await evaluate(`(() => {
+    if (window.__archiveMockInstalled) return true;
+    window.__archiveMockInstalled = true;
+    window.__archivedTasks = [];
+    window.__archivedFull = {};
+    snapshot.archivedCount = 0;
+    const frameEl = document.getElementById('app');
+    const reply = (id, structuredContent) => setTimeout(() => frameEl.contentWindow.postMessage({ jsonrpc: '2.0', id, result: { content: [], structuredContent } }, '*'), 0);
+    window.postMessage = function (data, targetOrigin) {
+      if (data && data.jsonrpc === '2.0' && data.method === 'tools/call') {
+        const name = data.params && data.params.name, args = (data.params && data.params.arguments) || {};
+        const arch = window.__archivedTasks;
+        if (name === 'team_snapshot' && args.includeArchived === true) {
+          const limit = typeof args.archivedLimit === 'number' ? args.archivedLimit : 30;
+          window.__toolCalls.push({ name, args: JSON.parse(JSON.stringify(args)) });
+          snapshot.archivedCount = arch.length;
+          reply(data.id, { ...snapshot, archivedCount: arch.length, archivedSessions: arch.slice(0, limit) });
+          return;
+        }
+        if (name === 'team_session_manage') {
+          window.__toolCalls.push({ name, args: JSON.parse(JSON.stringify(args)) });
+          if (args.action === 'archive') {
+            const t = snapshot.tasks.find((x) => x.id === args.taskId);
+            if (t) {
+              window.__archivedFull[t.id] = JSON.parse(JSON.stringify(t));
+              arch.unshift({ id: t.id, runId: t.runId, sessionId: t.sessionId, providerId: t.providerId, providerName: t.providerName, title: t.title, cwd: t.cwd, status: t.status, createdAt: t.createdAt, finishedAt: t.finishedAt, archivedAt: new Date().toISOString() });
+              snapshot.tasks = snapshot.tasks.filter((x) => x.id !== t.id);
+            }
+            snapshot.revision += 1;
+            snapshot.archivedCount = arch.length;
+            reply(data.id, { action: 'archive', taskId: args.taskId, archived: true });
+          } else if (args.action === 'unarchive') {
+            const ai = arch.findIndex((a) => a.id === args.taskId);
+            if (ai >= 0) arch.splice(ai, 1);
+            const full = window.__archivedFull[args.taskId];
+            if (full && !snapshot.tasks.some((t) => t.id === args.taskId)) snapshot.tasks = [...snapshot.tasks, full];
+            snapshot.revision += 1;
+            snapshot.archivedCount = arch.length;
+            reply(data.id, { action: 'unarchive', taskId: args.taskId, archived: false, task: full });
+          }
+          return;
+        }
+      }
+      window.dispatchEvent(new MessageEvent('message', { data, source: frameEl.contentWindow, origin: location.origin }));
+    };
+    return true;
+  })()`);
+}
+
 const themeContrastExpr = `(() => {
   const cs = getComputedStyle(document.documentElement);
   const parse = (input) => {
@@ -615,9 +667,9 @@ try {
   })
   await evaluateApp(`document.querySelector('[data-chat-more-toggle]')?.click()`)
   await waitFor(`!document.querySelector('.chat-more-panel')?.hidden && document.querySelectorAll('[data-chat-skill]').length >= 1`)
-  const delegateHiddenBefore = await evaluateApp(`![...document.querySelector('#chat-session').options].some((o) => (o.textContent || '').includes('审查认证边界'))`)
-  await evaluateApp(`(() => { const el = document.querySelector('[data-chat-show-delegate]'); if (!el) return; el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true })); })()`)
-  await waitFor(`[...document.querySelector('#chat-session').options].some((o) => (o.textContent || '').includes('审查认证边界'))`)
+  const delegateHiddenBefore = await evaluateApp(`![...document.querySelectorAll('button.session-rail-item')].some((b) => (b.textContent || '').includes('审查认证边界'))`)
+  await evaluateApp(`(() => { const el = document.querySelector('.session-rail-check input'); if (!el) return; el.checked = true; el.dispatchEvent(new Event('change', { bubbles: true })); })()`)
+  await waitFor(`[...document.querySelectorAll('button.session-rail-item')].some((b) => (b.textContent || '').includes('审查认证边界'))`)
   report.cases.push({
     name: "chat-more-panel-resources-and-delegate-toggle",
     ok: delegateHiddenBefore,
@@ -747,8 +799,8 @@ try {
 
   // 4e. Chat syncStream / unchanged polling: no DOM rebuild and zero Web Storage writes
   await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
-  await waitFor(`!!document.querySelector('.chat-view') && (document.querySelector('#chat-session')?.options?.length || 0) >= 2`)
-  await evaluateApp(`(() => { const s = document.querySelector('#chat-session'); const opt = [...s.options].find((o) => o.value); if (!opt) return false; s.value = opt.value; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`)
+  await waitFor(`!!document.querySelector('.chat-view') && document.querySelectorAll('button.session-rail-item').length >= 1`)
+  await evaluateApp(`(() => { const b = document.querySelector('button.session-rail-item[data-session-id="task_demo_1"]') || document.querySelector('button.session-rail-item'); if (!b) return false; b.click(); return true; })()`)
   await waitFor(`document.querySelectorAll('.chat-stream > *').length >= 1`)
   const streamBaseline = await evaluateApp(`(() => {
     const frameWindow = document.defaultView;
@@ -1212,8 +1264,8 @@ try {
     return true;
   })()`)
   try {
-    await waitFor(`[...(document.querySelector('#chat-session')?.options ?? [])].some(o => o.value === ${JSON.stringify(tgTaskId)})`, 8000)
-    await evaluateApp(`(() => { const s = document.querySelector('#chat-session'); s.value = ${JSON.stringify(tgTaskId)}; s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`)
+    await waitFor(`!!document.querySelector('button.session-rail-item[data-session-id="' + ${JSON.stringify(tgTaskId)} + '"]')`, 8000)
+    await evaluateApp(`(() => { const b = document.querySelector('button.session-rail-item[data-session-id="' + ${JSON.stringify(tgTaskId)} + '"]'); if (!b) return false; b.click(); return true; })()`)
     await waitFor(`document.querySelectorAll('.chat-tool-group').length >= 1`, 8000)
   } catch {}
   const tgOpenBefore = await evaluateApp(`(() => {
@@ -1452,11 +1504,9 @@ try {
       await waitFor(`document.querySelector('.team-chips')?.hidden === false`, 6000)
     } catch {}
     await evaluateApp(`(() => {
-      const sel = document.querySelector('#chat-session');
-      if (sel && [...sel.options].some(o => o.value === 'task_demo_1')) {
-        sel.value = 'task_demo_1';
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
-      }
+      const railToggle = document.querySelector('[data-session-rail-toggle]');
+      if (document.querySelector('.session-rail')?.hidden) railToggle?.click();
+      document.querySelector('button.session-rail-item[data-session-id="task_demo_1"]')?.click();
       if (document.querySelector('#flow-drawer')?.dataset.open !== 'true') {
         (document.querySelector('.topbar [data-flow-drawer-toggle]') || document.querySelector('[data-flow-drawer-toggle]'))?.click();
       }
@@ -1585,6 +1635,175 @@ try {
     detail: { blurPreview, blurState, blurPatch, prismPreview, prismState, prismPatch },
   })
 
+  // 4z. 0.31.0 Wave 3 M3 Must-Have: toolbar dedup, cwd custom collapse, grouped rail + sibling archive + archived restore
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && document.querySelectorAll('button.session-rail-item').length >= 1`)
+  report.cases.push({
+    name: "chat-toolbar-dedup-and-cwd-custom-collapse",
+    ok: await evaluateApp(`(() => {
+      const sel = document.querySelector('#chat-cwd-root'), input = document.querySelector('.chat-cwd-input'), title = document.querySelector('.chat-current-title');
+      if (!sel || !input || !title || document.querySelector('#chat-session')) return false;
+      const initialKnown = !!sel.value && input.hidden === true;
+      sel.value = '';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const customOpen = sel.value === '' && input.hidden === false;
+      input.value = 'D:/custom-workdir/manual';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const manualVisible = input.hidden === false;
+      const knownVal = [...sel.options].find((o) => o.value)?.value || '';
+      sel.value = knownVal;
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      return initialKnown && customOpen && manualVisible && !!knownVal && input.hidden === true && title.textContent.length > 0;
+    })()`),
+  });
+
+  await evaluate(`(() => {
+    const frame = document.getElementById('app');
+    const other = JSON.parse(JSON.stringify(snapshot.tasks.find(t => t.id === 'task_demo_5')));
+    other.id = 'task_group_alpha'; other.title = '另一项目会话'; other.cwd = 'D:/workspace/alpha-web';
+    other.sessionId = snapshot.currentSessionId || 'session_demo'; other.origin = 'chat'; other.status = 'succeeded';
+    snapshot.tasks = [...snapshot.tasks.map(t => t.id === 'task_demo_5' ? { ...t, cwd: 'D:/workspace/beta-api' } : t), other];
+    snapshot.revision += 1;
+    frame.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [], structuredContent: { ...snapshot, view: '分组测试' } } }, '*');
+    return true;
+  })()`)
+  await waitFor(`document.querySelectorAll('.session-rail-group-head').length >= 2`)
+  await installArchiveMock()
+
+  report.cases.push({
+    name: "session-rail-grouped-collapse-and-keyed-item",
+    ok: await evaluateApp(`(() => {
+      const heads = [...document.querySelectorAll('.session-rail-group-head')];
+      const beta = heads.find((h) => (h.getAttribute('title') || '') === 'D:/workspace/beta-api');
+      const itemBefore = document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]');
+      if (!beta || !itemBefore || beta.textContent.indexOf('beta-api') < 0) return false;
+      itemBefore.__keepIdentity = true;
+      beta.click();
+      const collapsed = beta.getAttribute('aria-expanded') === 'false' && !document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]');
+      beta.click();
+      const itemAfter = document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]');
+      return collapsed && beta.getAttribute('aria-expanded') === 'true' && !!itemAfter && itemAfter.__keepIdentity === true;
+    })()`),
+  });
+
+  report.cases.push({
+    name: "session-rail-archive-sibling-not-nested-and-disabled-active",
+    ok: await evaluateApp(`(() => {
+      const rail = document.querySelector('.session-rail');
+      const det = document.querySelector('details.session-rail-archived');
+      const rows = [...document.querySelectorAll('.session-rail-list .session-rail-row')];
+      const cssText = [...document.styleSheets].flatMap((s) => { try { return [...s.cssRules].map((r) => r.cssText); } catch { return []; } }).join(' ');
+      const structureOk = rows.length > 0 && rows.every((row) => {
+        const item = row.querySelector('button.session-rail-item');
+        const arc = row.querySelector(':scope > button.session-rail-archive');
+        return item && arc && arc.parentElement === row && !item.contains(arc) && row.querySelectorAll('button button').length === 0
+          && arc.getAttribute('title') === '归档' && arc.getAttribute('aria-label') === '归档会话';
+      });
+      const runningBtn = document.querySelector('button.session-rail-item[data-session-id="task_demo_1"]')?.parentElement?.querySelector('button.session-rail-archive');
+      const termBtn = document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]')?.parentElement?.querySelector('button.session-rail-archive');
+      const discoverable = cssText.includes('.session-rail-row:hover') && cssText.includes(':focus-within') && (cssText.includes('hover: none') || cssText.includes('hover:none'));
+      const st = (det?.querySelector('summary')?.textContent || '').trim(), summaryOk = st.startsWith('已归档（') && st.endsWith('）') && st.length >= 5;
+      return !!rail && rail.lastElementChild === det && !!det && det.open === false && summaryOk && structureOk && runningBtn?.disabled === true && termBtn?.disabled === false && discoverable;
+    })()`),
+  });
+
+  await evaluateApp(`document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]')?.parentElement?.querySelector('button.session-rail-archive')?.click()`)
+  await waitFor(`!document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]') && (document.querySelector('.session-rail-archived summary')?.textContent || '').includes('1')`)
+  const archiveTrace = await evaluate(`({ calls: window.__toolCalls.filter(c => c.name === 'team_session_manage'), toast: document.querySelector('#app').contentDocument.body.textContent.includes('已归档会话') })`)
+  report.cases.push({
+    name: "session-rail-archive-action-and-count-toast",
+    ok: archiveTrace.toast && archiveTrace.calls.some((c) => c.args?.action === 'archive' && c.args?.taskId === 'task_demo_5'),
+    detail: { calls: archiveTrace.calls.length, toast: archiveTrace.toast },
+  });
+
+  await evaluateApp(`(() => { const d = document.querySelector('details.session-rail-archived'); if (d && !d.open) d.querySelector('summary')?.click(); return true; })()`)
+  await waitFor(`document.querySelector('details.session-rail-archived')?.open === true && document.querySelectorAll('.session-rail-restore').length >= 1`)
+  const archivedLoad = await evaluate(`({ snapCalls: window.__toolCalls.filter(c => c.name === 'team_snapshot' && c.args?.includeArchived === true && c.args?.archivedLimit === 30).length, siblingOk: (() => { const doc = document.querySelector('#app').contentDocument; const r = doc.querySelector('.session-rail-restore'); const item = r?.parentElement?.querySelector('.session-rail-item'); return !!(r && item && r.parentElement === item.parentElement && !item.contains(r)); })() })`)
+  await evaluateApp(`document.querySelector('.session-rail-restore')?.click()`)
+  await waitFor(`!!document.querySelector('button.session-rail-item[data-session-id="task_demo_5"]') && !document.querySelector('.session-rail-restore')`)
+  const unarchiveCalls = await evaluate(`window.__toolCalls.filter(c => c.name === 'team_session_manage' && c.args?.action === 'unarchive').length`)
+  report.cases.push({
+    name: "session-rail-archived-default-collapsed-expand-and-restore",
+    ok: archivedLoad.snapCalls >= 1 && archivedLoad.siblingOk && unarchiveCalls >= 1,
+    detail: { ...archivedLoad, unarchiveCalls },
+  });
+
+  // 4z-b. HD-03: 4 palettes x 5 accents (light palettes cyan/amber/emerald/iris + full matrix) CSS cascade AA
+  await navigate(`${preview.url}/?theme=light&view=chat&material=solid&palette=crystal&accent=cyan`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && document.documentElement.dataset.palette === 'crystal'`)
+  const hd03Matrix = await evaluateApp(`(() => {
+    const root = document.documentElement, cs = getComputedStyle(root);
+    for (const p of ['--accent','--accent-strong','--accent-2','--accent-3','--accent-ink','--accent-soft','--accent-line']) root.style.removeProperty(p);
+    const parse = (input) => {
+      const t = String(input).trim();
+      if (t.indexOf('rgb') === 0) { const inner = t.slice(t.indexOf('(') + 1, t.lastIndexOf(')')); return inner.split(',').slice(0, 3).map((x) => parseFloat(x)); }
+      const h = t.replace('#', ''); const full = h.length === 3 ? h.split('').map((c) => c + c).join('') : h;
+      return [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
+    };
+    const lum = (rgb) => { const l = rgb.map((v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]; };
+    const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+    const combos = [];
+    for (const palette of ['obsidian', 'warm', 'crystal', 'alabaster']) {
+      root.dataset.palette = palette;
+      root.dataset.theme = palette === 'crystal' || palette === 'alabaster' ? 'light' : 'dark';
+      for (const accent of ['cobalt', 'cyan', 'amber', 'emerald', 'iris']) {
+        root.dataset.accent = accent;
+        const c = getComputedStyle(root);
+        const acc = parse(c.getPropertyValue('--accent')), ink = parse(c.getPropertyValue('--accent-ink')), bg = parse(c.getPropertyValue('--bg-canvas')), surface = parse(c.getPropertyValue('--surface'));
+        const whiteRatio = ratio(acc, [255, 255, 255]);
+        const onBg = ratio(acc, bg), inkOnAcc = ratio(ink, acc), onSurface = ratio(acc, surface);
+        const light = palette === 'crystal' || palette === 'alabaster';
+        const ok = inkOnAcc >= 4.5 && (light ? onBg >= 4.5 && whiteRatio >= 4.5 && onSurface >= 4.5 : true);
+        combos.push({ palette, accent, light, inkOnAcc: Number(inkOnAcc.toFixed(2)), onBg: Number(onBg.toFixed(2)), whiteRatio: Number(whiteRatio.toFixed(2)), onSurface: Number(onSurface.toFixed(2)), ok });
+      }
+    }
+    return { combos, lightCombos: combos.filter((c) => c.light), failed: combos.filter((c) => !c.ok) };
+  })()`)
+  report.cases.push({
+    name: "hd03-4x5-palette-accent-wcag-aa-including-light",
+    ok: hd03Matrix.combos.length === 20 && hd03Matrix.lightCombos.length === 10 && hd03Matrix.failed.length === 0,
+    detail: { failed: hd03Matrix.failed, lightMinInkOnAcc: Math.min(...hd03Matrix.lightCombos.map((c) => c.inkOnAcc)), lightMinOnBg: Math.min(...hd03Matrix.lightCombos.map((c) => c.onBg)) },
+  });
+
+  // 4z-c. Markdown new syntax + diff +/- highlighting + zero auto <a> links
+  await navigate(`${preview.url}/?theme=dark&view=chat&material=solid&palette=obsidian&accent=cobalt`, 1200, 900)
+  await waitFor(`!!document.querySelector('.chat-view') && document.querySelectorAll('button.session-rail-item').length >= 1`)
+  await evaluate(`(() => {
+    const frame = document.getElementById('app');
+    const now = new Date().toISOString();
+    const bt = String.fromCharCode(96), md = ['**粗体文字** 与 *斜体文字* 和 ~~删除线~~', '', '1. 第一项', '2. 第二项', '', '> 引用内容', '', '访问 https://example.com 或 [文字](https://example.com)', '', bt+bt+bt+'diff', '@@ -1,2 +1,2 @@', '-old line', '+new line', bt+bt+bt].join(String.fromCharCode(10));
+    const task = { id: 'task_md_w3ui', runId: 'run_md_w3ui', sessionId: snapshot.currentSessionId || 'session_demo', providerId: 'claude', providerName: 'Claude Code', title: 'Markdown W3 验证', prompt: 'markdown', mode: 'read', status: 'succeeded', createdAt: now, startedAt: now, finishedAt: now, cwd: 'D:/workspace/demo', dependsOn: [], executionMode: 'standalone', resumeMode: 'none', origin: 'chat', skillIds: [], injectedSkills: [], events: [{ seq: 1, at: now, type: 'message', role: 'user', text: '展示 markdown' }, { seq: 2, at: now, type: 'message', role: 'assistant', text: md }], progress: { phase: 'done', label: '已完成' } };
+    snapshot.tasks = [...snapshot.tasks.filter(t => t.id !== task.id), task];
+    snapshot.revision += 1;
+    frame.contentWindow.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/tool-result', params: { content: [], structuredContent: { ...snapshot, view: 'Markdown W3' } } }, '*');
+    return true;
+  })()`)
+  await waitFor(`!!document.querySelector('button.session-rail-item[data-session-id="task_md_w3ui"]')`)
+  await evaluateApp(`document.querySelector('button.session-rail-item[data-session-id="task_md_w3ui"]')?.click()`)
+  await waitFor(`!!document.querySelector('.chat-stream .md-diff-add') && !!document.querySelector('.chat-stream .md-quote')`)
+  report.cases.push({
+    name: "markdown-bold-em-del-ol-quote-diff-and-zero-links",
+    ok: await evaluateApp(`(() => {
+      const root = document.querySelector('.chat-stream');
+      return !!root.querySelector('strong') && root.querySelector('strong').textContent === '粗体文字'
+        && !!root.querySelector('em') && root.querySelector('em').textContent === '斜体文字'
+        && !!root.querySelector('del') && !!root.querySelector('ol') && root.querySelectorAll('ol li').length === 2
+        && !!root.querySelector('blockquote') && root.querySelector('blockquote').textContent.includes('引用内容')
+        && root.querySelectorAll('a').length === 0
+        && root.querySelector('.md-diff-hunk')?.textContent.includes('@@')
+        && root.querySelector('.md-diff-del')?.textContent === '-old line'
+        && root.querySelector('.md-diff-add')?.textContent === '+new line';
+    })()`),
+  });
+  await evaluateApp(`document.querySelector('button.session-rail-item[data-session-id="task_demo_1"]')?.click(), true`)
+  await waitFor(`document.querySelectorAll('.chat-tool-group .chat-tool-item').length >= 1`)
+  report.cases.push({
+    name: "structured-tool-rows-in-tool-group",
+    ok: await evaluateApp(`(() => {
+      const g = document.querySelector('.chat-tool-group'), item = g?.querySelector('.chat-tool-item'), name = g?.querySelector('.chat-tool-name'), brief = g?.querySelector('.chat-tool-brief'), detail = item?.querySelector('.chat-tool-detail');
+      return !!g && !!item && item.tagName === 'DETAILS' && !!name && /Read|Edit/.test(name.textContent || '') && !!brief && !!detail && detail.textContent.includes('工具调用');
+    })()`),
+  });
   // 5. Strict MCP App CSP renders non-empty DOM with 0 security errors
   const cspBefore = securityErrors.length
   const exBefore = exceptions.length

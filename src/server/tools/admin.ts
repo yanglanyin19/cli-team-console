@@ -1,5 +1,4 @@
 import type { ProviderHealth, ProviderModels } from "../../shared/types.js"
-import { uploadAsset } from "../assets.js"
 import { readAvatarFile, resolveCustomAvatarFile, selectBuiltinAvatar, uploadProviderAvatar } from "../avatars.js"
 import { providerFromCatalog } from "../config.js"
 import { providerCatalogEntry } from "../../shared/providers.js"
@@ -137,16 +136,6 @@ const HANDLERS: Record<string, Handler> = {
     return ok(`已移除 ${removed.name}（本机安装和登录保留）。`, { config })
   },
 
-  team_config_get: async (args, _context, deps) => {
-    assertKeys(args, [], "team_config_get")
-    const config = deps.store.config
-    return ok([
-      `selectionMode=${config.selectionMode}，maxParallel=${config.maxParallel}，perProvider=${config.maxParallelPerProvider ?? 2}，defaultView=${config.defaultView}，dialogLayout=${config.dialogLayout}`,
-      `providers: ${Object.values(config.providers).map((p) => `${p.id}(${p.enabled ? "on" : "off"}, model=${p.model || "CLI 默认"})`).join("; ")}`,
-      `trustedSkillDirectories: ${config.trustedSkillDirectories.length}`,
-    ].join("\n"), { config })
-  },
-
   team_config_set: async (args, _context, deps) => {
     const patch = parseParams(args, { patch: (v, l) => { if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${l} 必须是对象`); return v } }, "team_config_set").patch
     const config = await deps.store.patchConfig(patch as Args)
@@ -187,12 +176,17 @@ const HANDLERS: Record<string, Handler> = {
     })
   },
 
-  team_asset_upload: async (args, _context, deps) => {
+  team_session_manage: async (args, _context, deps) => {
     const a = parseParams(args, {
-      kind: ve(["cat"], true), dataBase64: vs(2_900_000, true), providerId: vi(true), fileName: vs(200),
-    }, "team_asset_upload")
-    const result = await uploadAsset(deps.store, { kind: "cat", providerId: a.providerId as string, dataBase64: a.dataBase64 as string, fileName: a.fileName as string | undefined })
-    return ok(`素材已保存：${result.ref}（${result.mime}，${result.bytes} 字节）`, { ref: result.ref, mime: result.mime, bytes: result.bytes, assets: result.assets, config: result.config })
+      action: ve(["archive", "unarchive"], true), taskId: vi(true),
+    }, "team_session_manage")
+    const taskId = a.taskId as string
+    if (a.action === "archive") {
+      const meta = await deps.tasks.archiveSession(taskId)
+      return ok(`已归档会话 ${taskId}（线程与审批审计保留）。`, { action: "archive", taskId, archived: true, session: meta })
+    }
+    const task = await deps.tasks.unarchiveSession(taskId)
+    return ok(`已恢复会话 ${taskId}。`, { action: "unarchive", taskId, archived: false, task: publicTask(task, 80) })
   },
 
   team_avatar_upload: async (args, _context, deps) => {

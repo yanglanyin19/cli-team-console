@@ -363,6 +363,7 @@ export class TaskExecutor {
           effectiveCwd,
           addDirs: [...plan.pluginDirs, ...plan.addDirs],
           resumeSessionId,
+          ...(this.host.childLedger ? { childLedger: this.host.childLedger } : {}),
         })
         if (acpOutcome === "handled") return
         acpFallbackReason = "ACP 通道不可用，已显式回退 headless"

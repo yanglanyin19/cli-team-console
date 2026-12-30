@@ -69,6 +69,7 @@ export class TaskManager {
   private readonly breaker: CircuitBreaker
   private readonly orphanReaper: OrphanReaper
   private readonly childLedger: ChildLedger
+  private bootLedgerSweep: Promise<void> | null = null
 
   constructor(
     store: Store,
@@ -80,32 +81,21 @@ export class TaskManager {
     this.acpPool = options.acpPool ?? acpHotPool
     this.breaker = options.circuitBreaker ?? circuitBreaker
     this.childLedger = options.childLedger ?? new ChildLedger({ dataDir: store.paths.data })
-    const reaperStartedAt = Date.now()
     this.orphanReaper = new OrphanReaper({
       acpPool: this.acpPool,
       getActiveChildren: () => [...this.r.values()].map((rt) => rt.child).filter((c): c is ChildProcess => !!c),
-      getActivePids: () => [...this.r.values()].map((rt) => rt.acp?.runner.pid()),
-      sweep: async (whitelist) => {
-        // Never sweep live whitelisted PIDs as roots: whitelist is exclude-only.
+      getActivePids: () => [...this.r.values()].flatMap((rt) => [rt.acp?.runner.pid(), rt.warmAcp?.runner.pid()]),
+      sweep: async (whitelist, lostRoots) => {
+        // whitelist is exclude-only (never rootPids); roots are known lost/exited roots.
         const excludePids = [...whitelist]
-        await Promise.all(
-          Object.values(this.store.config.providers)
-            .filter((provider) => provider.enabled)
-            .map((provider) => sweepProviderOrphanPids(provider, [], reaperStartedAt, 800, excludePids).catch(() => undefined)),
-        )
+        await this.childLedger.sweepDeadOwnerChildren({ excludePids }).catch(() => undefined)
+        if (this.store.isReadOnly() || !lostRoots.length) return
+        const providers = Object.values(this.store.config.providers).filter((provider) => provider.enabled)
+        await Promise.all(providers.flatMap((provider) => lostRoots.map((root) =>
+          sweepProviderOrphanPids(provider, [root.pid], root.since, 1200, excludePids).catch(() => undefined))))
       },
     })
     if (options.startOrphanReaper !== false) this.orphanReaper.start()
-    if (childLedgerEnabled()) {
-      const bootLedgerTimer = setTimeout(() => {
-        if (this.store.isReadOnly()) return
-        const excludePids = [...this.r.values()]
-          .flatMap((rt) => [rt.child?.pid, rt.acp?.runner.pid()])
-          .filter((pid): pid is number => typeof pid === "number" && pid > 0)
-        void this.childLedger.sweepDeadOwnerChildren({ excludePids }).catch(() => undefined)
-      }, 50)
-      bootLedgerTimer.unref?.()
-    }
     this.recovery = new TaskRecovery(store, () => this.pump(), (taskId) => this.rR(taskId))
     this.e = new TaskExecutor({
       store,
@@ -118,6 +108,16 @@ export class TaskManager {
       consumeContext: (taskId) => this.recovery.consumeContext(taskId),
       childLedger: this.childLedger,
     })
+  }
+
+  /** Post-store.init() ledger sweep (writer lock settled; skipped in read-only mode). */
+  runBootLedgerSweep(): Promise<void> {
+    if (this.store.isReadOnly() || !childLedgerEnabled()) return Promise.resolve()
+    if (!this.bootLedgerSweep) {
+      const excludePids = [...this.orphanReaper.whitelistPids()]
+      this.bootLedgerSweep = this.childLedger.sweepDeadOwnerChildren({ excludePids }).then(() => undefined).catch(() => undefined)
+    }
+    return this.bootLedgerSweep
   }
 
   /** V14: retry/takeover must clear stale cancel/interrupt flags before requeue. */
@@ -553,6 +553,23 @@ export class TaskManager {
       this.store.appendEvent(taskId, ev("status", "system", "ACP 会话已关闭", { kind: "acp_session_closed" }))
     }
     return { closed, task: this.store.getTask(taskId) }
+  }
+
+  async archiveSession(taskId: string): Promise<Awaited<ReturnType<Store["archiveSession"]>>> {
+    this.store.assertWritable()
+    await this.store.flushTask(taskId)
+    const runtime = this.r.get(taskId)
+    if (runtime) {
+      await closeWarmAcp(runtime)
+      await this.closeRuntimeAcp(runtime)
+    }
+    await this.acpPool.evictForTask(taskId)
+    return this.store.archiveSession(taskId)
+  }
+
+  async unarchiveSession(taskId: string): Promise<TeamTask> {
+    this.store.assertWritable()
+    return this.store.unarchiveSession(taskId)
   }
 
   async approve(

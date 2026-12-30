@@ -31,6 +31,7 @@ import type { Store } from "./store.js"
 import { enqueueApproval } from "./task-approvals.js"
 import type { LocalTask, TaskRuntime } from "./task-scheduler.js"
 import { acpHotPool, type AcpHotPool, type AcpHotPoolEntry } from "./runtime/acp-pool.js"
+import type { ChildLedger } from "./runtime/child-ledger.js"
 import { ev, atomicWriteText, formatError, isRecord, nowIso, pathKey, randomId, truncateBytes } from "./util.js"
 
 export const AGY_SESSION_TMP_PREFIX = "agy-settings"
@@ -221,6 +222,7 @@ export interface AcpExecutionInput {
   addDirs: string[]
   resumeSessionId?: string
   acpPool?: AcpHotPool
+  childLedger?: ChildLedger
 }
 
 export interface AcpFallbackDecision {
@@ -440,6 +442,9 @@ async function tryRunAcpWithProfile(
       reasoningEffort: effort,
       unrestricted,
       ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+      ...(input.childLedger ? { childLedger: input.childLedger } : {}),
+      providerId: task.providerId,
+      taskId: task.id,
       env: {
         CLI_TEAM_TASK_ID: task.id,
         CLI_TEAM_TASK_MODE: task.mode,

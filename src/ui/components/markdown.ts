@@ -1,26 +1,186 @@
 /**
- * 0.29.0 Minimal CSP-safe Markdown renderer (zero innerHTML, pure DOM API).
+ * 0.31.0 Minimal CSP-safe Markdown renderer (pure DOM API, O(n) state scanner).
  * Supports fenced code blocks (with language tag + dual-path copyText button),
- * inline code spans, ATX headings (#..###), simple unordered lists (- / *),
- * and GFM pipe tables (pure DOM, no auto-linking).
+ * inline code/bold/strikethrough/emphasis, ATX headings, ordered/unordered lists,
+ * blockquotes, and GFM pipe tables (no automatic URL linking).
  */
 import { copyText, el } from "../dom.js"
 
 const FENCE_RE = /^```([A-Za-z0-9_+-]*)\s*$/
 const HEADING_RE = /^(#{1,3})\s+(.+)$/
 const LIST_RE = /^[-*]\s+(.+)$/
+const OL_RE = /^\d+\.\s+(.+)$/
+const QUOTE_RE = /^>\s?(.*)$/
 const TABLE_SEP_CELL_RE = /^:?-{3,}:?$/
 
-function appendInline(parent: HTMLElement, text: string): void {
-  const parts = text.split(/(`[^`\n]+`)/g)
-  for (const part of parts) {
-    if (!part) continue
-    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
-      parent.append(el("code", "md-inline-code", part.slice(1, -1)))
+const BACKTICK = 96
+const STAR = 42
+const TILDE = 126
+const UNDERSCORE = 95
+
+function isSpace(cc: number): boolean {
+  return cc === 32 || cc === 9 || cc === 10 || cc === 13
+}
+
+function isAsciiWord(cc: number): boolean {
+  return (cc >= 48 && cc <= 57) || (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95
+}
+
+/** Build next-valid-position table in one backward linear pass (-1 when none). */
+function nextTable(n: number, matches: (i: number) => boolean): Int32Array {
+  const out = new Int32Array(n + 1)
+  let next = -1
+  for (let i = n - 1; i >= 0; i--) {
+    if (matches(i)) next = i
+    out[i] = next
+  }
+  out[n] = -1
+  return out
+}
+
+interface InlineTables {
+  nextCodeAll: Int32Array
+  inCode: Uint8Array
+  nextStrong: Int32Array
+  nextDel: Int32Array
+  nextStar: Int32Array
+  nextUnder: Int32Array
+}
+
+/** Build all lookup tables once per inline block; all indices are absolute. */
+function buildInlineTables(text: string): InlineTables {
+  const n = text.length
+  // Mark inline-code spans first so their contents never act as emphasis delimiters.
+  const nextCodeAll = nextTable(n, (i) => text.charCodeAt(i) === BACKTICK)
+  const inCode = new Uint8Array(n)
+  for (let i = 0; i < n; i++) {
+    if (text.charCodeAt(i) !== BACKTICK) continue
+    const j = nextCodeAll[i + 1]
+    if (j < 0) continue
+    for (let k = i; k <= j; k++) inCode[k] = 1
+    i = j
+  }
+  const free = (i: number) => i >= 0 && i < n && !inCode[i]
+  const doubleClose = (ch: number) => (i: number) => free(i) && free(i + 1) &&
+    text.charCodeAt(i) === ch && text.charCodeAt(i + 1) === ch &&
+    i > 0 && !isSpace(text.charCodeAt(i - 1)) && text.charCodeAt(i - 1) !== ch
+  return {
+    nextCodeAll,
+    inCode,
+    nextStrong: nextTable(n, doubleClose(STAR)),
+    nextDel: nextTable(n, doubleClose(TILDE)),
+    nextStar: nextTable(n, (i) => free(i) &&
+      text.charCodeAt(i) === STAR && (i === 0 || text.charCodeAt(i - 1) !== STAR) &&
+      i > 0 && !isSpace(text.charCodeAt(i - 1)) && (i + 1 >= n || text.charCodeAt(i + 1) !== STAR)),
+    nextUnder: nextTable(n, (i) => free(i) &&
+      text.charCodeAt(i) === UNDERSCORE && (i + 1 >= n || !isAsciiWord(text.charCodeAt(i + 1))) &&
+      i > 0 && !isSpace(text.charCodeAt(i - 1)) && text.charCodeAt(i - 1) !== UNDERSCORE),
+  }
+}
+
+function appendInlineRange(parent: HTMLElement, text: string, from: number, to: number, depth: number, tables: InlineTables): void {
+  const n = text.length
+  if (from >= to) return
+  if (depth >= 32) {
+    parent.append(document.createTextNode(text.slice(from, to)))
+    return
+  }
+
+  const { nextCodeAll, inCode, nextStrong, nextDel, nextStar, nextUnder } = tables
+  const free = (i: number) => i >= 0 && i < n && !inCode[i]
+
+  const canOpenDouble = (i: number, ch: number): boolean =>
+    i + 2 < to && free(i) && free(i + 1) &&
+    text.charCodeAt(i) === ch && text.charCodeAt(i + 1) === ch &&
+    !isSpace(text.charCodeAt(i + 2)) && text.charCodeAt(i + 2) !== ch
+  const canOpenStar = (i: number): boolean =>
+    i + 1 < to && free(i) &&
+    text.charCodeAt(i) === STAR && (i === 0 || text.charCodeAt(i - 1) !== STAR) &&
+    text.charCodeAt(i + 1) !== STAR && !isSpace(text.charCodeAt(i + 1))
+  const canOpenUnder = (i: number): boolean =>
+    i + 1 < to && free(i) &&
+    text.charCodeAt(i) === UNDERSCORE && (i === 0 || !isAsciiWord(text.charCodeAt(i - 1))) &&
+    text.charCodeAt(i + 1) !== UNDERSCORE && !isSpace(text.charCodeAt(i + 1))
+
+  let plain: string[] = []
+  const flushPlain = (): void => {
+    if (!plain.length) return
+    parent.append(document.createTextNode(plain.join("")))
+    plain = []
+  }
+
+  let i = from
+  while (i < to) {
+    const cc = text.charCodeAt(i)
+    if (cc === BACKTICK) {
+      const j = nextCodeAll[i + 1]
+      if (j >= 0 && j < to) {
+        flushPlain()
+        parent.append(el("code", "md-inline-code", text.slice(i + 1, j)))
+        i = j + 1
+        continue
+      }
+      plain.push("`")
+      i += 1
+      continue
+    }
+    if (cc === STAR && text.charCodeAt(i + 1) === STAR && canOpenDouble(i, STAR)) {
+      const j = nextStrong[i + 3]
+      if (j >= 0 && j + 2 <= to && j > i + 2) {
+        flushPlain()
+        const strong = el("strong")
+        appendInlineRange(strong, text, i + 2, j, depth + 1, tables)
+        parent.append(strong)
+        i = j + 2
+        continue
+      }
+    }
+    if (cc === TILDE && text.charCodeAt(i + 1) === TILDE && canOpenDouble(i, TILDE)) {
+      const j = nextDel[i + 3]
+      if (j >= 0 && j + 2 <= to && j > i + 2) {
+        flushPlain()
+        const del = el("del")
+        appendInlineRange(del, text, i + 2, j, depth + 1, tables)
+        parent.append(del)
+        i = j + 2
+        continue
+      }
+    }
+    if (canOpenStar(i)) {
+      const j = nextStar[i + 2]
+      if (j >= 0 && j + 1 <= to && j > i + 1) {
+        flushPlain()
+        const em = el("em")
+        appendInlineRange(em, text, i + 1, j, depth + 1, tables)
+        parent.append(em)
+        i = j + 1
+        continue
+      }
+    }
+    if (canOpenUnder(i)) {
+      const j = nextUnder[i + 2]
+      if (j >= 0 && j + 1 <= to && j > i + 1) {
+        flushPlain()
+        const em = el("em")
+        appendInlineRange(em, text, i + 1, j, depth + 1, tables)
+        parent.append(em)
+        i = j + 1
+        continue
+      }
+    }
+    if ((cc === STAR && text.charCodeAt(i + 1) === STAR) || (cc === TILDE && text.charCodeAt(i + 1) === TILDE)) {
+      plain.push(text[i] + text[i + 1])
+      i += 2
     } else {
-      parent.append(document.createTextNode(part))
+      plain.push(text[i])
+      i += 1
     }
   }
+  flushPlain()
+}
+
+function appendInline(parent: HTMLElement, text: string): void {
+  appendInlineRange(parent, text, 0, text.length, 0, buildInlineTables(text))
 }
 
 function splitTableRow(line: string): string[] {
@@ -110,7 +270,15 @@ export function renderSafeMarkdown(text: string, onNotify?: (msg: string, tone: 
       }
       head.append(copyBtn)
       const pre = el("pre", "md-code-pre")
-      pre.append(el("code", "", rawCode))
+      const code = el("code", "")
+      if (lang === "diff" || lang === "patch") {
+        code.className = "md-diff-code"
+        for (const l of codeLines) {
+          const cls = l.startsWith("+++") || l.startsWith("---") ? "" : l.startsWith("+") ? "md-diff-add" : l.startsWith("-") ? "md-diff-del" : l.startsWith("@@") ? "md-diff-hunk" : ""
+          code.append(el("span", cls, l))
+        }
+      } else code.textContent = rawCode
+      pre.append(code)
       wrap.append(head, pre)
       frag.append(wrap)
       continue
@@ -144,6 +312,34 @@ export function renderSafeMarkdown(text: string, onNotify?: (msg: string, tone: 
         i += 1
       }
       frag.append(ul)
+      continue
+    }
+    if (OL_RE.test(line)) {
+      flushPara()
+      const ol = el("ol", "md-list md-ol")
+      while (i < lines.length) {
+        const m = OL_RE.exec(lines[i])
+        if (!m) break
+        const li = el("li", "")
+        appendInline(li, m[1])
+        ol.append(li)
+        i += 1
+      }
+      frag.append(ol)
+      continue
+    }
+    if (QUOTE_RE.test(line)) {
+      flushPara()
+      const quoteLines: string[] = []
+      while (i < lines.length) {
+        const m = QUOTE_RE.exec(lines[i])
+        if (!m) break
+        quoteLines.push(m[1])
+        i += 1
+      }
+      const bq = el("blockquote", "md-quote")
+      appendInline(bq, quoteLines.join("\n"))
+      frag.append(bq)
       continue
     }
     if (!line.trim()) {

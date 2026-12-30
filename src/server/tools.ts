@@ -59,12 +59,11 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   team_provider_check_updates: READ_POLICY,
   team_provider_add: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_provider_remove: { mutating: true, appOnlyWrite: true, owner: "none" },
-  team_config_get: READ_POLICY,
   team_config_set: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_skill_catalog: READ_POLICY,
   team_chat_resources: READ_POLICY,
   team_chat_close: { mutating: true, appOnlyWrite: true, owner: "task" },
-  team_asset_upload: { mutating: true, appOnlyWrite: true, owner: "none" },
+  team_session_manage: { mutating: true, appOnlyWrite: true, owner: "task" },
   team_avatar_upload: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_avatar_select: { mutating: true, appOnlyWrite: true, owner: "none" },
   team_avatar_read: READ_POLICY,
@@ -77,9 +76,24 @@ const TOOL_POLICIES: Record<string, ToolPolicy> = {
   team_settings: READ_POLICY,
 }
 
-function assertTaskOwner(store: Store, taskId: string, context: RequestContext): void {
+function assertTaskOwner(store: Store, taskId: string, context: RequestContext, mutating: boolean): void {
   const task = store.getTask(taskId)
-  if (!task) return
+  if (!task) {
+    if (!mutating) return
+    // HD-04 fail-closed: write paths must never silently pass an unknown/unindexed task.
+    const archived = (store as { getArchivedTaskMeta?: (id: string) => { sessionId?: string } | undefined }).getArchivedTaskMeta?.(taskId)
+    if (!archived) throw new Error(`任务归属校验失败：未找到任务 ${taskId}`)
+    const archivedSession = typeof archived.sessionId === "string" ? archived.sessionId.trim() : ""
+    if (!archivedSession) return
+    const archivedCaller = typeof context.sessionId === "string" ? context.sessionId.trim() : ""
+    if (!archivedCaller || archivedCaller !== archivedSession) {
+      const reason = !archivedCaller
+        ? "此任务归原宿主管理，请回原窗口操作"
+        : "仅允许创建该任务的宿主会话执行"
+      throw new Error(`任务归属校验失败：${reason}`)
+    }
+    return
+  }
   const taskSession = typeof task.sessionId === "string" ? task.sessionId.trim() : ""
   if (!taskSession) return
   const callerSession = typeof context.sessionId === "string" ? context.sessionId.trim() : ""
@@ -129,6 +143,9 @@ function assertToolPolicy(
       assertValidAppNonce(context.sessionNonce, { strict: true, toolName: name })
     }
   }
+  if (!policy.appOnlyWrite && Object.prototype.hasOwnProperty.call(args, "_appNonce")) {
+    throw new Error(`${name} 包含不支持的字段: _appNonce`)
+  }
   if (policy.mutating) {
     deps.store.assertWritable()
   }
@@ -144,7 +161,7 @@ function assertToolPolicy(
     return
   }
   for (const taskId of policyTaskIds(policy.owner, args, deps.store)) {
-    assertTaskOwner(deps.store, taskId, context)
+    assertTaskOwner(deps.store, taskId, context, policy.mutating)
   }
 }
 

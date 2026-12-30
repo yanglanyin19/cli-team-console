@@ -31,7 +31,6 @@ const STARTUP_HEALTH_TTL_MS = 5 * 60_000
 const READ_ONLY_NO_ROOTS_TOOLS = new Set([
   "team_snapshot",
   "team_settings",
-  "team_config_get",
   "team_playbook_list",
   "team_skill_catalog",
 ])
@@ -176,7 +175,61 @@ export function createCore(options: CoreInitOptions): CoreApi {
         await refreshWorkspaceRoots()
       }
     }
-    return await callTool(name, args, toolContext({ _meta: meta }, signal), { store, tasks, health })
+    const context: RequestContext & {
+      signal?: AbortSignal
+      onProgress?: (update: { progress: number; total: number; message: string }) => void
+    } = toolContext({ _meta: meta }, signal)
+    const rawToken = meta.progressToken
+    const progressToken =
+      typeof rawToken === "string" || (typeof rawToken === "number" && Number.isFinite(rawToken)) ? rawToken : undefined
+    // Strictly opt-in: only emit when client sent _meta.progressToken and env gate is not "0".
+    if (progressToken !== undefined && process.env.CLI_TEAM_PROGRESS_NOTIFY !== "0") {
+      type ProgressPayload = { progress: number; total: number; message: string }
+      const keyOf = (u: ProgressPayload): string => `${u.progress}:${u.total}:${u.message}`
+      let lastSentAt = 0
+      let lastSentKey = ""
+      let pending: ProgressPayload | null = null
+      let closed = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const sendNow = (payload: ProgressPayload): void => {
+        lastSentAt = Date.now()
+        lastSentKey = keyOf(payload)
+        pending = null
+        try {
+          options.writeMessage({
+            method: "notifications/progress",
+            params: { progressToken, progress: payload.progress, total: payload.total, message: payload.message },
+          })
+        } catch {
+          // Progress notifications are best-effort and must never break team_wait.
+        }
+      }
+      context.onProgress = (payload) => {
+        if (closed || (keyOf(payload) === lastSentKey && !pending)) return
+        pending = payload
+        const elapsed = Date.now() - lastSentAt
+        if (elapsed >= 800) {
+          if (timer) clearTimeout(timer)
+          timer = undefined
+          sendNow(payload)
+        } else if (!timer) {
+          timer = setTimeout(() => {
+            timer = undefined
+            if (!closed && pending && keyOf(pending) !== lastSentKey) sendNow(pending)
+          }, 800 - elapsed)
+          timer.unref?.()
+        }
+      }
+      try {
+        return await callTool(name, args, context, { store, tasks, health })
+      } finally {
+        closed = true
+        if (timer) clearTimeout(timer)
+        // Flush latest pending progress before the tool response is written.
+        if (pending && keyOf(pending) !== lastSentKey) sendNow(pending)
+      }
+    }
+    return await callTool(name, args, context, { store, tasks, health })
   }
 
   function readResourcesReadResult(uri: string): Promise<Record<string, unknown>> {
@@ -193,6 +246,8 @@ export function createCore(options: CoreInitOptions): CoreApi {
       store.markReadOnly(`存储初始化失败，当前实例 fail-closed 降级为只读模式: ${msg}`)
       process.stderr.write(`cli-team-console: store init failed: ${msg}\n`)
     }
+    // HD-02: run boot ledger sweep only after store.init() settles (writer lock decided).
+    if (!store.isReadOnly()) await tasks.runBootLedgerSweep()
     timings.storeInitMs = Number((performance.now() - storeInitStart).toFixed(2))
     process.once("exit", () => {
       try {

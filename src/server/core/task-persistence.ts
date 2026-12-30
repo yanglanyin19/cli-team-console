@@ -16,6 +16,7 @@ import {
   WATCHDOG_SIGNAL_LOG_MAX_BYTES,
 } from "../store-task-log.js"
 import { atomicWriteText, formatError } from "../util.js"
+import { indexV2Enabled, TasksIndexCache } from "./tasks-index.js"
 /** In-memory hot cache bound; least-recently-used tasks are reloaded from disk on demand (V15). */
 export const MAX_RESIDENT_TASKS = 200
 
@@ -48,10 +49,12 @@ export interface TaskPersistorOptions {
   getTask: (id: string) => TeamTask | undefined
   onTaskStamp: (entry: string, stamp: number) => void
   onTasksDirStamp: (stamp: string) => void
+  getTaskRevision?: (id: string) => number
 }
 
 export class TaskPersistor {
   readonly taskLog: TaskLogManager
+  readonly indexCache: TasksIndexCache
   readonly persistTimers = new Map<string, NodeJS.Timeout>()
   readonly persistQueues = new Map<string, Promise<void>>()
   readonly dirtyTaskIds = new Set<string>()
@@ -61,6 +64,7 @@ export class TaskPersistor {
   private readonly dA = new Map<string, number>()
 
   constructor(private readonly options: TaskPersistorOptions) {
+    this.indexCache = new TasksIndexCache(options.paths.data)
     this.taskLog = new TaskLogManager(options.paths, {
       assertWritable: () => options.assertWritable(),
       isReadOnly: () => options.isReadOnly(),
@@ -96,7 +100,12 @@ export class TaskPersistor {
       writeSnapshotSync(tmp, task)
       renameSync(tmp, file)
       this.options.dirWatcher()?.markSelfWrite()
-      this.options.onTaskStamp(`${id}.json`, statSync(file).mtimeMs)
+      const info = statSync(file)
+      this.options.onTaskStamp(`${id}.json`, info.mtimeMs)
+      if (indexV2Enabled()) {
+        this.indexCache.upsert(task, info.mtimeMs, info.size, this.options.getTaskRevision?.(id) ?? 0)
+        this.indexCache.scheduleWrite()
+      }
       const timer = this.persistTimers.get(id)
       if (timer) clearTimeout(timer)
       this.persistTimers.delete(id)
@@ -123,6 +132,16 @@ export class TaskPersistor {
         this.options.dirWatcher()?.markSelfWrite()
         await atomicWriteText(file, `${JSON.stringify(snapshotOf(task))}\n`)
         this.options.dirWatcher()?.markSelfWrite()
+        // Stamp + index update must stay inside the serialized write chain so an
+        // overlapping queued write can never be paired with a stale stat.
+        const info = await stat(file).catch(() => null)
+        const stamp = info?.mtimeMs ?? (await mtimeOf(file))
+        this.options.onTaskStamp(`${id}.json`, stamp)
+        if (info && indexV2Enabled()) {
+          this.indexCache.upsert(task, info.mtimeMs, info.size, this.options.getTaskRevision?.(id) ?? 0)
+          this.indexCache.scheduleWrite()
+        }
+        this.options.onTasksDirStamp(await tasksDirSignature(this.paths.tasks))
       })
       .catch((error) => {
         process.stderr.write(`cli-team-console: cannot persist task ${id}: ${formatError(error)}\n`)
@@ -130,8 +149,6 @@ export class TaskPersistor {
     this.persistQueues.set(id, next)
     try {
       await next
-      this.options.onTaskStamp(`${id}.json`, await mtimeOf(file))
-      this.options.onTasksDirStamp(await tasksDirSignature(this.paths.tasks))
       if (!this.persistTimers.has(id)) this.dirtyTaskIds.delete(id)
     } finally {
       if (this.persistQueues.get(id) === next) {
@@ -155,6 +172,7 @@ export class TaskPersistor {
     }
     await this.taskLog.flushAll()
     await Promise.all([...this.persistQueues.values()].map((promise) => promise.catch(() => undefined)))
+    await this.indexCache.flush()
   }
 
   /** Crash flush: synchronously write dirty tasks and log buffers on exit/fatal error. */
@@ -202,6 +220,17 @@ export class TaskPersistor {
           try { unlinkSync(tmp) } catch { /* ignore */ }
           process.stderr.write(`cli-team-console: crash flush inflight task ${id} failed: ${formatError(error)}\n`)
         }
+      }
+      if (indexV2Enabled()) {
+        for (const id of [...flushed]) {
+          const task = this.options.getTask(id)
+          if (!task) continue
+          try {
+            const info = statSync(path.join(this.paths.tasks, `${id}.json`))
+            this.indexCache.upsert(task, info.mtimeMs, info.size, this.options.getTaskRevision?.(id) ?? 0)
+          } catch { /* stat best effort */ }
+        }
+        this.indexCache.flushSync()
       }
     } catch (error) {
       process.stderr.write(`cli-team-console: crash flush failed: ${formatError(error)}\n`)
